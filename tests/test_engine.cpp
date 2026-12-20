@@ -1,11 +1,139 @@
 #include "test_harness.hpp"
 
 #include "mock_script_backend.h"
+#include "unitas/assets/asset_database.hpp"
 #include "unitas/engine/runtime.hpp"
+#include "unitas/engine/scene_loader.hpp"
 
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void e_u8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
+void e_u16_le(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+void e_u32_le(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void e_u64_le(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void e_u32_be(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 3; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void e_u64_be(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 7; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void e_f32_le(std::vector<uint8_t>& b, float v) {
+    uint32_t raw = 0;
+    std::memcpy(&raw, &v, sizeof(raw));
+    e_u32_le(b, raw);
+}
+void e_cstr(std::vector<uint8_t>& b, const std::string& s) {
+    for (char c : s) b.push_back(static_cast<uint8_t>(c));
+    b.push_back(0);
+}
+void e_astr(std::vector<uint8_t>& b, const std::string& s) {
+    e_u32_le(b, static_cast<uint32_t>(s.size()));
+    for (char c : s) b.push_back(static_cast<uint8_t>(c));
+    while ((b.size() % 4) != 0) b.push_back(0);
+}
+void e_zeros(std::vector<uint8_t>& b, size_t n) {
+    for (size_t i = 0; i < n; ++i) b.push_back(0);
+}
+
+struct ObjSpec {
+    int64_t path_id;
+    int32_t class_id;
+    std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> build_sf_v22(const std::vector<ObjSpec>& objs,
+                                  const std::vector<std::string>& externals) {
+    std::vector<int32_t> type_cids;
+    std::vector<int32_t> obj_tidx;
+    for (const auto& o : objs) {
+        int32_t found = -1;
+        for (size_t i = 0; i < type_cids.size(); ++i) {
+            if (type_cids[i] == o.class_id) {
+                found = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if (found < 0) {
+            found = static_cast<int32_t>(type_cids.size());
+            type_cids.push_back(o.class_id);
+        }
+        obj_tidx.push_back(found);
+    }
+
+    std::vector<uint8_t> meta;
+    e_cstr(meta, "6000.3.11f1");
+    e_u32_le(meta, 19); // StandaloneWindows64
+    e_u8(meta, 0);      // no TypeTree
+    e_u32_le(meta, static_cast<uint32_t>(type_cids.size()));
+    for (int32_t cid : type_cids) {
+        e_u32_le(meta, static_cast<uint32_t>(cid));
+        e_u8(meta, 0);
+        e_u16_le(meta, 0xFFFFu);
+        if (cid == 114) e_zeros(meta, 16);
+        e_zeros(meta, 16);
+    }
+    std::vector<uint8_t> data;
+    e_u32_le(meta, static_cast<uint32_t>(objs.size()));
+    for (size_t i = 0; i < objs.size(); ++i) {
+        while ((meta.size() % 4) != 0) e_u8(meta, 0);
+        const uint64_t start = data.size();
+        data.insert(data.end(), objs[i].payload.begin(), objs[i].payload.end());
+        while ((data.size() % 8) != 0) e_u8(data, 0);
+        e_u64_le(meta, static_cast<uint64_t>(objs[i].path_id));
+        e_u64_le(meta, start);
+        e_u32_le(meta, static_cast<uint32_t>(objs[i].payload.size()));
+        e_u32_le(meta, static_cast<uint32_t>(obj_tidx[i]));
+    }
+    e_u32_le(meta, 0); // script types
+    e_u32_le(meta, static_cast<uint32_t>(externals.size()));
+    for (const auto& ext : externals) {
+        e_cstr(meta, "");
+        e_zeros(meta, 16);
+        e_u32_le(meta, 0);
+        e_cstr(meta, ext);
+    }
+
+    const uint64_t data_off = 48u + meta.size();
+    std::vector<uint8_t> file;
+    e_u32_be(file, 0);
+    e_u32_be(file, 0);
+    e_u32_be(file, 22);
+    e_u32_be(file, 0);
+    e_u8(file, 0);
+    e_zeros(file, 3);
+    e_u32_be(file, static_cast<uint32_t>(meta.size()));
+    e_u64_be(file, data_off + data.size());
+    e_u64_be(file, data_off);
+    e_u64_be(file, 0);
+    file.insert(file.end(), meta.begin(), meta.end());
+    file.insert(file.end(), data.begin(), data.end());
+    return file;
+}
+
+void write_bin(const fs::path& p, const std::vector<uint8_t>& b) {
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+} // namespace
 
 void register_engine_tests() {
     unitas::test::register_test("engine.object_store_deferred_destroy", [] {
@@ -133,5 +261,77 @@ void register_engine_tests() {
 
         runtime.shutdown();
         host->vtable->destroy(host);
+    });
+
+    unitas::test::register_test("engine.scene_loader_resolves_external_script", [] {
+        const fs::path dir = fs::temp_directory_path() / "unitas_scene_loader_test";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+
+        // MonoScript inside globalgamemanagers.assets
+        std::vector<uint8_t> ms;
+        e_astr(ms, "TitleController");
+        e_u32_le(ms, 0);
+        e_zeros(ms, 16);
+        e_astr(ms, "TitleController");
+        e_astr(ms, "Game.UI");
+        e_astr(ms, "Assembly-CSharp");
+        write_bin(dir / "globalgamemanagers.assets", build_sf_v22({{50, 115, ms}}, {}));
+
+        // GameObject (id=1), Transform (id=2), MonoBehaviour (id=3 -> external 1, path 50)
+        std::vector<uint8_t> go;
+        e_u32_le(go, 2);
+        e_u32_le(go, 0); e_u64_le(go, 2);
+        e_u32_le(go, 0); e_u64_le(go, 3);
+        e_u32_le(go, 0);
+        e_astr(go, "TitleRoot");
+        e_u16_le(go, 0);
+        e_u8(go, 1);
+
+        std::vector<uint8_t> tr;
+        e_u32_le(tr, 0); e_u64_le(tr, 1);
+        e_f32_le(tr, 0); e_f32_le(tr, 0); e_f32_le(tr, 0); e_f32_le(tr, 1);
+        e_f32_le(tr, 1.5f); e_f32_le(tr, 2.5f); e_f32_le(tr, -3.5f);
+        e_f32_le(tr, 1); e_f32_le(tr, 1); e_f32_le(tr, 1);
+        e_u32_le(tr, 0);
+        e_u32_le(tr, 0); e_u64_le(tr, 0);
+
+        std::vector<uint8_t> mb;
+        e_u32_le(mb, 0); e_u64_le(mb, 1);
+        e_u32_le(mb, 1);
+        e_u32_le(mb, 1); e_u64_le(mb, 50);
+        e_astr(mb, "");
+
+        write_bin(dir / "level0", build_sf_v22({{1, 1, go}, {2, 4, tr}, {3, 114, mb}},
+                                               {"globalgamemanagers.assets"}));
+
+        unitas::AssetDatabase db(dir.string());
+        unitas::SceneWorld world;
+        auto res = unitas::load_scene_into_world(db, "level0", world);
+        UNITAS_EXPECT(res.has_value());
+        if (res.has_value()) {
+            UNITAS_EXPECT(res.value().game_objects == 1u);
+            UNITAS_EXPECT(res.value().transforms == 1u);
+            UNITAS_EXPECT(res.value().behaviours == 1u);
+            UNITAS_EXPECT(res.value().unresolved_scripts == 0u);
+            const auto gid = world.find_game_object_by_name("TitleRoot");
+            UNITAS_EXPECT(gid != unitas::kNullInstanceId);
+            const auto* wtr = world.transform_of(gid);
+            UNITAS_EXPECT(wtr != nullptr);
+            if (wtr) {
+                const auto wp = world.world_position(wtr->id);
+                UNITAS_EXPECT_NEAR(wp.x, 1.5f, 1e-5f);
+                UNITAS_EXPECT_NEAR(wp.y, 2.5f, 1e-5f);
+                UNITAS_EXPECT_NEAR(wp.z, -3.5f, 1e-5f);
+            }
+            const auto bids = world.behaviour_ids();
+            UNITAS_EXPECT(bids.size() == 1u);
+            if (bids.size() == 1u) {
+                const auto* slot = world.find_behaviour(bids[0]);
+                UNITAS_EXPECT(slot != nullptr &&
+                              slot->type_name == "Game.UI.TitleController [Assembly-CSharp]");
+            }
+        }
+        fs::remove_all(dir, ec);
     });
 }

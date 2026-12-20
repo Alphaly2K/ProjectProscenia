@@ -51,6 +51,7 @@ add_library(unitas_assets STATIC
     src/assets/texture_decoder.cpp
     src/assets/fsb5.cpp
     src/assets/asset_bundle.cpp
+    src/assets/asset_database.cpp
     src/assets/player_probe.cpp
 )
 target_include_directories(unitas_assets PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -64,6 +65,7 @@ unitas_apply_warnings(unitas_assets)
 add_library(unitas_engine STATIC
     src/engine/object_store.cpp
     src/engine/scene_world.cpp
+    src/engine/scene_loader.cpp
     src/engine/icall_registry.cpp
     src/engine/player_loop.cpp
     src/engine/runtime.cpp
@@ -87,7 +89,7 @@ unitas_apply_warnings(unitas_backend_mock)
 
 if(UNITAS_BUILD_TOOLS)
     add_executable(unitas_probe tools/unitas_probe/main.cpp)
-    target_link_libraries(unitas_probe PRIVATE unitas_assets unitas_core)
+    target_link_libraries(unitas_probe PRIVATE unitas_engine unitas_assets unitas_core)
     unitas_apply_warnings(unitas_probe)
 endif()
 

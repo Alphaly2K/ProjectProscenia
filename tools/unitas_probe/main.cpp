@@ -1,10 +1,12 @@
 #include "unitas/assets/asset_bundle.hpp"
+#include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/class_ids.hpp"
 #include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
+#include "unitas/engine/scene_loader.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -332,6 +334,93 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto& r = report_r.value();
+        if (mode == "--load-scene") {
+            const std::string scene_name = argc >= 4 ? argv[3] : "level0";
+            unitas::AssetDatabase db(r.data_dir_path);
+            if (auto g = db.load_global_indices(); !g) {
+                std::fprintf(stderr, "warning: global indices: %s\n", g.error().message.c_str());
+            }
+            unitas::SceneWorld world;
+            auto stats_r = unitas::load_scene_into_world(db, scene_name, world);
+            if (!stats_r) {
+                std::fprintf(stderr, "error: %s\n", stats_r.error().message.c_str());
+                return 1;
+            }
+            const auto& st = stats_r.value();
+            std::printf(
+                "scene=%s resources=%zu go=%zu tr=%zu rt=%zu cam=%zu behaviours=%zu "
+                "unresolved=%zu errors=%zu\n",
+                scene_name.c_str(), db.resource_entry_count(), st.game_objects, st.transforms,
+                st.rect_transforms, st.cameras, st.behaviours, st.unresolved_scripts,
+                st.decode_errors);
+            for (const auto& cid : world.behaviour_ids()) {
+                if (const auto* slot = world.find_behaviour(cid)) {
+                    const auto* go = world.find_game_object(slot->owner_go);
+                    std::printf("  behaviour on \"%s\": %s (enabled=%d)\n",
+                                go ? go->name.c_str() : "?", slot->type_name.c_str(),
+                                slot->enabled ? 1 : 0);
+                }
+            }
+            return 0;
+        }
+        if (mode == "--verify-streams") {
+            const std::string asset_name = argc >= 4 ? argv[3] : "resources.assets";
+            unitas::AssetDatabase db(r.data_dir_path);
+            auto sf_r = db.load_file(asset_name);
+            if (!sf_r) {
+                std::fprintf(stderr, "error: %s\n", sf_r.error().message.c_str());
+                return 1;
+            }
+            const auto& sf = *sf_r.value();
+            size_t tex_ok = 0, tex_fail = 0, tex_skip_inline = 0;
+            size_t fsb_ok = 0, fsb_fail = 0;
+            for (const auto& obj : sf.file.objects) {
+                auto payload_r = sf.file.object_payload(sf.raw_bytes, obj);
+                if (!payload_r) continue;
+                if (obj.class_id == 28) {
+                    auto meta_r = unitas::decode_texture2d_meta(
+                        payload_r.value(), sf.file.unity_version, sf.file.header.big_endian);
+                    if (!meta_r) {
+                        ++tex_fail;
+                        continue;
+                    }
+                    if (meta_r.value().stream_data.path.empty()) {
+                        ++tex_skip_inline;
+                        continue;
+                    }
+                    auto img_r = db.decode_texture_rgba8(sf, meta_r.value());
+                    if (img_r) {
+                        ++tex_ok;
+                    } else {
+                        ++tex_fail;
+                        std::printf("  [tex fail] %s fmt=%d: %s\n", meta_r.value().name.c_str(),
+                                    meta_r.value().texture_format, img_r.error().message.c_str());
+                    }
+                } else if (obj.class_id == 83) {
+                    auto clip_r = unitas::decode_audio_clip_meta(payload_r.value(),
+                                                                 sf.file.header.big_endian);
+                    if (!clip_r || clip_r.value().resource_source.empty()) {
+                        ++fsb_fail;
+                        continue;
+                    }
+                    const uint64_t peek = clip_r.value().resource_size < 4096u
+                                              ? clip_r.value().resource_size
+                                              : 4096u;
+                    auto slice_r = db.read_stream_slice(clip_r.value().resource_source,
+                                                        clip_r.value().resource_offset, peek);
+                    if (slice_r && unitas::Fsb5Bank::parse(slice_r.value())) {
+                        ++fsb_ok;
+                    } else {
+                        ++fsb_fail;
+                        std::printf("  [fsb fail] %s\n", clip_r.value().name.c_str());
+                    }
+                }
+            }
+            std::printf("asset=%s textures_decoded=%zu tex_inline_skipped=%zu tex_fail=%zu "
+                        "fsb5_ok=%zu fsb5_fail=%zu\n",
+                        asset_name.c_str(), tex_ok, tex_skip_inline, tex_fail, fsb_ok, fsb_fail);
+            return (tex_fail == 0 && fsb_fail == 0) ? 0 : 1;
+        }
         std::printf("root=%s\n", r.root_path.c_str());
         std::printf("data_dir=%s\n", r.data_dir_path.c_str());
         if (!r.company_name.empty() || !r.product_name.empty()) {
