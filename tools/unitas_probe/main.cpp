@@ -1,6 +1,7 @@
 #include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/boot_manifests.hpp"
 #include "unitas/assets/class_ids.hpp"
 #include "unitas/assets/clr_metadata_probe.hpp"
 #include "unitas/assets/fsb5.hpp"
@@ -335,6 +336,38 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto& r = report_r.value();
+        if (mode == "--boot-plan") {
+            const fs::path data_dir(r.data_dir_path);
+            auto sa_r = unitas::load_scripting_assemblies(
+                (data_dir / "ScriptingAssemblies.json").string());
+            auto ri_r = unitas::load_runtime_initialize_on_loads(
+                (data_dir / "RuntimeInitializeOnLoads.json").string());
+            if (!sa_r || !ri_r) {
+                std::fprintf(stderr, "error loading boot manifests\n");
+                return 1;
+            }
+            std::printf("scripting_assemblies=%zu\n", sa_r.value().names.size());
+            std::printf("runtime_init_entries=%zu\n", ri_r.value().size());
+            const int32_t order[] = {4, 2, 3, 1, 0};
+            for (int32_t phase : order) {
+                size_t count = 0;
+                for (const auto& e : ri_r.value()) {
+                    if (e.load_type == phase) ++count;
+                }
+                std::printf("  phase %d (%s): %zu hooks\n", phase,
+                            unitas::runtime_init_load_type_name(phase), count);
+                size_t shown = 0;
+                for (const auto& e : ri_r.value()) {
+                    if (e.load_type == phase && shown < 5u) {
+                        std::printf("    - %s%s%s::%s [%s]\n", e.namespace_name.c_str(),
+                                    e.namespace_name.empty() ? "" : ".", e.class_name.c_str(),
+                                    e.method_name.c_str(), e.assembly_name.c_str());
+                        ++shown;
+                    }
+                }
+            }
+            return 0;
+        }
         if (mode == "--clr-audit") {
             const fs::path managed_dir = fs::path(r.data_dir_path) / "Managed";
             size_t dll_ok = 0, dll_fail = 0;

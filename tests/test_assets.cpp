@@ -2,6 +2,7 @@
 
 #include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/boot_manifests.hpp"
 #include "unitas/assets/clr_metadata_probe.hpp"
 #include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/lz4_block.hpp"
@@ -584,6 +585,29 @@ void register_asset_tests() {
                 std::string got(node_r.value().begin(), node_r.value().end());
                 UNITAS_EXPECT(got == payload);
             }
+        }
+    });
+
+    unitas::test::register_test("assets.boot_manifests_parse", [] {
+        const std::string sa_json = R"({"names":["Assembly-CSharp.dll","DOTween.dll"],"types":[16,16]})";
+        auto sa_r = unitas::parse_scripting_assemblies(sa_json);
+        UNITAS_EXPECT(sa_r.has_value());
+        if (sa_r) {
+            UNITAS_EXPECT(sa_r.value().names.size() == 2u);
+            UNITAS_EXPECT(sa_r.value().names[1] == "DOTween.dll");
+            UNITAS_EXPECT(sa_r.value().types.size() == 2u && sa_r.value().types[0] == 16);
+        }
+
+        const std::string ri_json =
+            R"({"root":[{"assemblyName":"Elringus.Naninovel.Runtime","nameSpace":"Naninovel","className":"RuntimeInitializer","methodName":"OnApplicationLoaded","loadTypes":0,"isUnityClass":false}]})";
+        auto ri_r = unitas::parse_runtime_initialize_on_loads(ri_json);
+        UNITAS_EXPECT(ri_r.has_value());
+        if (ri_r) {
+            UNITAS_EXPECT(ri_r.value().size() == 1u);
+            UNITAS_EXPECT(ri_r.value()[0].class_name == "RuntimeInitializer");
+            UNITAS_EXPECT(ri_r.value()[0].method_name == "OnApplicationLoaded");
+            UNITAS_EXPECT(ri_r.value()[0].load_type == 0);
+            UNITAS_EXPECT(!ri_r.value()[0].is_unity_class);
         }
     });
 }
