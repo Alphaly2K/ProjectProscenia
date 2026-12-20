@@ -50,3 +50,6 @@ inline void check_near(float a, float b, float eps, const char* file, int line) 
 void register_asset_tests();
 void register_engine_tests();
 void register_script_abi_tests();
+#ifdef UNITAS_HAS_METAL
+void register_metal_tests();
+#endif

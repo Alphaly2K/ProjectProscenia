@@ -6,6 +6,9 @@ int main() {
     register_asset_tests();
     register_engine_tests();
     register_script_abi_tests();
+#ifdef UNITAS_HAS_METAL
+    register_metal_tests();
+#endif
 
     int passed = 0;
     for (const auto& tc : unitas::test::registry()) {

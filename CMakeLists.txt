@@ -11,6 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(UNITAS_BUILD_TESTS "Build Unitas unit and ABI tests" ON)
 option(UNITAS_BUILD_TOOLS "Build Unitas CLI tools" ON)
+option(UNITAS_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON)
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -89,6 +90,18 @@ target_include_directories(unitas_backend_mock PUBLIC
 target_link_libraries(unitas_backend_mock PRIVATE unitas_script_abi)
 unitas_apply_warnings(unitas_backend_mock)
 
+if(APPLE AND UNITAS_ENABLE_METAL)
+    enable_language(OBJCXX)
+    add_library(unitas_render_metal STATIC
+        src/render/metal/metal_render_backend.mm
+    )
+    target_include_directories(unitas_render_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(unitas_render_metal PUBLIC unitas_core
+        "-framework Metal" "-framework Foundation")
+    target_compile_options(unitas_render_metal PRIVATE -fobjc-arc)
+    unitas_apply_warnings(unitas_render_metal)
+endif()
+
 if(UNITAS_BUILD_TOOLS)
     add_executable(unitas_probe tools/unitas_probe/main.cpp)
     target_link_libraries(unitas_probe PRIVATE unitas_engine unitas_assets unitas_core)
@@ -111,6 +124,11 @@ if(UNITAS_BUILD_TESTS)
         tests/test_script_abi.cpp
     )
     target_link_libraries(unitas_tests PRIVATE unitas_engine unitas_backend_mock)
+    if(APPLE AND UNITAS_ENABLE_METAL)
+        target_link_libraries(unitas_tests PRIVATE unitas_render_metal)
+        target_compile_definitions(unitas_tests PRIVATE UNITAS_HAS_METAL=1)
+        target_sources(unitas_tests PRIVATE tests/test_metal.cpp)
+    endif()
     unitas_apply_warnings(unitas_tests)
     add_test(NAME unitas_tests COMMAND unitas_tests)
 endif()

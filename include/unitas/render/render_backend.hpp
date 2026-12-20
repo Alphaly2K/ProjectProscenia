@@ -4,9 +4,14 @@
 #include "unitas/core/result.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace unitas {
+
+using TextureHandle = uint64_t;
+constexpr TextureHandle kNullTextureHandle = 0;
 
 struct FrameClearParams {
     Color color{0.08f, 0.08f, 0.12f, 1.0f};
@@ -14,7 +19,15 @@ struct FrameClearParams {
     bool clear_depth = true;
 };
 
-// Abstract rendering boundary (future implementations: MetalRenderBackend, VulkanRenderBackend).
+struct QuadDrawCmd {
+    TextureHandle texture = kNullTextureHandle;
+    Rect rect{0.0f, 0.0f, 1.0f, 1.0f}; // In pixels (origin top-left for 2D/UI).
+    Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+    Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+// Abstract rendering boundary (implementations: NullRenderBackend, MetalRenderBackend;
+// future: VulkanRenderBackend). Zero platform GPU headers allowed in engine core.
 class RenderBackend {
 public:
     virtual ~RenderBackend() = default;
@@ -22,8 +35,21 @@ public:
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
     [[nodiscard]] virtual Result<void> initialize(uint32_t width, uint32_t height) = 0;
     virtual void resize(uint32_t width, uint32_t height) = 0;
+
+    [[nodiscard]] virtual Result<TextureHandle> create_texture_rgba8(
+        uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) = 0;
+    virtual void destroy_texture(TextureHandle handle) = 0;
+
     virtual void begin_frame(const FrameClearParams& clear) = 0;
+    virtual void draw_quad(const QuadDrawCmd& cmd) = 0;
     virtual void end_frame() = 0;
+
+    // Optional offscreen RGBA8 readback for headless GPU tests and diagnostics.
+    [[nodiscard]] virtual Result<std::vector<uint8_t>> readback_rgba8() {
+        return Result<std::vector<uint8_t>>::fail(ErrorCode::Unsupported,
+                                                  "readback_rgba8 not supported by backend");
+    }
+
     virtual void shutdown() = 0;
 };
 
@@ -39,17 +65,26 @@ public:
         width_ = width;
         height_ = height;
     }
+    [[nodiscard]] Result<TextureHandle> create_texture_rgba8(
+        uint32_t, uint32_t, std::span<const uint8_t>) override {
+        return Result<TextureHandle>::ok(next_tex_++);
+    }
+    void destroy_texture(TextureHandle) override {}
     void begin_frame(const FrameClearParams&) override {}
+    void draw_quad(const QuadDrawCmd&) override { ++quads_drawn_; }
     void end_frame() override { ++frames_presented_; }
     void shutdown() override {}
 
     [[nodiscard]] uint64_t frames_presented() const noexcept { return frames_presented_; }
+    [[nodiscard]] uint64_t quads_drawn() const noexcept { return quads_drawn_; }
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
     [[nodiscard]] uint32_t height() const noexcept { return height_; }
 
 private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    TextureHandle next_tex_ = 1;
+    uint64_t quads_drawn_ = 0;
     uint64_t frames_presented_ = 0;
 };
 
