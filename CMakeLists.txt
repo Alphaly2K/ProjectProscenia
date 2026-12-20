@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.20)
+project(unitas LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(UNITAS_BUILD_TESTS "Build Unitas unit and ABI tests" ON)
+option(UNITAS_BUILD_TOOLS "Build Unitas CLI tools" ON)
+
+function(unitas_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Pure C11 Script Host ABI boundary.
+# ZERO engine headers, ZERO C++ STL, ZERO concrete VM headers allowed here.
+# ---------------------------------------------------------------------------
+add_library(unitas_script_abi INTERFACE)
+target_include_directories(unitas_script_abi INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+# Expose a dedicated include path check via C11 compilation test in tests/.
+
+# ---------------------------------------------------------------------------
+# Core utilities (math, result, log)
+# ---------------------------------------------------------------------------
+add_library(unitas_core STATIC
+    src/core/log.cpp
+    src/core/math.cpp
+)
+target_include_directories(unitas_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+unitas_apply_warnings(unitas_core)
+
+# ---------------------------------------------------------------------------
+# Versioned asset readers and player detector (no VM dependency)
+# ---------------------------------------------------------------------------
+add_library(unitas_assets STATIC
+    src/assets/unity_version.cpp
+    src/assets/binary_reader.cpp
+    src/assets/serialized_file.cpp
+    src/assets/object_decoders.cpp
+    src/assets/asset_bundle.cpp
+    src/assets/player_probe.cpp
+)
+target_include_directories(unitas_assets PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(unitas_assets PUBLIC unitas_core)
+unitas_apply_warnings(unitas_assets)
+
+# ---------------------------------------------------------------------------
+# Engine core (depends ONLY on core, assets, and pure C script ABI).
+# MUST NEVER link any concrete scripting backend target.
+# ---------------------------------------------------------------------------
+add_library(unitas_engine STATIC
+    src/engine/object_store.cpp
+    src/engine/scene_world.cpp
+    src/engine/icall_registry.cpp
+    src/engine/player_loop.cpp
+    src/engine/runtime.cpp
+)
+target_include_directories(unitas_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(unitas_engine PUBLIC unitas_core unitas_assets unitas_script_abi)
+unitas_apply_warnings(unitas_engine)
+
+# ---------------------------------------------------------------------------
+# Script backends.
+# Each backend MUST link ONLY unitas_script_abi (never unitas_engine).
+# ---------------------------------------------------------------------------
+add_library(unitas_backend_mock STATIC
+    src/script_backends/mock/mock_script_backend.cpp
+)
+target_include_directories(unitas_backend_mock PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/mock
+)
+target_link_libraries(unitas_backend_mock PRIVATE unitas_script_abi)
+unitas_apply_warnings(unitas_backend_mock)
+
+if(UNITAS_BUILD_TOOLS)
+    add_executable(unitas_probe tools/unitas_probe/main.cpp)
+    target_link_libraries(unitas_probe PRIVATE unitas_assets unitas_core)
+    unitas_apply_warnings(unitas_probe)
+endif()
+
+if(UNITAS_BUILD_TESTS)
+    enable_testing()
+
+    # Strict pure-C11 compilation test for unitas_script_host.h
+    add_executable(test_c_abi_header tests/test_c_abi_header.c)
+    target_link_libraries(test_c_abi_header PRIVATE unitas_script_abi)
+    unitas_apply_warnings(test_c_abi_header)
+    add_test(NAME c_abi_header COMMAND test_c_abi_header)
+
+    add_executable(unitas_tests
+        tests/test_main.cpp
+        tests/test_assets.cpp
+        tests/test_engine.cpp
+        tests/test_script_abi.cpp
+    )
+    target_link_libraries(unitas_tests PRIVATE unitas_engine unitas_backend_mock)
+    unitas_apply_warnings(unitas_tests)
+    add_test(NAME unitas_tests COMMAND unitas_tests)
+endif()

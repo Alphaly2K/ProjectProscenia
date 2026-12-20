@@ -1,0 +1,131 @@
+#include "test_harness.hpp"
+
+#include "mock_script_backend.h"
+#include "unitas/engine/runtime.hpp"
+
+#include <cstring>
+
+namespace {
+
+unitas_script_status_t scripted_move(unitas_script_host_t* host, unitas_vm_object_t, uint32_t,
+                                     const unitas_value_t*, unitas_value_t* out_res, void*) {
+    unitas_value_t create_arg{};
+    create_arg.kind = UNITAS_VAL_UTF8_VIEW;
+    create_arg.as.utf8 = {"ScriptedNode", 12};
+
+    unitas_value_t go_val{};
+    if (host->vtable->invoke_icall(host, "UnityEngine.GameObject::Internal_CreateGameObject", 1,
+                                   &create_arg, &go_val, nullptr) != UNITAS_SCRIPT_OK) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+
+    unitas_value_t tr_val{};
+    if (host->vtable->invoke_icall(host, "UnityEngine.GameObject::get_transform", 1, &go_val,
+                                   &tr_val, nullptr) != UNITAS_SCRIPT_OK) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+
+    unitas_value_t dt_val{};
+    if (host->vtable->invoke_icall(host, "UnityEngine.Time::get_deltaTime", 0, nullptr, &dt_val,
+                                   nullptr) != UNITAS_SCRIPT_OK) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+
+    unitas_value_t pos_args[2]{};
+    pos_args[0] = tr_val;
+    pos_args[1].kind = UNITAS_VAL_VEC3;
+    pos_args[1].as.v3 = {dt_val.as.f32 * 100.0f, 5.0f, -2.0f};
+    if (host->vtable->invoke_icall(host, "UnityEngine.Transform::set_localPosition", 2, pos_args,
+                                   nullptr, nullptr) != UNITAS_SCRIPT_OK) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+
+    if (out_res) {
+        *out_res = tr_val;
+    }
+    return UNITAS_SCRIPT_OK;
+}
+
+} // namespace
+
+void register_script_abi_tests() {
+    unitas::test::register_test("script_abi.rejects_jit_only_backend", [] {
+        unitas_script_host_vtable_t jit_vt{};
+        jit_vt.struct_size = static_cast<uint32_t>(sizeof(jit_vt));
+        jit_vt.abi_version = UNITAS_SCRIPT_ABI_VERSION;
+        jit_vt.backend_name = "fake_jit_only";
+        jit_vt.capabilities = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES; // Missing UNITAS_SCRIPT_CAP_NO_JIT
+
+        unitas_script_host_t fake_host{&jit_vt, nullptr};
+        unitas::Runtime runtime(&fake_host);
+        unitas::RuntimeConfig cfg;
+        cfg.forbid_jit = true;
+        auto res = runtime.initialize(cfg);
+        UNITAS_EXPECT(!res.has_value());
+        UNITAS_EXPECT(res.error().code == unitas::ErrorCode::JitForbidden);
+    });
+
+    unitas::test::register_test("script_abi.rejects_abi_version_mismatch", [] {
+        unitas_script_host_vtable_t bad_vt{};
+        bad_vt.struct_size = static_cast<uint32_t>(sizeof(bad_vt));
+        bad_vt.abi_version = UNITAS_SCRIPT_ABI_VERSION + 99u;
+        bad_vt.backend_name = "future_abi";
+        bad_vt.capabilities = UNITAS_SCRIPT_CAP_NO_JIT;
+
+        unitas_script_host_t bad_host{&bad_vt, nullptr};
+        unitas::Runtime runtime(&bad_host);
+        auto res = runtime.initialize(unitas::RuntimeConfig{});
+        UNITAS_EXPECT(!res.has_value());
+        UNITAS_EXPECT(res.error().code == unitas::ErrorCode::AbiMismatch);
+    });
+
+    unitas::test::register_test("script_abi.end_to_end_icall_roundtrip", [] {
+        unitas_script_host_t* host = nullptr;
+        const auto* desc = unitas_mock_backend_descriptor();
+        UNITAS_EXPECT(desc->abi_version == UNITAS_SCRIPT_ABI_VERSION);
+        UNITAS_EXPECT(desc->create_host(&host, nullptr) == UNITAS_SCRIPT_OK);
+
+        unitas::Runtime runtime(host);
+        UNITAS_EXPECT(runtime.initialize(unitas::RuntimeConfig{}).has_value());
+
+        unitas_vm_assembly_t asm_h = 0;
+        UNITAS_EXPECT(host->vtable->load_assembly_bytes(host, "Assembly-CSharp", nullptr, 0, &asm_h,
+                                                        nullptr) == UNITAS_SCRIPT_OK);
+        unitas_vm_class_t cls = 0;
+        UNITAS_EXPECT(unitas_mock_register_class(host, asm_h, "", "Mover", &cls) ==
+                      UNITAS_SCRIPT_OK);
+        unitas_vm_method_t m_upd = 0;
+        UNITAS_EXPECT(unitas_mock_register_method(host, cls, "Update", 0, scripted_move, nullptr,
+                                                  &m_upd) == UNITAS_SCRIPT_OK);
+
+        unitas_vm_object_t obj = 0;
+        UNITAS_EXPECT(host->vtable->create_object(host, cls, &obj, nullptr) == UNITAS_SCRIPT_OK);
+        unitas_vm_gc_handle_t handle = 0;
+        UNITAS_EXPECT(host->vtable->retain_handle(host, obj, 0, &handle) == UNITAS_SCRIPT_OK);
+
+        const auto owner = runtime.world().create_game_object("Driver");
+        const auto comp = runtime.world().add_behaviour(owner, "Mover");
+        auto* slot = runtime.world().find_behaviour(comp);
+        UNITAS_EXPECT(slot != nullptr);
+        slot->vm_handle = handle;
+        slot->update_method = m_upd;
+
+        UNITAS_EXPECT(runtime.step_frame(0.25f).has_value());
+        const auto spawned = runtime.world().find_game_object_by_name("ScriptedNode");
+        UNITAS_EXPECT(spawned != unitas::kNullInstanceId);
+        const auto* tr = runtime.world().transform_of(spawned);
+        UNITAS_EXPECT(tr != nullptr);
+        const auto wp = runtime.world().world_position(tr->id);
+        UNITAS_EXPECT_NEAR(wp.x, 25.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(wp.y, 5.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(wp.z, -2.0f, 1e-4f);
+
+        unitas_script_stats_t stats{};
+        UNITAS_EXPECT(host->vtable->get_stats(host, &stats) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(stats.method_invokes == 1u);
+        UNITAS_EXPECT(stats.icall_invokes == 4u);
+
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+}

@@ -1,0 +1,387 @@
+#include "test_harness.hpp"
+
+#include "unitas/assets/asset_bundle.hpp"
+#include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/object_decoders.hpp"
+#include "unitas/assets/player_probe.hpp"
+#include "unitas/assets/serialized_file.hpp"
+#include "unitas/assets/unity_version.hpp"
+
+#include <cstring>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void push_u8(std::vector<uint8_t>& buf, uint8_t v) { buf.push_back(v); }
+void push_u16_le(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+void push_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void push_i32_le(std::vector<uint8_t>& buf, int32_t v) { push_u32_le(buf, static_cast<uint32_t>(v)); }
+void push_u64_le(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void push_u32_be(std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 3; i >= 0; --i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void push_u64_be(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 7; i >= 0; --i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void push_cstr(std::vector<uint8_t>& buf, const std::string& s) {
+    for (char c : s) buf.push_back(static_cast<uint8_t>(c));
+    buf.push_back(0);
+}
+void push_aligned_str(std::vector<uint8_t>& buf, const std::string& s) {
+    push_u32_le(buf, static_cast<uint32_t>(s.size()));
+    for (char c : s) buf.push_back(static_cast<uint8_t>(c));
+    while ((buf.size() % 4) != 0) buf.push_back(0);
+}
+void push_f32_le(std::vector<uint8_t>& buf, float v) {
+    uint32_t raw = 0;
+    std::memcpy(&raw, &v, sizeof(raw));
+    push_u32_le(buf, raw);
+}
+void push_zeros(std::vector<uint8_t>& buf, size_t n) {
+    for (size_t i = 0; i < n; ++i) buf.push_back(0);
+}
+
+std::vector<uint8_t> make_synthetic_sf_v22(const std::string& unity_ver) {
+    std::vector<uint8_t> meta;
+    push_cstr(meta, unity_ver);
+    push_i32_le(meta, 19); // StandaloneWindows64
+    push_u8(meta, 0);      // type_tree_enabled = false
+
+    push_u32_le(meta, 1);  // 1 type
+    push_i32_le(meta, 1);  // class_id = GameObject (1)
+    push_u8(meta, 0);      // is_stripped
+    push_u16_le(meta, 0xFFFFu); // script_type_index = -1
+    push_zeros(meta, 16);  // old type hash
+
+    push_u32_le(meta, 1);  // 1 object
+    while ((meta.size() % 4) != 0) push_u8(meta, 0);
+    push_u64_le(meta, 101); // path_id
+    push_u64_le(meta, 0);   // byte_start
+    push_u32_le(meta, 16);  // byte_size
+    push_i32_le(meta, 0);   // type_index
+
+    push_u32_le(meta, 0);   // script types
+    push_u32_le(meta, 1);   // 1 external ref
+    push_cstr(meta, "shared");
+    push_zeros(meta, 16);
+    push_i32_le(meta, 0);
+    push_cstr(meta, "sharedassets0.assets");
+
+    const uint64_t data_offset = 48u + meta.size();
+    const uint64_t payload_size = 16u;
+    const uint64_t total_size = data_offset + payload_size;
+
+    std::vector<uint8_t> file;
+    push_u32_be(file, 0);  // legacy metadata size (v22 uses extended)
+    push_u32_be(file, 0);  // legacy file size
+    push_u32_be(file, 22); // format_version = 22
+    push_u32_be(file, 0);  // legacy data offset
+    push_u8(file, 0);      // big_endian = false
+    push_zeros(file, 3);
+    push_u32_be(file, static_cast<uint32_t>(meta.size()));
+    push_u64_be(file, total_size);
+    push_u64_be(file, data_offset);
+    push_u64_be(file, 0);  // reserved (end of 48-byte v22 header)
+    file.insert(file.end(), meta.begin(), meta.end());
+    push_zeros(file, payload_size);
+    return file;
+}
+
+std::vector<uint8_t> make_synthetic_unityfs(const std::string& engine_ver) {
+    std::vector<uint8_t> buf;
+    push_cstr(buf, "UnityFS");
+    push_u32_be(buf, 8);
+    push_cstr(buf, "5.x.x");
+    push_cstr(buf, engine_ver);
+    push_u64_be(buf, 4096);
+    push_u32_be(buf, 64);
+    push_u32_be(buf, 128);
+    push_u32_be(buf, 0x82u); // LZ4 (2) | blocksInfoAtEnd (0x80)
+    return buf;
+}
+
+void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
+std::vector<uint8_t> make_minimal_pe(uint16_t machine) {
+    std::vector<uint8_t> pe(0x100, 0);
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    pe[0x3C] = 0x80; // PE offset
+    pe[0x80] = 'P';
+    pe[0x81] = 'E';
+    pe[0x84] = static_cast<uint8_t>(machine & 0xFFu);
+    pe[0x85] = static_cast<uint8_t>((machine >> 8) & 0xFFu);
+    return pe;
+}
+
+} // namespace
+
+void register_asset_tests() {
+    unitas::test::register_test("assets.unity_version_parse", [] {
+        auto v1 = unitas::UnityVersion::parse("2022.3.62f3");
+        UNITAS_EXPECT(v1.has_value());
+        UNITAS_EXPECT(v1.value().major == 2022u);
+        UNITAS_EXPECT(v1.value().minor == 3u);
+        UNITAS_EXPECT(v1.value().patch == 62u);
+        UNITAS_EXPECT(v1.value().release_type == 'f');
+        UNITAS_EXPECT(v1.value().build == 3u);
+        UNITAS_EXPECT(v1.value().line_key() == "2022.3");
+
+        auto v2 = unitas::UnityVersion::parse("6000.0.85f2");
+        UNITAS_EXPECT(v2.has_value());
+        UNITAS_EXPECT(v2.value().major == 6000u);
+        UNITAS_EXPECT(v2.value().line_key() == "6000.0");
+
+        UNITAS_EXPECT(!unitas::UnityVersion::parse("invalid").has_value());
+        UNITAS_EXPECT(!unitas::UnityVersion::parse("").has_value());
+    });
+
+    unitas::test::register_test("assets.binary_reader_bounds", [] {
+        std::vector<uint8_t> data{0x01, 0x02, 0x03, 0x04};
+        unitas::BinaryReader r(data, unitas::ByteOrder::Little);
+        auto v = r.read_u32();
+        UNITAS_EXPECT(v.has_value() && v.value() == 0x04030201u);
+        UNITAS_EXPECT(!r.read_u8().has_value());
+    });
+
+    unitas::test::register_test("assets.serialized_file_v22_synthetic", [] {
+        auto raw = make_synthetic_sf_v22("2022.3.62f3");
+        auto sf_r = unitas::SerializedFile::parse(raw);
+        UNITAS_EXPECT(sf_r.has_value());
+        if (!sf_r.has_value()) {
+            return;
+        }
+        const auto& sf = sf_r.value();
+        UNITAS_EXPECT(sf.header.format_version == 22u);
+        UNITAS_EXPECT(sf.unity_version.line_key() == "2022.3");
+        UNITAS_EXPECT(sf.target_platform == 19);
+        UNITAS_EXPECT(sf.types.size() == 1u);
+        UNITAS_EXPECT(sf.objects.size() == 1u);
+        UNITAS_EXPECT(sf.objects[0].path_id == 101);
+        UNITAS_EXPECT(sf.objects[0].class_id == 1);
+        UNITAS_EXPECT(sf.externals.size() == 1u);
+        UNITAS_EXPECT(sf.externals[0].path_name == "sharedassets0.assets");
+
+        // Truncated buffer must fail cleanly.
+        std::vector<uint8_t> truncated(raw.begin(), raw.begin() + 20);
+        UNITAS_EXPECT(!unitas::SerializedFile::parse(truncated).has_value());
+    });
+
+    unitas::test::register_test("assets.unityfs_header_probe", [] {
+        auto raw = make_synthetic_unityfs("6000.0.85f2");
+        auto hdr_r = unitas::AssetBundleHeader::probe(raw);
+        UNITAS_EXPECT(hdr_r.has_value());
+        UNITAS_EXPECT(hdr_r.value().signature == "UnityFS");
+        UNITAS_EXPECT(hdr_r.value().format_version == 8u);
+        UNITAS_EXPECT(hdr_r.value().engine_version.line_key() == "6000.0");
+        UNITAS_EXPECT(hdr_r.value().info_compression == unitas::BundleCompressionKind::Lz4);
+        UNITAS_EXPECT(hdr_r.value().blocks_info_at_end);
+    });
+
+    unitas::test::register_test("assets.player_probe_variants", [] {
+        const fs::path base = fs::temp_directory_path() / "unitas_probe_test";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        // 1. Win64 Mono
+        const fs::path mono64 = base / "mono64";
+        write_bytes(mono64 / "UnityPlayer.dll", make_minimal_pe(0x8664u));
+        write_bytes(mono64 / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
+        write_bytes(mono64 / "Demo_Data" / "globalgamemanagers", make_synthetic_sf_v22("2022.3.62f3"));
+        auto r1 = unitas::probe_player_directory(mono64.string());
+        UNITAS_EXPECT(r1.has_value());
+        UNITAS_EXPECT(r1.value().platform == unitas::DetectedPlatform::Windows);
+        UNITAS_EXPECT(r1.value().pointer_bits == 64u);
+        UNITAS_EXPECT(r1.value().scripting_backend == unitas::DetectedScriptingBackend::Mono);
+        UNITAS_EXPECT(r1.value().support == unitas::PlayerSupportStatus::SupportedTarget);
+        UNITAS_EXPECT(r1.value().unity_version.line_key() == "2022.3");
+
+        // 2. Win64 IL2CPP
+        const fs::path il2cpp64 = base / "il2cpp64";
+        write_bytes(il2cpp64 / "UnityPlayer.dll", make_minimal_pe(0x8664u));
+        write_bytes(il2cpp64 / "GameAssembly.dll", make_minimal_pe(0x8664u));
+        write_bytes(il2cpp64 / "Demo_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat", {0});
+        auto r2 = unitas::probe_player_directory(il2cpp64.string());
+        UNITAS_EXPECT(r2.has_value());
+        UNITAS_EXPECT(r2.value().scripting_backend == unitas::DetectedScriptingBackend::Il2Cpp);
+        UNITAS_EXPECT(r2.value().support == unitas::PlayerSupportStatus::UnsupportedScriptingBackend);
+
+        // 3. Win32 Mono
+        const fs::path mono32 = base / "mono32";
+        write_bytes(mono32 / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
+        write_bytes(mono32 / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
+        auto r3 = unitas::probe_player_directory(mono32.string());
+        UNITAS_EXPECT(r3.has_value());
+        UNITAS_EXPECT(r3.value().pointer_bits == 32u);
+        UNITAS_EXPECT(r3.value().support == unitas::PlayerSupportStatus::UnsupportedArchitecture);
+
+        // 4. Android APK layout
+        const fs::path droid = base / "android";
+        fs::create_directories(droid / "assets" / "bin" / "Data");
+        auto r4 = unitas::probe_player_directory(droid.string());
+        UNITAS_EXPECT(r4.has_value());
+        UNITAS_EXPECT(r4.value().platform == unitas::DetectedPlatform::Android);
+        UNITAS_EXPECT(r4.value().support == unitas::PlayerSupportStatus::UnsupportedPlatform);
+
+        fs::remove_all(base, ec);
+    });
+
+    unitas::test::register_test("assets.object_decoders_synthetic", [] {
+        // MonoScript
+        std::vector<uint8_t> ms_buf;
+        push_aligned_str(ms_buf, "DialogueRunner");
+        push_i32_le(ms_buf, 10);
+        push_zeros(ms_buf, 16);
+        push_aligned_str(ms_buf, "DialogueRunner");
+        push_aligned_str(ms_buf, "Game.Story");
+        push_aligned_str(ms_buf, "Assembly-CSharp");
+        auto ms_r = unitas::decode_mono_script(ms_buf);
+        UNITAS_EXPECT(ms_r.has_value());
+        UNITAS_EXPECT(ms_r.value().assembly_name == "Assembly-CSharp");
+        UNITAS_EXPECT(ms_r.value().namespace_name == "Game.Story");
+        UNITAS_EXPECT(ms_r.value().execution_order == 10);
+
+        // GameObject
+        std::vector<uint8_t> go_buf;
+        push_u32_le(go_buf, 1);
+        push_i32_le(go_buf, 0);
+        push_u64_le(go_buf, 42);
+        push_u32_le(go_buf, 5); // layer = UI
+        push_aligned_str(go_buf, "MainCanvas");
+        push_u16_le(go_buf, 0);
+        push_u8(go_buf, 1);
+        auto go_r = unitas::decode_game_object(go_buf);
+        UNITAS_EXPECT(go_r.has_value());
+        UNITAS_EXPECT(go_r.value().name == "MainCanvas");
+        UNITAS_EXPECT(go_r.value().layer == 5u);
+        UNITAS_EXPECT(go_r.value().is_active);
+        UNITAS_EXPECT(go_r.value().components.size() == 1u);
+        UNITAS_EXPECT(go_r.value().components[0].path_id == 42);
+
+        // Transform
+        std::vector<uint8_t> tr_buf;
+        push_i32_le(tr_buf, 0);
+        push_u64_le(tr_buf, 7);
+        push_f32_le(tr_buf, 0.0f);
+        push_f32_le(tr_buf, 0.0f);
+        push_f32_le(tr_buf, 0.0f);
+        push_f32_le(tr_buf, 1.0f);
+        push_f32_le(tr_buf, 1.0f);
+        push_f32_le(tr_buf, 2.0f);
+        push_f32_le(tr_buf, -3.0f);
+        push_f32_le(tr_buf, 1.0f);
+        push_f32_le(tr_buf, 1.0f);
+        push_f32_le(tr_buf, 1.0f);
+        push_u32_le(tr_buf, 0); // children
+        push_i32_le(tr_buf, 0);
+        push_u64_le(tr_buf, 0); // father
+        auto tr_r = unitas::decode_transform(tr_buf);
+        UNITAS_EXPECT(tr_r.has_value());
+        UNITAS_EXPECT(tr_r.value().game_object.path_id == 7);
+        UNITAS_EXPECT_NEAR(tr_r.value().local_position.y, 2.0f, 1e-5f);
+        UNITAS_EXPECT_NEAR(tr_r.value().local_position.z, -3.0f, 1e-5f);
+
+        // TextAsset
+        std::vector<uint8_t> ta_buf;
+        push_aligned_str(ta_buf, "intro.nani");
+        push_aligned_str(ta_buf, "hello");
+        auto ta_r = unitas::decode_text_asset(ta_buf);
+        UNITAS_EXPECT(ta_r.has_value());
+        UNITAS_EXPECT(ta_r.value().name == "intro.nani");
+        UNITAS_EXPECT(ta_r.value().script.size() == 5u);
+
+        // AudioClip
+        std::vector<uint8_t> ac_buf;
+        push_aligned_str(ac_buf, "bgm_title");
+        push_i32_le(ac_buf, 2); // Streaming
+        push_i32_le(ac_buf, 2); // Stereo
+        push_i32_le(ac_buf, 48000);
+        push_i32_le(ac_buf, 16);
+        push_f32_le(ac_buf, 12.5f);
+        push_u8(ac_buf, 0);
+        push_zeros(ac_buf, 3);
+        push_i32_le(ac_buf, 0);
+        push_u8(ac_buf, 1);
+        push_u8(ac_buf, 0);
+        push_u8(ac_buf, 0);
+        push_u8(ac_buf, 0);
+        push_aligned_str(ac_buf, "resources.resource");
+        push_u64_le(ac_buf, 0);
+        push_u64_le(ac_buf, 4096);
+        push_i32_le(ac_buf, 1); // Vorbis
+        auto ac_r = unitas::decode_audio_clip_meta(ac_buf);
+        UNITAS_EXPECT(ac_r.has_value());
+        UNITAS_EXPECT(ac_r.value().name == "bgm_title");
+        UNITAS_EXPECT(ac_r.value().frequency == 48000);
+        UNITAS_EXPECT(ac_r.value().compression_format == 1);
+        UNITAS_EXPECT(ac_r.value().resource_source == "resources.resource");
+
+        // Texture2D (Unity 6000.x layout)
+        std::vector<uint8_t> tex_buf;
+        push_aligned_str(tex_buf, "Atlas");
+        push_u32_le(tex_buf, 0);          // m_IsAlphaChannelOptional (aligned)
+        push_i32_le(tex_buf, 1024);       // width
+        push_i32_le(tex_buf, 512);        // height
+        push_u32_le(tex_buf, 524288u);    // completeImageSize
+        push_i32_le(tex_buf, 0);          // m_MipsStripped
+        push_i32_le(tex_buf, 25);         // BC7
+        push_i32_le(tex_buf, 1);          // mipCount
+        push_u32_le(tex_buf, 0);          // readable + preprocessed + ignoreMipmapLimit + pad
+        push_aligned_str(tex_buf, "");    // m_MipmapLimitGroupName
+        push_u32_le(tex_buf, 0);          // streamingMipmaps
+        push_i32_le(tex_buf, 0);          // streamingPriority
+        push_i32_le(tex_buf, 1);          // imageCount
+        push_i32_le(tex_buf, 2);          // textureDimension
+        push_zeros(tex_buf, 24);          // GLTextureSettings
+        push_i32_le(tex_buf, 0);          // lightmapFormat
+        push_i32_le(tex_buf, 1);          // colorSpace
+        push_u32_le(tex_buf, 0);          // platformBlob len
+        push_u32_le(tex_buf, 0);          // inline image data len
+        push_u64_le(tex_buf, 4096u);      // stream offset
+        push_u32_le(tex_buf, 524288u);    // stream size
+        push_aligned_str(tex_buf, "resources.assets.resS");
+        auto v6 = unitas::UnityVersion::parse("6000.3.11f1");
+        UNITAS_EXPECT(v6.has_value());
+        auto tex_r = unitas::decode_texture2d_meta(tex_buf, v6.value());
+        UNITAS_EXPECT(tex_r.has_value());
+        if (tex_r.has_value()) {
+            UNITAS_EXPECT(tex_r.value().name == "Atlas");
+            UNITAS_EXPECT(tex_r.value().width == 1024 && tex_r.value().height == 512);
+            UNITAS_EXPECT(tex_r.value().texture_format == 25);
+            UNITAS_EXPECT(tex_r.value().stream_data.path == "resources.assets.resS");
+            UNITAS_EXPECT(tex_r.value().stream_data.offset == 4096u);
+        }
+
+        // read_file_prefix must succeed on files larger than prefix_bytes.
+        const fs::path big_path = fs::temp_directory_path() / "unitas_prefix_test.bin";
+        std::vector<uint8_t> big(8192, 0xAB);
+        big[0] = 'M';
+        big[1] = 'Z';
+        write_bytes(big_path, big);
+        auto pref_r = unitas::read_file_prefix(big_path.string(), 64u);
+        UNITAS_EXPECT(pref_r.has_value());
+        UNITAS_EXPECT(pref_r.value().size() == 64u);
+        UNITAS_EXPECT(pref_r.value()[0] == 'M' && pref_r.value()[1] == 'Z');
+        std::error_code ec2;
+        fs::remove(big_path, ec2);
+    });
+}

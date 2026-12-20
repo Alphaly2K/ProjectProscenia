@@ -1,0 +1,283 @@
+#ifndef UNITAS_SCRIPT_ABI_HOST_H
+#define UNITAS_SCRIPT_ABI_HOST_H
+
+/*
+ * Pure C11 ABI contract between the Unitas engine core and any swappable
+ * scripting backend (LeanCLR, Mono Interpreter, CoreCLR, Blink/IL2CPP, Mock).
+ *
+ * Hard boundary rules (see CONSTRAINTS.md):
+ *  - Must remain valid strict C11 (zero C++ syntax, zero STL).
+ *  - Must NOT include any engine internal header or concrete VM header.
+ *  - All managed objects cross this boundary as opaque uint64_t handles.
+ *  - Backend creation defaults to no-JIT (`forbid_jit = 1`).
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UNITAS_SCRIPT_ABI_VERSION 1u
+#define UNITAS_SCRIPT_ENTRY_SYMBOL "unitas_script_backend_entry_v1"
+
+typedef uint64_t unitas_vm_assembly_t;
+typedef uint64_t unitas_vm_class_t;
+typedef uint64_t unitas_vm_method_t;
+typedef uint64_t unitas_vm_object_t;
+typedef uint64_t unitas_vm_gc_handle_t;
+
+#define UNITAS_VM_HANDLE_NULL ((uint64_t)0u)
+
+typedef struct unitas_script_host unitas_script_host_t;
+
+typedef enum unitas_script_status {
+    UNITAS_SCRIPT_OK = 0,
+    UNITAS_SCRIPT_ERR_INVALID_ARG = 1,
+    UNITAS_SCRIPT_ERR_UNSUPPORTED = 2,
+    UNITAS_SCRIPT_ERR_NOT_FOUND = 3,
+    UNITAS_SCRIPT_ERR_ABI_MISMATCH = 4,
+    UNITAS_SCRIPT_ERR_JIT_FORBIDDEN = 5,
+    UNITAS_SCRIPT_ERR_EXCEPTION = 6,
+    UNITAS_SCRIPT_ERR_OUT_OF_MEMORY = 7,
+    UNITAS_SCRIPT_ERR_IO = 8,
+    UNITAS_SCRIPT_ERR_INTERNAL = 9
+} unitas_script_status_t;
+
+typedef enum unitas_script_caps {
+    UNITAS_SCRIPT_CAP_NONE = 0u,
+    UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES = 1u << 0, /* Mono / LeanCLR / CoreCLR */
+    UNITAS_SCRIPT_CAP_WIN64_IL2CPP = 1u << 1,   /* Blink + GameAssembly.dll */
+    UNITAS_SCRIPT_CAP_NO_JIT = 1u << 2,         /* Pure interpreter / AOT hybrid */
+    UNITAS_SCRIPT_CAP_MULTITHREAD = 1u << 3,
+    UNITAS_SCRIPT_CAP_REFLECTION = 1u << 4,
+    UNITAS_SCRIPT_CAP_PINVOKE = 1u << 5,
+    UNITAS_SCRIPT_CAP_GC_HANDLES = 1u << 6
+} unitas_script_caps_t;
+
+typedef enum unitas_value_kind {
+    UNITAS_VAL_VOID = 0,
+    UNITAS_VAL_BOOL = 1,
+    UNITAS_VAL_I32 = 2,
+    UNITAS_VAL_I64 = 3,
+    UNITAS_VAL_U32 = 4,
+    UNITAS_VAL_U64 = 5,
+    UNITAS_VAL_F32 = 6,
+    UNITAS_VAL_F64 = 7,
+    UNITAS_VAL_PTR = 8,
+    UNITAS_VAL_OBJECT = 9,
+    UNITAS_VAL_UTF8_VIEW = 10,
+    UNITAS_VAL_VEC2 = 11,
+    UNITAS_VAL_VEC3 = 12,
+    UNITAS_VAL_VEC4 = 13,
+    UNITAS_VAL_QUAT = 14
+} unitas_value_kind_t;
+
+typedef struct unitas_utf8_view {
+    const char *data;
+    size_t length;
+} unitas_utf8_view_t;
+
+typedef struct unitas_abi_vec2 {
+    float x;
+    float y;
+} unitas_abi_vec2_t;
+
+typedef struct unitas_abi_vec3 {
+    float x;
+    float y;
+    float z;
+} unitas_abi_vec3_t;
+
+typedef struct unitas_abi_vec4 {
+    float x;
+    float y;
+    float z;
+    float w;
+} unitas_abi_vec4_t;
+
+typedef struct unitas_value {
+    unitas_value_kind_t kind;
+    union {
+        int32_t b;
+        int32_t i32;
+        int64_t i64;
+        uint32_t u32;
+        uint64_t u64;
+        float f32;
+        double f64;
+        void *ptr;
+        unitas_vm_object_t obj;
+        unitas_utf8_view_t utf8;
+        unitas_abi_vec2_t v2;
+        unitas_abi_vec3_t v3;
+        unitas_abi_vec4_t v4;
+    } as;
+} unitas_value_t;
+
+/* Caller-provided fixed error buffer to avoid cross-allocator frees. */
+typedef struct unitas_error_buf {
+    char *data;
+    size_t capacity;
+} unitas_error_buf_t;
+
+typedef struct unitas_script_stats {
+    uint64_t method_invokes;
+    uint64_t icall_invokes;
+    uint64_t gc_collections;
+    uint64_t managed_heap_bytes;
+    uint64_t loaded_assemblies;
+} unitas_script_stats_t;
+
+typedef struct unitas_script_host_config {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t forbid_jit; /* 1 by default (iOS App Store no-JIT constraint). */
+    uint32_t enable_debug_trace;
+    const char *managed_dir_utf8; /* Optional path to game Managed/ directory. */
+    const char *bcl_dir_utf8;     /* Optional path to runtime BCL directory. */
+    const char *game_data_utf8;   /* Optional path to <Player>_Data root. */
+    void (*log_fn)(int32_t level, const char *utf8_msg, void *user_data);
+    void *log_user_data;
+} unitas_script_host_config_t;
+
+typedef unitas_script_status_t (*unitas_icall_fn)(
+    void *user_data,
+    unitas_script_host_t *host,
+    uint32_t argc,
+    const unitas_value_t *argv,
+    unitas_value_t *out_result,
+    unitas_error_buf_t *out_err
+);
+
+typedef struct unitas_script_host_vtable {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    const char *backend_name;
+    uint32_t capabilities; /* Bitwise OR of unitas_script_caps_t. */
+
+    void (*destroy)(unitas_script_host_t *host);
+    unitas_script_status_t (*init)(
+        unitas_script_host_t *host,
+        const unitas_script_host_config_t *config,
+        unitas_error_buf_t *out_err
+    );
+    unitas_script_status_t (*shutdown)(unitas_script_host_t *host);
+
+    unitas_script_status_t (*register_icall)(
+        unitas_script_host_t *host,
+        const char *signature_utf8,
+        unitas_icall_fn fn,
+        void *user_data
+    );
+    unitas_script_status_t (*invoke_icall)(
+        unitas_script_host_t *host,
+        const char *signature_utf8,
+        uint32_t argc,
+        const unitas_value_t *argv,
+        unitas_value_t *out_result,
+        unitas_error_buf_t *out_err
+    );
+
+    unitas_script_status_t (*load_assembly_bytes)(
+        unitas_script_host_t *host,
+        const char *assembly_name_utf8,
+        const uint8_t *bytes,
+        size_t size,
+        unitas_vm_assembly_t *out_assembly,
+        unitas_error_buf_t *out_err
+    );
+    unitas_script_status_t (*load_assembly_file)(
+        unitas_script_host_t *host,
+        const char *path_utf8,
+        unitas_vm_assembly_t *out_assembly,
+        unitas_error_buf_t *out_err
+    );
+
+    unitas_script_status_t (*find_class)(
+        unitas_script_host_t *host,
+        unitas_vm_assembly_t assembly,
+        const char *namespace_utf8,
+        const char *class_name_utf8,
+        unitas_vm_class_t *out_class
+    );
+    unitas_script_status_t (*find_method)(
+        unitas_script_host_t *host,
+        unitas_vm_class_t klass,
+        const char *method_name_utf8,
+        uint32_t param_count,
+        unitas_vm_method_t *out_method
+    );
+
+    unitas_script_status_t (*create_object)(
+        unitas_script_host_t *host,
+        unitas_vm_class_t klass,
+        unitas_vm_object_t *out_object,
+        unitas_error_buf_t *out_err
+    );
+
+    unitas_script_status_t (*retain_handle)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        int32_t is_weak,
+        unitas_vm_gc_handle_t *out_handle
+    );
+    unitas_script_status_t (*release_handle)(
+        unitas_script_host_t *host,
+        unitas_vm_gc_handle_t handle
+    );
+    unitas_script_status_t (*resolve_handle)(
+        unitas_script_host_t *host,
+        unitas_vm_gc_handle_t handle,
+        unitas_vm_object_t *out_obj
+    );
+
+    unitas_script_status_t (*invoke_method)(
+        unitas_script_host_t *host,
+        unitas_vm_method_t method,
+        unitas_vm_object_t instance_or_null,
+        uint32_t argc,
+        const unitas_value_t *argv,
+        unitas_value_t *out_result,
+        unitas_error_buf_t *out_err
+    );
+
+    unitas_script_status_t (*collect_garbage)(
+        unitas_script_host_t *host,
+        int32_t full_collection
+    );
+    unitas_script_status_t (*get_stats)(
+        unitas_script_host_t *host,
+        unitas_script_stats_t *out_stats
+    );
+
+    /* Optional thread attachment hooks (may be NULL on single-threaded backends). */
+    unitas_script_status_t (*attach_current_thread)(unitas_script_host_t *host);
+    unitas_script_status_t (*detach_current_thread)(unitas_script_host_t *host);
+} unitas_script_host_vtable_t;
+
+struct unitas_script_host {
+    const unitas_script_host_vtable_t *vtable;
+    void *impl;
+};
+
+/* Descriptor exported by static factories or dynamically loaded backend plugins. */
+typedef struct unitas_script_backend_descriptor {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    const char *backend_name;
+    uint32_t capabilities;
+    unitas_script_status_t (*create_host)(
+        unitas_script_host_t **out_host,
+        unitas_error_buf_t *out_err
+    );
+} unitas_script_backend_descriptor_t;
+
+typedef const unitas_script_backend_descriptor_t *(*unitas_script_backend_entry_fn)(void);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* UNITAS_SCRIPT_ABI_HOST_H */

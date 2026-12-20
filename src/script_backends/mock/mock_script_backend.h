@@ -1,0 +1,48 @@
+#ifndef UNITAS_MOCK_SCRIPT_BACKEND_H
+#define UNITAS_MOCK_SCRIPT_BACKEND_H
+
+#include "unitas/script_abi/unitas_script_host.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Pure C-ABI mock scripting backend used for decoupled unit/integration tests.
+ * Links ONLY unitas_script_abi (zero dependency on unitas_engine).
+ */
+
+typedef unitas_script_status_t (*unitas_mock_method_fn)(
+    unitas_script_host_t *host,
+    unitas_vm_object_t instance,
+    uint32_t argc,
+    const unitas_value_t *argv,
+    unitas_value_t *out_result,
+    void *user_data
+);
+
+const unitas_script_backend_descriptor_t *unitas_mock_backend_descriptor(void);
+
+unitas_script_status_t unitas_mock_register_class(
+    unitas_script_host_t *host,
+    unitas_vm_assembly_t assembly,
+    const char *namespace_utf8,
+    const char *class_name_utf8,
+    unitas_vm_class_t *out_class
+);
+
+unitas_script_status_t unitas_mock_register_method(
+    unitas_script_host_t *host,
+    unitas_vm_class_t klass,
+    const char *method_name_utf8,
+    uint32_t param_count,
+    unitas_mock_method_fn fn,
+    void *user_data,
+    unitas_vm_method_t *out_method
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* UNITAS_MOCK_SCRIPT_BACKEND_H */

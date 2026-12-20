@@ -1,0 +1,40 @@
+# Unitas
+
+A lightweight, no-JIT-first, clean-interface Unity-compatible player runtime under active initial construction.
+
+> Initial target: **Windows 64-bit Unity Mono builds** (`*_Data/` + `Managed/*.dll`), running across macOS (headless dev/test), iOS (Metal, no JIT), and Android.
+
+## Hard Constraints
+
+See [AGENTS.md](AGENTS.md) and [CONSTRAINTS.md](CONSTRAINTS.md). In short:
+
+- **Swappable scripting boundary**: Pure C11 ABI (`include/unitas/script_abi/unitas_script_host.h`). Engine core never includes or links concrete CLR/VM implementations.
+- **No-JIT first**: Default execution assumes runtime code generation is forbidden (`forbid_jit = 1`).
+- **Wine-style traceability**: No Unity proprietary binaries or `UnityCsReference` code; all third-party licenses tracked in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Versioned assets**: Format/version-driven parsers under `src/assets/`.
+
+## Layout
+
+- `include/unitas/script_abi/` — Pure C11 script host ABI (`unitas_script_host.h`)
+- `include/unitas/core/` — `Result<T>`, logging, math (`Vec2/3/4`, `Quat`, `Mat4`, TRS)
+- `include/unitas/assets/` — `UnityVersion`, bounds-checked `BinaryReader`, `SerializedFile` header/TypeTree/object reader, `AssetBundle` (`UnityFS`) probe, `PlayerProbe` (Win64 Mono vs IL2CPP vs unsupported)
+- `include/unitas/engine/` — `ObjectStore` (fake-null & deferred destroy), `SceneWorld` (`GameObject`/`Transform`/`Component`), `IcallRegistry`, `PlayerLoop`, `Runtime`
+- `include/unitas/render/`, `include/unitas/audio/` — Abstract backends + null implementations
+- `src/script_backends/mock/` — Pure C-ABI mock backend proving full decoupling
+- `tools/unitas_probe/` — CLI tool to inspect a Unity `*_Data` folder, `.assets`, or `.unity3d` bundle
+- `docs/script_backend_poc_checklist.md` — LeanCLR vs Mono PoC evaluation matrix
+- `tests/` — Zero-dependency CTest suite (including strict C11 ABI header compilation test)
+
+## Build & Test
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Inspect a Unity game directory or file:
+
+```bash
+./build/unitas_probe <path-to-game-dir-or-file>
+```
