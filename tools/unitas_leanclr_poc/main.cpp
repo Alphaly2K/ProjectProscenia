@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
     }
 
     unitas_script_host_t* host = nullptr;
-    char err_buf[512] = {};
+    char err_buf[2048] = {};
     unitas_error_buf_t err{err_buf, sizeof(err_buf)};
     const auto* desc = unitas_leanclr_backend_descriptor();
     std::printf("backend=%s abi=%u caps=0x%x\n", desc->backend_name, desc->abi_version,
@@ -35,6 +35,25 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("LeanCLR initialized cleanly with forbid_jit=1!\n");
+
+    // Register a black-box probe icall through the pure C11 ABI BEFORE resolving game methods.
+    auto resources_load_probe = [](void*, unitas_script_host_t*, uint32_t argc,
+                                   const unitas_value_t* argv, unitas_value_t* out_result,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        std::printf("  [ICALL] UnityEngine.ResourcesAPIInternal::Load argc=%u", argc);
+        if (argc > 0 && argv[0].kind == UNITAS_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+            std::printf(" path=\"%.*s\"", static_cast<int>(argv[0].as.utf8.length),
+                        argv[0].as.utf8.data);
+        }
+        std::printf("\n");
+        if (out_result) {
+            out_result->kind = UNITAS_VAL_OBJECT;
+            out_result->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    (void)host->vtable->register_icall(host, "UnityEngine.ResourcesAPIInternal::Load",
+                                       resources_load_probe, nullptr);
 
     const std::vector<std::string> targets{
         "mscorlib",
@@ -59,7 +78,92 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Verify class & method lookup on real game assemblies.
+    // Verify class & method lookup + actual managed execution on real assemblies.
+    unitas_vm_assembly_t asm_mscorlib = 0;
+    if (host->vtable->load_assembly_bytes(host, "mscorlib", nullptr, 0, &asm_mscorlib, &err) ==
+        UNITAS_SCRIPT_OK) {
+        unitas_vm_class_t cls_int = 0;
+        if (host->vtable->find_class(host, asm_mscorlib, "System", "Int32", &cls_int) ==
+            UNITAS_SCRIPT_OK) {
+            unitas_vm_method_t m_parse = 0;
+            if (host->vtable->find_method(host, cls_int, "Parse", 1u, &m_parse) ==
+                UNITAS_SCRIPT_OK) {
+                unitas_value_t arg{};
+                arg.kind = UNITAS_VAL_UTF8_VIEW;
+                arg.as.utf8 = {"12345", 5u};
+                unitas_value_t res{};
+                err_buf[0] = '\0';
+                const auto ir = host->vtable->invoke_method(
+                    host, m_parse, UNITAS_VM_HANDLE_NULL, 1u, &arg, &res, &err);
+                if (ir == UNITAS_SCRIPT_OK) {
+                    std::printf("  [EXEC] System.Int32.Parse(\"12345\") = %d (kind=%d)\n",
+                                res.as.i32, static_cast<int>(res.kind));
+                } else {
+                    std::printf("  [EXEC ERR] System.Int32.Parse: status=%d %s\n",
+                                static_cast<int>(ir), err_buf);
+                }
+            }
+        }
+
+        unitas_vm_class_t cls_obj = 0;
+        if (host->vtable->find_class(host, asm_mscorlib, "System", "Object", &cls_obj) ==
+            UNITAS_SCRIPT_OK) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            err_buf[0] = '\0';
+            if (host->vtable->create_object(host, cls_obj, &obj, &err) == UNITAS_SCRIPT_OK &&
+                obj != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_gc_handle_t gh = UNITAS_VM_HANDLE_NULL;
+                if (host->vtable->retain_handle(host, obj, 0, &gh) == UNITAS_SCRIPT_OK) {
+                    unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
+                    (void)host->vtable->resolve_handle(host, gh, &resolved);
+                    std::printf("  [OBJ] create_object+retain/resolve ok=%d\n",
+                                resolved == obj ? 1 : 0);
+                    (void)host->vtable->release_handle(host, gh);
+                }
+            } else {
+                std::printf("  [OBJ ERR] create_object: %s\n", err_buf);
+            }
+        }
+    }
+
+    // Test Newtonsoft.Json.JsonConvert::SerializeObject(object) from the real game DLL.
+    unitas_vm_assembly_t asm_json = 0;
+    if (host->vtable->load_assembly_bytes(host, "Newtonsoft.Json", nullptr, 0, &asm_json, &err) ==
+        UNITAS_SCRIPT_OK) {
+        unitas_vm_class_t cls_jc = 0;
+        if (host->vtable->find_class(host, asm_json, "Newtonsoft.Json", "JsonConvert", &cls_jc) ==
+            UNITAS_SCRIPT_OK) {
+            unitas_vm_method_t m_ser = 0;
+            if (host->vtable->find_method(host, cls_jc, "SerializeObject", 1u, &m_ser) ==
+                UNITAS_SCRIPT_OK) {
+                unitas_value_t arg{};
+                arg.kind = UNITAS_VAL_UTF8_VIEW;
+                arg.as.utf8 = {"hello_unitas", 12u};
+                unitas_value_t res{};
+                err_buf[0] = '\0';
+                const auto ir = host->vtable->invoke_method(
+                    host, m_ser, UNITAS_VM_HANDLE_NULL, 1u, &arg, &res, &err);
+                int32_t out_len = -1;
+                if (ir == UNITAS_SCRIPT_OK && res.kind == UNITAS_VAL_OBJECT && res.as.obj != 0) {
+                    unitas_vm_class_t cls_str = 0;
+                    unitas_vm_method_t m_len = 0;
+                    if (host->vtable->find_class(host, asm_mscorlib, "System", "String", &cls_str) ==
+                            UNITAS_SCRIPT_OK &&
+                        host->vtable->find_method(host, cls_str, "get_Length", 0u, &m_len) ==
+                            UNITAS_SCRIPT_OK) {
+                        unitas_value_t len_res{};
+                        if (host->vtable->invoke_method(host, m_len, res.as.obj, 0u, nullptr,
+                                                        &len_res, &err) == UNITAS_SCRIPT_OK) {
+                            out_len = len_res.as.i32;
+                        }
+                    }
+                }
+                std::printf("  [EXEC] Newtonsoft.Json.JsonConvert.SerializeObject(\"hello_unitas\") -> status=%d str_len=%d %s\n",
+                            static_cast<int>(ir), out_len, err_buf);
+            }
+        }
+    }
+
     unitas_vm_assembly_t asm_nani = 0;
     if (host->vtable->load_assembly_bytes(host, "Elringus.Naninovel.Runtime", nullptr, 0,
                                           &asm_nani, &err) == UNITAS_SCRIPT_OK) {
@@ -71,9 +175,24 @@ int main(int argc, char** argv) {
                 host->vtable->find_method(host, cls, "OnApplicationLoaded", 0u, &m);
             std::printf("  [PROBE] Naninovel.RuntimeInitializer::OnApplicationLoaded -> status=%d\n",
                         static_cast<int>(ms));
+            if (ms == UNITAS_SCRIPT_OK) {
+                err_buf[0] = '\0';
+                const auto ir = host->vtable->invoke_method(
+                    host, m, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
+                std::printf("  [EXEC] OnApplicationLoaded -> status=%d %s\n",
+                            static_cast<int>(ir), err_buf);
+            }
         } else {
             std::printf("  [PROBE] Naninovel.RuntimeInitializer class not found\n");
         }
+    }
+
+    unitas_script_stats_t stats{};
+    if (host->vtable->get_stats(host, &stats) == UNITAS_SCRIPT_OK) {
+        std::printf("  [STATS] assemblies=%llu method_invokes=%llu icall_invokes=%llu\n",
+                    static_cast<unsigned long long>(stats.loaded_assemblies),
+                    static_cast<unsigned long long>(stats.method_invokes),
+                    static_cast<unsigned long long>(stats.icall_invokes));
     }
 
     // Test GC stepping.

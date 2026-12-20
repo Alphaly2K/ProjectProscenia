@@ -14,6 +14,7 @@ option(UNITAS_BUILD_TOOLS "Build Unitas CLI tools" ON)
 option(UNITAS_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON)
 set(UNITAS_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(UNITAS_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
+option(UNITAS_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -117,7 +118,10 @@ if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
     target_include_directories(unitas_backend_leanclr SYSTEM PRIVATE
         ${UNITAS_LEANCLR_DIR}/src/runtime
     )
-    target_compile_definitions(unitas_backend_leanclr PRIVATE LEANCLR_STATIC)
+    target_compile_definitions(unitas_backend_leanclr PRIVATE
+        LEANCLR_STATIC
+        $<$<BOOL:${UNITAS_LEANCLR_GC_DEBUG}>:LEANCLR_GC_DEBUG=1>
+    )
     target_link_libraries(unitas_backend_leanclr PRIVATE
         unitas_script_abi
         ${UNITAS_LEANCLR_BUILD_DIR}/libleanclr.a

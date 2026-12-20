@@ -1,14 +1,21 @@
 #include "leanclr_backend.h"
 
 #include "alloc/general_allocation.h"
+#include "bcl/mono/managed_layouts.h"
 #include "host/services.h"
 #include "public/leanclr.h"
 #include "public/leanclr.hpp"
+#include "utils/string_builder.h"
+#include "vm/object.h"
+#include "vm/rt_array.h"
+#include "vm/rt_exception.h"
+#include "vm/rt_string.h"
 
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -20,6 +27,7 @@ namespace fs = std::filesystem;
 namespace {
 
 struct RegisteredIcall {
+    unitas_script_host_t* host = nullptr;
     unitas_icall_fn fn = nullptr;
     void* user_data = nullptr;
 };
@@ -29,7 +37,7 @@ struct LeanClrImpl {
     uint64_t next_handle_id = 1;
     std::vector<std::string> search_dirs;
     std::unordered_map<std::string, std::vector<uint8_t>> memory_assemblies;
-    std::unordered_map<std::string, RegisteredIcall> icalls;
+    std::unordered_map<std::string, std::unique_ptr<RegisteredIcall>> icalls;
     std::unordered_map<unitas_vm_assembly_t, LeanclrAssembly*> assemblies;
     std::unordered_map<unitas_vm_class_t, LeanclrClass*> classes;
     std::unordered_map<unitas_vm_method_t, const LeanclrMethodInfo*> methods;
@@ -37,9 +45,249 @@ struct LeanClrImpl {
     unitas_script_stats_t stats{};
 };
 
-// LeanCLR's file loader callback is global and carries no user_data pointer.
+// LeanCLR's file loader and public invoker callbacks carry no host user_data pointer.
 std::mutex g_loader_mutex;
 LeanClrImpl* g_active_impl = nullptr;
+
+void format_exception_err(unitas_error_buf_t* out_err, const char* prefix, LeanclrException* ex) {
+    if (!out_err || !out_err->data || out_err->capacity == 0) {
+        return;
+    }
+    if (!ex) {
+        std::snprintf(out_err->data, out_err->capacity, "%s", prefix ? prefix : "leanclr error");
+        return;
+    }
+    leanclr::utils::Utf8StringBuilder sb;
+    int depth = 0;
+    for (auto* e = reinterpret_cast<leanclr::vm::RtException*>(ex); e && depth < 6;
+         e = e->inner_exception, ++depth) {
+        if (depth > 0) {
+            sb.append_cstr(" ---> ");
+        }
+        leanclr::vm::Exception::format_exception(e, sb);
+        if (e->stack_trace) {
+            sb.append_cstr("\n");
+            sb.append_utf16_str(leanclr::vm::String::get_chars_ptr(e->stack_trace),
+                                static_cast<size_t>(leanclr::vm::String::get_length(e->stack_trace)));
+        }
+        if (e->trace_ips) {
+            const int32_t n = leanclr::vm::Array::get_array_length(e->trace_ips);
+            for (int32_t i = 0; i < n && i < 12; ++i) {
+                auto* f = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtStackFrame*>(
+                    e->trace_ips, i);
+                if (f && f->method && f->method->method && f->method->method->parent) {
+                    sb.append_cstr("\n  at ");
+                    if (f->method->method->parent->namespaze &&
+                        f->method->method->parent->namespaze[0] != '\0') {
+                        sb.append_cstr(f->method->method->parent->namespaze);
+                        sb.append_char('.');
+                    }
+                    sb.append_cstr(f->method->method->parent->name);
+                    sb.append_cstr("::");
+                    sb.append_cstr(f->method->method->name);
+                }
+            }
+        }
+    }
+    sb.sure_null_terminator_but_not_append();
+    const char* detail = sb.get_const_chars();
+    std::snprintf(out_err->data, out_err->capacity, "%s: %s",
+                  prefix ? prefix : "managed exception", (detail && detail[0]) ? detail : "(empty)");
+}
+
+void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const LeanclrMethodInfo* method,
+                              const LeanclrStackObject* args, LeanclrStackObject* ret,
+                              LeanclrException** exception) {
+    const auto* rt_m = reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(method);
+    RegisteredIcall* binding = nullptr;
+    if (rt_m && rt_m->parent && rt_m->parent->name && rt_m->name) {
+        std::string key;
+        if (rt_m->parent->namespaze && rt_m->parent->namespaze[0] != '\0') {
+            key.append(rt_m->parent->namespaze);
+            key.push_back('.');
+        }
+        key.append(rt_m->parent->name);
+        key.append("::");
+        key.append(rt_m->name);
+        std::lock_guard<std::mutex> lock(g_loader_mutex);
+        if (g_active_impl) {
+            if (auto it = g_active_impl->icalls.find(key); it != g_active_impl->icalls.end()) {
+                binding = it->second.get();
+            }
+        }
+    }
+    if (!binding || !binding->fn || !binding->host) {
+        if (exception) {
+            *exception = reinterpret_cast<LeanclrException*>(
+                leanclr::vm::Exception::raise_error_as_exception(
+                    leanclr::RtErr::MissingMethod, nullptr, nullptr));
+        }
+        return;
+    }
+
+    auto* impl = static_cast<LeanClrImpl*>(binding->host->impl);
+    if (impl) {
+        ++impl->stats.icall_invokes;
+    }
+
+    const bool is_static = rt_m && ((rt_m->flags & 0x0010u) != 0u);
+    const uint32_t param_cnt = rt_m ? static_cast<uint32_t>(rt_m->parameter_count) : 0u;
+    const uint32_t total_argc = param_cnt + (is_static ? 0u : 1u);
+    std::vector<unitas_value_t> argv(total_argc);
+    std::vector<std::string> temp_strings;
+
+    size_t offset = 0;
+    uint32_t out_idx = 0;
+    if (!is_static && args) {
+        void* self_ptr = nullptr;
+        leanclr_get_argument(args, &offset, &self_ptr, sizeof(self_ptr));
+        argv[out_idx].kind = UNITAS_VAL_OBJECT;
+        argv[out_idx].as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(self_ptr));
+        ++out_idx;
+    }
+
+    for (uint32_t i = 0; i < param_cnt && args; ++i) {
+        const auto ele = (rt_m && rt_m->parameters && rt_m->parameters[i])
+                             ? rt_m->parameters[i]->ele_type
+                             : leanclr::metadata::RtElementType::U8;
+        auto& dst = argv[out_idx++];
+        switch (ele) {
+            case leanclr::metadata::RtElementType::Boolean: {
+                int32_t v = 0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_BOOL;
+                dst.as.b = v ? 1 : 0;
+                break;
+            }
+            case leanclr::metadata::RtElementType::I1:
+            case leanclr::metadata::RtElementType::I2:
+            case leanclr::metadata::RtElementType::I4: {
+                int32_t v = 0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_I32;
+                dst.as.i32 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::U1:
+            case leanclr::metadata::RtElementType::U2:
+            case leanclr::metadata::RtElementType::Char:
+            case leanclr::metadata::RtElementType::U4: {
+                uint32_t v = 0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_U32;
+                dst.as.u32 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::I8: {
+                int64_t v = 0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_I64;
+                dst.as.i64 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::U8: {
+                uint64_t v = 0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_U64;
+                dst.as.u64 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::R4: {
+                float v = 0.0f;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_F32;
+                dst.as.f32 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::R8: {
+                double v = 0.0;
+                leanclr_get_argument(args, &offset, &v, sizeof(v));
+                dst.kind = UNITAS_VAL_F64;
+                dst.as.f64 = v;
+                break;
+            }
+            case leanclr::metadata::RtElementType::String: {
+                void* p = nullptr;
+                leanclr_get_argument(args, &offset, &p, sizeof(p));
+                dst.kind = UNITAS_VAL_UTF8_VIEW;
+                if (p) {
+                    auto* s = static_cast<leanclr::vm::RtString*>(p);
+                    leanclr::utils::Utf8StringBuilder sb;
+                    sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
+                    sb.sure_null_terminator_but_not_append();
+                    temp_strings.emplace_back(sb.get_const_chars(), sb.length());
+                    dst.as.utf8 = {temp_strings.back().data(), temp_strings.back().size()};
+                } else {
+                    dst.as.utf8 = {nullptr, 0u};
+                }
+                break;
+            }
+            case leanclr::metadata::RtElementType::Ptr:
+            case leanclr::metadata::RtElementType::ByRef:
+            case leanclr::metadata::RtElementType::I:
+            case leanclr::metadata::RtElementType::U: {
+                void* p = nullptr;
+                leanclr_get_argument(args, &offset, &p, sizeof(p));
+                dst.kind = UNITAS_VAL_PTR;
+                dst.as.ptr = p;
+                break;
+            }
+            default: {
+                void* p = nullptr;
+                leanclr_get_argument(args, &offset, &p, sizeof(p));
+                dst.kind = UNITAS_VAL_OBJECT;
+                dst.as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                break;
+            }
+        }
+    }
+
+    unitas_value_t result{};
+    result.kind = UNITAS_VAL_VOID;
+    char err_buf[256] = {};
+    unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+    const unitas_script_status_t st =
+        binding->fn(binding->user_data, binding->host, out_idx, argv.data(), &result, &err);
+    if (st != UNITAS_SCRIPT_OK) {
+        if (exception) {
+            leanclr::vm::Exception::raise_internal_runtime_error_as_exception(
+                leanclr::RtErr::NotSupported, err_buf[0] ? err_buf : "icall failed");
+            *exception = reinterpret_cast<LeanclrException*>(
+                leanclr::vm::Exception::get_and_clear_current_exception());
+        }
+        return;
+    }
+
+    if (ret) {
+        switch (result.kind) {
+            case UNITAS_VAL_VOID: break;
+            case UNITAS_VAL_BOOL: leanclr_set_return_value(ret, &result.as.b, sizeof(int32_t)); break;
+            case UNITAS_VAL_I32: leanclr_set_return_value(ret, &result.as.i32, sizeof(int32_t)); break;
+            case UNITAS_VAL_U32: leanclr_set_return_value(ret, &result.as.u32, sizeof(uint32_t)); break;
+            case UNITAS_VAL_I64: leanclr_set_return_value(ret, &result.as.i64, sizeof(int64_t)); break;
+            case UNITAS_VAL_U64: leanclr_set_return_value(ret, &result.as.u64, sizeof(uint64_t)); break;
+            case UNITAS_VAL_F32: leanclr_set_return_value(ret, &result.as.f32, sizeof(float)); break;
+            case UNITAS_VAL_F64: leanclr_set_return_value(ret, &result.as.f64, sizeof(double)); break;
+            case UNITAS_VAL_PTR: leanclr_set_return_value(ret, &result.as.ptr, sizeof(void*)); break;
+            case UNITAS_VAL_OBJECT: {
+                void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(result.as.obj));
+                leanclr_set_return_value(ret, &p, sizeof(void*));
+                break;
+            }
+            case UNITAS_VAL_UTF8_VIEW: {
+                auto* s = result.as.utf8.data
+                              ? leanclr::vm::String::create_string_from_utf8chars(
+                                    result.as.utf8.data,
+                                    static_cast<int32_t>(result.as.utf8.length))
+                              : nullptr;
+                void* p = s;
+                leanclr_set_return_value(ret, &p, sizeof(void*));
+                break;
+            }
+            default: break;
+        }
+    }
+}
 
 void set_err(unitas_error_buf_t* out_err, const char* msg) noexcept {
     if (!out_err || !out_err->data || out_err->capacity == 0) {
@@ -206,7 +454,20 @@ unitas_script_status_t lc_register_icall(unitas_script_host_t* host, const char*
     if (!impl || !signature_utf8 || !fn) {
         return UNITAS_SCRIPT_ERR_INVALID_ARG;
     }
-    impl->icalls[signature_utf8] = RegisteredIcall{fn, user_data};
+    {
+        std::lock_guard<std::mutex> lock(g_loader_mutex);
+        auto it = impl->icalls.find(signature_utf8);
+        if (it != impl->icalls.end()) {
+            // Update slot in-place; LeanCLR asserts against duplicate name registration.
+            it->second->host = host;
+            it->second->fn = fn;
+            it->second->user_data = user_data;
+            return UNITAS_SCRIPT_OK;
+        }
+        auto entry = std::make_unique<RegisteredIcall>(RegisteredIcall{host, fn, user_data});
+        impl->icalls.emplace(signature_utf8, std::move(entry));
+    }
+    leanclr_register_internal_call_func(signature_utf8, nullptr, leanclr_icall_trampoline);
     return UNITAS_SCRIPT_OK;
 }
 
@@ -224,7 +485,7 @@ unitas_script_status_t lc_invoke_icall(unitas_script_host_t* host, const char* s
         return UNITAS_SCRIPT_ERR_NOT_FOUND;
     }
     ++impl->stats.icall_invokes;
-    return it->second.fn(it->second.user_data, host, argc, argv, out_result, out_err);
+    return it->second->fn(it->second->user_data, host, argc, argv, out_result, out_err);
 }
 
 unitas_script_status_t lc_load_assembly_bytes(unitas_script_host_t* host,
@@ -246,10 +507,10 @@ unitas_script_status_t lc_load_assembly_bytes(unitas_script_host_t* host,
     LeanclrException* ex = nullptr;
     LeanclrAssembly* ass = leanclr_load_assembly(asm_name.c_str(), &ex);
     if (ex || !ass) {
-        char msg[256];
-        std::snprintf(msg, sizeof(msg), "leanclr_load_assembly failed for %s (ex=%p)",
-                      asm_name.c_str(), static_cast<void*>(ex));
-        set_err(out_err, msg);
+        char prefix[256];
+        std::snprintf(prefix, sizeof(prefix), "leanclr_load_assembly failed for %s",
+                      asm_name.c_str());
+        format_exception_err(out_err, prefix, ex);
         return UNITAS_SCRIPT_ERR_IO;
     }
     const unitas_vm_assembly_t handle = impl->next_handle_id++;
@@ -316,7 +577,7 @@ unitas_script_status_t lc_find_class(unitas_script_host_t* host, unitas_vm_assem
 }
 
 unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_class_t klass_h,
-                                      const char* method_name_utf8, uint32_t /*param_count*/,
+                                      const char* method_name_utf8, uint32_t param_count,
                                       unitas_vm_method_t* out_method) {
     auto* impl = get_impl(host);
     if (!impl || !method_name_utf8 || !out_method) {
@@ -327,8 +588,25 @@ unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_clas
         return UNITAS_SCRIPT_ERR_NOT_FOUND;
     }
     LeanclrException* ex = nullptr;
-    const LeanclrMethodInfo* m =
-        leanclr_get_class_method_by_name(it->second, method_name_utf8, &ex);
+    const LeanclrMethodInfo* m = nullptr;
+    if (param_count == UINT32_MAX) {
+        m = leanclr_get_class_method_by_name(it->second, method_name_utf8, &ex);
+    } else {
+        const LeanclrMethodInfo** methods = nullptr;
+        size_t count = 0;
+        leanclr_get_class_methods(it->second, &methods, &count, &ex);
+        if (!ex && methods) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto* rt_m =
+                    reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(methods[i]);
+                if (rt_m && rt_m->name && std::strcmp(rt_m->name, method_name_utf8) == 0 &&
+                    static_cast<uint32_t>(rt_m->parameter_count) == param_count) {
+                    m = methods[i];
+                    break;
+                }
+            }
+        }
+    }
     if (ex || !m) {
         return UNITAS_SCRIPT_ERR_NOT_FOUND;
     }
@@ -338,10 +616,27 @@ unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_clas
     return UNITAS_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_object(unitas_script_host_t*, unitas_vm_class_t,
-                                        unitas_vm_object_t*, unitas_error_buf_t* out_err) {
-    set_err(out_err, "create_object via LeanCLR C ABI not yet wired");
-    return UNITAS_SCRIPT_ERR_UNSUPPORTED;
+unitas_script_status_t lc_create_object(unitas_script_host_t* host, unitas_vm_class_t klass_h,
+                                        unitas_vm_object_t* out_object,
+                                        unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_object) {
+        set_err(out_err, "invalid arguments to leanclr create_object");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->classes.find(klass_h);
+    if (it == impl->classes.end()) {
+        set_err(out_err, "class handle not found");
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    auto* rt_klass = reinterpret_cast<const leanclr::metadata::RtClass*>(it->second);
+    auto obj_r = LEANCLR_NEWOBJ_INTERNAL(rt_klass, "lc_create_object");
+    if (obj_r.is_err() || !obj_r.unwrap()) {
+        set_err(out_err, "leanclr object allocation failed");
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    *out_object = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(obj_r.unwrap()));
+    return UNITAS_SCRIPT_OK;
 }
 
 unitas_script_status_t lc_retain_handle(unitas_script_host_t* host, unitas_vm_object_t obj,
@@ -433,6 +728,15 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
                 leanclr_push_argument(stack_args, &off, &p, sizeof(void*));
                 break;
             }
+            case UNITAS_VAL_UTF8_VIEW: {
+                auto* s = v.as.utf8.data
+                              ? leanclr::vm::String::create_string_from_utf8chars(
+                                    v.as.utf8.data, static_cast<int32_t>(v.as.utf8.length))
+                              : nullptr;
+                void* p = s;
+                leanclr_push_argument(stack_args, &off, &p, sizeof(void*));
+                break;
+            }
             default:
                 set_err(out_err, "unsupported argument value kind for LeanCLR invoke");
                 return UNITAS_SCRIPT_ERR_UNSUPPORTED;
@@ -443,14 +747,79 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
     leanclr_invoke_with_buffer(m, stack_args, stack_ret, &ex);
     ++impl->stats.method_invokes;
     if (ex) {
-        set_err(out_err, "managed exception raised inside LeanCLR");
+        format_exception_err(out_err, "managed exception raised inside LeanCLR", ex);
         return UNITAS_SCRIPT_ERR_EXCEPTION;
     }
     if (out_result) {
         out_result->kind = UNITAS_VAL_VOID;
-        if (ret_slots > 0) {
-            out_result->kind = UNITAS_VAL_U64;
-            leanclr_get_return_value(stack_ret, &out_result->as.u64, sizeof(uint64_t));
+        const auto* rt_m = reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(m);
+        if (ret_slots > 0 && rt_m && rt_m->return_type) {
+            switch (rt_m->return_type->ele_type) {
+                case leanclr::metadata::RtElementType::Void:
+                    break;
+                case leanclr::metadata::RtElementType::Boolean: {
+                    int32_t b = 0;
+                    leanclr_get_return_value(stack_ret, &b, sizeof(b));
+                    out_result->kind = UNITAS_VAL_BOOL;
+                    out_result->as.b = b ? 1 : 0;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::I1:
+                case leanclr::metadata::RtElementType::I2:
+                case leanclr::metadata::RtElementType::I4: {
+                    int32_t v = 0;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_I32;
+                    out_result->as.i32 = v;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::U1:
+                case leanclr::metadata::RtElementType::U2:
+                case leanclr::metadata::RtElementType::Char:
+                case leanclr::metadata::RtElementType::U4: {
+                    uint32_t v = 0;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_U32;
+                    out_result->as.u32 = v;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::I8: {
+                    int64_t v = 0;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_I64;
+                    out_result->as.i64 = v;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::R4: {
+                    float v = 0.0f;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_F32;
+                    out_result->as.f32 = v;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::R8: {
+                    double v = 0.0;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_F64;
+                    out_result->as.f64 = v;
+                    break;
+                }
+                case leanclr::metadata::RtElementType::U8: {
+                    uint64_t v = 0;
+                    leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                    out_result->kind = UNITAS_VAL_U64;
+                    out_result->as.u64 = v;
+                    break;
+                }
+                default: {
+                    void* p = nullptr;
+                    leanclr_get_return_value(stack_ret, &p, sizeof(void*));
+                    out_result->kind = UNITAS_VAL_OBJECT;
+                    out_result->as.obj =
+                        static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                    break;
+                }
+            }
         }
     }
     return UNITAS_SCRIPT_OK;
