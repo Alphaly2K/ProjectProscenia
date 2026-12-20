@@ -257,7 +257,8 @@ Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string&
 }
 
 Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
-    const LoadedSerializedFile& owner, const Texture2DMeta& meta) const {
+    const LoadedSerializedFile& owner, const Texture2DMeta& meta,
+    std::span<const uint8_t> object_payload) const {
     if (meta.width <= 0 || meta.height <= 0) {
         return Result<DecodedImageRgba8>::fail(ErrorCode::FormatError,
                                                "Texture2D has invalid dimensions");
@@ -276,8 +277,16 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
         return decode_texture_to_rgba8(slice_r.value(), static_cast<uint32_t>(meta.width),
                                        static_cast<uint32_t>(meta.height), meta.texture_format);
     }
+    if (meta.image_data_size > 0 && !object_payload.empty() &&
+        meta.image_data_offset <= object_payload.size() &&
+        meta.image_data_size <= object_payload.size() - meta.image_data_offset) {
+        auto inline_bytes = object_payload.subspan(meta.image_data_offset, meta.image_data_size);
+        return decode_texture_to_rgba8(inline_bytes, static_cast<uint32_t>(meta.width),
+                                       static_cast<uint32_t>(meta.height), meta.texture_format);
+    }
     return Result<DecodedImageRgba8>::fail(
-        ErrorCode::Unsupported, "Inline Texture2D extraction not wired yet for " + meta.name);
+        ErrorCode::FormatError, "Texture2D has neither valid stream data nor inline payload: " +
+                                    meta.name);
 }
 
 } // namespace unitas

@@ -535,6 +535,7 @@ Result<Texture2DMeta> decode_texture2d_meta(std::span<const uint8_t> payload,
         return Result<Texture2DMeta>::fail(img_data_len_r.error().code,
                                            img_data_len_r.error().message);
     }
+    const size_t img_data_offset = r.position();
     if (auto s = r.skip(img_data_len_r.value()); !s) {
         return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
     }
@@ -571,6 +572,7 @@ Result<Texture2DMeta> decode_texture2d_meta(std::span<const uint8_t> payload,
     out.texture_format = fmt_r.value();
     out.mip_count = mip_count_r.value();
     out.is_readable = readable_r.value();
+    out.image_data_offset = img_data_offset;
     out.image_data_size = img_data_len_r.value();
     out.stream_data = StreamingInfo{stream_offset, stream_sz_r.value(), stream_path_r.value()};
     return Result<Texture2DMeta>::ok(std::move(out));

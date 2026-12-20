@@ -64,7 +64,8 @@ public:
                                                                  uint64_t size) const;
 
     [[nodiscard]] Result<DecodedImageRgba8> decode_texture_rgba8(
-        const LoadedSerializedFile& owner, const Texture2DMeta& meta) const;
+        const LoadedSerializedFile& owner, const Texture2DMeta& meta,
+        std::span<const uint8_t> object_payload = {}) const;
 
 private:
     [[nodiscard]] std::string resolve_disk_path(const std::string& ref_path) const;

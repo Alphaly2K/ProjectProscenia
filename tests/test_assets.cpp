@@ -536,4 +536,54 @@ void register_asset_tests() {
         std::vector<uint8_t> bad{0x40, 'a', 'b', 'c', 'd', 0x00, 0x00};
         UNITAS_EXPECT(!unitas::decompress_lz4_block(bad, 8u).has_value());
     });
+
+    unitas::test::register_test("assets.unityfs_directory_extract", [] {
+        // Build uncompressed blocksInfo + 1 LZ4-compressed node ("hello_bundle").
+        const std::string payload = "hello_bundle";
+        std::vector<uint8_t> info;
+        push_zeros(info, 16u); // uncompressedDataHash
+        push_u32_be(info, 1u); // 1 block
+        push_u32_be(info, static_cast<uint32_t>(payload.size()));
+        push_u32_be(info, static_cast<uint32_t>(payload.size()));
+        info.push_back(0u);
+        info.push_back(0u); // block flags = uncompressed
+        push_u32_be(info, 1u); // 1 node
+        push_u64_be(info, 0u); // offset
+        push_u64_be(info, payload.size());
+        push_u32_be(info, 4u); // flags
+        push_cstr(info, "CAB-demo");
+
+        std::vector<uint8_t> hdr;
+        push_cstr(hdr, "UnityFS");
+        push_u32_be(hdr, 8u);
+        push_cstr(hdr, "5.x.x");
+        push_cstr(hdr, "6000.3.11f1");
+        const size_t total_size_pos = hdr.size();
+        push_u64_be(hdr, 0u); // patched below
+        push_u32_be(hdr, static_cast<uint32_t>(info.size()));
+        push_u32_be(hdr, static_cast<uint32_t>(info.size()));
+        push_u32_be(hdr, 0x00u); // uncompressed inline blocksInfo
+        while ((hdr.size() % 16u) != 0u) hdr.push_back(0u);
+
+        std::vector<uint8_t> bundle = hdr;
+        bundle.insert(bundle.end(), info.begin(), info.end());
+        bundle.insert(bundle.end(), payload.begin(), payload.end());
+        const uint64_t total = bundle.size();
+        for (int i = 0; i < 8; ++i) {
+            bundle[total_size_pos + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((total >> ((7 - i) * 8)) & 0xFFu);
+        }
+
+        auto dir_r = unitas::AssetBundleDirectory::parse(bundle);
+        UNITAS_EXPECT(dir_r.has_value());
+        if (dir_r.has_value()) {
+            UNITAS_EXPECT(dir_r.value().nodes.size() == 1u);
+            auto node_r = dir_r.value().extract_node(bundle, "CAB-demo");
+            UNITAS_EXPECT(node_r.has_value());
+            if (node_r.has_value()) {
+                std::string got(node_r.value().begin(), node_r.value().end());
+                UNITAS_EXPECT(got == payload);
+            }
+        }
+    });
 }

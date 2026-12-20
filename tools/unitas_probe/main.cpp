@@ -434,10 +434,15 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (meta_r.value().stream_data.path.empty()) {
-                        ++tex_skip_inline;
+                        auto inline_r = db.decode_texture_rgba8(sf, meta_r.value(), payload_r.value());
+                        if (inline_r) {
+                            ++tex_ok;
+                        } else {
+                            ++tex_skip_inline;
+                        }
                         continue;
                     }
-                    auto img_r = db.decode_texture_rgba8(sf, meta_r.value());
+                    auto img_r = db.decode_texture_rgba8(sf, meta_r.value(), payload_r.value());
                     if (img_r) {
                         ++tex_ok;
                     } else {

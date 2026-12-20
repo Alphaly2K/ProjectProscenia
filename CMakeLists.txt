@@ -106,6 +106,12 @@ if(UNITAS_BUILD_TOOLS)
     add_executable(unitas_probe tools/unitas_probe/main.cpp)
     target_link_libraries(unitas_probe PRIVATE unitas_engine unitas_assets unitas_core)
     unitas_apply_warnings(unitas_probe)
+
+    if(APPLE AND UNITAS_ENABLE_METAL)
+        add_executable(unitas_render_smoke tools/unitas_render_smoke/main.cpp)
+        target_link_libraries(unitas_render_smoke PRIVATE unitas_render_metal unitas_assets unitas_core)
+        unitas_apply_warnings(unitas_render_smoke)
+    endif()
 endif()
 
 if(UNITAS_BUILD_TESTS)

@@ -61,6 +61,7 @@ struct Texture2DMeta {
     int32_t texture_format = 0;
     int32_t mip_count = 0;
     bool is_readable = false;
+    size_t image_data_offset = 0; // Offset within Texture2D object payload.
     uint32_t image_data_size = 0;
     StreamingInfo stream_data;
 };

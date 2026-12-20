@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace unitas {
 
@@ -30,9 +31,35 @@ struct AssetBundleHeader {
     uint32_t flags = 0;
     BundleCompressionKind info_compression = BundleCompressionKind::None;
     bool blocks_info_at_end = false;
+    size_t header_end_offset = 0;
 
     [[nodiscard]] static Result<AssetBundleHeader> probe(std::span<const uint8_t> bytes);
     [[nodiscard]] static Result<AssetBundleHeader> probe_file(const std::string& path_utf8);
+};
+
+struct AssetBundleBlockInfo {
+    uint32_t uncompressed_size = 0;
+    uint32_t compressed_size = 0;
+    uint16_t flags = 0;
+    [[nodiscard]] BundleCompressionKind compression() const noexcept;
+};
+
+struct AssetBundleNodeInfo {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t flags = 0;
+    std::string path;
+};
+
+struct AssetBundleDirectory {
+    AssetBundleHeader header;
+    uint64_t data_offset = 0;
+    std::vector<AssetBundleBlockInfo> blocks;
+    std::vector<AssetBundleNodeInfo> nodes;
+
+    [[nodiscard]] static Result<AssetBundleDirectory> parse(std::span<const uint8_t> bytes);
+    [[nodiscard]] Result<std::vector<uint8_t>> extract_node(
+        std::span<const uint8_t> bundle_bytes, const std::string& node_path) const;
 };
 
 } // namespace unitas
