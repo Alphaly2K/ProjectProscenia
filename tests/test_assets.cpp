@@ -2,7 +2,9 @@
 
 #include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/clr_metadata_probe.hpp"
 #include "unitas/assets/fsb5.hpp"
+#include "unitas/assets/lz4_block.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
@@ -519,5 +521,19 @@ void register_asset_tests() {
             UNITAS_EXPECT(rm_r.value().entries[0].first == "ui/title");
             UNITAS_EXPECT(rm_r.value().entries[0].second.path_id == 77);
         }
+    });
+
+    unitas::test::register_test("assets.lz4_block_decompress", [] {
+        // Literal "abcd" (4) + match offset=4, len=8 (token=0x44 -> lit=4, match=4+4=8) -> "abcdabcdabcd"
+        std::vector<uint8_t> comp{0x44, 'a', 'b', 'c', 'd', 0x04, 0x00};
+        auto out_r = unitas::decompress_lz4_block(comp, 12u);
+        UNITAS_EXPECT(out_r.has_value());
+        if (out_r.has_value()) {
+            std::string s(out_r.value().begin(), out_r.value().end());
+            UNITAS_EXPECT(s == "abcdabcdabcd");
+        }
+        // Invalid offset=0 must fail cleanly.
+        std::vector<uint8_t> bad{0x40, 'a', 'b', 'c', 'd', 0x00, 0x00};
+        UNITAS_EXPECT(!unitas::decompress_lz4_block(bad, 8u).has_value());
     });
 }

@@ -2,6 +2,7 @@
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/class_ids.hpp"
+#include "unitas/assets/clr_metadata_probe.hpp"
 #include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
@@ -334,6 +335,54 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto& r = report_r.value();
+        if (mode == "--clr-audit") {
+            const fs::path managed_dir = fs::path(r.data_dir_path) / "Managed";
+            size_t dll_ok = 0, dll_fail = 0;
+            uint64_t total_icalls = 0;
+            std::map<std::string, size_t> pinvoke_modules;
+            std::map<std::string, size_t> runtime_vers;
+            for (const auto& entry : fs::directory_iterator(managed_dir, ec)) {
+                if (ec || !entry.is_regular_file()) continue;
+                const std::string ext = entry.path().extension().string();
+                if (ext != ".dll" && ext != ".DLL") continue;
+                auto mr = unitas::probe_clr_assembly_file(entry.path().string());
+                if (!mr) {
+                    ++dll_fail;
+                    continue;
+                }
+                ++dll_ok;
+                const auto& rep = mr.value();
+                ++runtime_vers[rep.runtime_version];
+                total_icalls += rep.internal_call_method_count;
+                for (const auto& pi : rep.pinvokes) {
+                    ++pinvoke_modules[pi.module_name];
+                }
+                if (rep.internal_call_method_count > 0 &&
+                    (rep.assembly_name.rfind("UnityEngine", 0) == 0 ||
+                     rep.assembly_name == "mscorlib" ||
+                     rep.assembly_name == "Live2D.Cubism" ||
+                     rep.assembly_name == "Assembly-CSharp")) {
+                    std::printf("  asm=%s ver=%s types=%u methods=%u icalls=%u pinvokes=%zu\n",
+                                rep.assembly_name.c_str(), rep.runtime_version.c_str(),
+                                rep.type_def_count, rep.method_def_count,
+                                rep.internal_call_method_count, rep.pinvokes.size());
+                }
+            }
+            std::printf("clr_audit ok=%zu fail=%zu total_icalls=%llu\n", dll_ok, dll_fail,
+                        static_cast<unsigned long long>(total_icalls));
+            for (const auto& [v, c] : runtime_vers) {
+                std::printf("  runtime_version %s: %zu dlls\n", v.c_str(), c);
+            }
+            std::printf("  pinvoke_modules=%zu\n", pinvoke_modules.size());
+            std::vector<std::pair<std::string, size_t>> sorted(pinvoke_modules.begin(),
+                                                               pinvoke_modules.end());
+            std::sort(sorted.begin(), sorted.end(),
+                      [](const auto& a, const auto& b) { return a.second > b.second; });
+            for (size_t i = 0; i < sorted.size() && i < 20u; ++i) {
+                std::printf("    %s: %zu imports\n", sorted[i].first.c_str(), sorted[i].second);
+            }
+            return dll_fail == 0 ? 0 : 1;
+        }
         if (mode == "--load-scene") {
             const std::string scene_name = argc >= 4 ? argv[3] : "level0";
             unitas::AssetDatabase db(r.data_dir_path);

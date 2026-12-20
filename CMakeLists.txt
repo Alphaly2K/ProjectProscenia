@@ -50,6 +50,8 @@ add_library(unitas_assets STATIC
     src/assets/object_decoders.cpp
     src/assets/texture_decoder.cpp
     src/assets/fsb5.cpp
+    src/assets/lz4_block.cpp
+    src/assets/clr_metadata_probe.cpp
     src/assets/asset_bundle.cpp
     src/assets/asset_database.cpp
     src/assets/player_probe.cpp
