@@ -1,5 +1,7 @@
 #include "unitas/engine/runtime.hpp"
 
+#include "unitas/core/log.hpp"
+
 #include <string>
 
 namespace unitas {
@@ -73,8 +75,81 @@ Result<void> Runtime::initialize(const RuntimeConfig& config) {
     }
 
     loop_.set_script_host(host_);
+    managed_dir_ = config.managed_dir;
     initialized_ = true;
     return Result<void>::ok();
+}
+
+void Runtime::register_loaded_assembly(const std::string& assembly_name,
+                                       unitas_vm_assembly_t handle) {
+    if (handle != UNITAS_VM_HANDLE_NULL) {
+        loaded_assemblies_[assembly_name] = handle;
+    }
+}
+
+Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeInitEntry>& entries,
+                                                    RuntimeInitLoadType phase) {
+    if (!initialized_ || !host_ || !host_->vtable) {
+        return Result<size_t>::fail(ErrorCode::InvalidArgument, "Runtime not initialized");
+    }
+    const int32_t want = static_cast<int32_t>(phase);
+    size_t invoked = 0;
+
+    for (const auto& entry : entries) {
+        if (entry.load_type != want) continue;
+
+        unitas_vm_assembly_t asm_h = UNITAS_VM_HANDLE_NULL;
+        if (auto it = loaded_assemblies_.find(entry.assembly_name);
+            it != loaded_assemblies_.end()) {
+            asm_h = it->second;
+        } else if (!managed_dir_.empty() && host_->vtable->load_assembly_file) {
+            const std::string dll_path = managed_dir_ + "/" + entry.assembly_name + ".dll";
+            char err_buf[256] = {};
+            unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+            if (host_->vtable->load_assembly_file(host_, dll_path.c_str(), &asm_h, &err) ==
+                UNITAS_SCRIPT_OK) {
+                loaded_assemblies_.emplace(entry.assembly_name, asm_h);
+            }
+        }
+        if (asm_h == UNITAS_VM_HANDLE_NULL) {
+            log_message(LogLevel::Warning,
+                        "RuntimeInit skipped (assembly unavailable): " + entry.assembly_name);
+            continue;
+        }
+
+        unitas_vm_class_t klass = UNITAS_VM_HANDLE_NULL;
+        if (host_->vtable->find_class(host_, asm_h, entry.namespace_name.c_str(),
+                                      entry.class_name.c_str(), &klass) != UNITAS_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        "RuntimeInit skipped (class not found): " + entry.class_name);
+            continue;
+        }
+
+        unitas_vm_method_t method = UNITAS_VM_HANDLE_NULL;
+        if (host_->vtable->find_method(host_, klass, entry.method_name.c_str(), 0u, &method) !=
+            UNITAS_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        "RuntimeInit skipped (method not found): " + entry.method_name);
+            continue;
+        }
+
+        char err_buf[256] = {};
+        unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+        unitas_value_t res{};
+        const auto st =
+            host_->vtable->invoke_method(host_, method, UNITAS_VM_HANDLE_NULL, 0u, nullptr, &res,
+                                         &err);
+        if (st != UNITAS_SCRIPT_OK) {
+            return Result<size_t>::fail(
+                ErrorCode::ScriptError,
+                err_buf[0] != '\0' ? std::string(err_buf)
+                                   : ("RuntimeInit invoke failed: " + entry.class_name +
+                                      "::" + entry.method_name));
+        }
+        ++invoked;
+    }
+
+    return Result<size_t>::ok(invoked);
 }
 
 Result<void> Runtime::step_frame(float delta_seconds) {
@@ -116,6 +191,7 @@ void Runtime::shutdown() {
     if (host_ && host_->vtable && host_->vtable->shutdown) {
         host_->vtable->shutdown(host_);
     }
+    loaded_assemblies_.clear();
     initialized_ = false;
 }
 

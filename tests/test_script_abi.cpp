@@ -128,4 +128,54 @@ void register_script_abi_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    unitas::test::register_test("script_abi.runtime_init_phase_dispatch", [] {
+        unitas_script_host_t* host = nullptr;
+        UNITAS_EXPECT(unitas_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                      UNITAS_SCRIPT_OK);
+        unitas::Runtime runtime(host);
+        UNITAS_EXPECT(runtime.initialize(unitas::RuntimeConfig{}).has_value());
+
+        unitas_vm_assembly_t asm_h = 0;
+        UNITAS_EXPECT(host->vtable->load_assembly_bytes(host, "Elringus.Naninovel.Runtime",
+                                                        nullptr, 0, &asm_h,
+                                                        nullptr) == UNITAS_SCRIPT_OK);
+        runtime.register_loaded_assembly("Elringus.Naninovel.Runtime", asm_h);
+
+        unitas_vm_class_t cls = 0;
+        UNITAS_EXPECT(unitas_mock_register_class(host, asm_h, "Naninovel", "RuntimeInitializer",
+                                                 &cls) == UNITAS_SCRIPT_OK);
+
+        int calls = 0;
+        unitas_vm_method_t m_init = 0;
+        UNITAS_EXPECT(unitas_mock_register_method(
+                          host, cls, "OnApplicationLoaded", 0,
+                          +[](unitas_script_host_t*, unitas_vm_object_t, uint32_t,
+                              const unitas_value_t*, unitas_value_t* out_res,
+                              void* ud) -> unitas_script_status_t {
+                              ++(*static_cast<int*>(ud));
+                              if (out_res) out_res->kind = UNITAS_VAL_VOID;
+                              return UNITAS_SCRIPT_OK;
+                          },
+                          &calls, &m_init) == UNITAS_SCRIPT_OK);
+
+        std::vector<unitas::RuntimeInitEntry> entries{
+            {"Elringus.Naninovel.Runtime", "Naninovel", "RuntimeInitializer",
+             "OnApplicationLoaded", static_cast<int32_t>(unitas::RuntimeInitLoadType::AfterSceneLoad),
+             false},
+            {"MissingAsm", "", "Nope", "Nope",
+             static_cast<int32_t>(unitas::RuntimeInitLoadType::BeforeSceneLoad), false},
+        };
+
+        auto before =
+            runtime.dispatch_runtime_init_phase(entries, unitas::RuntimeInitLoadType::BeforeSceneLoad);
+        UNITAS_EXPECT(before.has_value() && before.value() == 0u);
+        auto after =
+            runtime.dispatch_runtime_init_phase(entries, unitas::RuntimeInitLoadType::AfterSceneLoad);
+        UNITAS_EXPECT(after.has_value() && after.value() == 1u);
+        UNITAS_EXPECT(calls == 1);
+
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

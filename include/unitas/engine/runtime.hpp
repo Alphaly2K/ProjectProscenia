@@ -1,5 +1,6 @@
 #pragma once
 
+#include "unitas/assets/boot_manifests.hpp"
 #include "unitas/audio/audio_backend.hpp"
 #include "unitas/core/result.hpp"
 #include "unitas/engine/icall_registry.hpp"
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace unitas {
 
@@ -39,6 +42,14 @@ public:
     [[nodiscard]] Result<void> step_frame(float delta_seconds);
     void shutdown();
 
+    // Invokes static 0-arg methods listed for the specified RuntimeInitLoadType phase
+    // strictly through the C11 script host ABI. Returns number of methods invoked.
+    [[nodiscard]] Result<size_t> dispatch_runtime_init_phase(
+        const std::vector<RuntimeInitEntry>& entries, RuntimeInitLoadType phase);
+
+    // Pre-registers an already-loaded assembly handle for lookup during runtime init dispatch.
+    void register_loaded_assembly(const std::string& assembly_name, unitas_vm_assembly_t handle);
+
     [[nodiscard]] SceneWorld& world() noexcept { return world_; }
     [[nodiscard]] const SceneWorld& world() const noexcept { return world_; }
     [[nodiscard]] unitas_script_host_t* script_host() const noexcept { return host_; }
@@ -53,6 +64,8 @@ private:
     SceneWorld world_;
     CoreIcallContext icall_ctx_;
     PlayerLoop loop_;
+    std::string managed_dir_;
+    std::unordered_map<std::string, unitas_vm_assembly_t> loaded_assemblies_;
     bool initialized_ = false;
 };
 

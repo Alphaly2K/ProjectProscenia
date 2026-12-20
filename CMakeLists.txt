@@ -54,6 +54,7 @@ add_library(unitas_assets STATIC
     src/assets/lz4_block.cpp
     src/assets/boot_manifests.cpp
     src/assets/clr_metadata_probe.cpp
+    src/assets/shader_probe.cpp
     src/assets/asset_bundle.cpp
     src/assets/asset_database.cpp
     src/assets/player_probe.cpp

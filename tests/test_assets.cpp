@@ -9,6 +9,7 @@
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
+#include "unitas/assets/shader_probe.hpp"
 #include "unitas/assets/texture_decoder.hpp"
 #include "unitas/assets/unity_version.hpp"
 
@@ -608,6 +609,33 @@ void register_asset_tests() {
             UNITAS_EXPECT(ri_r.value()[0].method_name == "OnApplicationLoaded");
             UNITAS_EXPECT(ri_r.value()[0].load_type == 0);
             UNITAS_EXPECT(!ri_r.value()[0].is_unity_class);
+        }
+    });
+
+    unitas::test::register_test("assets.shader_dxbc_scan_synthetic", [] {
+        // Minimal DXBC container with 1 SHEX chunk encoding PS 5.0 (type=0, maj=5, min=0).
+        std::vector<uint8_t> buf;
+        push_zeros(buf, 8u); // prefix noise
+        buf.insert(buf.end(), {'D', 'X', 'B', 'C'});
+        push_zeros(buf, 16u);  // checksum
+        push_u32_le(buf, 1u);  // version
+        const uint32_t total_sz = 36u + 12u;
+        push_u32_le(buf, total_sz);
+        push_u32_le(buf, 1u);  // chunkCount
+        push_u32_le(buf, 36u); // chunk[0] offset
+        // SHEX chunk header + version token
+        buf.insert(buf.end(), {'S', 'H', 'E', 'X'});
+        push_u32_le(buf, 4u);
+        push_u32_le(buf, (0u << 16u) | (5u << 4u) | 0u); // PS 5.0
+        push_zeros(buf, 4u); // trailing bytes
+
+        const auto scan = unitas::scan_dxbc_containers(buf);
+        UNITAS_EXPECT(scan.blobs.size() == 1u);
+        if (scan.blobs.size() == 1u) {
+            UNITAS_EXPECT(scan.blobs[0].offset_in_payload == 8u);
+            UNITAS_EXPECT(scan.blobs[0].has_shex);
+            UNITAS_EXPECT(scan.blobs[0].stage == unitas::DxbcStage::Pixel);
+            UNITAS_EXPECT(scan.blobs[0].major_version == 5u && scan.blobs[0].minor_version == 0u);
         }
     });
 }

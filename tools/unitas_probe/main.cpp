@@ -8,6 +8,7 @@
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
+#include "unitas/assets/shader_probe.hpp"
 #include "unitas/engine/scene_loader.hpp"
 
 #include <algorithm>
@@ -313,6 +314,27 @@ void dump_decoded_section(const unitas::SerializedFile& sf, std::span<const uint
             }
         }
         std::printf("decoded_ok=%zu decoded_fail=%zu\n", ok, fail);
+    } else if (mode == "--shaders") {
+        size_t shaders = 0, total_blobs = 0;
+        std::map<std::string, size_t> stage_sm;
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id != 48) continue;
+            ++shaders;
+            auto payload = sf.object_payload(raw, obj);
+            if (!payload) continue;
+            const auto scan = unitas::scan_dxbc_containers(payload.value());
+            total_blobs += scan.blobs.size();
+            for (const auto& b : scan.blobs) {
+                std::string key = std::string(unitas::dxbc_stage_name(b.stage)) + " sm" +
+                                  std::to_string(b.major_version) + "." +
+                                  std::to_string(b.minor_version);
+                ++stage_sm[key];
+            }
+        }
+        std::printf("shaders=%zu dxbc_blobs=%zu\n", shaders, total_blobs);
+        for (const auto& [k, v] : stage_sm) {
+            std::printf("  %s: %zu\n", k.c_str(), v);
+        }
     }
 }
 
