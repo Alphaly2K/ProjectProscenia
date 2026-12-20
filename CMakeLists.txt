@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(UNITAS_BUILD_TESTS "Build Unitas unit and ABI tests" ON)
 option(UNITAS_BUILD_TOOLS "Build Unitas CLI tools" ON)
 option(UNITAS_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON)
+option(UNITAS_ENABLE_AVAUDIO "Build AVAudioEngine audio backend on Apple platforms" ON)
 set(UNITAS_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(UNITAS_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
 option(UNITAS_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
@@ -110,6 +111,18 @@ if(APPLE AND UNITAS_ENABLE_METAL)
     unitas_apply_warnings(unitas_render_metal)
 endif()
 
+if(APPLE AND UNITAS_ENABLE_AVAUDIO)
+    enable_language(OBJCXX)
+    add_library(unitas_audio_av STATIC
+        src/audio/apple/av_audio_backend.mm
+    )
+    target_include_directories(unitas_audio_av PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(unitas_audio_av PUBLIC unitas_core
+        "-framework AVFoundation" "-framework Foundation")
+    target_compile_options(unitas_audio_av PRIVATE -fobjc-arc)
+    unitas_apply_warnings(unitas_audio_av)
+endif()
+
 if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
     add_library(unitas_backend_leanclr STATIC
         src/script_backends/leanclr/leanclr_backend.cpp
@@ -183,6 +196,11 @@ if(UNITAS_BUILD_TESTS)
         target_link_libraries(unitas_tests PRIVATE unitas_render_metal)
         target_compile_definitions(unitas_tests PRIVATE UNITAS_HAS_METAL=1)
         target_sources(unitas_tests PRIVATE tests/test_metal.cpp)
+    endif()
+    if(APPLE AND UNITAS_ENABLE_AVAUDIO)
+        target_link_libraries(unitas_tests PRIVATE unitas_audio_av)
+        target_compile_definitions(unitas_tests PRIVATE UNITAS_HAS_AVAUDIO=1)
+        target_sources(unitas_tests PRIVATE tests/test_audio.cpp)
     endif()
     unitas_apply_warnings(unitas_tests)
     add_test(NAME unitas_tests COMMAND unitas_tests)

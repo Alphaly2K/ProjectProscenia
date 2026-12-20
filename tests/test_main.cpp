@@ -9,6 +9,9 @@ int main() {
 #ifdef UNITAS_HAS_METAL
     register_metal_tests();
 #endif
+#ifdef UNITAS_HAS_AVAUDIO
+    register_audio_tests();
+#endif
 
     int passed = 0;
     for (const auto& tc : unitas::test::registry()) {

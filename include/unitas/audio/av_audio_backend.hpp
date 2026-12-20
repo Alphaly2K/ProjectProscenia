@@ -1,0 +1,32 @@
+#pragma once
+
+#include "unitas/audio/audio_backend.hpp"
+
+#include <memory>
+
+namespace unitas {
+
+// PIMPL AVAudioEngine backend (macOS / iOS). Zero Objective-C types leak into callers.
+class AVAudioEngineBackend final : public AudioBackend {
+public:
+    AVAudioEngineBackend();
+    ~AVAudioEngineBackend() override;
+
+    AVAudioEngineBackend(const AVAudioEngineBackend&) = delete;
+    AVAudioEngineBackend& operator=(const AVAudioEngineBackend&) = delete;
+
+    [[nodiscard]] std::string_view name() const noexcept override { return "avaudioengine"; }
+    [[nodiscard]] Result<void> initialize() override;
+    void update(float dt_seconds) override;
+    void shutdown() override;
+
+    [[nodiscard]] Result<uint64_t> play_pcm_s16(const PcmAudioBuffer& buffer) override;
+    void stop_all() override;
+    [[nodiscard]] uint32_t active_voice_count() const noexcept override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace unitas
