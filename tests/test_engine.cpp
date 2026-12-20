@@ -4,6 +4,7 @@
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/engine/runtime.hpp"
 #include "unitas/engine/scene_loader.hpp"
+#include "unitas/engine/ui_layout.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -333,5 +334,45 @@ void register_engine_tests() {
             }
         }
         fs::remove_all(dir, ec);
+    });
+
+    unitas::test::register_test("engine.ui_layout_and_null_submit", [] {
+        const unitas::Rect parent{0.0f, 0.0f, 1280.0f, 720.0f};
+        // Full-stretch RectTransform with zero sizeDelta fills the entire parent.
+        unitas::UiRectInput stretch{};
+        stretch.anchor_min = {0.0f, 0.0f};
+        stretch.anchor_max = {1.0f, 1.0f};
+        stretch.size_delta = {0.0f, 0.0f};
+        stretch.pivot = {0.5f, 0.5f};
+        const auto sr = unitas::solve_rect_transform(parent, stretch);
+        UNITAS_EXPECT_NEAR(sr.x, 0.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(sr.y, 0.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(sr.width, 1280.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(sr.height, 720.0f, 1e-4f);
+
+        // Centered 200x100 box shifted (+40, +20) in Unity Y-up space -> screen Y moves up (-20).
+        unitas::UiRectInput centered{};
+        centered.anchor_min = {0.5f, 0.5f};
+        centered.anchor_max = {0.5f, 0.5f};
+        centered.anchored_position = {40.0f, 20.0f};
+        centered.size_delta = {200.0f, 100.0f};
+        centered.pivot = {0.5f, 0.5f};
+        const auto cr = unitas::solve_rect_transform(parent, centered);
+        UNITAS_EXPECT_NEAR(cr.x, 580.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(cr.y, 290.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(cr.width, 200.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(cr.height, 100.0f, 1e-4f);
+
+        UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, false), 0.4f, 1e-5f);
+        UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, true), 0.8f, 1e-5f);
+
+        unitas::NullRenderBackend null_rb;
+        UNITAS_EXPECT(null_rb.initialize(1280u, 720u).has_value());
+        std::vector<unitas::UiQuadItem> items{
+            {1u, cr, {0, 0, 1, 1}, {1, 1, 1, 1}, 0.5f},
+            {2u, sr, {0, 0, 1, 1}, {1, 1, 1, 0.0f}, 1.0f}, // skipped (zero alpha)
+        };
+        unitas::submit_ui_quads(null_rb, items);
+        UNITAS_EXPECT(null_rb.quads_drawn() == 1u);
     });
 }

@@ -553,6 +553,23 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (mode == "--clr") {
+        auto mr = unitas::probe_clr_assembly_file(target);
+        if (!mr) {
+            std::fprintf(stderr, "error: %s\n", mr.error().message.c_str());
+            return 1;
+        }
+        const auto& rep = mr.value();
+        std::printf("assembly=%s runtime=%s pe64=%d types=%u methods=%u icalls=%u pinvokes=%zu\n",
+                    rep.assembly_name.c_str(), rep.runtime_version.c_str(), rep.is_pe64 ? 1 : 0,
+                    rep.type_def_count, rep.method_def_count, rep.internal_call_method_count,
+                    rep.pinvokes.size());
+        for (const auto& pi : rep.pinvokes) {
+            std::printf("  pinvoke: %s :: %s\n", pi.module_name.c_str(), pi.entry_name.c_str());
+        }
+        return 0;
+    }
+
     if (mode == "--fsb5") {
         auto pref_r = unitas::read_file_prefix(target, 1024u * 1024u);
         if (!pref_r) {
