@@ -638,4 +638,61 @@ void register_asset_tests() {
             UNITAS_EXPECT(scan.blobs[0].major_version == 5u && scan.blobs[0].minor_version == 0u);
         }
     });
+
+    unitas::test::register_test("assets.shader_blob_table_lz4_extract", [] {
+        // Build a minimal valid DXBC container (48 bytes) encoding VS 4.0 (type=1, maj=4, min=0).
+        std::vector<uint8_t> dxbc;
+        dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
+        push_zeros(dxbc, 16u);
+        push_u32_le(dxbc, 1u);   // version
+        push_u32_le(dxbc, 48u);  // total size
+        push_u32_le(dxbc, 1u);   // chunkCount
+        push_u32_le(dxbc, 36u);  // chunk[0] offset
+        dxbc.insert(dxbc.end(), {'S', 'H', 'E', 'X'});
+        push_u32_le(dxbc, 4u);
+        push_u32_le(dxbc, (1u << 16u) | (4u << 4u) | 0u); // VS 4.0
+
+        // LZ4 literal-only block for 48 bytes: token=0xF0, extra_len=48-15=33, then raw bytes.
+        std::vector<uint8_t> lz4;
+        lz4.push_back(0xF0u);
+        lz4.push_back(static_cast<uint8_t>(dxbc.size() - 15u));
+        lz4.insert(lz4.end(), dxbc.begin(), dxbc.end());
+
+        // Synthetic SerializedShader payload with prefix + trailing blob table.
+        std::vector<uint8_t> payload;
+        push_zeros(payload, 16u); // shader header prefix
+        push_u32_le(payload, 1u); // platforms.size = 1
+        push_u32_le(payload, 4u); // platform = D3D11 (4)
+        // offsets[1][1] = {0}
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, 0u);
+        // compressedLengths[1][1] = {lz4.size()}
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, static_cast<uint32_t>(lz4.size()));
+        // decompressedLengths[1][1] = {dxbc.size()}
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, 1u);
+        push_u32_le(payload, static_cast<uint32_t>(dxbc.size()));
+        // compressedBlob[]
+        push_u32_le(payload, static_cast<uint32_t>(lz4.size()));
+        payload.insert(payload.end(), lz4.begin(), lz4.end());
+
+        auto tbl_r = unitas::find_shader_blob_table(payload);
+        UNITAS_EXPECT(tbl_r.has_value());
+        if (tbl_r) {
+            UNITAS_EXPECT(tbl_r.value().programs.size() == 1u);
+            UNITAS_EXPECT(tbl_r.value().programs[0].platform == 4u);
+            UNITAS_EXPECT(tbl_r.value().programs[0].decompressed_length == 48u);
+        }
+
+        auto ext_r = unitas::extract_shader_dxbc(payload, 4u);
+        UNITAS_EXPECT(ext_r.has_value());
+        if (ext_r && ext_r.value().blobs.size() == 1u) {
+            UNITAS_EXPECT(ext_r.value().blobs[0].stage == unitas::DxbcStage::Vertex);
+            UNITAS_EXPECT(ext_r.value().blobs[0].major_version == 4u);
+        }
+        UNITAS_EXPECT(!unitas::extract_shader_dxbc(payload, 99u).has_value());
+    });
 }

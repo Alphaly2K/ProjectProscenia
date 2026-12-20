@@ -37,9 +37,31 @@ struct ShaderDxbcScan {
     std::vector<DxbcBlobInfo> blobs;
 };
 
+struct ShaderCompressedProgram {
+    uint32_t platform = 0; // Unity BuildTarget/ShaderCompilerPlatform (e.g. 4 = D3D11)
+    uint32_t offset = 0;
+    uint32_t compressed_length = 0;
+    uint32_t decompressed_length = 0;
+};
+
+struct ShaderBlobTable {
+    std::vector<ShaderCompressedProgram> programs;
+    size_t blob_data_offset = 0;
+    uint32_t blob_data_size = 0;
+};
+
 // Scans a Shader object payload (or raw binary blob) for valid DXBC containers
 // and inspects their public chunk directory and shader model/stage header.
 [[nodiscard]] ShaderDxbcScan scan_dxbc_containers(std::span<const uint8_t> bytes);
+
+// Locates the trailing Unity SerializedShader compressed blob table (platforms, offsets,
+// compressedLengths, decompressedLengths, compressedBlob) without requiring TypeTree.
+[[nodiscard]] Result<ShaderBlobTable> find_shader_blob_table(std::span<const uint8_t> payload);
+
+// Decompresses a D3D11 (platform=4) program slice from ShaderBlobTable via LZ4 block decoding
+// and scans the resulting bytes for valid DXBC containers.
+[[nodiscard]] Result<ShaderDxbcScan> extract_shader_dxbc(std::span<const uint8_t> payload,
+                                                         uint32_t target_platform = 4u);
 
 [[nodiscard]] const char* dxbc_stage_name(DxbcStage stage) noexcept;
 

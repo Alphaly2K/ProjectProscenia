@@ -1,5 +1,7 @@
 #include "unitas/assets/shader_probe.hpp"
 
+#include "unitas/assets/lz4_block.hpp"
+
 #include <cstring>
 
 namespace unitas {
@@ -114,6 +116,137 @@ ShaderDxbcScan scan_dxbc_containers(std::span<const uint8_t> bytes) {
     }
 
     return scan;
+}
+
+Result<ShaderBlobTable> find_shader_blob_table(std::span<const uint8_t> payload) {
+    if (payload.size() < 48u) {
+        return Result<ShaderBlobTable>::fail(ErrorCode::FormatError, "Shader payload too small");
+    }
+
+    // Search backwards for the SerializedShader compressed blob vectors:
+    //   platforms[] (u32 count + count*u32)
+    //   offsets[][] / compressedLengths[][] / decompressedLengths[][]
+    //   compressedBlob[] (u32 len + len bytes)
+    for (size_t o = payload.size() - 24u;; o -= 4u) {
+        const size_t aligned = o & ~size_t{3u};
+        const uint32_t n = s_u32_le(payload, aligned);
+        if (n >= 1u && n <= 16u && aligned + 4u + static_cast<size_t>(n) * 4u <= payload.size()) {
+            bool plats_ok = true;
+            std::vector<uint32_t> plats(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t p = s_u32_le(payload, aligned + 4u + static_cast<size_t>(i) * 4u);
+                if (p >= 64u) {
+                    plats_ok = false;
+                    break;
+                }
+                plats[i] = p;
+            }
+            if (plats_ok) {
+                size_t cur = aligned + 4u + static_cast<size_t>(n) * 4u;
+                std::vector<std::vector<uint32_t>> tables[3];
+                bool nested_ok = true;
+                for (int t = 0; t < 3 && nested_ok; ++t) {
+                    if (cur + 4u > payload.size()) {
+                        nested_ok = false;
+                        break;
+                    }
+                    const uint32_t m = s_u32_le(payload, cur);
+                    cur += 4u;
+                    if (m != n) {
+                        nested_ok = false;
+                        break;
+                    }
+                    tables[t].resize(m);
+                    for (uint32_t i = 0; i < m; ++i) {
+                        if (cur + 4u > payload.size()) {
+                            nested_ok = false;
+                            break;
+                        }
+                        const uint32_t c = s_u32_le(payload, cur);
+                        cur += 4u;
+                        if (c == 0u || c > 64u ||
+                            static_cast<size_t>(c) * 4u > payload.size() - cur) {
+                            nested_ok = false;
+                            break;
+                        }
+                        tables[t][i].resize(c);
+                        for (uint32_t k = 0; k < c; ++k) {
+                            tables[t][i][k] = s_u32_le(payload, cur);
+                            cur += 4u;
+                        }
+                    }
+                }
+                if (nested_ok && cur + 4u <= payload.size()) {
+                    const uint32_t blob_len = s_u32_le(payload, cur);
+                    const size_t blob_off = cur + 4u;
+                    const size_t rem = payload.size() - blob_off;
+                    if (blob_len > 0u && blob_len <= rem) {
+                        bool ranges_ok = true;
+                        ShaderBlobTable out{};
+                        out.blob_data_offset = blob_off;
+                        out.blob_data_size = blob_len;
+                        for (uint32_t i = 0; i < n && ranges_ok; ++i) {
+                            if (tables[0][i].size() != tables[1][i].size() ||
+                                tables[0][i].size() != tables[2][i].size()) {
+                                ranges_ok = false;
+                                break;
+                            }
+                            for (size_t k = 0; k < tables[0][i].size(); ++k) {
+                                const uint32_t off = tables[0][i][k];
+                                const uint32_t cl = tables[1][i][k];
+                                const uint32_t dl = tables[2][i][k];
+                                if (off > blob_len || cl > blob_len - off || dl == 0u ||
+                                    dl > 128u * 1024u * 1024u) {
+                                    ranges_ok = false;
+                                    break;
+                                }
+                                out.programs.push_back(
+                                    ShaderCompressedProgram{plats[i], off, cl, dl});
+                            }
+                        }
+                        if (ranges_ok && !out.programs.empty()) {
+                            return Result<ShaderBlobTable>::ok(std::move(out));
+                        }
+                    }
+                }
+            }
+        }
+        if (o < 4u) break;
+    }
+
+    return Result<ShaderBlobTable>::fail(ErrorCode::NotFound,
+                                         "Shader compressedBlob table not found");
+}
+
+Result<ShaderDxbcScan> extract_shader_dxbc(std::span<const uint8_t> payload,
+                                           uint32_t target_platform) {
+    auto tbl_r = find_shader_blob_table(payload);
+    if (!tbl_r) {
+        return Result<ShaderDxbcScan>::fail(tbl_r.error().code, tbl_r.error().message);
+    }
+    const auto& tbl = tbl_r.value();
+    const auto blob = payload.subspan(tbl.blob_data_offset, tbl.blob_data_size);
+
+    ShaderDxbcScan combined{};
+    bool matched_platform = false;
+    for (const auto& prog : tbl.programs) {
+        if (prog.platform != target_platform) continue;
+        matched_platform = true;
+        const auto comp = blob.subspan(prog.offset, prog.compressed_length);
+        auto dec_r = decompress_lz4_block(comp, prog.decompressed_length);
+        if (!dec_r) {
+            return Result<ShaderDxbcScan>::fail(dec_r.error().code, dec_r.error().message);
+        }
+        auto scan = scan_dxbc_containers(dec_r.value());
+        for (auto& info : scan.blobs) {
+            combined.blobs.push_back(info);
+        }
+    }
+    if (!matched_platform) {
+        return Result<ShaderDxbcScan>::fail(ErrorCode::NotFound,
+                                            "No shader program for target platform");
+    }
+    return Result<ShaderDxbcScan>::ok(std::move(combined));
 }
 
 } // namespace unitas

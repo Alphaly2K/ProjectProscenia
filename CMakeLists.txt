@@ -12,6 +12,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(UNITAS_BUILD_TESTS "Build Unitas unit and ABI tests" ON)
 option(UNITAS_BUILD_TOOLS "Build Unitas CLI tools" ON)
 option(UNITAS_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON)
+set(UNITAS_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
+set(UNITAS_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -105,6 +107,24 @@ if(APPLE AND UNITAS_ENABLE_METAL)
     unitas_apply_warnings(unitas_render_metal)
 endif()
 
+if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
+    add_library(unitas_backend_leanclr STATIC
+        src/script_backends/leanclr/leanclr_backend.cpp
+    )
+    target_include_directories(unitas_backend_leanclr PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/leanclr
+    )
+    target_include_directories(unitas_backend_leanclr SYSTEM PRIVATE
+        ${UNITAS_LEANCLR_DIR}/src/runtime
+    )
+    target_compile_definitions(unitas_backend_leanclr PRIVATE LEANCLR_STATIC)
+    target_link_libraries(unitas_backend_leanclr PRIVATE
+        unitas_script_abi
+        ${UNITAS_LEANCLR_BUILD_DIR}/libleanclr.a
+    )
+    unitas_apply_warnings(unitas_backend_leanclr)
+endif()
+
 if(UNITAS_BUILD_TOOLS)
     add_executable(unitas_probe tools/unitas_probe/main.cpp)
     target_link_libraries(unitas_probe PRIVATE unitas_engine unitas_assets unitas_core)
@@ -114,6 +134,12 @@ if(UNITAS_BUILD_TOOLS)
         add_executable(unitas_render_smoke tools/unitas_render_smoke/main.cpp)
         target_link_libraries(unitas_render_smoke PRIVATE unitas_render_metal unitas_assets unitas_core)
         unitas_apply_warnings(unitas_render_smoke)
+    endif()
+
+    if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
+        add_executable(unitas_leanclr_poc tools/unitas_leanclr_poc/main.cpp)
+        target_link_libraries(unitas_leanclr_poc PRIVATE unitas_engine unitas_backend_leanclr)
+        unitas_apply_warnings(unitas_leanclr_poc)
     endif()
 endif()
 
