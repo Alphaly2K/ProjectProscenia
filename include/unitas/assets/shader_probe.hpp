@@ -37,6 +37,11 @@ struct ShaderDxbcScan {
     std::vector<DxbcBlobInfo> blobs;
 };
 
+struct ExtractedDxbcBlob {
+    DxbcBlobInfo info{};
+    std::vector<uint8_t> bytes;
+};
+
 struct ShaderCompressedProgram {
     uint32_t platform = 0; // Unity BuildTarget/ShaderCompilerPlatform (e.g. 4 = D3D11)
     uint32_t offset = 0;
@@ -62,6 +67,15 @@ struct ShaderBlobTable {
 // and scans the resulting bytes for valid DXBC containers.
 [[nodiscard]] Result<ShaderDxbcScan> extract_shader_dxbc(std::span<const uint8_t> payload,
                                                          uint32_t target_platform = 4u);
+
+// Same as extract_shader_dxbc(), also returning raw validated DXBC container bytes for translation.
+[[nodiscard]] Result<std::vector<ExtractedDxbcBlob>>
+extract_shader_dxbc_blobs(std::span<const uint8_t> payload, uint32_t target_platform = 4u);
+
+// Synthesizes a minimal DXBC RDEF chunk from SHDR/SHEX declarations when Unity strips RDEF
+// in standalone player builds. Returns the original bytes unchanged if RDEF already exists
+// or if the buffer is not a valid DXBC container.
+[[nodiscard]] std::vector<uint8_t> synthesize_dxbc_rdef(std::span<const uint8_t> dxbc_bytes);
 
 [[nodiscard]] const char* dxbc_stage_name(DxbcStage stage) noexcept;
 

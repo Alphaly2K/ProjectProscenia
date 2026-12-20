@@ -15,6 +15,8 @@ option(UNITAS_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON
 set(UNITAS_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(UNITAS_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
 option(UNITAS_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
+set(UNITAS_HLSLCC_DIR "" CACHE PATH "Path to HLSLcc source root (optional DXBC->MSL tool)")
+set(UNITAS_HLSLCC_BUILD_DIR "" CACHE PATH "Path to prebuilt HLSLcc build directory containing libhlslcc.a")
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -144,6 +146,20 @@ if(UNITAS_BUILD_TOOLS)
         add_executable(unitas_leanclr_poc tools/unitas_leanclr_poc/main.cpp)
         target_link_libraries(unitas_leanclr_poc PRIVATE unitas_engine unitas_backend_leanclr)
         unitas_apply_warnings(unitas_leanclr_poc)
+    endif()
+
+    if(APPLE AND UNITAS_ENABLE_METAL AND UNITAS_HLSLCC_DIR AND UNITAS_HLSLCC_BUILD_DIR)
+        add_executable(unitas_shader_smoke tools/unitas_shader_smoke/main.mm)
+        target_include_directories(unitas_shader_smoke SYSTEM PRIVATE
+            ${UNITAS_HLSLCC_DIR}/include
+        )
+        target_link_libraries(unitas_shader_smoke PRIVATE
+            unitas_assets unitas_core
+            ${UNITAS_HLSLCC_BUILD_DIR}/libhlslcc.a
+            "-framework Metal" "-framework Foundation"
+        )
+        target_compile_options(unitas_shader_smoke PRIVATE -fobjc-arc)
+        unitas_apply_warnings(unitas_shader_smoke)
     endif()
 endif()
 

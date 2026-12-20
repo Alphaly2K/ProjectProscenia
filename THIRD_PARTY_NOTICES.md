@@ -100,13 +100,103 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+### HLSLcc (optional shader translation tool)
+
+- **Commit**: `3ea1fcd6bd0ac445bc078de0bf32f0950188577b` (`2020-09-23T21:14:04Z`, branch `master`)
+- **Upstream URL**: `https://github.com/Unity-Technologies/HLSLcc`
+- **SPDX License**: `MIT` (with bundled `bstring` under `BSD-3-Clause`)
+
+```text
+Original HLSLcc source code Copyright (c) 2012 James Jones
+Further improvements Copyright (c) 2014-2016 Unity Technologies
+All Rights Reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+This software makes use of the bstring library which is provided under the following license:
+
+Copyright (c) 2002-2008 Paul Hsieh
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+
+    Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+    Neither the name of bstrlib nor the names of its contributors may be used
+    to endorse or promote products derived from this software without
+    specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Purism Core (evaluated, optional Live2D Cubism Core provider)
+
+- **Commit**: `1069334965522df5d0b791e97f01e26b19c45456` (`2026-08-21T22:34:31Z`, branch `master`)
+- **Upstream URL**: `https://github.com/SakuraMotion/PurismCore`
+- **SPDX License**: `MIT`
+- **Note**: Build with `-DPURISM_CORE_ABI=v5` to match all 43/43 audited `csm*` imports from `Live2D.Cubism.dll` (including `csmGetDrawableRenderOrders`).
+
+```text
+MIT License
+
+Copyright (c) 2026 Sakura Motion Project. <https://sakura2d.org/>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Candidate Dependencies (Not Yet Integrated)
 
 | Component | Purpose | Expected License | Notes |
 | --- | --- | --- | --- |
 | Mono | Optional C11-wrapped CLR backend (FullAOT + Interpreter) | MIT | Fallback if older Unity BCL compat requires it |
 | AssetsTools.NET / classdata.tpk | Extended Unity TypeTree / AssetBundle schema | MIT | If integrated or used for offline schema export |
-| HLSLcc / SPIRV-Cross | DXBC / SPIR-V → Metal MSL shader translation | MIT / Apache-2.0 | Check transitive notices (e.g., bstring) |
 | bcdec / astc-encoder / etcpak | Texture decode & mobile transcode | MIT / Apache-2.0 / BSD-3-Clause | Unmodified or clearly marked patches |
-| Purism Core | Live2D Cubism Core compatible native provider | MIT | Avoids redistributing closed-source Cubism Core |
 | Blink | Optional future Win64 x86-64 interpreter backend for IL2CPP | ISC | **Must include full ISC copyright & permission notice** if ever added |

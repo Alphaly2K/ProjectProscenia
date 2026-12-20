@@ -5,6 +5,8 @@ Only **43** native imports exist under module `Live2DCubismCore` — no other ga
 
 This surface matches **Purism Core** (MIT, Sakura Motion Project) and avoids redistributing closed-source Live2D Cubism Core binaries.
 
+- **Verified on macOS ARM64 (2026-12-21)**: `SakuraMotion/PurismCore` commit `1069334965522df5d0b791e97f01e26b19c45456` built with `-DPURISM_CORE_ABI=v5 -DBUILD_SHARED_LIBS=OFF` produced `libPurismCore-v5.a` with zero warnings and **43 / 43** audited symbols defined (`missing=0`). Note: the default `v6` ABI omits `csmGetDrawableRenderOrders` in favor of `csmGetRenderOrders`; `v5` provides exact parity with `Live2D.Cubism.dll`.
+
 ## Imported Symbols (43)
 
 - Version / Logging:

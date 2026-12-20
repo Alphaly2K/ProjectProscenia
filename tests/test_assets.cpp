@@ -640,19 +640,20 @@ void register_asset_tests() {
     });
 
     unitas::test::register_test("assets.shader_blob_table_lz4_extract", [] {
-        // Build a minimal valid DXBC container (48 bytes) encoding VS 4.0 (type=1, maj=4, min=0).
+        // Build a minimal valid DXBC container (52 bytes) encoding VS 4.0 (type=1, maj=4, min=0).
         std::vector<uint8_t> dxbc;
         dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
         push_zeros(dxbc, 16u);
         push_u32_le(dxbc, 1u);   // version
-        push_u32_le(dxbc, 48u);  // total size
+        push_u32_le(dxbc, 52u);  // total size
         push_u32_le(dxbc, 1u);   // chunkCount
         push_u32_le(dxbc, 36u);  // chunk[0] offset
         dxbc.insert(dxbc.end(), {'S', 'H', 'E', 'X'});
-        push_u32_le(dxbc, 4u);
+        push_u32_le(dxbc, 8u);
         push_u32_le(dxbc, (1u << 16u) | (4u << 4u) | 0u); // VS 4.0
+        push_u32_le(dxbc, 2u); // SM4 program length in DWORDs (header + len)
 
-        // LZ4 literal-only block for 48 bytes: token=0xF0, extra_len=48-15=33, then raw bytes.
+        // LZ4 literal-only block for 52 bytes: token=0xF0, extra_len=52-15=37, then raw bytes.
         std::vector<uint8_t> lz4;
         lz4.push_back(0xF0u);
         lz4.push_back(static_cast<uint8_t>(dxbc.size() - 15u));
@@ -684,7 +685,7 @@ void register_asset_tests() {
         if (tbl_r) {
             UNITAS_EXPECT(tbl_r.value().programs.size() == 1u);
             UNITAS_EXPECT(tbl_r.value().programs[0].platform == 4u);
-            UNITAS_EXPECT(tbl_r.value().programs[0].decompressed_length == 48u);
+            UNITAS_EXPECT(tbl_r.value().programs[0].decompressed_length == 52u);
         }
 
         auto ext_r = unitas::extract_shader_dxbc(payload, 4u);
@@ -694,5 +695,16 @@ void register_asset_tests() {
             UNITAS_EXPECT(ext_r.value().blobs[0].major_version == 4u);
         }
         UNITAS_EXPECT(!unitas::extract_shader_dxbc(payload, 99u).has_value());
+
+        // Synthesizing RDEF on a stripped DXBC must add a valid RDEF chunk detected by scan.
+        auto patched = unitas::synthesize_dxbc_rdef(dxbc);
+        auto pscan = unitas::scan_dxbc_containers(patched);
+        UNITAS_EXPECT(pscan.blobs.size() == 1u);
+        if (pscan.blobs.size() == 1u) {
+            UNITAS_EXPECT(pscan.blobs[0].has_rdef);
+            UNITAS_EXPECT(pscan.blobs[0].chunk_count == 2u);
+        }
+        // Calling again must be a no-op.
+        UNITAS_EXPECT(unitas::synthesize_dxbc_rdef(patched).size() == patched.size());
     });
 }
