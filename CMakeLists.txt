@@ -48,6 +48,8 @@ add_library(unitas_assets STATIC
     src/assets/binary_reader.cpp
     src/assets/serialized_file.cpp
     src/assets/object_decoders.cpp
+    src/assets/texture_decoder.cpp
+    src/assets/fsb5.cpp
     src/assets/asset_bundle.cpp
     src/assets/player_probe.cpp
 )

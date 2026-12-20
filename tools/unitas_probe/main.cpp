@@ -1,6 +1,7 @@
 #include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/class_ids.hpp"
+#include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
@@ -198,6 +199,116 @@ void dump_decoded_section(const unitas::SerializedFile& sf, std::span<const uint
                         ta.value().script.size());
         }
         std::printf("decoded_ok=%zu decoded_fail=%zu\n", ok, fail);
+    } else if (mode == "--ugui") {
+        size_t rt_ok = 0, rt_fail = 0, cv_ok = 0, cv_fail = 0, cg_ok = 0, cg_fail = 0;
+        for (const auto& obj : sf.objects) {
+            auto payload = sf.object_payload(raw, obj);
+            if (!payload) continue;
+            if (obj.class_id == 224) {
+                if (unitas::decode_rect_transform(payload.value(), sf.header.big_endian)) {
+                    ++rt_ok;
+                } else {
+                    ++rt_fail;
+                }
+            } else if (obj.class_id == 223) {
+                if (unitas::decode_canvas(payload.value(), sf.header.big_endian)) {
+                    ++cv_ok;
+                } else {
+                    ++cv_fail;
+                }
+            } else if (obj.class_id == 225) {
+                if (unitas::decode_canvas_group(payload.value(), sf.header.big_endian)) {
+                    ++cg_ok;
+                } else {
+                    ++cg_fail;
+                }
+            }
+        }
+        std::printf("RectTransform ok=%zu fail=%zu\n", rt_ok, rt_fail);
+        std::printf("Canvas        ok=%zu fail=%zu\n", cv_ok, cv_fail);
+        std::printf("CanvasGroup   ok=%zu fail=%zu\n", cg_ok, cg_fail);
+    } else if (mode == "--sprites") {
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id != 213) continue;
+            auto payload = sf.object_payload(raw, obj);
+            auto sp = payload ? unitas::decode_sprite(payload.value(), sf.header.big_endian)
+                              : unitas::Result<unitas::SpriteAsset>::fail(
+                                    unitas::ErrorCode::FormatError, "payload error");
+            if (!sp) {
+                ++fail;
+                continue;
+            }
+            ++ok;
+        }
+        std::printf("decoded_ok=%zu decoded_fail=%zu\n", ok, fail);
+    } else if (mode == "--cameras") {
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id != 20) continue;
+            auto payload = sf.object_payload(raw, obj);
+            auto cam = payload ? unitas::decode_camera(payload.value(), sf.header.big_endian)
+                               : unitas::Result<unitas::CameraAsset>::fail(
+                                     unitas::ErrorCode::FormatError, "payload error");
+            if (!cam) {
+                ++fail;
+                continue;
+            }
+            ++ok;
+            std::printf("  Camera path_id=%lld ortho=%d orthoSize=%.2f fov=%.2f near=%.2f far=%.2f "
+                        "depth=%.2f\n",
+                        static_cast<long long>(obj.path_id), cam.value().orthographic ? 1 : 0,
+                        static_cast<double>(cam.value().orthographic_size),
+                        static_cast<double>(cam.value().field_of_view),
+                        static_cast<double>(cam.value().near_clip),
+                        static_cast<double>(cam.value().far_clip),
+                        static_cast<double>(cam.value().depth));
+        }
+        std::printf("decoded_ok=%zu decoded_fail=%zu\n", ok, fail);
+    } else if (mode == "--resources") {
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id == 141) {
+                auto payload = sf.object_payload(raw, obj);
+                auto bs = payload ? unitas::decode_build_settings(payload.value(),
+                                                                  sf.header.big_endian)
+                                  : unitas::Result<unitas::BuildSettingsAsset>::fail(
+                                        unitas::ErrorCode::FormatError, "payload error");
+                if (bs) {
+                    std::printf("BuildSettings scenes=%zu\n", bs.value().scenes.size());
+                    for (const auto& s : bs.value().scenes) {
+                        std::printf("  scene: %s\n", s.c_str());
+                    }
+                }
+            } else if (obj.class_id == 147) {
+                auto payload = sf.object_payload(raw, obj);
+                auto rm = payload ? unitas::decode_resource_manager(payload.value(),
+                                                                    sf.header.big_endian)
+                                  : unitas::Result<unitas::ResourceManagerAsset>::fail(
+                                        unitas::ErrorCode::FormatError, "payload error");
+                if (rm) {
+                    std::printf("ResourceManager entries=%zu\n", rm.value().entries.size());
+                    for (size_t i = 0; i < rm.value().entries.size() && i < 10u; ++i) {
+                        std::printf("  [%zu] %s -> (file=%d, path=%lld)\n", i,
+                                    rm.value().entries[i].first.c_str(),
+                                    rm.value().entries[i].second.file_id,
+                                    static_cast<long long>(rm.value().entries[i].second.path_id));
+                    }
+                }
+            }
+        }
+    } else if (mode == "--behaviours") {
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id != 114) continue;
+            auto payload = sf.object_payload(raw, obj);
+            auto mb = payload ? unitas::decode_mono_behaviour_header(payload.value(),
+                                                                     sf.header.big_endian)
+                              : unitas::Result<unitas::MonoBehaviourHeader>::fail(
+                                    unitas::ErrorCode::FormatError, "payload error");
+            if (mb) {
+                ++ok;
+            } else {
+                ++fail;
+            }
+        }
+        std::printf("decoded_ok=%zu decoded_fail=%zu\n", ok, fail);
     }
 }
 
@@ -241,6 +352,31 @@ int main(int argc, char** argv) {
         std::printf("data_unity3d=%s\n", r.has_data_unity3d ? "yes" : "no");
         std::printf("global_metadata=%s\n", r.has_global_metadata ? "yes" : "no");
         std::printf("summary=%s\n", r.summary.c_str());
+        return 0;
+    }
+
+    if (mode == "--fsb5") {
+        auto pref_r = unitas::read_file_prefix(target, 1024u * 1024u);
+        if (!pref_r) {
+            std::fprintf(stderr, "error: %s\n", pref_r.error().message.c_str());
+            return 1;
+        }
+        auto fsb_r = unitas::Fsb5Bank::parse(pref_r.value());
+        if (!fsb_r) {
+            std::fprintf(stderr, "error: %s\n", fsb_r.error().message.c_str());
+            return 1;
+        }
+        const auto& b = fsb_r.value();
+        std::printf("kind=FSB5 version=%u mode=%s samples=%zu data_offset=%llu data_size=%u\n",
+                    b.version, b.mode_name(), b.samples.size(),
+                    static_cast<unsigned long long>(b.data_section_offset), b.data_section_size);
+        for (size_t i = 0; i < b.samples.size() && i < 10u; ++i) {
+            const auto& s = b.samples[i];
+            std::printf("  sample[%zu] name=\"%s\" freq=%u ch=%u samples=%llu size=%llu crc=0x%08x\n",
+                        i, s.name.c_str(), s.frequency, s.channels,
+                        static_cast<unsigned long long>(s.samples),
+                        static_cast<unsigned long long>(s.data_size), s.vorbis_crc32);
+        }
         return 0;
     }
 

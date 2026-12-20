@@ -37,6 +37,15 @@ Result<uint16_t> read_u16(BinaryReader& r) {
     return Result<uint16_t>::ok(static_cast<uint16_t>((s[0] << 8u) | s[1]));
 }
 
+Result<Vec2> read_vec2(BinaryReader& r) {
+    auto x = r.read_f32();
+    auto y = r.read_f32();
+    if (!x || !y) {
+        return Result<Vec2>::fail(ErrorCode::FormatError, "Truncated Vec2");
+    }
+    return Result<Vec2>::ok(Vec2{x.value(), y.value()});
+}
+
 Result<Vec3> read_vec3(BinaryReader& r) {
     auto x = r.read_f32();
     auto y = r.read_f32();
@@ -45,6 +54,25 @@ Result<Vec3> read_vec3(BinaryReader& r) {
         return Result<Vec3>::fail(ErrorCode::FormatError, "Truncated Vec3");
     }
     return Result<Vec3>::ok(Vec3{x.value(), y.value(), z.value()});
+}
+
+Result<Vec4> read_vec4(BinaryReader& r) {
+    auto x = r.read_f32();
+    auto y = r.read_f32();
+    auto z = r.read_f32();
+    auto w = r.read_f32();
+    if (!x || !y || !z || !w) {
+        return Result<Vec4>::fail(ErrorCode::FormatError, "Truncated Vec4");
+    }
+    return Result<Vec4>::ok(Vec4{x.value(), y.value(), z.value(), w.value()});
+}
+
+Result<Rect> read_rect(BinaryReader& r) {
+    auto v = read_vec4(r);
+    if (!v) {
+        return Result<Rect>::fail(v.error().code, v.error().message);
+    }
+    return Result<Rect>::ok(Rect{v.value().x, v.value().y, v.value().z, v.value().w});
 }
 
 Result<Quat> read_quat(BinaryReader& r) {
@@ -56,6 +84,37 @@ Result<Quat> read_quat(BinaryReader& r) {
         return Result<Quat>::fail(ErrorCode::FormatError, "Truncated Quat");
     }
     return Result<Quat>::ok(Quat{x.value(), y.value(), z.value(), w.value()});
+}
+
+Result<TransformAsset> read_transform_fields(BinaryReader& r) {
+    auto go_r = read_pptr(r);
+    auto rot_r = read_quat(r);
+    auto pos_r = read_vec3(r);
+    auto scale_r = read_vec3(r);
+    auto child_count_r = r.read_u32();
+    if (!go_r || !rot_r || !pos_r || !scale_r || !child_count_r ||
+        child_count_r.value() > kMaxArrayCount) {
+        return Result<TransformAsset>::fail(ErrorCode::FormatError, "Invalid Transform fields");
+    }
+    TransformAsset out{};
+    out.game_object = go_r.value();
+    out.local_rotation = rot_r.value();
+    out.local_position = pos_r.value();
+    out.local_scale = scale_r.value();
+    out.children.reserve(child_count_r.value());
+    for (uint32_t i = 0; i < child_count_r.value(); ++i) {
+        auto c = read_pptr(r);
+        if (!c) {
+            return Result<TransformAsset>::fail(c.error().code, c.error().message);
+        }
+        out.children.push_back(c.value());
+    }
+    auto father_r = read_pptr(r);
+    if (!father_r) {
+        return Result<TransformAsset>::fail(father_r.error().code, father_r.error().message);
+    }
+    out.father = father_r.value();
+    return Result<TransformAsset>::ok(std::move(out));
 }
 
 bool version_at_least(const UnityVersion& v, uint32_t major, uint32_t minor = 0,
@@ -99,34 +158,247 @@ Result<GameObjectAsset> decode_game_object(std::span<const uint8_t> payload, boo
 
 Result<TransformAsset> decode_transform(std::span<const uint8_t> payload, bool big_endian) {
     BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    return read_transform_fields(r);
+}
+
+Result<RectTransformAsset> decode_rect_transform(std::span<const uint8_t> payload,
+                                                 bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto tr_r = read_transform_fields(r);
+    if (!tr_r) {
+        return Result<RectTransformAsset>::fail(tr_r.error().code, tr_r.error().message);
+    }
+    auto amin = read_vec2(r);
+    auto amax = read_vec2(r);
+    auto apos = read_vec2(r);
+    auto sd = read_vec2(r);
+    auto piv = read_vec2(r);
+    if (!amin || !amax || !apos || !sd || !piv) {
+        return Result<RectTransformAsset>::fail(ErrorCode::FormatError,
+                                                "Truncated RectTransform fields");
+    }
+    return Result<RectTransformAsset>::ok(RectTransformAsset{
+        tr_r.value(), amin.value(), amax.value(), apos.value(), sd.value(), piv.value()});
+}
+
+Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
     auto go_r = read_pptr(r);
-    auto rot_r = read_quat(r);
-    auto pos_r = read_vec3(r);
-    auto scale_r = read_vec3(r);
-    auto child_count_r = r.read_u32();
-    if (!go_r || !rot_r || !pos_r || !scale_r || !child_count_r ||
-        child_count_r.value() > kMaxArrayCount) {
-        return Result<TransformAsset>::fail(ErrorCode::FormatError, "Invalid Transform fields");
+    auto en_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<CanvasAsset>::fail(a.error().code, a.error().message);
     }
-    TransformAsset out{};
-    out.game_object = go_r.value();
-    out.local_rotation = rot_r.value();
-    out.local_position = pos_r.value();
-    out.local_scale = scale_r.value();
-    out.children.reserve(child_count_r.value());
-    for (uint32_t i = 0; i < child_count_r.value(); ++i) {
-        auto c = read_pptr(r);
-        if (!c) {
-            return Result<TransformAsset>::fail(c.error().code, c.error().message);
+    auto mode_r = r.read_i32();
+    auto cam_r = read_pptr(r);
+    auto dist_r = r.read_f32();
+    auto pp_r = read_bool(r);
+    auto recv_r = read_bool(r);
+    auto ovs_r = read_bool(r);
+    auto ovp_r = read_bool(r);
+    auto bucket_r = r.read_f32();
+    auto gamma_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<CanvasAsset>::fail(a.error().code, a.error().message);
+    }
+    auto shader_ch_r = r.read_i32();
+    auto upd_rt_r = r.read_i32();
+    auto layer_r = r.read_i32();
+    auto order_bytes = r.read_bytes(2);
+    auto disp_r = r.read_u8();
+    if (!go_r || !en_r || !mode_r || !cam_r || !dist_r || !pp_r || !recv_r || !ovs_r || !ovp_r ||
+        !bucket_r || !gamma_r || !shader_ch_r || !upd_rt_r || !layer_r || !order_bytes || !disp_r) {
+        return Result<CanvasAsset>::fail(ErrorCode::FormatError, "Truncated Canvas fields");
+    }
+    const auto ob = order_bytes.value();
+    const uint16_t raw_ord = r.byte_order() == ByteOrder::Little
+                                 ? static_cast<uint16_t>(ob[0] | (ob[1] << 8u))
+                                 : static_cast<uint16_t>((ob[0] << 8u) | ob[1]);
+    return Result<CanvasAsset>::ok(CanvasAsset{
+        go_r.value(),
+        en_r.value(),
+        mode_r.value(),
+        cam_r.value(),
+        dist_r.value(),
+        pp_r.value(),
+        ovs_r.value(),
+        layer_r.value(),
+        static_cast<int16_t>(raw_ord),
+        static_cast<int8_t>(disp_r.value()),
+    });
+}
+
+Result<CanvasGroupAsset> decode_canvas_group(std::span<const uint8_t> payload, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<CanvasGroupAsset>::fail(a.error().code, a.error().message);
+    }
+    auto alpha_r = r.read_f32();
+    auto inter_r = read_bool(r);
+    auto block_r = read_bool(r);
+    auto ignore_r = read_bool(r);
+    if (!go_r || !en_r || !alpha_r || !inter_r || !block_r || !ignore_r) {
+        return Result<CanvasGroupAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated CanvasGroup fields");
+    }
+    return Result<CanvasGroupAsset>::ok(CanvasGroupAsset{
+        go_r.value(), en_r.value(), alpha_r.value(), inter_r.value(), block_r.value(),
+        ignore_r.value()});
+}
+
+Result<CameraAsset> decode_camera(std::span<const uint8_t> payload, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<CameraAsset>::fail(a.error().code, a.error().message);
+    }
+    auto clear_r = r.read_u32();
+    auto bg_r = read_vec4(r);
+    // Physical camera block verified black-box against 6000.3.11f1 level0 (offset 0x24..0x64):
+    // projectionMatrixMode, gateFitMode, fovAxisMode, iso, shutterSpeed, aperture, focusDistance,
+    // focalLength, bladeCount, curvature(2), barrelClipping, anamorphism, sensorSize(2),
+    // lensShift(2) = 16 * 4 = 64 bytes.
+    if (auto s = r.skip(64u); !s) {
+        return Result<CameraAsset>::fail(s.error().code, s.error().message);
+    }
+    auto vp_r = read_rect(r);
+    auto near_r = r.read_f32();
+    auto far_r = r.read_f32();
+    auto fov_r = r.read_f32();
+    auto ortho_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<CameraAsset>::fail(a.error().code, a.error().message);
+    }
+    auto ortho_sz_r = r.read_f32();
+    auto depth_r = r.read_f32();
+    auto mask_r = r.read_u32();
+    if (!go_r || !en_r || !clear_r || !bg_r || !vp_r || !near_r || !far_r || !fov_r || !ortho_r ||
+        !ortho_sz_r || !depth_r || !mask_r) {
+        return Result<CameraAsset>::fail(ErrorCode::FormatError, "Truncated Camera fields");
+    }
+    return Result<CameraAsset>::ok(CameraAsset{
+        go_r.value(),
+        en_r.value(),
+        clear_r.value(),
+        Color{bg_r.value().x, bg_r.value().y, bg_r.value().z, bg_r.value().w},
+        vp_r.value(),
+        near_r.value(),
+        far_r.value(),
+        fov_r.value(),
+        ortho_r.value(),
+        ortho_sz_r.value(),
+        depth_r.value(),
+        mask_r.value(),
+    });
+}
+
+Result<MonoBehaviourHeader> decode_mono_behaviour_header(std::span<const uint8_t> payload,
+                                                         bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<MonoBehaviourHeader>::fail(a.error().code, a.error().message);
+    }
+    auto script_r = read_pptr(r);
+    auto name_r = r.read_aligned_string();
+    if (!go_r || !en_r || !script_r || !name_r) {
+        return Result<MonoBehaviourHeader>::fail(ErrorCode::FormatError,
+                                                 "Truncated MonoBehaviour header");
+    }
+    return Result<MonoBehaviourHeader>::ok(
+        MonoBehaviourHeader{go_r.value(), en_r.value(), script_r.value(), name_r.value(),
+                            r.position()});
+}
+
+Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto name_r = r.read_aligned_string();
+    auto rect_r = read_rect(r);
+    auto offset_r = read_vec2(r);
+    auto border_r = read_vec4(r);
+    auto ppu_r = r.read_f32();
+    auto pivot_r = read_vec2(r);
+    auto extrude_r = r.read_u32();
+    auto is_poly_r = read_bool(r);
+    if (auto a = r.align(4); !a) {
+        return Result<SpriteAsset>::fail(a.error().code, a.error().message);
+    }
+    // RenderDataKey: GUID (16 bytes) + int64 (8 bytes).
+    if (auto s = r.skip(24u); !s) {
+        return Result<SpriteAsset>::fail(s.error().code, s.error().message);
+    }
+    auto tag_count_r = r.read_u32();
+    if (!tag_count_r || tag_count_r.value() > 10000u) {
+        return Result<SpriteAsset>::fail(ErrorCode::FormatError, "Invalid Sprite atlas tag count");
+    }
+    for (uint32_t i = 0; i < tag_count_r.value(); ++i) {
+        if (auto t = r.read_aligned_string(); !t) {
+            return Result<SpriteAsset>::fail(t.error().code, t.error().message);
         }
-        out.children.push_back(c.value());
     }
-    auto father_r = read_pptr(r);
-    if (!father_r) {
-        return Result<TransformAsset>::fail(father_r.error().code, father_r.error().message);
+    auto atlas_r = read_pptr(r);
+    auto tex_r = read_pptr(r);       // m_RD.texture
+    auto alpha_tex_r = read_pptr(r); // m_RD.alphaTexture
+    if (!name_r || !rect_r || !offset_r || !border_r || !ppu_r || !pivot_r || !extrude_r ||
+        !is_poly_r || !atlas_r || !tex_r || !alpha_tex_r) {
+        return Result<SpriteAsset>::fail(ErrorCode::FormatError, "Truncated Sprite fields");
     }
-    out.father = father_r.value();
-    return Result<TransformAsset>::ok(std::move(out));
+    return Result<SpriteAsset>::ok(SpriteAsset{
+        name_r.value(),
+        rect_r.value(),
+        offset_r.value(),
+        border_r.value(),
+        ppu_r.value(),
+        pivot_r.value(),
+        atlas_r.value(),
+        tex_r.value(),
+        alpha_tex_r.value(),
+    });
+}
+
+Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
+                                                 bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto count_r = r.read_u32();
+    if (!count_r || count_r.value() > 10000u) {
+        return Result<BuildSettingsAsset>::fail(ErrorCode::FormatError,
+                                                "Invalid BuildSettings scene count");
+    }
+    BuildSettingsAsset out{};
+    out.scenes.reserve(count_r.value());
+    for (uint32_t i = 0; i < count_r.value(); ++i) {
+        auto s = r.read_aligned_string();
+        if (!s) {
+            return Result<BuildSettingsAsset>::fail(s.error().code, s.error().message);
+        }
+        out.scenes.push_back(s.value());
+    }
+    return Result<BuildSettingsAsset>::ok(std::move(out));
+}
+
+Result<ResourceManagerAsset> decode_resource_manager(std::span<const uint8_t> payload,
+                                                     bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto count_r = r.read_u32();
+    if (!count_r || count_r.value() > kMaxArrayCount) {
+        return Result<ResourceManagerAsset>::fail(ErrorCode::FormatError,
+                                                  "Invalid ResourceManager entry count");
+    }
+    ResourceManagerAsset out{};
+    out.entries.reserve(count_r.value());
+    for (uint32_t i = 0; i < count_r.value(); ++i) {
+        auto path_r = r.read_aligned_string();
+        auto pptr_r = read_pptr(r);
+        if (!path_r || !pptr_r) {
+            return Result<ResourceManagerAsset>::fail(ErrorCode::FormatError,
+                                                      "Truncated ResourceManager entry");
+        }
+        out.entries.emplace_back(path_r.value(), pptr_r.value());
+    }
+    return Result<ResourceManagerAsset>::ok(std::move(out));
 }
 
 Result<MonoScriptAsset> decode_mono_script(std::span<const uint8_t> payload, bool big_endian) {

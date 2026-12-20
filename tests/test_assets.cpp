@@ -2,9 +2,11 @@
 
 #include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/assets/serialized_file.hpp"
+#include "unitas/assets/texture_decoder.hpp"
 #include "unitas/assets/unity_version.hpp"
 
 #include <cstring>
@@ -383,5 +385,139 @@ void register_asset_tests() {
         UNITAS_EXPECT(pref_r.value()[0] == 'M' && pref_r.value()[1] == 'Z');
         std::error_code ec2;
         fs::remove(big_path, ec2);
+    });
+
+    unitas::test::register_test("assets.texture_decoder_bc1_bc3", [] {
+        // Alpha8 (2x2)
+        std::vector<uint8_t> a8{0, 64, 128, 255};
+        auto r_a8 = unitas::decode_texture_to_rgba8(a8, 2, 2, 1);
+        UNITAS_EXPECT(r_a8.has_value());
+        UNITAS_EXPECT(r_a8.value().pixels[3] == 0 && r_a8.value().pixels[15] == 255);
+
+        // RGB24 (1x1)
+        std::vector<uint8_t> rgb{10, 20, 30};
+        auto r_rgb = unitas::decode_texture_to_rgba8(rgb, 1, 1, 3);
+        UNITAS_EXPECT(r_rgb.has_value());
+        UNITAS_EXPECT(r_rgb.value().pixels[0] == 10 && r_rgb.value().pixels[1] == 20 &&
+                      r_rgb.value().pixels[2] == 30 && r_rgb.value().pixels[3] == 255);
+
+        // DXT1 4x4 block: c0=0xF800 (pure red, > c1=0x001F pure blue), all indices=0
+        std::vector<uint8_t> bc1{0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00};
+        auto r_bc1 = unitas::decode_texture_to_rgba8(bc1, 4, 4, 10);
+        UNITAS_EXPECT(r_bc1.has_value());
+        UNITAS_EXPECT(r_bc1.value().pixels[0] == 255 && r_bc1.value().pixels[1] == 0 &&
+                      r_bc1.value().pixels[2] == 0 && r_bc1.value().pixels[3] == 255);
+
+        // DXT1 transparent mode (c0 <= c1): index 3 -> transparent black (0,0,0,0)
+        std::vector<uint8_t> bc1_t{0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        auto r_bc1t = unitas::decode_texture_to_rgba8(bc1_t, 4, 4, 10);
+        UNITAS_EXPECT(r_bc1t.has_value());
+        UNITAS_EXPECT(r_bc1t.value().pixels[3] == 0);
+
+        // DXT5 4x4 block: alpha a0=200, a1=100, all indices=0 -> alpha=200; color pure red
+        std::vector<uint8_t> bc3{200, 100, 0, 0, 0, 0, 0, 0,
+                                 0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00};
+        auto r_bc3 = unitas::decode_texture_to_rgba8(bc3, 4, 4, 12);
+        UNITAS_EXPECT(r_bc3.has_value());
+        UNITAS_EXPECT(r_bc3.value().pixels[0] == 255 && r_bc3.value().pixels[3] == 200);
+        UNITAS_EXPECT(!unitas::decode_texture_to_rgba8(bc3, 4, 4, 999).has_value());
+    });
+
+    unitas::test::register_test("assets.fsb5_parse_synthetic", [] {
+        // Minimal FSB5 v1 bank with 1 stereo 48kHz Vorbis sample + 1 extra VORBISDATA chunk + name.
+        std::vector<uint8_t> fsb;
+        fsb.insert(fsb.end(), {'F', 'S', 'B', '5'});
+        push_u32_le(fsb, 1u);   // version
+        push_u32_le(fsb, 1u);   // numSamples
+        // sample header: 8 bytes base + 4 bytes chunk hdr + 4 bytes crc32 = 16 bytes
+        push_u32_le(fsb, 16u);  // sampleHeadersSize
+        const std::string sname = "voice_01";
+        const uint32_t name_tbl_sz = static_cast<uint32_t>(4u + sname.size() + 1u);
+        push_u32_le(fsb, name_tbl_sz);
+        push_u32_le(fsb, 256u); // dataSize
+        push_u32_le(fsb, 15u);  // mode = Vorbis
+        push_zeros(fsb, 32u);   // zero/flags + hash + dummy -> total header = 60 bytes
+        UNITAS_EXPECT(fsb.size() == 60u);
+
+        // base sample u64: has_next=1 | freq_code=9 (48kHz) | ch_bit=1 (stereo) | off=0 | samples=1024
+        const uint64_t meta = 1ULL | (9ULL << 1u) | (1ULL << 5u) | (0ULL << 6u) | (1024ULL << 34u);
+        push_u64_le(fsb, meta);
+        // extra chunk: has_next=0 | len=4 | type=11 (VORBISDATA)
+        const uint32_t ch_hdr = (4u << 1u) | (11u << 25u);
+        push_u32_le(fsb, ch_hdr);
+        push_u32_le(fsb, 0x12345678u);
+        // name table
+        push_u32_le(fsb, 4u);
+        push_cstr(fsb, sname);
+        // data section
+        push_zeros(fsb, 256u);
+
+        auto bank_r = unitas::Fsb5Bank::parse(fsb);
+        UNITAS_EXPECT(bank_r.has_value());
+        if (bank_r.has_value()) {
+            const auto& b = bank_r.value();
+            UNITAS_EXPECT(b.version == 1u);
+            UNITAS_EXPECT(b.mode == unitas::Fsb5Mode::Vorbis);
+            UNITAS_EXPECT(b.samples.size() == 1u);
+            UNITAS_EXPECT(b.samples[0].name == "voice_01");
+            UNITAS_EXPECT(b.samples[0].frequency == 48000u);
+            UNITAS_EXPECT(b.samples[0].channels == 2u);
+            UNITAS_EXPECT(b.samples[0].samples == 1024u);
+            UNITAS_EXPECT(b.samples[0].data_size == 256u);
+            UNITAS_EXPECT(b.samples[0].has_vorbis_meta &&
+                          b.samples[0].vorbis_crc32 == 0x12345678u);
+        }
+    });
+
+    unitas::test::register_test("assets.ugui_and_manager_decoders_synthetic", [] {
+        // CanvasGroup
+        std::vector<uint8_t> cg_buf;
+        push_i32_le(cg_buf, 0);
+        push_u64_le(cg_buf, 9);
+        push_u8(cg_buf, 1);
+        push_zeros(cg_buf, 3);
+        push_f32_le(cg_buf, 0.5f);
+        push_u8(cg_buf, 1);
+        push_u8(cg_buf, 0);
+        push_u8(cg_buf, 1);
+        push_u8(cg_buf, 0);
+        auto cg_r = unitas::decode_canvas_group(cg_buf);
+        UNITAS_EXPECT(cg_r.has_value());
+        if (cg_r.has_value()) {
+            UNITAS_EXPECT_NEAR(cg_r.value().alpha, 0.5f, 1e-5f);
+            UNITAS_EXPECT(cg_r.value().interactable && !cg_r.value().blocks_raycasts &&
+                          cg_r.value().ignore_parent_groups);
+        }
+
+        // MonoBehaviour header
+        std::vector<uint8_t> mb_buf;
+        push_i32_le(mb_buf, 0);
+        push_u64_le(mb_buf, 12);
+        push_u32_le(mb_buf, 1);
+        push_i32_le(mb_buf, 1);
+        push_u64_le(mb_buf, 300);
+        push_aligned_str(mb_buf, "");
+        push_u32_le(mb_buf, 0xDEADBEEFu); // custom payload
+        auto mb_r = unitas::decode_mono_behaviour_header(mb_buf);
+        UNITAS_EXPECT(mb_r.has_value());
+        if (mb_r.has_value()) {
+            UNITAS_EXPECT(mb_r.value().game_object.path_id == 12);
+            UNITAS_EXPECT(mb_r.value().script.file_id == 1 && mb_r.value().script.path_id == 300);
+            UNITAS_EXPECT(mb_r.value().custom_data_offset == mb_buf.size() - 4u);
+        }
+
+        // ResourceManager
+        std::vector<uint8_t> rm_buf;
+        push_u32_le(rm_buf, 1);
+        push_aligned_str(rm_buf, "ui/title");
+        push_i32_le(rm_buf, 4);
+        push_u64_le(rm_buf, 77);
+        auto rm_r = unitas::decode_resource_manager(rm_buf);
+        UNITAS_EXPECT(rm_r.has_value());
+        if (rm_r.has_value()) {
+            UNITAS_EXPECT(rm_r.value().entries.size() == 1u);
+            UNITAS_EXPECT(rm_r.value().entries[0].first == "ui/title");
+            UNITAS_EXPECT(rm_r.value().entries[0].second.path_id == 77);
+        }
     });
 }

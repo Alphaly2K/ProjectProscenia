@@ -1,0 +1,204 @@
+#include "unitas/assets/texture_decoder.hpp"
+
+#include <algorithm>
+#include <cstddef>
+
+namespace unitas {
+
+namespace {
+
+uint16_t read_u16_le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8u));
+}
+
+uint32_t read_u32_le(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+void unpack_rgb565(uint16_t c, uint8_t out[3]) noexcept {
+    const uint32_t r = (c >> 11u) & 0x1Fu;
+    const uint32_t g = (c >> 5u) & 0x3Fu;
+    const uint32_t b = c & 0x1Fu;
+    out[0] = static_cast<uint8_t>((r << 3u) | (r >> 2u));
+    out[1] = static_cast<uint8_t>((g << 2u) | (g >> 4u));
+    out[2] = static_cast<uint8_t>((b << 3u) | (b >> 2u));
+}
+
+void decode_bc1_block(const uint8_t* block, uint8_t out_rgba[16][4], bool allow_transparent) noexcept {
+    const uint16_t c0 = read_u16_le(block);
+    const uint16_t c1 = read_u16_le(block + 2);
+    uint8_t palette[4][4]{};
+    unpack_rgb565(c0, palette[0]);
+    palette[0][3] = 255;
+    unpack_rgb565(c1, palette[1]);
+    palette[1][3] = 255;
+
+    if (!allow_transparent || c0 > c1) {
+        for (int ch = 0; ch < 3; ++ch) {
+            palette[2][ch] = static_cast<uint8_t>((2u * palette[0][ch] + palette[1][ch]) / 3u);
+            palette[3][ch] = static_cast<uint8_t>((palette[0][ch] + 2u * palette[1][ch]) / 3u);
+        }
+        palette[2][3] = 255;
+        palette[3][3] = 255;
+    } else {
+        for (int ch = 0; ch < 3; ++ch) {
+            palette[2][ch] = static_cast<uint8_t>((palette[0][ch] + palette[1][ch]) / 2u);
+            palette[3][ch] = 0;
+        }
+        palette[2][3] = 255;
+        palette[3][3] = 0;
+    }
+
+    const uint32_t indices = read_u32_le(block + 4);
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t idx = (indices >> (static_cast<uint32_t>(i) * 2u)) & 0x3u;
+        out_rgba[i][0] = palette[idx][0];
+        out_rgba[i][1] = palette[idx][1];
+        out_rgba[i][2] = palette[idx][2];
+        out_rgba[i][3] = palette[idx][3];
+    }
+}
+
+void decode_bc3_alpha(const uint8_t* block, uint8_t out_alpha[16]) noexcept {
+    const uint8_t a0 = block[0];
+    const uint8_t a1 = block[1];
+    uint8_t table[8]{};
+    table[0] = a0;
+    table[1] = a1;
+    if (a0 > a1) {
+        for (int i = 1; i <= 6; ++i) {
+            table[i + 1] = static_cast<uint8_t>(((7 - i) * a0 + i * a1) / 7);
+        }
+    } else {
+        for (int i = 1; i <= 4; ++i) {
+            table[i + 1] = static_cast<uint8_t>(((5 - i) * a0 + i * a1) / 5);
+        }
+        table[6] = 0;
+        table[7] = 255;
+    }
+
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; ++i) {
+        bits |= static_cast<uint64_t>(block[2 + i]) << (static_cast<uint64_t>(i) * 8u);
+    }
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t idx = static_cast<uint32_t>((bits >> (static_cast<uint64_t>(i) * 3u)) & 0x7u);
+        out_alpha[i] = table[idx];
+    }
+}
+
+} // namespace
+
+size_t expected_texture_mip0_bytes(uint32_t width, uint32_t height,
+                                   int32_t unity_texture_format) noexcept {
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t blocks_x = (static_cast<size_t>(width) + 3u) / 4u;
+    const size_t blocks_y = (static_cast<size_t>(height) + 3u) / 4u;
+    switch (unity_texture_format) {
+        case 1: return pixels;               // Alpha8
+        case 3: return pixels * 3u;          // RGB24
+        case 4:                              // RGBA32
+        case 5: return pixels * 4u;          // ARGB32
+        case 10: return blocks_x * blocks_y * 8u;  // DXT1 / BC1
+        case 12: return blocks_x * blocks_y * 16u; // DXT5 / BC3
+        default: return 0u;
+    }
+}
+
+Result<DecodedImageRgba8> decode_texture_to_rgba8(
+    std::span<const uint8_t> src, uint32_t width, uint32_t height, int32_t unity_texture_format) {
+    if (width == 0 || height == 0) {
+        return Result<DecodedImageRgba8>::fail(ErrorCode::InvalidArgument,
+                                               "Texture dimensions must be non-zero");
+    }
+    const size_t required = expected_texture_mip0_bytes(width, height, unity_texture_format);
+    if (required == 0) {
+        return Result<DecodedImageRgba8>::fail(
+            ErrorCode::Unsupported,
+            "Unsupported Texture2D format id: " + std::to_string(unity_texture_format));
+    }
+    if (src.size() < required) {
+        return Result<DecodedImageRgba8>::fail(ErrorCode::FormatError,
+                                               "Texture source buffer smaller than mip 0 size");
+    }
+
+    DecodedImageRgba8 img{};
+    img.width = width;
+    img.height = height;
+    img.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+
+    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (unity_texture_format == 1) { // Alpha8 -> white RGB + alpha
+        for (size_t i = 0; i < pixel_count; ++i) {
+            img.pixels[i * 4 + 0] = 255;
+            img.pixels[i * 4 + 1] = 255;
+            img.pixels[i * 4 + 2] = 255;
+            img.pixels[i * 4 + 3] = src[i];
+        }
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
+    if (unity_texture_format == 3) { // RGB24
+        for (size_t i = 0; i < pixel_count; ++i) {
+            img.pixels[i * 4 + 0] = src[i * 3 + 0];
+            img.pixels[i * 4 + 1] = src[i * 3 + 1];
+            img.pixels[i * 4 + 2] = src[i * 3 + 2];
+            img.pixels[i * 4 + 3] = 255;
+        }
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
+    if (unity_texture_format == 4) { // RGBA32
+        std::copy_n(src.data(), pixel_count * 4u, img.pixels.data());
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
+    if (unity_texture_format == 5) { // ARGB32
+        for (size_t i = 0; i < pixel_count; ++i) {
+            img.pixels[i * 4 + 0] = src[i * 4 + 1];
+            img.pixels[i * 4 + 1] = src[i * 4 + 2];
+            img.pixels[i * 4 + 2] = src[i * 4 + 3];
+            img.pixels[i * 4 + 3] = src[i * 4 + 0];
+        }
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
+
+    // Block-compressed DXT1 (10) / DXT5 (12).
+    const uint32_t blocks_x = (width + 3u) / 4u;
+    const uint32_t blocks_y = (height + 3u) / 4u;
+    const size_t block_stride = unity_texture_format == 12 ? 16u : 8u;
+    size_t src_off = 0;
+    for (uint32_t by = 0; by < blocks_y; ++by) {
+        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+            uint8_t rgba[16][4]{};
+            if (unity_texture_format == 12) {
+                uint8_t alphas[16]{};
+                decode_bc3_alpha(src.data() + src_off, alphas);
+                decode_bc1_block(src.data() + src_off + 8u, rgba, false);
+                for (int i = 0; i < 16; ++i) {
+                    rgba[i][3] = alphas[i];
+                }
+            } else {
+                decode_bc1_block(src.data() + src_off, rgba, true);
+            }
+            src_off += block_stride;
+
+            for (uint32_t py = 0; py < 4u; ++py) {
+                const uint32_t y = by * 4u + py;
+                if (y >= height) continue;
+                for (uint32_t px = 0; px < 4u; ++px) {
+                    const uint32_t x = bx * 4u + px;
+                    if (x >= width) continue;
+                    const size_t dst = (static_cast<size_t>(y) * width + x) * 4u;
+                    const size_t si = static_cast<size_t>(py * 4u + px);
+                    img.pixels[dst + 0] = rgba[si][0];
+                    img.pixels[dst + 1] = rgba[si][1];
+                    img.pixels[dst + 2] = rgba[si][2];
+                    img.pixels[dst + 3] = rgba[si][3];
+                }
+            }
+        }
+    }
+
+    return Result<DecodedImageRgba8>::ok(std::move(img));
+}
+
+} // namespace unitas

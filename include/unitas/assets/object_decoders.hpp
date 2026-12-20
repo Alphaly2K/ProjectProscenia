@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace unitas {
@@ -82,10 +83,100 @@ struct AudioClipMeta {
     int32_t compression_format = 0;
 };
 
+struct RectTransformAsset {
+    TransformAsset transform;
+    Vec2 anchor_min;
+    Vec2 anchor_max;
+    Vec2 anchored_position;
+    Vec2 size_delta;
+    Vec2 pivot;
+};
+
+struct CanvasAsset {
+    PPtr game_object;
+    bool enabled = true;
+    int32_t render_mode = 0;
+    PPtr camera;
+    float plane_distance = 100.0f;
+    bool pixel_perfect = false;
+    bool override_sorting = false;
+    int32_t sorting_layer_id = 0;
+    int16_t sorting_order = 0;
+    int8_t target_display = 0;
+};
+
+struct CanvasGroupAsset {
+    PPtr game_object;
+    bool enabled = true;
+    float alpha = 1.0f;
+    bool interactable = true;
+    bool blocks_raycasts = true;
+    bool ignore_parent_groups = false;
+};
+
+struct CameraAsset {
+    PPtr game_object;
+    bool enabled = true;
+    uint32_t clear_flags = 1;
+    Color background_color{};
+    Rect normalized_viewport{0.0f, 0.0f, 1.0f, 1.0f};
+    float near_clip = 0.3f;
+    float far_clip = 1000.0f;
+    float field_of_view = 60.0f;
+    bool orthographic = false;
+    float orthographic_size = 5.0f;
+    float depth = 0.0f;
+    uint32_t culling_mask = 0xFFFFFFFFu;
+};
+
+struct MonoBehaviourHeader {
+    PPtr game_object;
+    bool enabled = true;
+    PPtr script;
+    std::string name;
+    size_t custom_data_offset = 0;
+};
+
+struct SpriteAsset {
+    std::string name;
+    Rect rect;
+    Vec2 offset;
+    Vec4 border;
+    float pixels_to_units = 100.0f;
+    Vec2 pivot{0.5f, 0.5f};
+    PPtr sprite_atlas;
+    PPtr texture;
+    PPtr alpha_texture;
+};
+
+struct BuildSettingsAsset {
+    std::vector<std::string> scenes;
+};
+
+struct ResourceManagerAsset {
+    std::vector<std::pair<std::string, PPtr>> entries;
+};
+
 [[nodiscard]] Result<GameObjectAsset> decode_game_object(std::span<const uint8_t> payload,
                                                          bool big_endian = false);
 [[nodiscard]] Result<TransformAsset> decode_transform(std::span<const uint8_t> payload,
                                                       bool big_endian = false);
+[[nodiscard]] Result<RectTransformAsset> decode_rect_transform(std::span<const uint8_t> payload,
+                                                               bool big_endian = false);
+[[nodiscard]] Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload,
+                                                bool big_endian = false);
+[[nodiscard]] Result<CanvasGroupAsset> decode_canvas_group(std::span<const uint8_t> payload,
+                                                           bool big_endian = false);
+[[nodiscard]] Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
+                                                bool big_endian = false);
+[[nodiscard]] Result<MonoBehaviourHeader> decode_mono_behaviour_header(
+    std::span<const uint8_t> payload, bool big_endian = false);
+[[nodiscard]] Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload,
+                                                bool big_endian = false);
+[[nodiscard]] Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
+                                                               bool big_endian = false);
+[[nodiscard]] Result<ResourceManagerAsset> decode_resource_manager(
+    std::span<const uint8_t> payload, bool big_endian = false);
 [[nodiscard]] Result<MonoScriptAsset> decode_mono_script(std::span<const uint8_t> payload,
                                                          bool big_endian = false);
 [[nodiscard]] Result<TextAssetData> decode_text_asset(std::span<const uint8_t> payload,

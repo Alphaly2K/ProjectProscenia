@@ -19,6 +19,7 @@ namespace unitas {
         case 23: return "MeshRenderer";
         case 28: return "Texture2D";
         case 30: return "GraphicsSettings";
+        case 33: return "MeshFilter";
         case 43: return "Mesh";
         case 47: return "QualitySettings";
         case 48: return "Shader";
@@ -43,11 +44,17 @@ namespace unitas {
         case 150: return "PreloadData";
         case 157: return "LightmapSettings";
         case 196: return "NavMeshSettings";
+        case 198: return "ParticleSystem";
+        case 199: return "ParticleSystemRenderer";
+        case 212: return "SpriteRenderer";
         case 213: return "Sprite";
         case 222: return "CanvasRenderer";
         case 223: return "Canvas";
         case 224: return "RectTransform";
         case 225: return "CanvasGroup";
+        case 241: return "AudioMixerController";
+        case 243: return "AudioMixerGroupController";
+        case 245: return "AudioMixerSnapshotController";
         case 328: return "VideoPlayer";
         case 329: return "VideoClip";
         default: return "Unknown";
