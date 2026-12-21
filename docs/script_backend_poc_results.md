@@ -2,7 +2,7 @@
 
 Date: 2026-12-21
 Host: macOS ARM64, AppleClang `21.0.0`, CMake `4.4.3`, Ninja `1.13.2`
-Upstream: `https://github.com/focus-creative-games/leanclr` branch `mono-full` commit `a448a57af98884d5706353ceb351b4ffe8efe32c` (built externally with `-DCMAKE_BUILD_TYPE=Release -DLEANCLR_HOST=NATIVE` and `LEANCLR_GC_DEBUG=ON`, producing `2.7 MB` `libleanclr.a`).
+Upstream: `https://github.com/focus-creative-games/leanclr` branch `mono-full` commit `a448a57af98884d5706353ceb351b4ffe8efe32c` (built externally with `-DLEANCLR_HOST=NATIVE`, `LEANCLR_GC_DEBUG=ON`).
 
 ## Verified Checks
 
@@ -10,24 +10,21 @@ Upstream: `https://github.com/focus-creative-games/leanclr` branch `mono-full` c
    - `libunitas_backend_leanclr.a` links only `unitas_script_abi` + `libleanclr.a`; zero `unitas::` symbols.
    - `libunitas_engine.a` has zero references to `leanclr`, `MTL`, `Metal`, `AVAudio`, or `objc_msgSend`.
    - Default build (`build/`) remains zero-dependency when `UNITAS_LEANCLR_DIR` is unset.
-   - `leanclr_icall_trampoline` avoids casting data pointers through function pointers (safe for ARM64e PAC / strict ISO C++).
-   - Pure C11 ABI (`unitas_script_host.h`) remains strict C11 with optional `set_field_ptr`, `get_field_ptr`, `create_byte_array`, `create_object_from_type`, `set_field_object`, and `create_string_array` hooks.
-2. **BCL Search Order Discovery (Critical)**:
-   - Unity `6000.3.11f1`'s `mscorlib.dll` differs in `GCHandle::GetTargetHandle` signature (`IntPtr` vs LeanCLR `mono-4.5` `Int32`).
-   - `lc_init` now prioritizes `bcl_dir` **before** `managed_dir`, resolving `WeakReference<T>` / `PoolManager::Register` / `AwaitableAsyncMethodBuilder::Start` cleanly.
+   - `leanclr_icall_trampoline` avoids data-to-function-pointer casts and decodes `RtTypeSig::is_by_ref()` parameters as `UNITAS_VAL_PTR` (required for Unity 6000.x `ref`/`out` `ManagedSpanWrapper` interop).
+2. **BCL Search Order Discovery**:
+   - `lc_init` prioritizes `bcl_dir` before `managed_dir` so BCL icall signatures (e.g. `GCHandle::GetTargetHandle` `Int32` vs Unity 6.3 `IntPtr`) match LeanCLR `mono-4.5`.
 3. **Real Managed Code Execution (No-JIT, `forbid_jit = true`)**:
    - `System.Int32.Parse("12345")` → `12345` (`UNITAS_VAL_I32`).
    - `create_object(System.Object)` + `retain_handle` + `resolve_handle` + `release_handle` → OK.
-   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` → `status=0`, returned `System.String` of length `14`.
-4. **Live `Naninovel.RuntimeInitializer::OnApplicationLoaded` Returns `status=0`**:
-   - Cleared `UnityEngine.Object::.cctor` (`GetOffsetOfInstanceIDInCPlusPlusObject == 8`, verified via `static_assert` on `NativeAssetObject`).
-   - Loaded real `naninovel/typecache` (`class_id=49`, `TextAsset`, `19,642` bytes) from `resources.assets` via `AssetDatabase` + `UnityObjectBridge` + `m_CachedPtr` + `TextAsset::get_bytes_Injected` returning a real `byte[]`.
-   - Deserialized `Naninovel.EngineTypes` (`19,639` bytes after UTF-8 BOM strip, 10 `string[]` fields) via `UnityEngine.JsonUtility::FromJsonInternal` + `create_object_from_type` (running `.ctor`).
-   - Cleared `Naninovel.Engine::.cctor`, `Naninovel.TypeCache::Load`, and `EngineConfiguration` (`ScriptableObject::CreateScriptableObjectInstanceFromType`).
-   - **`Naninovel.RuntimeInitializer::OnApplicationLoaded` returned `status=0` (`icall_invokes=11`)** and entered `AudioConfiguration` + `Awaitable` async initialization.
-5. **Incremental GC**:
-   - `collect_garbage(full=1)` via `leanclr_gc_begin` / `leanclr_gc_step` completed cleanly.
-
-## Next Unresolved Continuation
-
-- After `OnApplicationLoaded` returns `status=0`, Naninovel's async continuation runs on a `ThreadPool` worker and throws `System.NotSupportedException` (triggered by the next unimplemented `UnityEngine` icall or main-thread `SynchronizationContext` pump). Next step: add a single-threaded `UnitySynchronizationContext` / `Awaitable` pump + deserialize `ScriptableObject` (`class_id=114`) configs (`EngineConfiguration`, `AudioConfiguration`, etc.) and catch unhandled worker exceptions cleanly.
+   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` → `status=0`, length `14`.
+4. **Live `Naninovel.RuntimeInitializer` Passes All 19 Configurations (`icall_invokes=87`)**:
+   - `UnitySynchronizationContext::InitializeSynchronizationContext()` → `status=0`.
+   - `Naninovel.RuntimeInitializer::OnSubsystemRegistration()` → `status=0`.
+   - `Naninovel.RuntimeInitializer::OnApplicationLoaded()` → `status=0`.
+   - Loaded `naninovel/typecache` (`TextAsset`, `19,642` bytes) and deserialized `Naninovel.EngineTypes` (`19,639` bytes JSON after BOM strip) via `JsonUtility::FromJsonInternal`.
+   - Cleared `UnityEngine.Object::.cctor`, `Object::Internal_CloneSingle_Injected` (`get_gc_handle_intptr` matching `UnmarshalUnityObject`), `DebugLogHandler::Internal_Log_Injected` (real C# logs routed into `unitas::log_message`), `Awaitable::WireupNextFrameAndEndOfFrameCallbacks`, `Time::get_frameCount`/`get_time`/`get_unscaledDeltaTime`/`get_realtimeSinceStartup`, and `Application::get_platform`/`get_isPlaying`/`get_isEditor`.
+   - **`Naninovel.ProjectConfigurationProvider` loaded and instantiated all 19 / 19 configuration classes** (`Engine`, `Audio`, `Backgrounds`, `Camera`, `Characters`, `ChoiceHandlers`, `CustomVariables`, `Input`, `Localization`, `ManagedText`, `Movies`, `ResourceProvider`, `ScriptPlayer`, `Scripts`, `Spawn`, `State`, `TextPrinters`, `UI`, `Unlockables`).
+   - `ExecuteTasks[0..4]` + `Awaitable::OnUpdate()` pumped cleanly with zero unhandled exceptions (exit code `0`).
+   - Next unmaterialized asset requested by Naninovel: **`naninovel/engineinitializationui` (`class_id=1`, `GameObject` prefab)**.
+5. **Debug Tracing Tip**:
+   - Building LeanCLR externally with `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-DDEBUG=1 -DNDEBUG=1"` enables exact missing-icall diagnostics (`Internal call invoker not implemented for method: ...`) without tripping upstream debug assertions; pass matching flags to `build-leanclr-dbg`.

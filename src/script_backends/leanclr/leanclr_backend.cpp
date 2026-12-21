@@ -8,6 +8,7 @@
 #include "utils/string_builder.h"
 #include "vm/class.h"
 #include "vm/field.h"
+#include "vm/gchandle.h"
 #include "vm/object.h"
 #include "vm/rt_array.h"
 #include "vm/rt_exception.h"
@@ -71,6 +72,31 @@ void format_exception_err(unitas_error_buf_t* out_err, const char* prefix, Leanc
             sb.append_cstr("\n");
             sb.append_utf16_str(leanclr::vm::String::get_chars_ptr(e->stack_trace),
                                 static_cast<size_t>(leanclr::vm::String::get_length(e->stack_trace)));
+        }
+        if (e->captured_traces) {
+            const int32_t tn = leanclr::vm::Array::get_array_length(e->captured_traces);
+            for (int32_t ti = 0; ti < tn && ti < 4; ++ti) {
+                auto* tr = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtObject*>(
+                    e->captured_traces, ti);
+                auto* arr = reinterpret_cast<leanclr::vm::RtArray*>(tr);
+                if (!arr) continue;
+                const int32_t fn = leanclr::vm::Array::get_array_length(arr);
+                for (int32_t fi = 0; fi < fn && fi < 12; ++fi) {
+                    auto* f = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtStackFrame*>(
+                        arr, fi);
+                    if (f && f->method && f->method->method && f->method->method->parent) {
+                        sb.append_cstr("\n  [cap] ");
+                        if (f->method->method->parent->namespaze &&
+                            f->method->method->parent->namespaze[0] != '\0') {
+                            sb.append_cstr(f->method->method->parent->namespaze);
+                            sb.append_char('.');
+                        }
+                        sb.append_cstr(f->method->method->parent->name);
+                        sb.append_cstr("::");
+                        sb.append_cstr(f->method->method->name);
+                    }
+                }
+            }
         }
         if (e->trace_ips) {
             const int32_t n = leanclr::vm::Array::get_array_length(e->trace_ips);
@@ -149,10 +175,16 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     }
 
     for (uint32_t i = 0; i < param_cnt && args; ++i) {
-        const auto ele = (rt_m && rt_m->parameters && rt_m->parameters[i])
-                             ? rt_m->parameters[i]->ele_type
-                             : leanclr::metadata::RtElementType::U8;
+        const auto* param_sig = (rt_m && rt_m->parameters) ? rt_m->parameters[i] : nullptr;
         auto& dst = argv[out_idx++];
+        if (param_sig && param_sig->is_by_ref()) {
+            void* p = nullptr;
+            leanclr_get_argument(args, &offset, &p, sizeof(p));
+            dst.kind = UNITAS_VAL_PTR;
+            dst.as.ptr = p;
+            continue;
+        }
+        const auto ele = param_sig ? param_sig->ele_type : leanclr::metadata::RtElementType::U8;
         switch (ele) {
             case leanclr::metadata::RtElementType::Boolean: {
                 int32_t v = 0;
@@ -879,7 +911,8 @@ unitas_script_status_t lc_set_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-        (void)leanclr::vm::Class::initialize_fields(k);
+        auto ir = leanclr::vm::Class::initialize_fields(k);
+        (void)ir.is_ok();
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
@@ -902,7 +935,8 @@ unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-        (void)leanclr::vm::Class::initialize_fields(k);
+        auto ir = leanclr::vm::Class::initialize_fields(k);
+        (void)ir.is_ok();
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
@@ -970,7 +1004,8 @@ unitas_script_status_t lc_create_object_from_type(unitas_script_host_t* host,
     // Invoke parameterless .ctor if present so inline field initializers execute.
     auto* klass = const_cast<leanclr::metadata::RtClass*>(obj->klass);
     if (klass) {
-        (void)leanclr::vm::Class::initialize_methods(klass);
+        auto mr = leanclr::vm::Class::initialize_methods(klass);
+        (void)mr.is_ok();
         for (uint32_t i = 0; i < klass->method_count; ++i) {
             const auto* m = klass->methods[i];
             if (m && m->name && std::strcmp(m->name, ".ctor") == 0 && m->parameter_count == 0u &&
@@ -1008,7 +1043,8 @@ unitas_script_status_t lc_set_field_object(unitas_script_host_t* host, unitas_vm
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-        (void)leanclr::vm::Class::initialize_fields(k);
+        auto ir = leanclr::vm::Class::initialize_fields(k);
+        (void)ir.is_ok();
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
@@ -1052,6 +1088,22 @@ unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_get_gc_handle_intptr(unitas_script_host_t* host,
+                                               unitas_vm_gc_handle_t handle, void** out_intptr) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_intptr) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->active_handles.find(handle);
+    if (it == impl->active_handles.end() || !it->second) {
+        *out_intptr = nullptr;
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    const auto id = leanclr::vm::GCHandle::get_handle_id(it->second);
+    *out_intptr = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
+    return UNITAS_SCRIPT_OK;
+}
+
 const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
                               UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
                               UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
@@ -1085,6 +1137,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_create_object_from_type,
     lc_set_field_object,
     lc_create_string_array,
+    lc_get_gc_handle_intptr,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

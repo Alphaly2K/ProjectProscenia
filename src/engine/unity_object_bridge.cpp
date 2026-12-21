@@ -7,6 +7,9 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace unitas {
 
@@ -585,6 +588,119 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto debug_internal_log = [](void*, unitas_script_host_t*, uint32_t argc,
+                                 const unitas_value_t* argv, unitas_value_t*,
+                                 unitas_error_buf_t*) -> unitas_script_status_t {
+        // Unity 6000.x: Internal_Log_Injected(LogType level, LogOption logOptions,
+        //   ref ManagedSpanWrapper msg, IntPtr obj)
+        const int32_t log_type =
+            (argc >= 1 && (argv[0].kind == UNITAS_VAL_I32 || argv[0].kind == UNITAS_VAL_OBJECT))
+                ? static_cast<int32_t>(argv[0].as.u64 & 0xFFFFFFFFu)
+                : 3;
+        std::string text;
+        if (argc >= 3 && argv[2].kind == UNITAS_VAL_UTF8_VIEW && argv[2].as.utf8.data) {
+            text.assign(argv[2].as.utf8.data, argv[2].as.utf8.length);
+        } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[2].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                text.reserve(static_cast<size_t>(span->length));
+                for (int32_t i = 0; i < span->length; ++i) {
+                    const uint16_t c = static_cast<uint16_t>(u16[i]);
+                    if (c < 0x80u) text.push_back(static_cast<char>(c));
+                    else if (c < 0x800u) {
+                        text.push_back(static_cast<char>(0xC0u | (c >> 6u)));
+                        text.push_back(static_cast<char>(0x80u | (c & 0x3Fu)));
+                    } else {
+                        text.push_back(static_cast<char>(0xE0u | (c >> 12u)));
+                        text.push_back(static_cast<char>(0x80u | ((c >> 6u) & 0x3Fu)));
+                        text.push_back(static_cast<char>(0x80u | (c & 0x3Fu)));
+                    }
+                }
+            }
+        }
+        // Fallback: if Unity passes (LogType, LogOption, msg, obj), note empty string cleanly.
+        const LogLevel lvl = (log_type == 0 || log_type == 1 || log_type == 4) ? LogLevel::Error
+                             : (log_type == 2)                                 ? LogLevel::Warning
+                                                                               : LogLevel::Info;
+        log_message(lvl, "[Unity] " + text);
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto awaitable_wireup = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                               unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        // Unitas drives Awaitable.OnUpdate() / OnEndOfFrame() explicitly from the frame loop.
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto obj_clone_single = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_PTR) {
+            return UNITAS_SCRIPT_OK;
+        }
+        if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+            // Unity 6's Internal_CloneSingle_Injected returns IntPtr decoded by
+            // UnmarshalUnityObject via GCHandle.FromIntPtr -> Target.
+            if (nat->gc_handle != UNITAS_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr) {
+                void* gc_ptr = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &gc_ptr) ==
+                        UNITAS_SCRIPT_OK &&
+                    out_res) {
+                    out_res->as.ptr = gc_ptr;
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto app_get_platform = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                               unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+#if defined(__APPLE__)
+#if TARGET_OS_IPHONE
+            out_res->as.i32 = 8; // RuntimePlatform.IPhonePlayer
+#else
+            out_res->as.i32 = 1; // RuntimePlatform.OSXPlayer
+#endif
+#elif defined(_WIN32)
+            out_res->as.i32 = 2; // RuntimePlatform.WindowsPlayer
+#elif defined(__ANDROID__)
+            out_res->as.i32 = 11; // RuntimePlatform.Android
+#else
+            out_res->as.i32 = 13; // RuntimePlatform.LinuxPlayer
+#endif
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto app_get_is_playing = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                 unitas_value_t* out_res,
+                                 unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = 1;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto app_get_is_editor = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
     struct Binding {
         const char* sig;
         unitas_icall_fn fn;
@@ -593,6 +709,12 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject", obj_offset},
         {"UnityEngine.Object::CurrentThreadIsMainThread", obj_main_thread},
         {"UnityEngine.Object::GetName_Injected", obj_get_name},
+        {"UnityEngine.Object::Internal_CloneSingle_Injected", obj_clone_single},
+        {"UnityEngine.DebugLogHandler::Internal_Log_Injected", debug_internal_log},
+        {"UnityEngine.Awaitable::WireupNextFrameAndEndOfFrameCallbacks", awaitable_wireup},
+        {"UnityEngine.Application::get_platform", app_get_platform},
+        {"UnityEngine.Application::get_isPlaying", app_get_is_playing},
+        {"UnityEngine.Application::get_isEditor", app_get_is_editor},
         {"UnityEngine.TextAsset::get_bytes_Injected", text_get_bytes},
         {"UnityEngine.TextAsset::GetDataPtr_Injected", text_data_ptr},
         {"UnityEngine.TextAsset::GetDataSize_Injected", text_data_size},

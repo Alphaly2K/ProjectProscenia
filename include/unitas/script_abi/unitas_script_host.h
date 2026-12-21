@@ -299,6 +299,12 @@ typedef struct unitas_script_host_vtable {
         unitas_vm_object_t *out_array,
         unitas_error_buf_t *out_err
     );
+    /* Optional unmanaged handle ID matching System.Runtime.InteropServices.GCHandle.ToIntPtr. */
+    unitas_script_status_t (*get_gc_handle_intptr)(
+        unitas_script_host_t *host,
+        unitas_vm_gc_handle_t handle,
+        void **out_intptr
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

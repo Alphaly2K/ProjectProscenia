@@ -138,6 +138,32 @@ unitas_script_status_t icall_time_delta(void* ud, unitas_script_host_t*, uint32_
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t icall_time_frame_count(void* ud, unitas_script_host_t*, uint32_t,
+                                              const unitas_value_t*, unitas_value_t* out_res,
+                                              unitas_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_frameCount context");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = UNITAS_VAL_I32;
+    out_res->as.i32 = static_cast<int32_t>(ctx->frame_count);
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t icall_time_now(void* ud, unitas_script_host_t*, uint32_t,
+                                      const unitas_value_t*, unitas_value_t* out_res,
+                                      unitas_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_time context");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = UNITAS_VAL_F32;
+    out_res->as.f32 = ctx->time_seconds;
+    return UNITAS_SCRIPT_OK;
+}
+
 unitas_script_status_t icall_object_destroy(void* ud, unitas_script_host_t*, uint32_t argc,
                                             const unitas_value_t* argv, unitas_value_t* out_res,
                                             unitas_error_buf_t* out_err) {
@@ -167,6 +193,11 @@ constexpr IcallBinding kCoreBindings[] = {
     {"UnityEngine.Transform::get_position", icall_tr_get_world_pos},
     {"UnityEngine.Transform::SetParent", icall_tr_set_parent},
     {"UnityEngine.Time::get_deltaTime", icall_time_delta},
+    {"UnityEngine.Time::get_unscaledDeltaTime", icall_time_delta},
+    {"UnityEngine.Time::get_time", icall_time_now},
+    {"UnityEngine.Time::get_unscaledTime", icall_time_now},
+    {"UnityEngine.Time::get_realtimeSinceStartup", icall_time_now},
+    {"UnityEngine.Time::get_frameCount", icall_time_frame_count},
     {"UnityEngine.Object::Destroy", icall_object_destroy},
 };
 

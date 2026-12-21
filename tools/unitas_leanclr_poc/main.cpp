@@ -176,12 +176,39 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Initialize Unity's main-thread SynchronizationContext so async continuations run
+    // synchronously on the main thread when pumped via ExecuteTasks().
+    unitas_vm_class_t cls_sync = 0;
+    unitas_vm_method_t m_sync_init = 0;
+    unitas_vm_method_t m_sync_exec = 0;
+    if (host->vtable->find_class(host, asm_core, "UnityEngine", "UnitySynchronizationContext",
+                                 &cls_sync) == UNITAS_SCRIPT_OK) {
+        if (host->vtable->find_method(host, cls_sync, "InitializeSynchronizationContext", 0u,
+                                      &m_sync_init) == UNITAS_SCRIPT_OK) {
+            err_buf[0] = '\0';
+            const auto sr = host->vtable->invoke_method(host, m_sync_init, UNITAS_VM_HANDLE_NULL,
+                                                        0u, nullptr, nullptr, &err);
+            std::printf("  [SYNC] InitializeSynchronizationContext -> status=%d %s\n",
+                        static_cast<int>(sr), err_buf);
+        }
+        (void)host->vtable->find_method(host, cls_sync, "ExecuteTasks", 0u, &m_sync_exec);
+    }
+
     unitas_vm_assembly_t asm_nani = 0;
     if (host->vtable->load_assembly_bytes(host, "Elringus.Naninovel.Runtime", nullptr, 0,
                                           &asm_nani, &err) == UNITAS_SCRIPT_OK) {
         unitas_vm_class_t cls = 0;
         if (host->vtable->find_class(host, asm_nani, "Naninovel", "RuntimeInitializer", &cls) ==
             UNITAS_SCRIPT_OK) {
+            unitas_vm_method_t m_sub = 0;
+            if (host->vtable->find_method(host, cls, "OnSubsystemRegistration", 0u, &m_sub) ==
+                UNITAS_SCRIPT_OK) {
+                err_buf[0] = '\0';
+                const auto sr = host->vtable->invoke_method(host, m_sub, UNITAS_VM_HANDLE_NULL, 0u,
+                                                            nullptr, nullptr, &err);
+                std::printf("  [EXEC] OnSubsystemRegistration -> status=%d %s\n",
+                            static_cast<int>(sr), err_buf);
+            }
             unitas_vm_method_t m = 0;
             const auto ms =
                 host->vtable->find_method(host, cls, "OnApplicationLoaded", 0u, &m);
@@ -193,6 +220,43 @@ int main(int argc, char** argv) {
                     host, m, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
                 std::printf("  [EXEC] OnApplicationLoaded -> status=%d %s\n",
                             static_cast<int>(ir), err_buf);
+                if (m_sync_exec != 0) {
+                    unitas_vm_class_t cls_aw = 0;
+                    unitas_vm_method_t m_aw_upd = 0;
+                    if (host->vtable->find_class(host, asm_core, "UnityEngine", "Awaitable",
+                                                 &cls_aw) == UNITAS_SCRIPT_OK) {
+                        (void)host->vtable->find_method(host, cls_aw, "OnUpdate", 0u, &m_aw_upd);
+                    }
+                    for (int pump = 0; pump < 5; ++pump) {
+                        (void)runtime.step_frame(1.0f / 60.0f);
+                        if (m_aw_upd != 0) {
+                            (void)host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL,
+                                                              0u, nullptr, nullptr, &err);
+                        }
+                        err_buf[0] = '\0';
+                        const auto pr = host->vtable->invoke_method(
+                            host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
+                        std::printf("  [SYNC] ExecuteTasks[%d] -> status=%d %s\n", pump,
+                                    static_cast<int>(pr), err_buf);
+                        if (pr != UNITAS_SCRIPT_OK) break;
+                    }
+                }
+            }
+            // Also invoke Initialize(null, null, default) directly to capture un-wrapped traces.
+            unitas_vm_method_t m_init3 = 0;
+            if (host->vtable->find_method(host, cls, "Initialize", 3u, &m_init3) ==
+                UNITAS_SCRIPT_OK) {
+                unitas_value_t nulls[3]{};
+                for (auto& a : nulls) {
+                    a.kind = UNITAS_VAL_OBJECT;
+                    a.as.obj = UNITAS_VM_HANDLE_NULL;
+                }
+                unitas_value_t init_res{};
+                err_buf[0] = '\0';
+                const auto ir2 = host->vtable->invoke_method(
+                    host, m_init3, UNITAS_VM_HANDLE_NULL, 3u, nulls, &init_res, &err);
+                std::printf("  [EXEC] Initialize(3) -> status=%d %s\n",
+                            static_cast<int>(ir2), err_buf);
             }
         } else {
             std::printf("  [PROBE] Naninovel.RuntimeInitializer class not found\n");
