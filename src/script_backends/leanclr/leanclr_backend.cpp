@@ -969,8 +969,15 @@ unitas_script_status_t lc_find_class(unitas_script_host_t* host, unitas_vm_assem
     if (ex || !klass) {
         return UNITAS_SCRIPT_ERR_NOT_FOUND;
     }
+    const auto* rt_klass = reinterpret_cast<const leanclr::metadata::RtClass*>(klass);
+    if (auto cit = impl->class_handles_by_ptr.find(rt_klass);
+        cit != impl->class_handles_by_ptr.end()) {
+        *out_class = cit->second;
+        return UNITAS_SCRIPT_OK;
+    }
     const unitas_vm_class_t h = impl->next_handle_id++;
     impl->classes.emplace(h, klass);
+    impl->class_handles_by_ptr.emplace(rt_klass, h);
     *out_class = h;
     return UNITAS_SCRIPT_OK;
 }

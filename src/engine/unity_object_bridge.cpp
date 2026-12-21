@@ -2154,7 +2154,11 @@ void UnityObjectBridge::deserialize_managed_fields(
                     return false;
                 }
                 auto cnt_r = r.read_u32();
-                if (!cnt_r || cnt_r.value() > 100000u) {
+                const size_t max_count =
+                    (f.elem_kind == UNITAS_FIELD_U8 || f.elem_kind == UNITAS_FIELD_I8)
+                        ? std::min<size_t>(r.remaining(), 64u * 1024u * 1024u)
+                        : std::min<size_t>(r.remaining(), 1000000u);
+                if (!cnt_r || static_cast<size_t>(cnt_r.value()) > max_count) {
                     stop_reason = std::string("bad_count:") + (f.name ? f.name : "?");
                     return false;
                 }
@@ -3126,6 +3130,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         auto* nat = self->find_native_mut(argv[0].as.ptr);
         if (!nat) return UNITAS_SCRIPT_OK;
+        // Per Unity Object.name docs, setting/getting name on a Component operates on its GameObject.
+        if (nat->class_id != 1 && nat->owner_go) {
+            nat = nat->owner_go;
+        }
         const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
         nat->name_utf16.clear();
         nat->name_utf8.clear();
@@ -3149,8 +3157,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
         if (const auto* nat = self->find_native(argv[0].as.ptr)) {
-            span->begin = nat->name_utf16.data();
-            span->length = static_cast<int32_t>(nat->name_utf16.size());
+            const NativeAssetObject* src =
+                (nat->class_id != 1 && nat->owner_go) ? nat->owner_go : nat;
+            span->begin = src->name_utf16.data();
+            span->length = static_cast<int32_t>(src->name_utf16.size());
         } else {
             span->begin = nullptr;
             span->length = 0;
