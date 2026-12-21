@@ -927,6 +927,19 @@ bool UnityObjectBridge::invoke_button_click(unitas_script_host_t* host,
                UNITAS_SCRIPT_OK;
     }
     if (btn_comp->is_dropdown) {
+        void* dd_ptr = nullptr;
+        if (host->vtable->get_field_ptr) {
+            (void)host->vtable->get_field_ptr(host, btn_obj, "m_Dropdown", &dd_ptr);
+        }
+        if (dd_ptr) {
+            unitas_vm_method_t m_hide = UNITAS_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, btn_obj, &btn_cls) == UNITAS_SCRIPT_OK &&
+                host->vtable->find_method(host, btn_cls, "Hide", 0u, &m_hide) == UNITAS_SCRIPT_OK &&
+                m_hide != UNITAS_VM_HANDLE_NULL) {
+                return host->vtable->invoke_method(host, m_hide, btn_obj, 0u, nullptr, nullptr,
+                                                   out_err) == UNITAS_SCRIPT_OK;
+            }
+        }
         unitas_vm_method_t m_show = UNITAS_VM_HANDLE_NULL;
         if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != UNITAS_SCRIPT_OK ||
             host->vtable->find_method(host, btn_cls, "Show", 0u, &m_show) != UNITAS_SCRIPT_OK) {
@@ -3632,6 +3645,22 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                     }
                 }
             }
+        }
+        if (comp_nat->class_id == 224 && go_nat->transform && go_nat->transform != comp_nat) {
+            // Unity replaces a GameObject's Transform with RectTransform when added at runtime
+            // (e.g. TMP_Dropdown creating Blocker via new GameObject("Blocker")).
+            NativeAssetObject* old_tr = go_nat->transform;
+            comp_nat->parent = old_tr->parent;
+            if (old_tr->parent) {
+                for (auto*& ch : old_tr->parent->children) {
+                    if (ch == old_tr) ch = comp_nat;
+                }
+            }
+            comp_nat->children = old_tr->children;
+            for (auto* ch : comp_nat->children) {
+                if (ch) ch->parent = comp_nat;
+            }
+            go_nat->transform = comp_nat;
         }
         comp_nat->owner_go = go_nat;
         go_nat->components.push_back(comp_nat);

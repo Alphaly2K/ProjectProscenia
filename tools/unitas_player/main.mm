@@ -897,6 +897,7 @@ int main(int argc, char** argv) {
                                                         it->is_pointer_only ? "Pointer.Click"
                                                                             : "Button.onClick",
                                                         it->name.c_str(), ok ? 1 : 0, err_buf);
+                                            if (it->is_pointer_only) continue;
                                         } else {
                                             std::printf("[UI] Click blocked by \"%s\"\n",
                                                         it->name.c_str());
