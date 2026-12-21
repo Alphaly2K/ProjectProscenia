@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -330,13 +331,28 @@ void MetalRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     const float v1 = cmd.uv.y + cmd.uv.height;
     const float r = cmd.tint.r, g = cmd.tint.g, b = cmd.tint.b, a = cmd.tint.a;
 
+    float px[4]{x0, x1, x1, x0};
+    float py[4]{y0, y0, y1, y1};
+    if (std::fabs(cmd.rotation_rad) > 1e-6f) {
+        const float cx = (x0 + x1) * 0.5f;
+        const float cy = (y0 + y1) * 0.5f;
+        const float cs = std::cos(cmd.rotation_rad);
+        const float sn = std::sin(cmd.rotation_rad);
+        for (int i = 0; i < 4; ++i) {
+            const float dx = px[i] - cx;
+            const float dy = py[i] - cy;
+            px[i] = cx + dx * cs - dy * sn;
+            py[i] = cy + dx * sn + dy * cs;
+        }
+    }
+
     const QuadVertex verts[6]{
-        {x0, y0, u0, v0, r, g, b, a},
-        {x1, y0, u1, v0, r, g, b, a},
-        {x1, y1, u1, v1, r, g, b, a},
-        {x0, y0, u0, v0, r, g, b, a},
-        {x1, y1, u1, v1, r, g, b, a},
-        {x0, y1, u0, v1, r, g, b, a},
+        {px[0], py[0], u0, v0, r, g, b, a},
+        {px[1], py[1], u1, v0, r, g, b, a},
+        {px[2], py[2], u1, v1, r, g, b, a},
+        {px[0], py[0], u0, v0, r, g, b, a},
+        {px[2], py[2], u1, v1, r, g, b, a},
+        {px[3], py[3], u0, v1, r, g, b, a},
     };
     [impl_->active_enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
     [impl_->active_enc setFragmentTexture:tex atIndex:0];

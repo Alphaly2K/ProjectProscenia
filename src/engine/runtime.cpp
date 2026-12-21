@@ -88,7 +88,8 @@ void Runtime::register_loaded_assembly(const std::string& assembly_name,
 }
 
 Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeInitEntry>& entries,
-                                                    RuntimeInitLoadType phase) {
+                                                    RuntimeInitLoadType phase,
+                                                    bool continue_on_error) {
     if (!initialized_ || !host_ || !host_->vtable) {
         return Result<size_t>::fail(ErrorCode::InvalidArgument, "Runtime not initialized");
     }
@@ -140,11 +141,17 @@ Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeIni
             host_->vtable->invoke_method(host_, method, UNITAS_VM_HANDLE_NULL, 0u, nullptr, &res,
                                          &err);
         if (st != UNITAS_SCRIPT_OK) {
-            return Result<size_t>::fail(
-                ErrorCode::ScriptError,
+            const std::string msg =
                 err_buf[0] != '\0' ? std::string(err_buf)
                                    : ("RuntimeInit invoke failed: " + entry.class_name +
-                                      "::" + entry.method_name));
+                                      "::" + entry.method_name);
+            if (continue_on_error) {
+                log_message(LogLevel::Warning,
+                            "RuntimeInit skipped (" + entry.assembly_name + " " +
+                                entry.class_name + "::" + entry.method_name + "): " + msg);
+                continue;
+            }
+            return Result<size_t>::fail(ErrorCode::ScriptError, msg);
         }
         ++invoked;
     }

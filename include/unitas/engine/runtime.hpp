@@ -45,7 +45,8 @@ public:
     // Invokes static 0-arg methods listed for the specified RuntimeInitLoadType phase
     // strictly through the C11 script host ABI. Returns number of methods invoked.
     [[nodiscard]] Result<size_t> dispatch_runtime_init_phase(
-        const std::vector<RuntimeInitEntry>& entries, RuntimeInitLoadType phase);
+        const std::vector<RuntimeInitEntry>& entries, RuntimeInitLoadType phase,
+        bool continue_on_error = false);
 
     // Pre-registers an already-loaded assembly handle for lookup during runtime init dispatch.
     void register_loaded_assembly(const std::string& assembly_name, unitas_vm_assembly_t handle);

@@ -3,6 +3,7 @@
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/core/math.hpp"
 #include "unitas/core/result.hpp"
+#include "unitas/engine/ui_layout.hpp"
 #include "unitas/script_abi/unitas_script_host.h"
 
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace unitas {
@@ -92,13 +94,26 @@ struct NativeAssetObject {
     uint32_t sprite_tex_h = 0;
     NativeAssetObject* sprite_texture = nullptr;
 
-    // Cached UGUI Image / RawImage draw fields captured during deserialization.
+    // Cached UGUI Image / RawImage / Text / Button / LayoutGroup fields captured on deserialize.
     bool ui_has_graphic = false;
     bool ui_is_raw_image = false;
     Color ui_color{1.0f, 1.0f, 1.0f, 1.0f};
     Rect ui_uv_rect{0.0f, 0.0f, 1.0f, 1.0f};
     NativeAssetObject* ui_sprite = nullptr;
     NativeAssetObject* ui_texture = nullptr;
+    LayoutGroupSpec layout_group{};
+    bool ui_has_text = false;
+    std::string ui_text;
+    float ui_font_size = 24.0f;
+    Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
+    int32_t ui_text_alignment = 4; // MiddleCenter default
+    bool is_button = false;
+
+    // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
+    bool is_prefab_template = false;
+    bool awake_called = false;
+    bool on_enable_called = false;
+    bool start_called = false;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
@@ -118,15 +133,46 @@ public:
                                                AssetDatabase* assets,
                                                unitas_vm_assembly_t core_module_assembly);
     void release_all(unitas_script_host_t* host);
+    // Materializes root GameObjects from a scene SerializedFile (e.g. "level0").
+    [[nodiscard]] size_t materialize_scene(unitas_script_host_t* host,
+                                           const std::string& scene_file_name);
     // Fires InvokeCompletionEvent() on any pending AsyncOperation handles (e.g. InstantiateAsync).
     void pump_async_operations(unitas_script_host_t* host);
-    // Invokes Update() on materialized MonoBehaviour instances matching type_name (empty = all).
+    // Runs Awake -> OnEnable on active non-template MonoBehaviours in a hierarchy (Unity Instantiate semantics).
+    void awaken_hierarchy_immediate(unitas_script_host_t* host, NativeAssetObject* root);
+    // Runs Awake -> OnEnable -> Start once on active non-template MonoBehaviours.
+    void awaken_instantiated_behaviours(unitas_script_host_t* host);
+    // Invokes Update() on materialized active non-template MonoBehaviour instances.
     void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
     // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
     [[nodiscard]] bool invoke_behaviour_method(unitas_script_host_t* host,
                                                const std::string& full_name,
                                                const std::string& method_name,
                                                unitas_error_buf_t* out_err);
+    // Invokes UnityEngine.UI.Button.onClick.Invoke() on the given button component.
+    [[nodiscard]] bool invoke_button_click(unitas_script_host_t* host,
+                                           const NativeAssetObject* btn_comp,
+                                           unitas_error_buf_t* out_err);
+    // Reads live text from UnityEngine.UI.Text or TMPro.TMP_Text (fallback: cached ui_text).
+    [[nodiscard]] std::string read_live_ui_text(unitas_script_host_t* host,
+                                                const NativeAssetObject& comp) const;
+    // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
+    void set_screen_size(int32_t width, int32_t height) noexcept {
+        screen_width_ = width > 0 ? width : 1280;
+        screen_height_ = height > 0 ? height : 720;
+    }
+    // Generic legacy UnityEngine.Input state (mouse coordinates in Unity bottom-left pixels).
+    void set_pointer_pos(float unity_x, float unity_y) noexcept {
+        input_.mouse_x = unity_x;
+        input_.mouse_y = unity_y;
+    }
+    void set_mouse_button(int button, bool down) noexcept;
+    void set_scroll_delta(float dx, float dy) noexcept {
+        input_.scroll_x = dx;
+        input_.scroll_y = dy;
+    }
+    void set_key(int unity_keycode, bool down) noexcept;
+    void end_input_frame() noexcept;
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
     [[nodiscard]] const std::vector<std::unique_ptr<NativeAssetObject>>& objects() const noexcept {
@@ -207,6 +253,24 @@ private:
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
     TextureBoundCallback texture_bound_cb_;
+    std::unordered_map<std::string, int32_t> prefs_int_;
+    std::unordered_map<std::string, float> prefs_float_;
+    std::unordered_map<std::string, std::string> prefs_str_;
+    int32_t screen_width_ = 1280;
+    int32_t screen_height_ = 720;
+    struct InputState {
+        float mouse_x = 0.0f;
+        float mouse_y = 0.0f;
+        float scroll_x = 0.0f;
+        float scroll_y = 0.0f;
+        bool mouse_held[5]{};
+        bool mouse_down[5]{};
+        bool mouse_up[5]{};
+        std::unordered_set<int> keys_held;
+        std::unordered_set<int> keys_down;
+        std::unordered_set<int> keys_up;
+        bool any_key_down = false;
+    } input_;
 };
 
 } // namespace unitas

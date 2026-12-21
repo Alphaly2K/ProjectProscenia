@@ -1,10 +1,12 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "leanclr_backend.h"
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
+#include "unitas/assets/boot_manifests.hpp"
 #include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/fsb5_vorbis_ogg.hpp"
 #include "unitas/assets/object_decoders.hpp"
@@ -24,11 +26,15 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -84,6 +90,23 @@ struct GpuTextureEntry {
     int64_t last_frame = 0;
 };
 
+struct TextTextureEntry {
+    unitas::TextureHandle handle = unitas::kNullTextureHandle;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct HitButton {
+    const unitas::NativeAssetObject* comp = nullptr;
+    unitas::Rect rect;
+    std::string name;
+};
+
+struct AppInfo {
+    std::string company;
+    std::string product;
+};
+
 int parse_int_flag(std::string_view arg, std::string_view prefix, int fallback) {
     if (!arg.starts_with(prefix)) return fallback;
     const std::string val(arg.substr(prefix.size()));
@@ -93,6 +116,183 @@ int parse_int_flag(std::string_view arg, std::string_view prefix, int fallback) 
 std::string parse_str_flag(std::string_view arg, std::string_view prefix) {
     if (!arg.starts_with(prefix)) return {};
     return std::string(arg.substr(prefix.size()));
+}
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+AppInfo read_app_info(const std::string& data_dir, const std::string& fallback_name) {
+    AppInfo info{};
+    info.product = fallback_name;
+    std::ifstream in(fs::path(data_dir) / "app.info");
+    if (!in.is_open()) return info;
+    std::string line1, line2;
+    if (std::getline(in, line1)) {
+        while (!line1.empty() && (line1.back() == '\r' || line1.back() == '\n')) line1.pop_back();
+        info.company = std::move(line1);
+    }
+    if (std::getline(in, line2)) {
+        while (!line2.empty() && (line2.back() == '\r' || line2.back() == '\n')) line2.pop_back();
+        if (!line2.empty()) info.product = std::move(line2);
+    }
+    return info;
+}
+
+// Strips simple Unity/TMP markup tags so rendered CoreText stays readable.
+std::string strip_rich_text_tags(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    bool in_tag = false;
+    std::string tag;
+    for (char ch : in) {
+        if (ch == '<') {
+            in_tag = true;
+            tag.clear();
+        } else if (ch == '>' && in_tag) {
+            in_tag = false;
+            const std::string low = to_lower_ascii(tag);
+            if (low == "br" || low == "br/" || low == "br /") {
+                out.push_back('\n');
+            }
+        } else if (in_tag) {
+            tag.push_back(ch);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+// Converts a Unity Z-up quaternion to clockwise screen-space rotation (radians, Y-down).
+float quat_to_screen_rotation_rad(const unitas::Quat& q) noexcept {
+    const float siny_cosp = 2.0f * (q.w * q.z + q.x * q.y);
+    const float cosy_cosp = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+    return -std::atan2(siny_cosp, cosy_cosp);
+}
+
+// Maps Unity/TMP text alignment enum into CoreText CTTextAlignment.
+CTTextAlignment map_text_alignment(int32_t unity_align, bool is_tmp) noexcept {
+    if (is_tmp) {
+        // TMP TextAlignmentOptions horizontal bits: 1=Left, 2=Center, 4=Right, 8=Justified.
+        const int32_t h = unity_align & 0xFF;
+        if (h == 1) return kCTTextAlignmentLeft;
+        if (h == 4) return kCTTextAlignmentRight;
+        if (h == 8) return kCTTextAlignmentJustified;
+        return kCTTextAlignmentCenter;
+    }
+    // UGUI TextAnchor 0..8: col = align % 3 (0=L, 1=C, 2=R).
+    const int32_t col = std::clamp(unity_align % 3, 0, 2);
+    if (col == 0) return kCTTextAlignmentLeft;
+    if (col == 2) return kCTTextAlignmentRight;
+    return kCTTextAlignmentCenter;
+}
+
+// Rasterizes UTF-8 text (Latin + CJK fallback via CoreText system UI font) to white RGBA8.
+// Callers tint the quad with the desired RGB/alpha color so animations reuse cached textures.
+bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
+                          CTTextAlignment align, std::vector<uint8_t>& out_pixels,
+                          uint32_t& out_w, uint32_t& out_h) {
+    if (utf8.empty()) return false;
+    NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
+                                            length:utf8.size()
+                                          encoding:NSUTF8StringEncoding];
+    if (!ns || ns.length == 0) return false;
+
+    const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
+    if (!font) {
+        font = CTFontCreateWithName(CFSTR("Helvetica"), font_px, NULL);
+    }
+    if (!font) return false;
+
+    CTTextAlignment ct_align = align;
+    CTParagraphStyleSetting ps_setting{
+        kCTParagraphStyleSpecifierAlignment, sizeof(ct_align), &ct_align};
+    CTParagraphStyleRef pstyle = CTParagraphStyleCreate(&ps_setting, 1);
+
+    const CGColorRef white = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
+    NSDictionary* attrs = @{
+        (__bridge NSString*)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString*)kCTForegroundColorAttributeName: (__bridge id)white,
+        (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
+    };
+    NSAttributedString* attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+    CTFramesetterRef framesetter =
+        CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+
+    const CGFloat limit_w = static_cast<CGFloat>(std::max<uint32_t>(16u, max_w));
+    const CGFloat limit_h = static_cast<CGFloat>(std::max<uint32_t>(16u, max_h));
+    CFRange fit_range = CFRangeMake(0, 0);
+    const CGSize suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+        framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), NULL,
+        CGSizeMake(limit_w, limit_h), &fit_range);
+
+    const uint32_t w = static_cast<uint32_t>(
+        std::clamp<CGFloat>(std::ceil(std::max<CGFloat>(suggested.width + 6.0, 8.0)), 8.0,
+                            static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w + 8u))));
+    const uint32_t h = static_cast<uint32_t>(
+        std::clamp<CGFloat>(std::ceil(std::max<CGFloat>(suggested.height + 6.0, font_px + 4.0)),
+                            8.0, static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h + 8u))));
+
+    out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        out_pixels.data(), w, h, 8u, static_cast<size_t>(w) * 4u, cs,
+        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+            static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+    if (ctx) {
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, false);
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathAddRect(path, NULL, CGRectMake(2.0, 2.0, static_cast<CGFloat>(w - 4u),
+                                             static_cast<CGFloat>(h - 4u)));
+        CTFrameRef frame = CTFramesetterCreateFrame(
+            framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), path, NULL);
+        if (frame) {
+            CTFrameDraw(frame, ctx);
+            CFRelease(frame);
+        }
+        CGPathRelease(path);
+        CGContextRelease(ctx);
+    }
+
+    CGColorSpaceRelease(cs);
+    CFRelease(framesetter);
+    CGColorRelease(white);
+    CFRelease(pstyle);
+    CFRelease(font);
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+// Maps macOS virtual keyCode / character into public UnityEngine.KeyCode integer values.
+int map_nsevent_to_unity_keycode(NSEvent* ev) {
+    switch (ev.keyCode) {
+        case 49: return 32;  // Space
+        case 36: return 13;  // Return
+        case 76: return 271; // KeypadEnter
+        case 53: return 27;  // Escape
+        case 48: return 9;   // Tab
+        case 51: return 8;   // Backspace
+        case 123: return 276; // LeftArrow
+        case 124: return 275; // RightArrow
+        case 125: return 274; // DownArrow
+        case 126: return 273; // UpArrow
+        default: break;
+    }
+    NSString* chars = ev.charactersIgnoringModifiers;
+    if (chars && chars.length > 0) {
+        const unichar uc = [chars characterAtIndex:0];
+        if (uc >= 'A' && uc <= 'Z') return static_cast<int>(uc - 'A' + 'a');
+        if (uc >= 32 && uc < 127) return static_cast<int>(uc);
+    }
+    return 0;
 }
 
 #if defined(UNITAS_HAS_AVAUDIO) && defined(UNITAS_HAS_STB_VORBIS)
@@ -120,18 +320,18 @@ int main(int argc, char** argv) {
         if (argc < 3) {
             std::fprintf(stderr,
                          "Usage: unitas_player <unity-game-dir> <bcl_dir> "
-                         "[--frames=N] [--silent] [--vorbis-headers=<dir>] "
-                         "[--width=1280] [--height=720]\n");
+                         "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
+                         "[--vorbis-headers=<dir>] [--width=1280] [--height=720]\n");
             return 2;
         }
         const std::string game_dir = argv[1];
         const std::string bcl_dir = argv[2];
         int max_frames = 0; // 0 = run until window closes
-        int trigger_new_game_frame = -1;
-        std::string play_script_name;
-        bool enable_auto_play = false;
-        bool enable_skip = false;
         bool silent = false;
+        bool skip_splash = false;
+        bool diag_ui = false;
+        int min_loading_ms = 600;
+        bool explicit_min_loading = false;
         std::string vorbis_dir;
         uint32_t win_w = 1280u;
         uint32_t win_h = 720u;
@@ -140,16 +340,15 @@ int main(int argc, char** argv) {
             const std::string_view arg(argv[i]);
             if (arg.starts_with("--frames=")) {
                 max_frames = parse_int_flag(arg, "--frames=", 0);
-            } else if (arg.starts_with("--trigger-new-game-frame=")) {
-                trigger_new_game_frame = parse_int_flag(arg, "--trigger-new-game-frame=", -1);
-            } else if (arg.starts_with("--play-script=")) {
-                play_script_name = parse_str_flag(arg, "--play-script=");
-            } else if (arg == "--auto-play") {
-                enable_auto_play = true;
-            } else if (arg == "--skip") {
-                enable_skip = true;
             } else if (arg == "--silent") {
                 silent = true;
+            } else if (arg == "--skip-splash") {
+                skip_splash = true;
+            } else if (arg == "--diag-ui") {
+                diag_ui = true;
+            } else if (arg.starts_with("--min-loading-ms=")) {
+                min_loading_ms = parse_int_flag(arg, "--min-loading-ms=", 600);
+                explicit_min_loading = true;
             } else if (arg.starts_with("--vorbis-headers=")) {
                 vorbis_dir = parse_str_flag(arg, "--vorbis-headers=");
             } else if (arg.starts_with("--width=")) {
@@ -157,6 +356,9 @@ int main(int argc, char** argv) {
             } else if (arg.starts_with("--height=")) {
                 win_h = static_cast<uint32_t>(std::max(240, parse_int_flag(arg, "--height=", 720)));
             }
+        }
+        if (skip_splash && !explicit_min_loading) {
+            min_loading_ms = 0;
         }
 
         auto probe_r = unitas::probe_player_directory(game_dir);
@@ -166,6 +368,8 @@ int main(int argc, char** argv) {
         }
         const std::string data_dir = probe_r.value().data_dir_path;
         const std::string managed_dir = (fs::path(data_dir) / "Managed").string();
+        const AppInfo app_info =
+            read_app_info(data_dir, fs::path(game_dir).filename().string());
 
         // 1. Initialize script backend (strict no-JIT via C11 ABI).
         unitas_script_host_t* host = nullptr;
@@ -181,6 +385,7 @@ int main(int argc, char** argv) {
         cfg.forbid_jit = true;
         cfg.managed_dir = managed_dir;
         cfg.bcl_dir = bcl_dir;
+        cfg.game_data_dir = data_dir;
         if (auto r = runtime.initialize(cfg); !r) {
             std::fprintf(stderr, "error: runtime init failed: %s\n", r.error().message.c_str());
             host->vtable->destroy(host);
@@ -190,20 +395,28 @@ int main(int argc, char** argv) {
         // 2. Initialize AssetDatabase and core managed assemblies.
         unitas::AssetDatabase assets(data_dir);
         if (auto gi = assets.load_global_indices(); gi) {
-            std::printf("[ASSETS] ResourceManager entries=%zu unity=%s\n",
-                        assets.resource_entry_count(),
+            std::printf("[ASSETS] product=\"%s\" ResourceManager entries=%zu unity=%s\n",
+                        app_info.product.c_str(), assets.resource_entry_count(),
                         probe_r.value().unity_version.raw.c_str());
         } else {
             std::printf("[ASSETS] load_global_indices skipped: %s\n", gi.error().message.c_str());
         }
 
-        unitas_vm_assembly_t asm_core = UNITAS_VM_HANDLE_NULL;
-        if (host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr, 0, &asm_core,
-                                              &err) == UNITAS_SCRIPT_OK) {
-            runtime.register_loaded_assembly("UnityEngine.CoreModule", asm_core);
-        }
+        auto load_asm = [&](const std::string& name) -> unitas_vm_assembly_t {
+            unitas_vm_assembly_t h = UNITAS_VM_HANDLE_NULL;
+            err_buf[0] = '\0';
+            if (host->vtable->load_assembly_bytes(host, name.c_str(), nullptr, 0, &h, &err) ==
+                UNITAS_SCRIPT_OK) {
+                runtime.register_loaded_assembly(name, h);
+                return h;
+            }
+            return UNITAS_VM_HANDLE_NULL;
+        };
+        const unitas_vm_assembly_t asm_core = load_asm("UnityEngine.CoreModule");
+        const unitas_vm_assembly_t asm_mscorlib = load_asm("mscorlib");
 
         unitas::UnityObjectBridge obj_bridge;
+        obj_bridge.set_screen_size(static_cast<int32_t>(win_w), static_cast<int32_t>(win_h));
         if (auto br = obj_bridge.register_icalls(host, &assets, asm_core); !br) {
             std::fprintf(stderr, "error: UnityObjectBridge failed: %s\n",
                          br.error().message.c_str());
@@ -224,7 +437,7 @@ int main(int argc, char** argv) {
                                  NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        const std::string title_str = "Unitas Player — " + fs::path(game_dir).filename().string();
+        const std::string title_str = app_info.product + " — Unitas Player";
         window.title = [NSString stringWithUTF8String:title_str.c_str()];
 
         UnitasPlayerView* view =
@@ -282,6 +495,7 @@ int main(int argc, char** argv) {
         uint64_t tex_uploaded = 0;
         std::unordered_map<std::string, GpuTextureEntry> gpu_textures;
         std::unordered_set<std::string> failed_textures;
+        std::unordered_map<std::string, TextTextureEntry> text_textures;
         std::string active_bg_key;
 
         obj_bridge.set_texture_bound_callback(
@@ -397,38 +611,11 @@ int main(int argc, char** argv) {
             }
         });
 
-        // 6. Preload core game assemblies.
-        const std::vector<std::string> targets{
-            "mscorlib",
-            "Newtonsoft.Json",
-            "Assembly-CSharp",
-            "Elringus.Naninovel.Runtime",
-            "Live2D.Cubism",
-            "DOTween",
-        };
-        for (const auto& name : targets) {
-            unitas_vm_assembly_t asm_h = UNITAS_VM_HANDLE_NULL;
-            err_buf[0] = '\0';
-            if (host->vtable->load_assembly_bytes(host, name.c_str(), nullptr, 0, &asm_h, &err) ==
-                UNITAS_SCRIPT_OK) {
-                runtime.register_loaded_assembly(name, asm_h);
-            }
-        }
-
-        auto load_asm = [&](const char* name) -> unitas_vm_assembly_t {
-            unitas_vm_assembly_t h = UNITAS_VM_HANDLE_NULL;
-            (void)host->vtable->load_assembly_bytes(host, name, nullptr, 0, &h, &err);
-            return h;
-        };
-        const unitas_vm_assembly_t asm_mscorlib = load_asm("mscorlib");
-        const unitas_vm_assembly_t asm_nani = load_asm("Elringus.Naninovel.Runtime");
-
-        // 7. Wire UnitySynchronizationContext + Awaitable + System.Threading.Thread.Sleep.
-        unitas_vm_class_t cls_sync = 0, cls_aw = 0, cls_thread = 0, cls_eng = 0;
+        // 6. Wire generic UnityEngine.UnitySynchronizationContext, Awaitable, and Thread.Sleep.
+        unitas_vm_class_t cls_sync = 0, cls_aw = 0, cls_thread = 0;
         unitas_vm_method_t m_sync_init = 0, m_sync_exec = 0;
         unitas_vm_method_t m_aw_upd = 0, m_aw_eof = 0;
         unitas_vm_method_t m_sleep = 0;
-        unitas_vm_method_t m_eng_inited = 0;
 
         if (host->vtable->find_class(host, asm_core, "UnityEngine", "UnitySynchronizationContext",
                                      &cls_sync) == UNITAS_SCRIPT_OK) {
@@ -466,487 +653,230 @@ int main(int argc, char** argv) {
                                      &cls_thread) == UNITAS_SCRIPT_OK) {
             (void)host->vtable->find_method(host, cls_thread, "Sleep", 1u, &m_sleep);
         }
-        if (asm_nani != UNITAS_VM_HANDLE_NULL &&
-            host->vtable->find_class(host, asm_nani, "Naninovel", "Engine", &cls_eng) ==
-                UNITAS_SCRIPT_OK) {
-            (void)host->vtable->find_method(host, cls_eng, "get_Initialized", 0u, &m_eng_inited);
-        }
 
-        // 8. Boot Naninovel RuntimeInitializer.
-        if (asm_nani != UNITAS_VM_HANDLE_NULL) {
-            unitas_vm_class_t cls_ri = 0;
-            if (host->vtable->find_class(host, asm_nani, "Naninovel", "RuntimeInitializer",
-                                         &cls_ri) == UNITAS_SCRIPT_OK) {
-                unitas_vm_method_t m_sub = 0, m_loaded = 0;
-                if (host->vtable->find_method(host, cls_ri, "OnSubsystemRegistration", 0u,
-                                              &m_sub) == UNITAS_SCRIPT_OK) {
-                    err_buf[0] = '\0';
-                    (void)host->vtable->invoke_method(host, m_sub, UNITAS_VM_HANDLE_NULL, 0u,
-                                                      nullptr, nullptr, &err);
-                }
-                (void)runtime.step_frame(1.0f / 60.0f);
-                if (host->vtable->find_method(host, cls_ri, "OnApplicationLoaded", 0u, &m_loaded) ==
-                    UNITAS_SCRIPT_OK) {
-                    err_buf[0] = '\0';
-                    const auto lr = host->vtable->invoke_method(
-                        host, m_loaded, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
-                    std::printf("[BOOT] OnApplicationLoaded status=%d %s\n", static_cast<int>(lr),
-                                err_buf);
+        // 7. Generic manifest-driven Unity player boot (RuntimeInitializeOnLoads.json + level0).
+        std::vector<unitas::RuntimeInitEntry> init_entries;
+        const std::string init_json_path =
+            (fs::path(data_dir) / "RuntimeInitializeOnLoads.json").string();
+        if (auto ri = unitas::load_runtime_initialize_on_loads(init_json_path); ri) {
+            init_entries = std::move(ri.value());
+            std::unordered_set<std::string> seen_asms;
+            for (const auto& entry : init_entries) {
+                if (!entry.assembly_name.empty() && seen_asms.insert(entry.assembly_name).second) {
+                    (void)load_asm(entry.assembly_name);
                 }
             }
+            std::printf("[BOOT] RuntimeInitializeOnLoads.json entries=%zu assemblies=%zu\n",
+                        init_entries.size(), seen_asms.size());
+        } else {
+            std::printf("[BOOT] RuntimeInitializeOnLoads.json unavailable: %s\n",
+                        ri.error().message.c_str());
         }
 
-        // 9. Main 60 FPS interactive loop.
+        size_t init_invoked_total = 0;
+        auto run_init_phase = [&](unitas::RuntimeInitLoadType phase) {
+            if (init_entries.empty()) return;
+            auto r = runtime.dispatch_runtime_init_phase(init_entries, phase,
+                                                         /*continue_on_error=*/true);
+            if (r) {
+                init_invoked_total += r.value();
+                std::printf("[BOOT] phase=%s invoked=%zu\n",
+                            unitas::runtime_init_load_type_name(static_cast<int32_t>(phase)),
+                            r.value());
+            }
+        };
+
+        run_init_phase(unitas::RuntimeInitLoadType::SubsystemRegistration);
+        run_init_phase(unitas::RuntimeInitLoadType::AfterAssembliesLoaded);
+        run_init_phase(unitas::RuntimeInitLoadType::BeforeSplashScreen);
+        const size_t scene_gos = obj_bridge.materialize_scene(host, "level0");
+        std::printf("[BOOT] level0 materialized GameObjects=%zu\n", scene_gos);
+        run_init_phase(unitas::RuntimeInitLoadType::BeforeSceneLoad);
+        (void)runtime.step_frame(1.0f / 60.0f);
+        obj_bridge.awaken_instantiated_behaviours(host);
+        run_init_phase(unitas::RuntimeInitLoadType::AfterSceneLoad);
+        obj_bridge.awaken_instantiated_behaviours(host);
+
+        // Text texture cache helper (CoreText -> Metal RGBA8).
+        auto get_or_create_text_tex = [&](const std::string& raw_text, float px_size,
+                                          uint32_t max_w, uint32_t max_h,
+                                          CTTextAlignment align) -> const TextTextureEntry* {
+            const std::string clean = strip_rich_text_tags(raw_text);
+            if (clean.empty()) return nullptr;
+            const uint32_t bucket_px = static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+            const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
+            const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
+            const std::string key = std::to_string(bucket_px) + ":" +
+                                    std::to_string(static_cast<int>(align)) + ":" +
+                                    std::to_string(bucket_w) + "x" + std::to_string(bucket_h) +
+                                    ":" + clean;
+            if (auto it = text_textures.find(key); it != text_textures.end()) {
+                return &it->second;
+            }
+            if (text_textures.size() > 512u) {
+                for (auto& [k, e] : text_textures) metal.destroy_texture(e.handle);
+                text_textures.clear();
+            }
+            std::vector<uint8_t> pixels;
+            uint32_t tw = 0, th = 0;
+            if (!rasterize_text_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                      align, pixels, tw, th)) {
+                return nullptr;
+            }
+            auto th_r = metal.create_texture_rgba8(tw, th, pixels);
+            if (!th_r) return nullptr;
+            auto [it, _] = text_textures.emplace(key, TextTextureEntry{th_r.value(), tw, th});
+            return &it->second;
+        };
+
+        // 8. Main 60 FPS interactive loop.
         const auto t0 = std::chrono::steady_clock::now();
         auto last_frame_t = t0;
-        auto invoke_player_toggle = [&](const char* method_name) {
-            unitas_vm_class_t cls_type = 0, cls_sp = 0;
-            unitas_vm_method_t m_get_type = 0, m_get_svc = 0, m_toggle = 0;
-            if (host->vtable->find_class(host, asm_mscorlib, "System", "Type", &cls_type) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_method(host, cls_type, "GetType", 1u, &m_get_type) !=
-                    UNITAS_SCRIPT_OK ||
-                cls_eng == 0 ||
-                host->vtable->find_method(host, cls_eng, "GetService", 1u, &m_get_svc) !=
-                    UNITAS_SCRIPT_OK ||
-                asm_nani == 0 ||
-                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptPlayer", &cls_sp) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_method(host, cls_sp, method_name, 0u, &m_toggle) !=
-                    UNITAS_SCRIPT_OK) {
-                std::printf("[INPUT] %s lookup failed\n", method_name);
-                return;
-            }
-            const char* tname = "Naninovel.IScriptPlayer, Elringus.Naninovel.Runtime";
-            unitas_value_t targ{};
-            targ.kind = UNITAS_VAL_UTF8_VIEW;
-            targ.as.utf8 = {tname, std::strlen(tname)};
-            unitas_value_t tres{};
-            err_buf[0] = '\0';
-            if (host->vtable->invoke_method(host, m_get_type, UNITAS_VM_HANDLE_NULL, 1u, &targ,
-                                            &tres, &err) != UNITAS_SCRIPT_OK ||
-                tres.as.obj == UNITAS_VM_HANDLE_NULL) {
-                std::printf("[INPUT] Type.GetType failed: %s\n", err_buf);
-                return;
-            }
-            unitas_value_t sres{};
-            err_buf[0] = '\0';
-            if (host->vtable->invoke_method(host, m_get_svc, UNITAS_VM_HANDLE_NULL, 1u, &tres,
-                                            &sres, &err) != UNITAS_SCRIPT_OK ||
-                sres.as.obj == UNITAS_VM_HANDLE_NULL) {
-                std::printf("[INPUT] Engine.GetService(IScriptPlayer) failed: %s\n", err_buf);
-                return;
-            }
-            err_buf[0] = '\0';
-            const auto tr = host->vtable->invoke_method(host, m_toggle, sres.as.obj, 0u, nullptr,
-                                                        nullptr, &err);
-            std::printf("[INPUT] ScriptPlayer.%s ok=%d %s\n", method_name,
-                        tr == UNITAS_SCRIPT_OK ? 1 : 0, err_buf);
-        };
-
-        auto log_script_status = [&](int frame) {
-            unitas_vm_class_t cls_type = 0, cls_sp = 0;
-            unitas_vm_method_t m_get_type = 0, m_get_svc = 0;
-            if (host->vtable->find_class(host, asm_mscorlib, "System", "Type", &cls_type) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_method(host, cls_type, "GetType", 1u, &m_get_type) !=
-                    UNITAS_SCRIPT_OK ||
-                cls_eng == 0 ||
-                host->vtable->find_method(host, cls_eng, "GetService", 1u, &m_get_svc) !=
-                    UNITAS_SCRIPT_OK ||
-                asm_nani == 0 ||
-                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptPlayer", &cls_sp) !=
-                    UNITAS_SCRIPT_OK) {
-                return;
-            }
-            const char* tname = "Naninovel.IScriptPlayer, Elringus.Naninovel.Runtime";
-            unitas_value_t targ{};
-            targ.kind = UNITAS_VAL_UTF8_VIEW;
-            targ.as.utf8 = {tname, std::strlen(tname)};
-            unitas_value_t tres{}, sres{};
-            if (host->vtable->invoke_method(host, m_get_type, UNITAS_VM_HANDLE_NULL, 1u, &targ,
-                                            &tres, &err) != UNITAS_SCRIPT_OK ||
-                tres.as.obj == UNITAS_VM_HANDLE_NULL ||
-                host->vtable->invoke_method(host, m_get_svc, UNITAS_VM_HANDLE_NULL, 1u, &tres,
-                                            &sres, &err) != UNITAS_SCRIPT_OK ||
-                sres.as.obj == UNITAS_VM_HANDLE_NULL) {
-                return;
-            }
-            auto get_b = [&](const char* mn) -> int {
-                unitas_vm_method_t m = 0;
-                if (host->vtable->find_method(host, cls_sp, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
-                    return -1;
-                }
-                unitas_value_t rv{};
-                if (host->vtable->invoke_method(host, m, sres.as.obj, 0u, nullptr, &rv, &err) !=
-                    UNITAS_SCRIPT_OK) {
-                    return -1;
-                }
-                return rv.as.b ? 1 : 0;
-            };
-            auto get_i = [&](const char* mn) -> int {
-                unitas_vm_method_t m = 0;
-                if (host->vtable->find_method(host, cls_sp, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
-                    return -1;
-                }
-                unitas_value_t rv{};
-                if (host->vtable->invoke_method(host, m, sres.as.obj, 0u, nullptr, &rv, &err) !=
-                    UNITAS_SCRIPT_OK) {
-                    return -1;
-                }
-                return rv.as.i32;
-            };
-            auto get_obj_str = [&](unitas_vm_class_t cls, unitas_vm_object_t obj,
-                                   const char* mn) -> std::string {
-                unitas_vm_method_t m = 0;
-                if (host->vtable->find_method(host, cls, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
-                    return "?";
-                }
-                unitas_value_t rv{};
-                if (host->vtable->invoke_method(host, m, obj, 0u, nullptr, &rv, &err) !=
-                        UNITAS_SCRIPT_OK ||
-                    rv.as.obj == UNITAS_VM_HANDLE_NULL) {
-                    return "null";
-                }
-                unitas_vm_class_t sc = 0;
-                if (host->vtable->get_object_class(host, rv.as.obj, &sc) != UNITAS_SCRIPT_OK) {
-                    return "obj";
-                }
-                unitas_vm_method_t m_ts = 0;
-                if (host->vtable->find_method(host, sc, "ToString", 0u, &m_ts) !=
-                    UNITAS_SCRIPT_OK) {
-                    return "obj";
-                }
-                unitas_value_t sv{};
-                if (host->vtable->invoke_method(host, m_ts, rv.as.obj, 0u, nullptr, &sv, &err) !=
-                        UNITAS_SCRIPT_OK ||
-                    sv.as.obj == UNITAS_VM_HANDLE_NULL) {
-                    return "obj";
-                }
-                unitas_vm_class_t str_c = 0;
-                unitas_vm_method_t m_len = 0, m_ch = 0;
-                if (host->vtable->get_object_class(host, sv.as.obj, &str_c) != UNITAS_SCRIPT_OK ||
-                    host->vtable->find_method(host, str_c, "get_Length", 0u, &m_len) !=
-                        UNITAS_SCRIPT_OK ||
-                    host->vtable->find_method(host, str_c, "get_Chars", 1u, &m_ch) !=
-                        UNITAS_SCRIPT_OK) {
-                    return "str";
-                }
-                unitas_value_t lv{};
-                if (host->vtable->invoke_method(host, m_len, sv.as.obj, 0u, nullptr, &lv, &err) !=
-                    UNITAS_SCRIPT_OK) {
-                    return "str";
-                }
-                std::string out;
-                const int n = std::min(lv.as.i32, 96);
-                out.reserve(static_cast<size_t>(std::max(0, n)));
-                for (int i = 0; i < n; ++i) {
-                    unitas_value_t idx{};
-                    idx.kind = UNITAS_VAL_I32;
-                    idx.as.i32 = i;
-                    unitas_value_t cv{};
-                    if (host->vtable->invoke_method(host, m_ch, sv.as.obj, 1u, &idx, &cv, &err) !=
-                        UNITAS_SCRIPT_OK) {
-                        break;
-                    }
-                    out.push_back(cv.as.i32 < 0x80 ? static_cast<char>(cv.as.i32) : '?');
-                }
-                return out;
-            };
-            std::string track_info;
-            unitas_vm_method_t m_mt = 0;
-            unitas_vm_class_t cls_tr = 0;
-            if (host->vtable->find_method(host, cls_sp, "get_MainTrack", 0u, &m_mt) ==
-                    UNITAS_SCRIPT_OK &&
-                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptTrack", &cls_tr) ==
-                    UNITAS_SCRIPT_OK) {
-                unitas_value_t tv{};
-                if (host->vtable->invoke_method(host, m_mt, sres.as.obj, 0u, nullptr, &tv, &err) ==
-                        UNITAS_SCRIPT_OK &&
-                    tv.as.obj != UNITAS_VM_HANDLE_NULL) {
-                    unitas_vm_method_t m_pi = 0;
-                    int pidx = -1;
-                    if (host->vtable->find_method(host, cls_tr, "get_PlayedIndex", 0u, &m_pi) ==
-                        UNITAS_SCRIPT_OK) {
-                        unitas_value_t piv{};
-                        if (host->vtable->invoke_method(host, m_pi, tv.as.obj, 0u, nullptr, &piv,
-                                                        &err) == UNITAS_SCRIPT_OK) {
-                            pidx = piv.as.i32;
-                        }
-                    }
-                    const std::string pcmd = get_obj_str(cls_tr, tv.as.obj, "get_PlayedCommand");
-                    std::string pscr = "?";
-                    {
-                        unitas_vm_method_t m_ps = 0;
-                        if (host->vtable->find_method(host, cls_tr, "get_PlayedScript", 0u,
-                                                      &m_ps) == UNITAS_SCRIPT_OK) {
-                            unitas_value_t sv{};
-                            if (host->vtable->invoke_method(host, m_ps, tv.as.obj, 0u, nullptr, &sv,
-                                                            &err) == UNITAS_SCRIPT_OK) {
-                                if (!sv.as.obj) {
-                                    pscr = "null";
-                                } else {
-                                    unitas_vm_class_t sc = 0;
-                                    if (host->vtable->get_object_class(host, sv.as.obj, &sc) ==
-                                        UNITAS_SCRIPT_OK) {
-                                        pscr = get_obj_str(sc, sv.as.obj, "get_Path");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    track_info = " script=\"" + pscr + "\" idx=" + std::to_string(pidx) +
-                                 " cmd=\"" + pcmd + "\"";
-                }
-            }
-            std::printf("[SCRIPT] frame=%d tracks=%d playing=%d any=%d await=%d auto=%d skip=%d "
-                        "played_cmds=%d%s\n",
-                        frame, get_i("get_TrackCount"), get_b("get_Playing"),
-                        get_b("IsAnyPlaying"), get_b("IsAnyTrackAwaitingInput"),
-                        get_b("get_AutoPlaying"), get_b("get_Skipping"),
-                        get_i("get_PlayedCommandsCount"), track_info.c_str());
-        };
-
-        auto invoke_play_script = [&](const std::string& spec) {
-            std::string sname = spec;
-            int start_idx = 0;
-            if (const auto colon = spec.find(':'); colon != std::string::npos) {
-                sname = spec.substr(0, colon);
-                start_idx = std::max(0, std::atoi(spec.substr(colon + 1).c_str()));
-            }
-            unitas_vm_class_t cls_type = 0, cls_sp = 0, cls_tr = 0;
-            unitas_vm_method_t m_gt = 0, m_gs = 0, m_mt = 0, m_load = 0;
-            if (host->vtable->find_class(host, asm_mscorlib, "System", "Type", &cls_type) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_method(host, cls_type, "GetType", 1u, &m_gt) !=
-                    UNITAS_SCRIPT_OK ||
-                cls_eng == 0 ||
-                host->vtable->find_method(host, cls_eng, "GetService", 1u, &m_gs) !=
-                    UNITAS_SCRIPT_OK ||
-                asm_nani == 0 ||
-                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptPlayer", &cls_sp) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_method(host, cls_sp, "get_MainTrack", 0u, &m_mt) !=
-                    UNITAS_SCRIPT_OK ||
-                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptTrack", &cls_tr) !=
-                    UNITAS_SCRIPT_OK) {
-                std::printf("[SCRIPT] lookup failed\n");
-                return;
-            }
-            // Also find LoadAndPlay(string, int) on ScriptPlayerExtensions or ScriptPlayer/Track.
-            unitas_vm_class_t cls_sm = 0;
-            unitas_vm_method_t m_ldr = 0;
-            (void)host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptManager", &cls_sm);
-            const char* tp_sp = "Naninovel.IScriptPlayer, Elringus.Naninovel.Runtime";
-            const char* tp_sm = "Naninovel.IScriptManager, Elringus.Naninovel.Runtime";
-            auto get_svc = [&](const char* tn) -> unitas_vm_object_t {
-                unitas_value_t ta{}, tr{}, sr{};
-                ta.kind = UNITAS_VAL_UTF8_VIEW;
-                ta.as.utf8 = {tn, std::strlen(tn)};
-                if (host->vtable->invoke_method(host, m_gt, UNITAS_VM_HANDLE_NULL, 1u, &ta, &tr,
-                                                &err) != UNITAS_SCRIPT_OK) {
-                    return UNITAS_VM_HANDLE_NULL;
-                }
-                if (host->vtable->invoke_method(host, m_gs, UNITAS_VM_HANDLE_NULL, 1u, &tr, &sr,
-                                                &err) != UNITAS_SCRIPT_OK) {
-                    return UNITAS_VM_HANDLE_NULL;
-                }
-                return sr.as.obj;
-            };
-            const unitas_vm_object_t sp_obj = get_svc(tp_sp);
-            const unitas_vm_object_t sm_obj = get_svc(tp_sm);
-            if (!sp_obj || !sm_obj) {
-                std::printf("[SCRIPT] services null sp=%llu sm=%llu\n",
-                            static_cast<unsigned long long>(sp_obj),
-                            static_cast<unsigned long long>(sm_obj));
-                return;
-            }
-            // Load via IScriptManager.ScriptLoader -> GetLoadedOrNull(sname) or Load(sname).
-            if (host->vtable->find_method(host, cls_sm, "get_ScriptLoader", 0u, &m_ldr) !=
-                UNITAS_SCRIPT_OK) {
-                return;
-            }
-            unitas_value_t ldr_v{};
-            if (host->vtable->invoke_method(host, m_ldr, sm_obj, 0u, nullptr, &ldr_v, &err) !=
-                    UNITAS_SCRIPT_OK ||
-                !ldr_v.as.obj) {
-                return;
-            }
-            unitas_vm_class_t cls_ldr = 0;
-            unitas_vm_method_t m_get_loaded = 0;
-            if (host->vtable->get_object_class(host, ldr_v.as.obj, &cls_ldr) != UNITAS_SCRIPT_OK) {
-                return;
-            }
-            (void)host->vtable->find_method(host, cls_ldr, "GetLoaded", 1u, &m_get_loaded);
-            if (!m_get_loaded) {
-                std::printf("[SCRIPT] GetLoaded missing on ScriptLoader\n");
-                return;
-            }
-            unitas_value_t sa{};
-            sa.kind = UNITAS_VAL_UTF8_VIEW;
-            sa.as.utf8 = {sname.c_str(), sname.size()};
-            unitas_value_t scr_v{};
-            err_buf[0] = '\0';
-            if (host->vtable->invoke_method(host, m_get_loaded, ldr_v.as.obj, 1u, &sa, &scr_v,
-                                            &err) != UNITAS_SCRIPT_OK ||
-                !scr_v.as.obj) {
-                std::printf("[SCRIPT] GetLoaded('%s') null/err: %s\n", sname.c_str(), err_buf);
-                return;
-            }
-            unitas_value_t tr_v{};
-            if (host->vtable->invoke_method(host, m_mt, sp_obj, 0u, nullptr, &tr_v, &err) !=
-                    UNITAS_SCRIPT_OK ||
-                !tr_v.as.obj) {
-                return;
-            }
-            if (host->vtable->find_method(host, cls_tr, "Play", 2u, &m_load) != UNITAS_SCRIPT_OK) {
-                return;
-            }
-            unitas_value_t pargs[2]{};
-            pargs[0].kind = UNITAS_VAL_UTF8_VIEW;
-            pargs[0].as.utf8 = {sname.c_str(), sname.size()};
-            pargs[1].kind = UNITAS_VAL_I32;
-            pargs[1].as.i32 = start_idx;
-            err_buf[0] = '\0';
-            const auto pr = host->vtable->invoke_method(host, m_load, tr_v.as.obj, 2u, pargs,
-                                                        nullptr, &err);
-            std::printf("[INPUT] MainTrack.Play('%s', %d) -> status=%d %s\n", sname.c_str(),
-                        start_idx, static_cast<int>(pr), err_buf);
-        };
-        bool played_custom_script = false;
-        bool printer_awoken = false;
-        bool title_ui_awoken = false;
+        constexpr double kSplashDurationMs = 1200.0;
+        bool splash_active = !skip_splash;
+        double splash_elapsed_ms = 0.0;
+        int64_t loading_hold_until_ms = 0;
         int frame_idx = 0;
-        int32_t nani_inited = 0;
         bool quit_requested = false;
-        bool trigger_new_game_now = false;
-        bool toggle_auto_now = false;
-        bool toggle_skip_now = false;
-        bool applied_mode_flags = false;
+        std::vector<HitButton> hit_buttons;
+        uint64_t button_clicks = 0;
+        size_t last_ui_quads = 0;
+        size_t last_ui_texts = 0;
+        size_t last_buttons = 0;
 
         while (!quit_requested && window.visible &&
                (max_frames == 0 || frame_idx < max_frames)) {
             @autoreleasepool {
+                const NSSize bsz = view.bounds.size;
+                const uint32_t cur_w =
+                    static_cast<uint32_t>(std::max<CGFloat>(1.0, bsz.width * scale));
+                const uint32_t cur_h =
+                    static_cast<uint32_t>(std::max<CGFloat>(1.0, bsz.height * scale));
+                obj_bridge.set_screen_size(static_cast<int32_t>(cur_w),
+                                           static_cast<int32_t>(cur_h));
+
+                auto update_mouse_coords = [&](NSEvent* ev) {
+                    const NSPoint pt = [view convertPoint:ev.locationInWindow fromView:nil];
+                    const float px = static_cast<float>(pt.x * scale);
+                    const float py_unity = static_cast<float>(pt.y * scale);
+                    obj_bridge.set_pointer_pos(px, py_unity);
+                    return std::pair<float, float>{px, static_cast<float>(cur_h) - py_unity};
+                };
+
                 NSEvent* ev = nil;
                 while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                 untilDate:nil
                                                    inMode:NSDefaultRunLoopMode
                                                   dequeue:YES]) != nil) {
-                    if (ev.type == NSEventTypeKeyDown && !ev.isARepeat) {
-                        if (ev.keyCode == 53 /* Escape */) {
-                            quit_requested = true;
-                        } else if (ev.keyCode == 36 /* Return */ || ev.keyCode == 45 /* N */) {
-                            trigger_new_game_now = true;
-                        } else if (ev.keyCode == 0 /* A */) {
-                            toggle_auto_now = true;
-                        } else if (ev.keyCode == 1 /* S */) {
-                            toggle_skip_now = true;
+                    switch (ev.type) {
+                        case NSEventTypeMouseMoved:
+                        case NSEventTypeLeftMouseDragged:
+                        case NSEventTypeRightMouseDragged:
+                            (void)update_mouse_coords(ev);
+                            break;
+                        case NSEventTypeLeftMouseDown: {
+                            const auto [mx, my_top] = update_mouse_coords(ev);
+                            obj_bridge.set_mouse_button(0, true);
+                            if (splash_active) {
+                                splash_active = false;
+                            } else {
+                                for (auto it = hit_buttons.rbegin(); it != hit_buttons.rend();
+                                     ++it) {
+                                    const auto& rc = it->rect;
+                                    if (mx >= rc.x && mx <= rc.x + rc.width &&
+                                        my_top >= rc.y && my_top <= rc.y + rc.height) {
+                                        err_buf[0] = '\0';
+                                        const bool ok = obj_bridge.invoke_button_click(
+                                            host, it->comp, &err);
+                                        ++button_clicks;
+                                        std::printf("[UI] Button.onClick name=\"%s\" ok=%d %s\n",
+                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
                         }
+                        case NSEventTypeLeftMouseUp:
+                            (void)update_mouse_coords(ev);
+                            obj_bridge.set_mouse_button(0, false);
+                            break;
+                        case NSEventTypeRightMouseDown:
+                            (void)update_mouse_coords(ev);
+                            obj_bridge.set_mouse_button(1, true);
+                            break;
+                        case NSEventTypeRightMouseUp:
+                            (void)update_mouse_coords(ev);
+                            obj_bridge.set_mouse_button(1, false);
+                            break;
+                        case NSEventTypeScrollWheel:
+                            obj_bridge.set_scroll_delta(static_cast<float>(ev.scrollingDeltaX),
+                                                        static_cast<float>(ev.scrollingDeltaY));
+                            break;
+                        case NSEventTypeKeyDown:
+                            if (!ev.isARepeat) {
+                                if (ev.keyCode == 53 /* Escape */) {
+                                    quit_requested = true;
+                                } else {
+                                    if (splash_active) splash_active = false;
+                                    const int kc = map_nsevent_to_unity_keycode(ev);
+                                    if (kc != 0) obj_bridge.set_key(kc, true);
+                                }
+                            }
+                            break;
+                        case NSEventTypeKeyUp: {
+                            const int kc = map_nsevent_to_unity_keycode(ev);
+                            if (kc != 0) obj_bridge.set_key(kc, false);
+                            break;
+                        }
+                        default:
+                            break;
                     }
                     [NSApp sendEvent:ev];
                 }
                 if (quit_requested) break;
-                if (nani_inited != 0 && !applied_mode_flags &&
-                    (trigger_new_game_frame < 0 || frame_idx > trigger_new_game_frame + 5)) {
-                    applied_mode_flags = true;
-                    if (enable_auto_play) toggle_auto_now = true;
-                    if (enable_skip) toggle_skip_now = true;
-                }
-                if (nani_inited != 0 && toggle_auto_now) {
-                    toggle_auto_now = false;
-                    invoke_player_toggle("ToggleAutoPlay");
-                }
-                if (nani_inited != 0 && toggle_skip_now) {
-                    toggle_skip_now = false;
-                    invoke_player_toggle("ToggleSkip");
-                }
-                if (nani_inited != 0 &&
-                    (trigger_new_game_now ||
-                     (trigger_new_game_frame >= 0 && frame_idx == trigger_new_game_frame))) {
-                    trigger_new_game_now = false;
-                    err_buf[0] = '\0';
-                    const bool ctp_aw = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.ClickThroughPanel", "Awake", &err);
-                    std::printf("[INPUT] ClickThroughPanel.Awake ok=%d %s\n", ctp_aw ? 1 : 0,
-                                err_buf);
-                    if (!title_ui_awoken) {
-                        err_buf[0] = '\0';
-                        const bool tm_aw = obj_bridge.invoke_behaviour_method(
-                            host, "Naninovel.UI.TitleMenu", "Awake", &err);
-                        std::printf("[INPUT] TitleMenu.Awake ok=%d %s\n", tm_aw ? 1 : 0, err_buf);
-                        title_ui_awoken = tm_aw;
-                    }
-                    err_buf[0] = '\0';
-                    const bool aw_ok = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.TitleNewGameButton", "Awake", &err);
-                    std::printf("[INPUT] TitleNewGameButton.Awake ok=%d %s\n", aw_ok ? 1 : 0,
-                                err_buf);
-                    err_buf[0] = '\0';
-                    const bool st_ok = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.TitleNewGameButton", "Start", &err);
-                    std::printf("[INPUT] TitleNewGameButton.Start ok=%d %s\n", st_ok ? 1 : 0,
-                                err_buf);
-                    err_buf[0] = '\0';
-                    const bool ok = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.TitleNewGameButton", "OnButtonClick", &err);
-                    std::printf("[INPUT] TitleNewGameButton.OnButtonClick frame=%d ok=%d %s\n",
-                                frame_idx, ok ? 1 : 0, err_buf);
-                }
 
                 const auto now = std::chrono::steady_clock::now();
                 const float dt = std::clamp(
                     std::chrono::duration<float>(now - last_frame_t).count(), 1.0f / 240.0f, 0.1f);
                 last_frame_t = now;
+                const int64_t total_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
+
+                if (splash_active) {
+                    splash_elapsed_ms += static_cast<double>(dt) * 1000.0;
+                    if (splash_elapsed_ms >= kSplashDurationMs) {
+                        splash_active = false;
+                    }
+                }
 
                 // Release LeanCLR cooperative execution lock briefly so ThreadPool async IO runs.
-                if (m_sleep != 0 && (nani_inited == 0 || frame_idx < 30)) {
+                if (m_sleep != 0 && frame_idx < 30) {
                     unitas_value_t ms_arg{};
                     ms_arg.kind = UNITAS_VAL_I32;
-                    ms_arg.as.i32 = (nani_inited == 0) ? 5 : 2;
+                    ms_arg.as.i32 = (frame_idx < 10) ? 5 : 2;
                     (void)host->vtable->invoke_method(host, m_sleep, UNITAS_VM_HANDLE_NULL, 1u,
                                                       &ms_arg, nullptr, &err);
                 }
 
                 (void)runtime.step_frame(dt);
                 obj_bridge.pump_async_operations(host);
+                obj_bridge.awaken_instantiated_behaviours(host);
                 obj_bridge.tick_behaviour_update(host);
                 if (m_aw_upd != 0) {
-                    err_buf[0] = '\0';
-                    const auto ur = host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL,
-                                                                0u, nullptr, nullptr, &err);
-                    if (ur != UNITAS_SCRIPT_OK) {
-                        std::printf("[AW_UPD] status=%d %s\n", static_cast<int>(ur), err_buf);
-                    }
+                    (void)host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL, 0u,
+                                                      nullptr, nullptr, &err);
                 }
                 if (m_aw_eof != 0) {
-                    err_buf[0] = '\0';
-                    const auto er = host->vtable->invoke_method(host, m_aw_eof, UNITAS_VM_HANDLE_NULL,
-                                                                0u, nullptr, nullptr, &err);
-                    if (er != UNITAS_SCRIPT_OK) {
-                        std::printf("[AW_EOF] status=%d %s\n", static_cast<int>(er), err_buf);
-                    }
+                    (void)host->vtable->invoke_method(host, m_aw_eof, UNITAS_VM_HANDLE_NULL, 0u,
+                                                      nullptr, nullptr, &err);
                 }
                 if (m_sync_exec != 0) {
-                    err_buf[0] = '\0';
-                    const auto sr = host->vtable->invoke_method(
-                        host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
-                    if (sr != UNITAS_SCRIPT_OK) {
-                        std::printf("[SYNC] status=%d %s\n", static_cast<int>(sr), err_buf);
-                    }
+                    (void)host->vtable->invoke_method(host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u,
+                                                      nullptr, nullptr, &err);
                 }
 
-                if (nani_inited == 0 && m_eng_inited != 0) {
-                    unitas_value_t fv{};
-                    if (host->vtable->invoke_method(host, m_eng_inited, UNITAS_VM_HANDLE_NULL, 0u,
-                                                    nullptr, &fv, &err) == UNITAS_SCRIPT_OK &&
-                        fv.as.b != 0) {
-                        nani_inited = 1;
-                        std::printf("[BOOT] Naninovel.Engine.Initialized=1 at frame=%d\n",
-                                    frame_idx);
-                    }
-                }
-
-                // Lazy Texture2D upload helper shared by bound Materials and UGUI Sprites/RawImages.
+                // Lazy Texture2D upload helper shared by Materials and UGUI Sprites/RawImages.
                 auto ensure_gpu_texture = [&](const std::string& fkey, int64_t pid,
                                               int name_id) -> const GpuTextureEntry* {
                     if (fkey.empty() || pid == 0) return nullptr;
@@ -1004,10 +934,12 @@ int main(int argc, char** argv) {
                     return &it->second;
                 };
 
-                // Process newly bound Texture2D assets on the main thread and upload to Metal.
                 for (const auto& req : tex_queue) {
                     const auto* entry = ensure_gpu_texture(req.file_key, req.path_id, req.name_id);
-                    if (entry && entry->width >= 256u && entry->height >= 256u) {
+                    if (entry && entry->width >= 640u && entry->height >= 480u) {
+                        active_bg_key = req.file_key + "#" + std::to_string(req.path_id);
+                    } else if (entry && active_bg_key.empty() && entry->width >= 256u &&
+                               entry->height >= 256u) {
                         active_bg_key = req.file_key + "#" + std::to_string(req.path_id);
                     }
                 }
@@ -1017,198 +949,361 @@ int main(int argc, char** argv) {
                 if (audio_ready) audio.update(dt);
 #endif
 
-                const NSSize bsz = view.bounds.size;
-                const uint32_t cur_w =
-                    static_cast<uint32_t>(std::max<CGFloat>(1.0, bsz.width * scale));
-                const uint32_t cur_h =
-                    static_cast<uint32_t>(std::max<CGFloat>(1.0, bsz.height * scale));
                 metal.resize(cur_w, cur_h);
-
                 metal.begin_frame(
                     unitas::FrameClearParams{{0.05f, 0.06f, 0.10f, 1.0f}, true, true});
-                if (!active_bg_key.empty()) {
-                    const auto& tex = gpu_textures.at(active_bg_key);
-                    const float vw = static_cast<float>(cur_w);
-                    const float vh = static_cast<float>(cur_h);
-                    const float src_aspect =
-                        static_cast<float>(tex.width) / static_cast<float>(tex.height);
-                    const float dst_aspect = vw / vh;
-                    float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
-                    if (src_aspect > dst_aspect) {
-                        qh = vw / src_aspect;
-                        qy = (vh - qh) * 0.5f;
-                    } else {
-                        qw = vh * src_aspect;
-                        qx = (vw - qw) * 0.5f;
-                    }
-                    metal.draw_quad(unitas::QuadDrawCmd{
-                        tex.handle,
-                        unitas::Rect{qx, qy, qw, qh},
-                        unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                        unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
-                    });
-                }
-                // Composite active UGUI Canvas hierarchies (TitleUI / Dialogue / etc.) via
-                // solve_rect_transform + Unity bottom-left Sprite UV conversion.
-                std::vector<unitas::UiQuadItem> ui_quads;
-                const unitas::Rect root_rect{0.0f, 0.0f, static_cast<float>(cur_w),
-                                             static_cast<float>(cur_h)};
-                auto walk_ui = [&](auto&& fn, const unitas::NativeAssetObject* go,
-                                   const unitas::Rect& parent_rect, float parent_alpha,
-                                   int depth) -> void {
-                    if (!go || !go->active_self || depth > 24) return;
-                    const unitas::NativeAssetObject* tr = go->transform;
-                    if (!tr || tr->class_id != 224) return;
-                    float eff_alpha = parent_alpha;
-                    for (const auto* comp : go->components) {
-                        if (comp && comp->class_id == 225 && comp->enabled) {
-                            eff_alpha = unitas::combine_canvas_group_alpha(
-                                eff_alpha, comp->canvas_alpha, comp->canvas_ignore_parent_groups);
-                        }
-                    }
-                    if (eff_alpha <= 0.01f) return;
 
-                    // Scale Unity reference pixel deltas relative to 1920x1080 canvas baseline.
-                    const float ui_scale = static_cast<float>(cur_h) / 1080.0f;
-                    unitas::UiRectInput ri{};
-                    ri.anchor_min = tr->anchor_min;
-                    ri.anchor_max = tr->anchor_max;
-                    ri.anchored_position = {tr->anchored_position.x * ui_scale,
-                                            tr->anchored_position.y * ui_scale};
-                    ri.size_delta = {tr->size_delta.x * ui_scale, tr->size_delta.y * ui_scale};
-                    ri.pivot = tr->pivot;
-                    const unitas::Rect rect = unitas::solve_rect_transform(parent_rect, ri);
-
-                    for (const auto* comp : go->components) {
-                        if (!comp || !comp->enabled || !comp->ui_has_graphic) continue;
-                        if (comp->ui_color.a <= 0.01f) continue;
-                        unitas::TextureHandle th = unitas::kNullTextureHandle;
-                        unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
-                        if (!comp->ui_is_raw_image && comp->ui_sprite &&
-                            comp->ui_sprite->class_id == 213) {
-                            if (const auto* te = ensure_gpu_texture(
-                                    comp->ui_sprite->sprite_tex_file_key,
-                                    comp->ui_sprite->sprite_tex_path_id, -1)) {
-                                th = te->handle;
-                                uv = unitas::sprite_rect_to_top_down_uv(
-                                    comp->ui_sprite->sprite_rect, te->width, te->height);
-                            }
-                        } else if (comp->ui_is_raw_image && comp->ui_texture &&
-                                   comp->ui_texture->class_id == 28) {
-                            if (const auto* te = ensure_gpu_texture(
-                                    comp->ui_texture->file_key, comp->ui_texture->path_id, -1)) {
-                                th = te->handle;
-                                uv = comp->ui_uv_rect;
-                            }
-                        } else {
-                            continue; // Skip untextured hit-target Images.
-                        }
-                        if (th != unitas::kNullTextureHandle) {
-                            ui_quads.push_back(unitas::UiQuadItem{th, rect, uv, comp->ui_color,
-                                                                  eff_alpha});
-                        }
-                    }
-                    for (const auto* ch_tr : tr->children) {
-                        if (ch_tr && ch_tr->owner_go) {
-                            fn(fn, ch_tr->owner_go, rect, eff_alpha, depth + 1);
-                        }
-                    }
-                };
-                for (const auto& up : obj_bridge.objects()) {
-                    const auto* go = up.get();
-                    if (!go || go->class_id != 1 || !go->active_self || !go->transform ||
-                        go->transform->class_id != 224) {
-                        continue;
-                    }
-                    bool has_canvas = false;
-                    bool touched_visible = false;
-                    bool has_cg = false;
-                    for (const auto* c : go->components) {
-                        if (!c) continue;
-                        if (c->class_id == 223 && c->enabled) has_canvas = true;
-                        if (c->class_id == 225 && c->enabled) {
-                            has_cg = true;
-                            if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
-                                touched_visible = true;
-                            }
-                        }
-                    }
-                    if (!has_canvas) continue;
-                    // Skip nested sub-canvases already rendered inside an ancestor Canvas.
-                    bool ancestor_canvas = false;
-                    for (const auto* p = go->transform->parent; p; p = p->parent) {
-                        if (!p->owner_go) continue;
-                        for (const auto* c : p->owner_go->components) {
-                            if (c && c->class_id == 223 && c->enabled) {
-                                ancestor_canvas = true;
-                                break;
-                            }
-                        }
-                        if (ancestor_canvas) break;
-                    }
-                    if (ancestor_canvas) continue;
-                    // Only render canvases explicitly activated by runtime (or LoadingUI during boot)
-                    // so un-awakened UI prefabs stored at alpha=1 in assets do not overlap.
-                    const bool allow_boot_loading =
-                        (nani_inited == 0 && go->name_utf8 == "LoadingUI");
-                    if (!allow_boot_loading && !(has_cg && touched_visible)) {
-                        continue;
-                    }
-                    walk_ui(walk_ui, go, root_rect, 1.0f, 0);
-                }
-                if (!ui_quads.empty()) {
-                    unitas::submit_ui_quads(metal, ui_quads);
-                    static size_t last_ui_count = 0;
-                    if (ui_quads.size() != last_ui_count) {
-                        last_ui_count = ui_quads.size();
-                        std::printf("[UI] submitted %zu UGUI quads at frame=%d\n",
-                                    ui_quads.size(), frame_idx);
-                    }
-                }
-                // Subtle translucent bottom status strip.
+                hit_buttons.clear();
                 const float vw = static_cast<float>(cur_w);
                 const float vh = static_cast<float>(cur_h);
-                const float bar_h = std::max(20.0f, vh * 0.045f);
+
+                if (splash_active) {
+                    const double t = splash_elapsed_ms / kSplashDurationMs;
+                    float alpha = 1.0f;
+                    if (t < 0.25) alpha = static_cast<float>(t / 0.25);
+                    else if (t > 0.75) alpha = static_cast<float>((1.0 - t) / 0.25);
+                    alpha = std::clamp(alpha, 0.0f, 1.0f);
+
+                    const float title_px = std::clamp(vh * 0.075f, 28.0f, 72.0f);
+                    if (const auto* te = get_or_create_text_tex(
+                            app_info.product, title_px, static_cast<uint32_t>(vw * 0.85f),
+                            static_cast<uint32_t>(vh * 0.25f), kCTTextAlignmentCenter)) {
+                        const float tw = static_cast<float>(te->width);
+                        const float th = static_cast<float>(te->height);
+                        metal.draw_quad(unitas::QuadDrawCmd{
+                            te->handle,
+                            unitas::Rect{(vw - tw) * 0.5f, vh * 0.42f - th * 0.5f, tw, th},
+                            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                            unitas::Color{0.96f, 0.97f, 1.0f, alpha},
+                        });
+                    }
+                    const float sub_px = std::clamp(vh * 0.032f, 14.0f, 28.0f);
+                    if (const auto* se = get_or_create_text_tex(
+                            "Powered by Unitas", sub_px, static_cast<uint32_t>(vw * 0.6f),
+                            static_cast<uint32_t>(vh * 0.12f), kCTTextAlignmentCenter)) {
+                        const float sw = static_cast<float>(se->width);
+                        const float sh = static_cast<float>(se->height);
+                        metal.draw_quad(unitas::QuadDrawCmd{
+                            se->handle,
+                            unitas::Rect{(vw - sw) * 0.5f, vh * 0.54f - sh * 0.5f, sw, sh},
+                            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                            unitas::Color{0.62f, 0.72f, 0.92f, alpha * 0.9f},
+                        });
+                    }
+                } else {
+                    if (!active_bg_key.empty()) {
+                        const auto& tex = gpu_textures.at(active_bg_key);
+                        const float src_aspect =
+                            static_cast<float>(tex.width) / static_cast<float>(tex.height);
+                        const float dst_aspect = vw / vh;
+                        float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
+                        if (src_aspect > dst_aspect) {
+                            qh = vw / src_aspect;
+                            qy = (vh - qh) * 0.5f;
+                        } else {
+                            qw = vh * src_aspect;
+                            qx = (vw - qw) * 0.5f;
+                        }
+                        metal.draw_quad(unitas::QuadDrawCmd{
+                            tex.handle,
+                            unitas::Rect{qx, qy, qw, qh},
+                            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                            unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
+                        });
+                    }
+
+                    // Collect & sort active root Canvases by sortingOrder.
+                    struct RootCanvas {
+                        const unitas::NativeAssetObject* go = nullptr;
+                        int32_t sorting_order = 0;
+                        bool is_loading = false;
+                    };
+                    std::vector<RootCanvas> root_canvases;
+                    for (const auto& up : obj_bridge.objects()) {
+                        const auto* go = up.get();
+                        if (!go || go->class_id != 1 || !go->active_self || !go->transform ||
+                            go->transform->class_id != 224) {
+                            continue;
+                        }
+                        bool has_canvas = false;
+                        int32_t sort_order = 0;
+                        bool has_cg = false;
+                        bool touched_visible = false;
+                        for (const auto* c : go->components) {
+                            if (!c) continue;
+                            if (c->class_id == 223 && c->enabled) {
+                                has_canvas = true;
+                                sort_order = c->canvas_sorting_order;
+                            }
+                            if (c->class_id == 225 && c->enabled) {
+                                has_cg = true;
+                                if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
+                                    touched_visible = true;
+                                }
+                            }
+                        }
+                        if (!has_canvas) continue;
+                        bool ancestor_canvas = false;
+                        for (const auto* p = go->transform->parent; p; p = p->parent) {
+                            if (!p->owner_go) continue;
+                            for (const auto* c : p->owner_go->components) {
+                                if (c && c->class_id == 223 && c->enabled) {
+                                    ancestor_canvas = true;
+                                    break;
+                                }
+                            }
+                            if (ancestor_canvas) break;
+                        }
+                        if (ancestor_canvas) continue;
+
+                        const std::string low_name = to_lower_ascii(go->name_utf8);
+                        const bool is_loading = (low_name.find("loading") != std::string::npos);
+                        if (is_loading && touched_visible && min_loading_ms > 0 &&
+                            loading_hold_until_ms == 0) {
+                            loading_hold_until_ms = total_ms + min_loading_ms;
+                        }
+                        const bool hold_loading =
+                            is_loading && min_loading_ms > 0 && total_ms < loading_hold_until_ms;
+                        const bool plain_scene_canvas = !has_cg && !go->is_prefab_template;
+                        if (!(has_cg && touched_visible) && !hold_loading && !plain_scene_canvas) {
+                            continue;
+                        }
+                        root_canvases.push_back(RootCanvas{go, sort_order, is_loading});
+                    }
+                    std::stable_sort(root_canvases.begin(), root_canvases.end(),
+                                     [](const RootCanvas& a, const RootCanvas& b) {
+                                         return a.sorting_order < b.sorting_order;
+                                     });
+
+                    std::vector<unitas::UiQuadItem> ui_quads;
+                    size_t ui_text_count = 0;
+                    const unitas::Rect root_rect{0.0f, 0.0f, vw, vh};
+                    const float ui_scale = vh / 1080.0f;
+
+                    auto compute_rect = [&](const unitas::NativeAssetObject* tr,
+                                            const unitas::Rect& parent_rect) -> unitas::Rect {
+                        unitas::UiRectInput ri{};
+                        ri.anchor_min = tr->anchor_min;
+                        ri.anchor_max = tr->anchor_max;
+                        ri.anchored_position = {tr->anchored_position.x * ui_scale,
+                                                tr->anchored_position.y * ui_scale};
+                        ri.size_delta = {tr->size_delta.x * ui_scale, tr->size_delta.y * ui_scale};
+                        ri.pivot = tr->pivot;
+                        return unitas::solve_rect_transform(parent_rect, ri);
+                    };
+
+                    auto walk_ui = [&](auto&& fn, const unitas::NativeAssetObject* go,
+                                       const unitas::Rect& parent_rect, float parent_alpha,
+                                       bool parent_interactable, bool parent_blocks,
+                                       const unitas::Rect* override_rect, float accum_rot,
+                                       int depth) -> void {
+                        if (!go || !go->active_self || depth > 24) return;
+                        const unitas::NativeAssetObject* tr = go->transform;
+                        if (!tr || tr->class_id != 224) return;
+
+                        float eff_alpha = parent_alpha;
+                        bool eff_interact = parent_interactable;
+                        bool eff_blocks = parent_blocks;
+                        for (const auto* comp : go->components) {
+                            if (comp && comp->class_id == 225 && comp->enabled) {
+                                eff_alpha = unitas::combine_canvas_group_alpha(
+                                    eff_alpha, comp->canvas_alpha,
+                                    comp->canvas_ignore_parent_groups);
+                                eff_interact = comp->canvas_ignore_parent_groups
+                                                   ? comp->canvas_interactable
+                                                   : (eff_interact && comp->canvas_interactable);
+                                eff_blocks = comp->canvas_ignore_parent_groups
+                                                 ? comp->canvas_blocks_raycasts
+                                                 : (eff_blocks && comp->canvas_blocks_raycasts);
+                            }
+                        }
+                        if (eff_alpha <= 0.01f) return;
+
+                        const unitas::Rect rect =
+                            override_rect ? *override_rect : compute_rect(tr, parent_rect);
+                        const float eff_rot =
+                            accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
+
+                        const unitas::LayoutGroupSpec* active_layout = nullptr;
+                        for (const auto* comp : go->components) {
+                            if (!comp || !comp->enabled) continue;
+                            if (comp->layout_group.kind != unitas::LayoutGroupKind::None) {
+                                active_layout = &comp->layout_group;
+                            }
+                            if (comp->is_button && eff_interact && eff_blocks &&
+                                rect.width > 1.0f && rect.height > 1.0f) {
+                                hit_buttons.push_back(HitButton{comp, rect, go->name_utf8});
+                            }
+                            if (comp->ui_has_graphic && comp->ui_color.a > 0.01f) {
+                                unitas::TextureHandle th = unitas::kNullTextureHandle;
+                                unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+                                if (!comp->ui_is_raw_image && comp->ui_sprite &&
+                                    comp->ui_sprite->class_id == 213) {
+                                    if (const auto* te = ensure_gpu_texture(
+                                            comp->ui_sprite->sprite_tex_file_key,
+                                            comp->ui_sprite->sprite_tex_path_id, -1)) {
+                                        th = te->handle;
+                                        uv = unitas::sprite_rect_to_top_down_uv(
+                                            comp->ui_sprite->sprite_rect, te->width, te->height);
+                                    }
+                                } else if (comp->ui_is_raw_image && comp->ui_texture &&
+                                           comp->ui_texture->class_id == 28) {
+                                    if (const auto* te = ensure_gpu_texture(
+                                            comp->ui_texture->file_key, comp->ui_texture->path_id,
+                                            -1)) {
+                                        th = te->handle;
+                                        uv = comp->ui_uv_rect;
+                                    }
+                                }
+                                if (th != unitas::kNullTextureHandle) {
+                                    ui_quads.push_back(unitas::UiQuadItem{
+                                        th, rect, uv, comp->ui_color, eff_alpha, eff_rot});
+                                }
+                            }
+                            if (comp->ui_has_text && comp->ui_text_color.a > 0.01f &&
+                                rect.width >= 8.0f && rect.height >= 8.0f) {
+                                const std::string live = obj_bridge.read_live_ui_text(host, *comp);
+                                if (!live.empty()) {
+                                    const bool is_tmp =
+                                        (comp->script_full_name.find("TMP") != std::string::npos ||
+                                         comp->script_full_name.find("TMPro") != std::string::npos ||
+                                         comp->script_full_name.find("TextMeshPro") !=
+                                             std::string::npos);
+                                    const float px = std::max(10.0f, comp->ui_font_size * ui_scale);
+                                    const CTTextAlignment align =
+                                        map_text_alignment(comp->ui_text_alignment, is_tmp);
+                                    if (const auto* te = get_or_create_text_tex(
+                                            live, px, static_cast<uint32_t>(rect.width),
+                                            static_cast<uint32_t>(rect.height), align)) {
+                                        const float tw = std::min(rect.width,
+                                                                  static_cast<float>(te->width));
+                                        const float th = std::min(rect.height,
+                                                                  static_cast<float>(te->height));
+                                        float tx = rect.x + (rect.width - tw) * 0.5f;
+                                        if (align == kCTTextAlignmentLeft) tx = rect.x;
+                                        else if (align == kCTTextAlignmentRight) {
+                                            tx = rect.x + rect.width - tw;
+                                        }
+                                        const float ty = rect.y + (rect.height - th) * 0.5f;
+                                        ui_quads.push_back(unitas::UiQuadItem{
+                                            te->handle, unitas::Rect{tx, ty, tw, th},
+                                            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                                            comp->ui_text_color, eff_alpha, eff_rot});
+                                        ++ui_text_count;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (active_layout) {
+                            std::vector<const unitas::NativeAssetObject*> active_children;
+                            std::vector<unitas::Vec2> child_sizes;
+                            for (const auto* ch_tr : tr->children) {
+                                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                                    ch_tr->class_id != 224) {
+                                    continue;
+                                }
+                                active_children.push_back(ch_tr->owner_go);
+                                const unitas::Rect nat_r = compute_rect(ch_tr, rect);
+                                child_sizes.push_back(unitas::Vec2{
+                                    std::max(1.0f, nat_r.width), std::max(1.0f, nat_r.height)});
+                            }
+                            unitas::LayoutGroupSpec scaled = *active_layout;
+                            scaled.padding_left *= ui_scale;
+                            scaled.padding_right *= ui_scale;
+                            scaled.padding_top *= ui_scale;
+                            scaled.padding_bottom *= ui_scale;
+                            scaled.spacing *= ui_scale;
+                            scaled.grid_spacing = {scaled.grid_spacing.x * ui_scale,
+                                                   scaled.grid_spacing.y * ui_scale};
+                            scaled.cell_size = {scaled.cell_size.x * ui_scale,
+                                                scaled.cell_size.y * ui_scale};
+                            const auto solved =
+                                unitas::solve_layout_group_children(rect, scaled, child_sizes);
+                            for (size_t ci = 0; ci < active_children.size(); ++ci) {
+                                fn(fn, active_children[ci], rect, eff_alpha, eff_interact,
+                                   eff_blocks, &solved[ci], eff_rot, depth + 1);
+                            }
+                        } else {
+                            for (const auto* ch_tr : tr->children) {
+                                if (ch_tr && ch_tr->owner_go) {
+                                    fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact,
+                                       eff_blocks, nullptr, eff_rot, depth + 1);
+                                }
+                            }
+                        }
+                    };
+
+                    for (const auto& rc : root_canvases) {
+                        walk_ui(walk_ui, rc.go, root_rect, 1.0f, true, true, nullptr, 0.0f, 0);
+                    }
+                    if (!ui_quads.empty()) {
+                        unitas::submit_ui_quads(metal, ui_quads);
+                    }
+                    if (ui_quads.size() != last_ui_quads || ui_text_count != last_ui_texts ||
+                        hit_buttons.size() != last_buttons) {
+                        last_ui_quads = ui_quads.size();
+                        last_ui_texts = ui_text_count;
+                        last_buttons = hit_buttons.size();
+                        std::printf("[UI] quads=%zu texts=%zu buttons=%zu canvases=%zu frame=%d\n",
+                                    last_ui_quads, last_ui_texts, last_buttons,
+                                    root_canvases.size(), frame_idx);
+                    }
+                    if (diag_ui && frame_idx == 20) {
+                        for (const auto& up : obj_bridge.objects()) {
+                            const auto* go = up.get();
+                            if (!go || go->class_id != 1) continue;
+                            bool has_c = false;
+                            bool has_cg = false;
+                            float alpha = -1.0f;
+                            bool touched = false;
+                            for (const auto* c : go->components) {
+                                if (!c) continue;
+                                if (c->class_id == 223) has_c = true;
+                                if (c->class_id == 225) {
+                                    has_cg = true;
+                                    alpha = c->canvas_alpha;
+                                    touched = c->canvas_alpha_touched;
+                                }
+                            }
+                            if (!has_c) continue;
+                            std::printf("[UI-DIAG] canvas=\"%s\" active=%d prefab=%d has_cg=%d "
+                                        "alpha=%.2f touched=%d children=%zu\n",
+                                        go->name_utf8.c_str(), go->active_self ? 1 : 0,
+                                        go->is_prefab_template ? 1 : 0, has_cg ? 1 : 0, alpha,
+                                        touched ? 1 : 0,
+                                        go->transform ? go->transform->children.size() : 0u);
+                        }
+                        size_t n_lg = 0, n_btn = 0, n_txt = 0;
+                        std::string sample_txt;
+                        for (const auto& up : obj_bridge.objects()) {
+                            const auto* c = up.get();
+                            if (!c || c->class_id != 114) continue;
+                            if (c->layout_group.kind != unitas::LayoutGroupKind::None) ++n_lg;
+                            if (c->is_button) ++n_btn;
+                            if (c->ui_has_text) {
+                                ++n_txt;
+                                if (sample_txt.empty() && !c->ui_text.empty()) {
+                                    sample_txt = c->ui_text;
+                                }
+                            }
+                        }
+                        std::printf("[UI-DIAG] components layout_groups=%zu buttons=%zu texts=%zu "
+                                    "sample_text=\"%s\"\n",
+                                    n_lg, n_btn, n_txt, sample_txt.c_str());
+                    }
+                }
+
+                // Subtle translucent bottom status strip.
+                const float bar_h = std::max(20.0f, vh * 0.04f);
                 metal.draw_quad(unitas::QuadDrawCmd{
                     unitas::kNullTextureHandle,
                     unitas::Rect{0.0f, vh - bar_h, vw, bar_h},
                     unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                    unitas::Color{0.03f, 0.04f, 0.08f, 0.55f},
+                    unitas::Color{0.03f, 0.04f, 0.08f, 0.45f},
                 });
-                if (nani_inited != 0 && !title_ui_awoken && frame_idx >= 5) {
-                    err_buf[0] = '\0';
-                    if (obj_bridge.invoke_behaviour_method(host, "Naninovel.UI.TitleMenu", "Awake",
-                                                           &err)) {
-                        title_ui_awoken = true;
-                        err_buf[0] = '\0';
-                        (void)obj_bridge.invoke_behaviour_method(host, "Naninovel.UI.TitleMenu",
-                                                                 "Show", &err);
-                        std::printf("[UI] TitleMenu awakened & shown at frame=%d\n", frame_idx);
-                    }
-                }
-                if (nani_inited != 0 && !play_script_name.empty() && !played_custom_script &&
-                    frame_idx >= 18) {
-                    played_custom_script = true;
-                    invoke_play_script(play_script_name);
-                }
-                if (nani_inited != 0 && !printer_awoken && frame_idx >= 16) {
-                    err_buf[0] = '\0';
-                    if (obj_bridge.invoke_behaviour_method(
-                            host, "Naninovel.UI.RevealableTextPrinterPanel", "Awake", &err)) {
-                        printer_awoken = true;
-                        std::printf("[INPUT] RevealableTextPrinterPanel.Awake ok=1 frame=%d\n",
-                                    frame_idx);
-                    } else if (err_buf[0] != '\0') {
-                        printer_awoken = true;
-                        std::printf("[INPUT] RevealableTextPrinterPanel.Awake ok=0 %s\n", err_buf);
-                    }
-                }
-                if (nani_inited != 0 &&
-                    (frame_idx == 14 || frame_idx == 15 || frame_idx == 16 || frame_idx == 17 ||
-                     frame_idx == 20 || frame_idx == 60 || frame_idx == 120)) {
-                    log_script_status(frame_idx);
-                }
                 metal.end_frame();
+                obj_bridge.end_input_frame();
                 ++frame_idx;
             }
         }
@@ -1218,12 +1313,15 @@ int main(int argc, char** argv) {
                                     .count();
         unitas_script_stats_t stats{};
         (void)host->vtable->get_stats(host, &stats);
-        std::printf("player_summary initialized=%d frames=%d drawables=%llu "
+        std::printf("player_summary product=\"%s\" init_invoked=%zu frames=%d drawables=%llu "
+                    "ui_quads=%zu ui_texts=%zu buttons=%zu clicks=%llu "
                     "tex_bound=%llu tex_uploaded=%llu active_bg=\"%s\" "
                     "audio_plays=%llu audio_voices=%llu assemblies=%llu "
                     "method_invokes=%llu icall_invokes=%llu elapsed_ms=%lld\n",
-                    nani_inited, frame_idx,
+                    app_info.product.c_str(), init_invoked_total, frame_idx,
                     static_cast<unsigned long long>(metal.presented_drawables()),
+                    last_ui_quads, last_ui_texts, last_buttons,
+                    static_cast<unsigned long long>(button_clicks),
                     static_cast<unsigned long long>(tex_bound_events),
                     static_cast<unsigned long long>(tex_uploaded),
                     active_bg_key.empty() ? "" : gpu_textures.at(active_bg_key).name.c_str(),
@@ -1234,6 +1332,9 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(stats.icall_invokes),
                     static_cast<long long>(elapsed_ms));
 
+        for (auto& [k, e] : text_textures) {
+            metal.destroy_texture(e.handle);
+        }
         for (auto& [k, e] : gpu_textures) {
             metal.destroy_texture(e.handle);
         }
@@ -1248,6 +1349,6 @@ int main(int argc, char** argv) {
         obj_bridge.release_all(host);
         runtime.shutdown();
         host->vtable->destroy(host);
-        return (nani_inited != 0 && metal.presented_drawables() > 0) ? 0 : 1;
+        return (metal.presented_drawables() > 0) ? 0 : 1;
     }
 }

@@ -387,6 +387,15 @@ typedef struct unitas_script_host_vtable {
         unitas_vm_object_t *out_array,
         unitas_error_buf_t *out_err
     );
+    /* Optional managed reference-type array allocation typed by a runtime System.Type object. */
+    unitas_script_status_t (*create_object_array_from_type)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t system_type_obj,
+        const unitas_vm_object_t *items,
+        size_t count,
+        unitas_vm_object_t *out_array,
+        unitas_error_buf_t *out_err
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

@@ -24,6 +24,7 @@ struct QuadDrawCmd {
     Rect rect{0.0f, 0.0f, 1.0f, 1.0f}; // In pixels (origin top-left for 2D/UI).
     Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
     Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+    float rotation_rad = 0.0f; // Clockwise rotation in radians around quad center.
 };
 
 // Abstract rendering boundary (implementations: NullRenderBackend, MetalRenderBackend;

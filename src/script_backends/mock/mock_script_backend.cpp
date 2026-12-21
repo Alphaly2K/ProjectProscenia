@@ -499,6 +499,7 @@ const unitas_script_host_vtable_t kMockVtable = {
     mock_set_field_data,
     mock_set_field_list_or_array,
     mock_create_object_array,
+    nullptr,
 };
 
 unitas_script_status_t mock_create_host(unitas_script_host_t** out_host,

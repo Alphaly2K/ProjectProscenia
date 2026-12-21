@@ -1930,6 +1930,46 @@ unitas_script_status_t lc_create_object_array(unitas_script_host_t* host,
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_create_object_array_from_type(unitas_script_host_t* host,
+                                                        unitas_vm_object_t system_type_obj,
+                                                        const unitas_vm_object_t* items,
+                                                        size_t count,
+                                                        unitas_vm_object_t* out_array,
+                                                        unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_array) {
+        set_err(out_err, "invalid arguments to leanclr create_object_array_from_type");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    leanclr::metadata::RtClass* elem_klass = leanclr::vm::Class::get_corlib_types().cls_object;
+    if (system_type_obj != UNITAS_VM_HANDLE_NULL) {
+        auto* rt_type = reinterpret_cast<leanclr::vm::RtReflectionType*>(
+            static_cast<uintptr_t>(system_type_obj));
+        if (rt_type && rt_type->type_handle) {
+            auto klass_r = leanclr::vm::Class::get_class_from_typesig(rt_type->type_handle);
+            if (klass_r.is_ok() && klass_r.unwrap()) {
+                elem_klass = const_cast<leanclr::metadata::RtClass*>(klass_r.unwrap());
+            }
+        }
+    }
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        elem_klass, static_cast<int32_t>(count), "lc_create_object_array_from_type");
+    if (arr_r.is_err() || !arr_r.unwrap()) {
+        set_err(out_err, "leanclr typed object[] allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    auto* arr = arr_r.unwrap();
+    for (size_t i = 0; i < count; ++i) {
+        auto* p = items ? reinterpret_cast<leanclr::vm::RtObject*>(
+                              static_cast<uintptr_t>(items[i]))
+                        : nullptr;
+        leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
+            arr, static_cast<int32_t>(i), p);
+    }
+    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return UNITAS_SCRIPT_OK;
+}
+
 const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
                               UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
                               UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
@@ -1970,6 +2010,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_set_field_data,
     lc_set_field_list_or_array,
     lc_create_object_array,
+    lc_create_object_array_from_type,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

@@ -381,6 +381,39 @@ void register_engine_tests() {
             unitas::Rect{0.0f, 0.0f, 10.0f, 10.0f}, 0u, 0u);
         UNITAS_EXPECT_NEAR(uv_zero.width, 1.0f, 1e-5f);
 
+        // VerticalLayoutGroup stacking with padding and spacing.
+        unitas::LayoutGroupSpec vlg{};
+        vlg.kind = unitas::LayoutGroupKind::Vertical;
+        vlg.padding_left = 10.0f;
+        vlg.padding_top = 20.0f;
+        vlg.spacing = 8.0f;
+        vlg.child_alignment = 1; // UpperCenter
+        vlg.force_expand_width = false;
+        vlg.force_expand_height = false;
+        const auto vrects = unitas::solve_layout_group_children(
+            unitas::Rect{100.0f, 50.0f, 220.0f, 300.0f}, vlg,
+            {{100.0f, 40.0f}, {100.0f, 40.0f}});
+        UNITAS_EXPECT(vrects.size() == 2u);
+        UNITAS_EXPECT_NEAR(vrects[0].x, 165.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(vrects[0].y, 70.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(vrects[1].y, 118.0f, 1e-4f);
+
+        // GridLayoutGroup 2 fixed columns.
+        unitas::LayoutGroupSpec glg{};
+        glg.kind = unitas::LayoutGroupKind::Grid;
+        glg.cell_size = {50.0f, 30.0f};
+        glg.grid_spacing = {10.0f, 5.0f};
+        glg.constraint = 1;
+        glg.constraint_count = 2;
+        const auto grects = unitas::solve_layout_group_children(
+            unitas::Rect{0.0f, 0.0f, 200.0f, 200.0f}, glg,
+            {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}});
+        UNITAS_EXPECT(grects.size() == 3u);
+        UNITAS_EXPECT_NEAR(grects[0].x, 0.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(grects[1].x, 60.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(grects[2].x, 0.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(grects[2].y, 35.0f, 1e-4f);
+
         unitas::NullRenderBackend null_rb;
         UNITAS_EXPECT(null_rb.initialize(1280u, 720u).has_value());
         std::vector<unitas::UiQuadItem> items{

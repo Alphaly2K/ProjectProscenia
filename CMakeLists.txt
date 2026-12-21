@@ -220,7 +220,7 @@ if(UNITAS_BUILD_TOOLS)
         target_link_libraries(unitas_player PRIVATE
             unitas_engine unitas_backend_leanclr unitas_render_metal
             "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
-            "-framework Foundation")
+            "-framework CoreText" "-framework Foundation")
         if(UNITAS_ENABLE_AVAUDIO)
             target_link_libraries(unitas_player PRIVATE unitas_audio_av)
             target_compile_definitions(unitas_player PRIVATE UNITAS_HAS_AVAUDIO=1)
