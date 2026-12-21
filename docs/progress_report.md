@@ -6,7 +6,7 @@ Date: 2026-12-21
 
 All five core pillars of the clean-interface, no-JIT-first Unity `6000.3.11f1` Win64 Mono player runtime are now proven end-to-end on macOS ARM64 against the local test game (zero game assets or Unity binaries committed):
 
-1. **Scripting (`LeanCLR mono-full`, pure C11 ABI)**: Real game DLLs load & execute with `forbid_jit=1`. `System.Int32.Parse("12345") = 12345`, `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` returns length `14`, and `Naninovel.RuntimeInitializer::OnApplicationLoaded` runs live until it crosses our pure C11 ABI calling `UnityEngine.ResourcesAPIInternal::Load("Naninovel/TypeCache")`.
+1. **Scripting (`LeanCLR mono-full`, pure C11 ABI)**: Real game DLLs load & execute with `forbid_jit=1`. `System.Int32.Parse("12345") = 12345`, `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` returns length `14`, and **`Naninovel.RuntimeInitializer::OnApplicationLoaded` returns `status=0` (`icall_invokes=11`)** after loading real `naninovel/typecache` (`19,642` bytes), running `JsonUtility::FromJsonInternal`, clearing `Engine::.cctor` and `EngineConfiguration`, and prioritizing LeanCLR's matching `mono-4.5` BCL over Unity 6.3's `mscorlib.dll`.
 2. **Graphics & Textures (`MetalRenderBackend`)**: `187/187` non-empty `Texture2D` decoded cleanly and rendered to Metal offscreen framebuffer on Apple Silicon (`gion2-2`, DXT5).
 3. **Shaders (`synthesize_dxbc_rdef` + `HLSLcc` → Metal MSL)**: **`3,336 / 3,341` (99.85%)** real Unity 6.3 `DXBC` shaders compile live on Apple's Metal runtime (`resources.assets`: **218 / 218 = 100.0%**; `globalgamemanagers.assets`: **3,118 / 3,122 = 99.87%**).
 4. **Live2D (`PurismCore v5`, MIT)**: Built cleanly with zero warnings; **`43 / 43` (100%)** audited `Live2DCubismCore` P/Invoke imports verified defined (`missing=0`).
@@ -34,11 +34,12 @@ All five core pillars of the clean-interface, no-JIT-first Unity `6000.3.11f1` W
 - `0193320` — LZ4 `Shader.m_CompressedBlob` extraction + `LeanCLR` (`mono-full`) backend PoC.
 - `4e7bd58` — `LeanCLR` icall trampoline (PAC-safe), object alloc, overload lookup, `Newtonsoft.Json`, and `Naninovel` boot probe.
 - `cca10f3` — `synthesize_dxbc_rdef` + `HLSLcc` → Metal MSL (`3,336 / 3,341` compiled) + `PurismCore v5` (`43/43` symbols).
-- Current commit — `AVAudioEngineBackend` behind `AudioBackend` + `FSB5` Vorbis CRC32 audit (`455/455` matched) + progress report update.
+- `6209997` — `AVAudioEngineBackend` behind `AudioBackend` + `FSB5` Vorbis CRC32 audit (`455/455` matched).
+- Current commit — `UnityObjectBridge` (`Object::.cctor`, `TextAsset`, `JsonUtility::FromJsonInternal`, `ScriptableObject.CreateInstance`), optional pure-C11 field/array hooks, `bcl_dir`-first search order (`Naninovel.RuntimeInitializer::OnApplicationLoaded` → `status=0`), and `unitas_probe --res-find`.
 
 ## Next High-Leverage Steps
 
-1. **Minimal `UnityEngine` Bootstrap Icall Layer**: Implement `UnityEngine.Object::.cctor` dependencies and `ResourcesAPIInternal::Load("Naninovel/TypeCache")` + `ScriptableObject` stub/deserialization to advance `Naninovel.RuntimeInitializer::OnApplicationLoaded` further through engine startup.
+1. **Async Boot & Config Deserialization**: Pump `UnitySynchronizationContext` / `Awaitable` on the main thread (avoiding background `ThreadPool` crash) and deserialize `class_id=114` `ScriptableObject` configs (`EngineConfiguration`, `AudioConfiguration`, etc.).
 2. **`FSB5` Vorbis → PCM Decoder (`stb_vorbis` + minimal 4-entry CRC32 setup table / MIT `python-fsb5` table)**: Feed decoded PCM directly into `AVAudioEngineBackend`.
 3. **Interactive Window + Event Loop (macOS Cocoa/Metal)**: Connect `MetalRenderBackend` swapchain, `ui_layout` quads, and `HLSLcc`-translated Sprite/UI shaders into a live drawable window.
 4. **Live2D Native Bridge**: Wire `PurismCore v5` into `LeanCLR` via `leanclr_register_pinvoke_func()` for all 43 `Live2DCubismCore` imports.

@@ -1,7 +1,10 @@
 #include "leanclr_backend.h"
+#include "unitas/assets/asset_database.hpp"
 #include "unitas/engine/runtime.hpp"
+#include "unitas/engine/unity_object_bridge.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -36,24 +39,33 @@ int main(int argc, char** argv) {
     }
     std::printf("LeanCLR initialized cleanly with forbid_jit=1!\n");
 
-    // Register a black-box probe icall through the pure C11 ABI BEFORE resolving game methods.
-    auto resources_load_probe = [](void*, unitas_script_host_t*, uint32_t argc,
-                                   const unitas_value_t* argv, unitas_value_t* out_result,
-                                   unitas_error_buf_t*) -> unitas_script_status_t {
-        std::printf("  [ICALL] UnityEngine.ResourcesAPIInternal::Load argc=%u", argc);
-        if (argc > 0 && argv[0].kind == UNITAS_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
-            std::printf(" path=\"%.*s\"", static_cast<int>(argv[0].as.utf8.length),
-                        argv[0].as.utf8.data);
-        }
-        std::printf("\n");
-        if (out_result) {
-            out_result->kind = UNITAS_VAL_OBJECT;
-            out_result->as.obj = UNITAS_VM_HANDLE_NULL;
-        }
-        return UNITAS_SCRIPT_OK;
-    };
-    (void)host->vtable->register_icall(host, "UnityEngine.ResourcesAPIInternal::Load",
-                                       resources_load_probe, nullptr);
+    // Initialize AssetDatabase and wire UnityObjectBridge BEFORE resolving game methods.
+    const std::string data_dir =
+        (argc >= 4) ? std::string(argv[3])
+                    : std::filesystem::path(argv[1]).parent_path().string();
+    unitas::AssetDatabase assets(data_dir);
+    if (auto gi = assets.load_global_indices(); gi) {
+        std::printf("  [ASSETS] loaded ResourceManager entries=%zu from %s\n",
+                    assets.resource_entry_count(), data_dir.c_str());
+    } else {
+        std::printf("  [ASSETS] load_global_indices skipped: %s\n", gi.error().message.c_str());
+    }
+
+    unitas_vm_assembly_t asm_core = 0;
+    if (host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr, 0, &asm_core,
+                                          &err) == UNITAS_SCRIPT_OK) {
+        std::printf("  [OK] loaded UnityEngine.CoreModule (handle=%llu)\n",
+                    static_cast<unsigned long long>(asm_core));
+        runtime.register_loaded_assembly("UnityEngine.CoreModule", asm_core);
+    }
+
+    unitas::UnityObjectBridge obj_bridge;
+    if (auto br = obj_bridge.register_icalls(host, &assets, asm_core); !br) {
+        std::fprintf(stderr, "UnityObjectBridge failed: %s\n", br.error().message.c_str());
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
 
     const std::vector<std::string> targets{
         "mscorlib",
@@ -200,6 +212,7 @@ int main(int argc, char** argv) {
         std::printf("  [OK] incremental GC cycle completed\n");
     }
 
+    obj_bridge.release_all(host);
     runtime.shutdown();
     host->vtable->destroy(host);
     return 0;

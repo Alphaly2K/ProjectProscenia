@@ -299,6 +299,25 @@ void dump_decoded_section(const unitas::SerializedFile& sf, std::span<const uint
                 }
             }
         }
+    } else if (mode.rfind("--res-find=", 0) == 0) {
+        const std::string needle = mode.substr(11);
+        for (const auto& obj : sf.objects) {
+            if (obj.class_id != 147) continue;
+            auto payload = sf.object_payload(raw, obj);
+            if (!payload) continue;
+            auto rm = unitas::decode_resource_manager(payload.value(), sf.header.big_endian);
+            if (!rm) continue;
+            size_t hits = 0;
+            for (const auto& [k, pp] : rm.value().entries) {
+                if (k.find(needle) != std::string::npos) {
+                    std::printf("  [match] %s -> (file=%d, path=%lld)\n", k.c_str(), pp.file_id,
+                                static_cast<long long>(pp.path_id));
+                    ++hits;
+                }
+            }
+            std::printf("res-find \"%s\": %zu matches / %zu total\n", needle.c_str(), hits,
+                        rm.value().entries.size());
+        }
     } else if (mode == "--behaviours") {
         for (const auto& obj : sf.objects) {
             if (obj.class_id != 114) continue;

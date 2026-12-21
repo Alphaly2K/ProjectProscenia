@@ -2,6 +2,7 @@
 
 #include "mock_script_backend.h"
 #include "unitas/engine/runtime.hpp"
+#include "unitas/engine/unity_object_bridge.hpp"
 
 #include <cstring>
 
@@ -175,6 +176,46 @@ void register_script_abi_tests() {
         UNITAS_EXPECT(after.has_value() && after.value() == 1u);
         UNITAS_EXPECT(calls == 1);
 
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    unitas::test::register_test("script_abi.unity_object_bridge_registers_icalls", [] {
+        unitas_script_host_t* host = nullptr;
+        UNITAS_EXPECT(unitas_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                      UNITAS_SCRIPT_OK);
+        unitas::Runtime runtime(host);
+        UNITAS_EXPECT(runtime.initialize(unitas::RuntimeConfig{}).has_value());
+
+        unitas::AssetDatabase assets(".");
+        unitas::UnityObjectBridge bridge;
+        UNITAS_EXPECT(bridge.register_icalls(host, &assets, UNITAS_VM_HANDLE_NULL).has_value());
+
+        // Verify Object::GetOffsetOfInstanceIDInCPlusPlusObject matches NativeAssetObject layout.
+        unitas_value_t off_res{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject", 0,
+                          nullptr, &off_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(off_res.kind == UNITAS_VAL_I32 && off_res.as.i32 == 8);
+
+        unitas_value_t main_res{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Object::CurrentThreadIsMainThread", 0, nullptr,
+                          &main_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(main_res.kind == UNITAS_VAL_BOOL && main_res.as.b == 1);
+
+        // Missing resource must return null object cleanly.
+        unitas_value_t path_arg{};
+        path_arg.kind = UNITAS_VAL_UTF8_VIEW;
+        path_arg.as.utf8 = {"missing/asset", 13};
+        unitas_value_t load_res{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.ResourcesAPIInternal::Load", 1,
+                                                 &path_arg, &load_res,
+                                                 nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(load_res.kind == UNITAS_VAL_OBJECT &&
+                      load_res.as.obj == UNITAS_VM_HANDLE_NULL);
+
+        bridge.release_all(host);
         runtime.shutdown();
         host->vtable->destroy(host);
     });

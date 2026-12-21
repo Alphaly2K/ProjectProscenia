@@ -6,6 +6,8 @@
 #include "public/leanclr.h"
 #include "public/leanclr.hpp"
 #include "utils/string_builder.h"
+#include "vm/class.h"
+#include "vm/field.h"
 #include "vm/object.h"
 #include "vm/rt_array.h"
 #include "vm/rt_exception.h"
@@ -260,7 +262,13 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
 
     if (ret) {
         switch (result.kind) {
-            case UNITAS_VAL_VOID: break;
+            case UNITAS_VAL_VOID:
+                if (rt_m && rt_m->ret_stack_object_size > 0) {
+                    std::memset(ret, 0,
+                                static_cast<size_t>(rt_m->ret_stack_object_size) *
+                                    LEANCLR_STACK_OBJECT_SIZE);
+                }
+                break;
             case UNITAS_VAL_BOOL: leanclr_set_return_value(ret, &result.as.b, sizeof(int32_t)); break;
             case UNITAS_VAL_I32: leanclr_set_return_value(ret, &result.as.i32, sizeof(int32_t)); break;
             case UNITAS_VAL_U32: leanclr_set_return_value(ret, &result.as.u32, sizeof(uint32_t)); break;
@@ -400,12 +408,13 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
     }
 
     impl->search_dirs.clear();
-    // Prioritize target/game managed dir if provided, then runtime BCL dir.
-    if (config->managed_dir_utf8 && config->managed_dir_utf8[0] != '\0') {
-        impl->search_dirs.emplace_back(config->managed_dir_utf8);
-    }
+    // Prioritize LeanCLR's matching Mono BCL dir before game Managed/ so BCL internal-call
+    // signatures (e.g. GCHandle::GetTargetHandle Int32 vs Unity 6.3 IntPtr) match the VM.
     if (config->bcl_dir_utf8 && config->bcl_dir_utf8[0] != '\0') {
         impl->search_dirs.emplace_back(config->bcl_dir_utf8);
+    }
+    if (config->managed_dir_utf8 && config->managed_dir_utf8[0] != '\0') {
+        impl->search_dirs.emplace_back(config->managed_dir_utf8);
     }
 
     {
@@ -858,6 +867,191 @@ unitas_script_status_t lc_detach_thread(unitas_script_host_t*) {
     return leanclr_detach_thread() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
 }
 
+unitas_script_status_t lc_set_field_ptr(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                        const char* field_name_utf8, void* ptr_value) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj || !rt_obj->klass) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
+    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k);
+    }
+    const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
+    if (!field) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    auto res = leanclr::vm::Field::set_instance_value(field, rt_obj, &ptr_value);
+    return res.is_ok() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+}
+
+unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                        const char* field_name_utf8, void** out_ptr_value) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8 ||
+        !out_ptr_value) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj || !rt_obj->klass) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
+    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k);
+    }
+    const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
+    if (!field) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    void* val = nullptr;
+    auto res = leanclr::vm::Field::get_instance_value(field, rt_obj, &val);
+    if (!res.is_ok()) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    *out_ptr_value = val;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t lc_create_byte_array(unitas_script_host_t* host, const uint8_t* data,
+                                            size_t length, unitas_vm_object_t* out_array,
+                                            unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_array) {
+        set_err(out_err, "invalid arguments to leanclr create_byte_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* byte_klass = leanclr::vm::Class::get_corlib_types().cls_byte;
+    if (!byte_klass) {
+        set_err(out_err, "corlib System.Byte class unavailable");
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        byte_klass, static_cast<int32_t>(length), "lc_create_byte_array");
+    if (arr_r.is_err() || !arr_r.unwrap()) {
+        set_err(out_err, "leanclr byte[] allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    auto* arr = arr_r.unwrap();
+    if (data && length > 0) {
+        std::memcpy(leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr), data, length);
+    }
+    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t lc_create_object_from_type(unitas_script_host_t* host,
+                                                  unitas_vm_object_t system_type_obj,
+                                                  unitas_vm_object_t* out_object,
+                                                  unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || system_type_obj == UNITAS_VM_HANDLE_NULL || !out_object) {
+        set_err(out_err, "invalid arguments to leanclr create_object_from_type");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_type =
+        reinterpret_cast<leanclr::vm::RtReflectionType*>(static_cast<uintptr_t>(system_type_obj));
+    if (!rt_type || !rt_type->type_handle) {
+        set_err(out_err, "System.Type handle missing type_handle");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto obj_r =
+        LEANCLR_CREATE_INSTANCE_INTERNAL(rt_type->type_handle, "lc_create_object_from_type");
+    if (obj_r.is_err() || !obj_r.unwrap()) {
+        set_err(out_err, "leanclr create_instance failed");
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    auto* obj = obj_r.unwrap();
+
+    // Invoke parameterless .ctor if present so inline field initializers execute.
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(obj->klass);
+    if (klass) {
+        (void)leanclr::vm::Class::initialize_methods(klass);
+        for (uint32_t i = 0; i < klass->method_count; ++i) {
+            const auto* m = klass->methods[i];
+            if (m && m->name && std::strcmp(m->name, ".ctor") == 0 && m->parameter_count == 0u &&
+                ((m->flags & 0x0010u) == 0u)) {
+                uint64_t arg_slot = reinterpret_cast<uintptr_t>(obj);
+                uint64_t ret_slot = 0;
+                LeanclrException* ex = nullptr;
+                leanclr_invoke_with_buffer(
+                    reinterpret_cast<const LeanclrMethodInfo*>(m),
+                    reinterpret_cast<const LeanclrStackObject*>(&arg_slot),
+                    reinterpret_cast<LeanclrStackObject*>(&ret_slot), &ex);
+                if (ex) {
+                    format_exception_err(out_err, "ctor exception in create_object_from_type", ex);
+                    return UNITAS_SCRIPT_ERR_EXCEPTION;
+                }
+                break;
+            }
+        }
+    }
+
+    *out_object = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(obj));
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t lc_set_field_object(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                           const char* field_name_utf8,
+                                           unitas_vm_object_t value_obj) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj || !rt_obj->klass) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
+    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k);
+    }
+    const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
+    if (!field) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    void* val_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(value_obj));
+    auto res = leanclr::vm::Field::set_instance_value(field, rt_obj, &val_ptr);
+    return res.is_ok() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+}
+
+unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
+                                              const unitas_utf8_view_t* items, size_t count,
+                                              unitas_vm_object_t* out_array,
+                                              unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_array) {
+        set_err(out_err, "invalid arguments to leanclr create_string_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* str_klass = leanclr::vm::Class::get_corlib_types().cls_string;
+    if (!str_klass) {
+        set_err(out_err, "corlib System.String class unavailable");
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        str_klass, static_cast<int32_t>(count), "lc_create_string_array");
+    if (arr_r.is_err() || !arr_r.unwrap()) {
+        set_err(out_err, "leanclr string[] allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    auto* arr = arr_r.unwrap();
+    for (size_t i = 0; i < count; ++i) {
+        auto* s = (items && items[i].data)
+                      ? leanclr::vm::String::create_string_from_utf8chars(
+                            items[i].data, static_cast<int32_t>(items[i].length))
+                      : leanclr::vm::String::create_string_from_utf8chars("", 0);
+        leanclr::vm::Array::set_array_data_at<leanclr::vm::RtString*>(arr, static_cast<int32_t>(i),
+                                                                      s);
+    }
+    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return UNITAS_SCRIPT_OK;
+}
+
 const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
                               UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
                               UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
@@ -885,6 +1079,12 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_get_stats,
     lc_attach_thread,
     lc_detach_thread,
+    lc_set_field_ptr,
+    lc_get_field_ptr,
+    lc_create_byte_array,
+    lc_create_object_from_type,
+    lc_set_field_object,
+    lc_create_string_array,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

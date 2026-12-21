@@ -7,29 +7,27 @@ Upstream: `https://github.com/focus-creative-games/leanclr` branch `mono-full` c
 ## Verified Checks
 
 1. **Strict ABI & Symbol Isolation**:
-   - `libunitas_backend_leanclr.a` links only `unitas_script_abi` + `libleanclr.a`; `nm -u libunitas_backend_leanclr.a | grep -i 'unitas.*::'` returned empty (exit 1).
-   - `libunitas_engine.a` has zero references to `leanclr`, `MTL`, `Metal`, or `objc_msgSend`.
+   - `libunitas_backend_leanclr.a` links only `unitas_script_abi` + `libleanclr.a`; zero `unitas::` symbols.
+   - `libunitas_engine.a` has zero references to `leanclr`, `MTL`, `Metal`, `AVAudio`, or `objc_msgSend`.
    - Default build (`build/`) remains zero-dependency when `UNITAS_LEANCLR_DIR` is unset.
    - `leanclr_icall_trampoline` avoids casting data pointers through function pointers (safe for ARM64e PAC / strict ISO C++).
-2. **No-JIT Enforcement**:
-   - Initialized with `forbid_jit = true` (`UNITAS_SCRIPT_CAP_NO_JIT` advertised in `caps=0x7d`).
-3. **Real Unity `6000.3.11f1` Win64 Mono Assemblies Loaded** (`AliceToPapaADV_1-0-0_Data/Managed`):
-   - `mscorlib`, `Newtonsoft.Json`, `Assembly-CSharp`, `Elringus.Naninovel.Runtime`, `Live2D.Cubism`, `DOTween` — all OK under both search orders (`managed_dir` first and LeanCLR `mono-4.5` BCL first).
-4. **Real Managed Code Execution (No-JIT Interpreter)**:
+   - Pure C11 ABI (`unitas_script_host.h`) remains strict C11 with optional `set_field_ptr`, `get_field_ptr`, `create_byte_array`, `create_object_from_type`, `set_field_object`, and `create_string_array` hooks.
+2. **BCL Search Order Discovery (Critical)**:
+   - Unity `6000.3.11f1`'s `mscorlib.dll` differs in `GCHandle::GetTargetHandle` signature (`IntPtr` vs LeanCLR `mono-4.5` `Int32`).
+   - `lc_init` now prioritizes `bcl_dir` **before** `managed_dir`, resolving `WeakReference<T>` / `PoolManager::Register` / `AwaitableAsyncMethodBuilder::Start` cleanly.
+3. **Real Managed Code Execution (No-JIT, `forbid_jit = true`)**:
    - `System.Int32.Parse("12345")` → `12345` (`UNITAS_VAL_I32`).
    - `create_object(System.Object)` + `retain_handle` + `resolve_handle` + `release_handle` → OK.
-   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` → `status=0`, returned `System.String` of length `14` (`"\"hello_unitas\""`).
-5. **Live Game Entry + C11 ABI Icall Trampoline**:
-   - Invoked `Naninovel.RuntimeInitializer::OnApplicationLoaded` (`AfterSceneLoad` entry from `RuntimeInitializeOnLoads.json`).
-   - First intercepted Unity icall: `UnityEngine.ResourcesAPIInternal::Load(argc=2, path="Naninovel/TypeCache")` crossed the pure C11 ABI cleanly (`icall_invokes=1`), returning `null`.
-   - Next unimplemented trap (with full inner-exception + stack trace formatting): `System.TypeInitializationException ---> System.TypeInitializationException ---> System.NotSupportedException at UnityEngine.Object::.cctor`.
-6. **Incremental GC**:
+   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` → `status=0`, returned `System.String` of length `14`.
+4. **Live `Naninovel.RuntimeInitializer::OnApplicationLoaded` Returns `status=0`**:
+   - Cleared `UnityEngine.Object::.cctor` (`GetOffsetOfInstanceIDInCPlusPlusObject == 8`, verified via `static_assert` on `NativeAssetObject`).
+   - Loaded real `naninovel/typecache` (`class_id=49`, `TextAsset`, `19,642` bytes) from `resources.assets` via `AssetDatabase` + `UnityObjectBridge` + `m_CachedPtr` + `TextAsset::get_bytes_Injected` returning a real `byte[]`.
+   - Deserialized `Naninovel.EngineTypes` (`19,639` bytes after UTF-8 BOM strip, 10 `string[]` fields) via `UnityEngine.JsonUtility::FromJsonInternal` + `create_object_from_type` (running `.ctor`).
+   - Cleared `Naninovel.Engine::.cctor`, `Naninovel.TypeCache::Load`, and `EngineConfiguration` (`ScriptableObject::CreateScriptableObjectInstanceFromType`).
+   - **`Naninovel.RuntimeInitializer::OnApplicationLoaded` returned `status=0` (`icall_invokes=11`)** and entered `AudioConfiguration` + `Awaitable` async initialization.
+5. **Incremental GC**:
    - `collect_garbage(full=1)` via `leanclr_gc_begin` / `leanclr_gc_step` completed cleanly.
 
-## Known Gaps (Next Work Items)
+## Next Unresolved Continuation
 
-- Wire `IcallRegistry` + `AssetDatabase` behind the C11 ABI for the exact bootstrap icalls hit by `Naninovel.RuntimeInitializer` (starting with `UnityEngine.Object::.cctor`, `UnityEngine.ResourcesAPIInternal::Load`, and `ScriptableObject` deserialization for `Naninovel/TypeCache`).
-- Add `LEANCLR_PGO_PROFILE` / `LEANCLR_GC_DEBUG` CMake parity check note if switching LeanCLR build configs.
-- Add `HLSLcc` (MIT) to translate the 3,341 extracted `DXBC` shaders to Metal MSL.
-- Add Vorbis decoding + `AVAudioEngine`/`miniaudio` behind `AudioBackend` for the 455 `FSB5` streams.
-- Add `Purism Core` (MIT) for the 43 audited `Live2DCubismCore` P/Invokes.
+- After `OnApplicationLoaded` returns `status=0`, Naninovel's async continuation runs on a `ThreadPool` worker and throws `System.NotSupportedException` (triggered by the next unimplemented `UnityEngine` icall or main-thread `SynchronizationContext` pump). Next step: add a single-threaded `UnitySynchronizationContext` / `Awaitable` pump + deserialize `ScriptableObject` (`class_id=114`) configs (`EngineConfiguration`, `AudioConfiguration`, etc.) and catch unhandled worker exceptions cleanly.

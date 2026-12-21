@@ -79,6 +79,7 @@ add_library(unitas_engine STATIC
     src/engine/scene_loader.cpp
     src/engine/ui_layout.cpp
     src/engine/icall_registry.cpp
+    src/engine/unity_object_bridge.cpp
     src/engine/player_loop.cpp
     src/engine/runtime.cpp
 )

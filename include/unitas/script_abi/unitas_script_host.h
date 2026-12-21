@@ -255,6 +255,50 @@ typedef struct unitas_script_host_vtable {
     /* Optional thread attachment hooks (may be NULL on single-threaded backends). */
     unitas_script_status_t (*attach_current_thread)(unitas_script_host_t *host);
     unitas_script_status_t (*detach_current_thread)(unitas_script_host_t *host);
+
+    /* Optional instance pointer-field accessors (e.g. IntPtr m_CachedPtr; may be NULL). */
+    unitas_script_status_t (*set_field_ptr)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        const char *field_name_utf8,
+        void *ptr_value
+    );
+    unitas_script_status_t (*get_field_ptr)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        const char *field_name_utf8,
+        void **out_ptr_value
+    );
+    /* Optional managed byte[] allocation (may be NULL if unsupported by backend). */
+    unitas_script_status_t (*create_byte_array)(
+        unitas_script_host_t *host,
+        const uint8_t *data,
+        size_t length,
+        unitas_vm_object_t *out_array,
+        unitas_error_buf_t *out_err
+    );
+    /* Optional object construction from a runtime System.Type object (runs 0-arg .ctor if present). */
+    unitas_script_status_t (*create_object_from_type)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t system_type_obj,
+        unitas_vm_object_t *out_object,
+        unitas_error_buf_t *out_err
+    );
+    /* Optional managed reference-field setter (may be NULL if unsupported by backend). */
+    unitas_script_status_t (*set_field_object)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        const char *field_name_utf8,
+        unitas_vm_object_t value_obj
+    );
+    /* Optional managed string[] allocation from UTF-8 views (may be NULL). */
+    unitas_script_status_t (*create_string_array)(
+        unitas_script_host_t *host,
+        const unitas_utf8_view_t *items,
+        size_t count,
+        unitas_vm_object_t *out_array,
+        unitas_error_buf_t *out_err
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

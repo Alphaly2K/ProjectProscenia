@@ -297,6 +297,12 @@ const unitas_script_host_vtable_t kMockVtable = {
     mock_get_stats,
     nullptr,
     nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
 };
 
 unitas_script_status_t mock_create_host(unitas_script_host_t** out_host,
