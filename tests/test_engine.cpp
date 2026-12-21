@@ -5,6 +5,7 @@
 #include "unitas/engine/runtime.hpp"
 #include "unitas/engine/scene_loader.hpp"
 #include "unitas/engine/ui_layout.hpp"
+#include "unitas/engine/unity_object_bridge.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -480,5 +481,42 @@ void register_engine_tests() {
         };
         unitas::submit_ui_quads(null_rb, items);
         UNITAS_EXPECT(null_rb.quads_drawn() == 1u);
+    });
+
+    unitas::test::register_test("engine.transform_find_relative_paths", [] {
+        auto make_node = [](const char16_t* name, bool active) {
+            unitas::NativeAssetObject go{};
+            unitas::NativeAssetObject tr{};
+            go.class_id = 1;
+            go.name_utf16 = name;
+            go.active_self = active;
+            tr.class_id = 4;
+            tr.name_utf16 = name;
+            return std::pair<unitas::NativeAssetObject, unitas::NativeAssetObject>{
+                std::move(go), std::move(tr)};
+        };
+        auto [root_go, root_tr] = make_node(u"Root", true);
+        auto [ui_go, ui_tr] = make_node(u"UI", true);
+        auto [modal_go, modal_tr] = make_node(u"Modal", true);
+        auto [hidden_go, hidden_tr] = make_node(u"Hidden", false);
+
+        root_go.transform = &root_tr; root_tr.owner_go = &root_go;
+        ui_go.transform = &ui_tr; ui_tr.owner_go = &ui_go;
+        modal_go.transform = &modal_tr; modal_tr.owner_go = &modal_go;
+        hidden_go.transform = &hidden_tr; hidden_tr.owner_go = &hidden_go;
+
+        ui_tr.parent = &root_tr; root_tr.children.push_back(&ui_tr);
+        hidden_tr.parent = &root_tr; root_tr.children.push_back(&hidden_tr);
+        modal_tr.parent = &ui_tr; ui_tr.children.push_back(&modal_tr);
+
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_go, u"", false) == &root_tr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Modal", false) == &modal_tr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&modal_tr, u"/UI/Modal", false) == nullptr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&modal_tr, u"..", false) == &ui_tr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/./Modal/../Modal", false) == &modal_tr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", false) == &hidden_tr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", true) == nullptr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Missing", false) == nullptr);
+        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"../../Escape", false) == nullptr);
     });
 }

@@ -73,6 +73,7 @@ struct NativeAssetObject {
     float cr_alpha = 1.0f;
     Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
     bool cr_cull = false;
+    bool cr_cull_transparent_mesh = true;
     bool canvas_interactable = true;
     bool canvas_blocks_raycasts = true;
     bool canvas_ignore_parent_groups = false;
@@ -80,6 +81,7 @@ struct NativeAssetObject {
     int32_t canvas_render_mode = 0;
     int32_t canvas_sorting_order = 0;
     int32_t canvas_sorting_layer_id = 0;
+    int32_t canvas_additional_shader_channels = 0;
     bool canvas_override_sorting = false;
     int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize
     Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
@@ -131,6 +133,7 @@ struct NativeAssetObject {
     int32_t content_fit_h = 0; // ContentSizeFitter: 0=Unconstrained, 1=Min, 2=Preferred
     int32_t content_fit_v = 0;
     bool ui_has_text = false;
+    bool ui_is_tmp = false;
     std::string ui_text;
     float ui_font_size = 0.0f; // 0 = unset (use live getter or sensible default)
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -231,6 +234,9 @@ public:
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
     [[nodiscard]] NativeAssetObject* find_native_mut(const void* cached_ptr) noexcept;
+    // Resolves a Unity Transform.Find / FindRelativeTransformWithPath path from base.
+    [[nodiscard]] static const NativeAssetObject* find_relative_transform(
+        const NativeAssetObject* base, std::u16string_view path, bool active_only) noexcept;
 
     using AudioPlayCallback = std::function<void(const NativeAssetObject& source,
                                                  const NativeAssetObject& clip,

@@ -1923,6 +1923,7 @@ int main(int argc, char** argv) {
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text &&
                                     rect.width >= 8.0f && rect.height >= 8.0f) {
                                     const bool is_tmp =
+                                        comp->ui_is_tmp ||
                                         (comp->script_full_name.find("TMP") != std::string::npos ||
                                          comp->script_full_name.find("TMPro") !=
                                              std::string::npos ||
