@@ -118,6 +118,8 @@ private:
     bool rp_lookup_attempted_ = false;
     unitas_vm_gc_handle_t cached_rp_global_gc_handle_ = UNITAS_VM_HANDLE_NULL;
     bool rp_global_lookup_attempted_ = false;
+    unitas_vm_gc_handle_t builtin_white_tex_gc_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_gc_handle_t builtin_shader_gc_ = UNITAS_VM_HANDLE_NULL;
     int32_t next_instance_id_ = 1;
     std::vector<std::unique_ptr<NativeAssetObject>> objects_;
     std::unordered_map<const void*, NativeAssetObject*> by_ptr_;

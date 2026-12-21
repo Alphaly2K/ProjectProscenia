@@ -512,6 +512,10 @@ void posix_kernel32_get_file_attributes_ex(LeanclrMethodPointer, const LeanclrMe
                 const int32_t werr = (errno == ENOENT) ? 2 : (errno == ENOTDIR) ? 3 : 5;
                 leanclr::vm::Marshal::set_last_win32_error(werr);
             }
+            if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+                std::fprintf(stderr, "[K32] GetFileAttributesEx('%s') -> ok=%d errno=%d\n",
+                             path.c_str(), ok, ok ? 0 : errno);
+            }
         }
     }
     if (ret) {
@@ -579,15 +583,40 @@ void posix_kernel32_create_file(LeanclrMethodPointer, const LeanclrMethodInfo*,
         if ((flags & 0x02000000) != 0) {
             handle = 1;
         }
+        if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+            std::fprintf(stderr, "[K32] CreateFilePrivate(flags=0x%x mode=%d) -> %lld\n", flags,
+                         mode, static_cast<long long>(handle));
+        }
     }
     if (ret) {
         leanclr_set_return_value(ret, &handle, sizeof(handle));
     }
 }
 
+void posix_kernel32_get_tz_info(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                LeanclrException**) {
+    if (args) {
+        size_t off = 0;
+        void* tz_ptr = nullptr;
+        leanclr_get_argument(args, &off, &tz_ptr, sizeof(tz_ptr));
+        if (tz_ptr) {
+            // sizeof(TIME_ZONE_INFORMATION) == 172 bytes (zeroed = UTC, no DST).
+            std::memset(tz_ptr, 0, 172u);
+        }
+    }
+    if (ret) {
+        uint32_t tz_id = 0; // TIME_ZONE_ID_UNKNOWN
+        leanclr_set_return_value(ret, &tz_id, sizeof(tz_id));
+    }
+}
+
 void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
                                const LeanclrStackObject*, LeanclrStackObject* ret,
                                LeanclrException**) {
+    if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+        std::fprintf(stderr, "[NTDLL] NtQueryDirectoryFile -> STATUS_NO_MORE_FILES\n");
+    }
     if (ret) {
         int32_t status = static_cast<int32_t>(0x80000006u); // STATUS_NO_MORE_FILES
         leanclr_set_return_value(ret, &status, sizeof(status));
@@ -619,6 +648,11 @@ void register_posix_bcl_shims() {
         nullptr, posix_ntdll_no_more_files);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::CloseHandle(System.IntPtr)", nullptr, posix_kernel32_noop_true);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::GetTimeZoneInformation(Interop/Kernel32/TIME_ZONE_INFORMATION&)",
+        nullptr, posix_kernel32_get_tz_info);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::GetTimeZoneInformation", nullptr, posix_kernel32_get_tz_info);
 }
 #endif
 
@@ -1583,6 +1617,7 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
             const bool is_builtin_fields =
                 k->namespaze && std::strcmp(k->namespaze, "UnityEngine") == 0 && k->name &&
                 (std::strcmp(k->name, "Rect") == 0 || std::strcmp(k->name, "RectInt") == 0 ||
+                 std::strcmp(k->name, "RectOffset") == 0 ||
                  std::strcmp(k->name, "Vector2Int") == 0 || std::strcmp(k->name, "Vector3Int") == 0 ||
                  std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0);
             if (!is_builtin_fields && !is_public && !has_ser_field && !has_ser_ref) {
@@ -1595,7 +1630,33 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
             desc.is_serialize_reference = has_ser_ref ? 1u : 0u;
 
             if (has_ser_ref) {
-                desc.kind = UNITAS_FIELD_UNSUPPORTED;
+                auto set_ser_ref_target = [&](const leanclr::metadata::RtTypeSig* ts,
+                                              unitas_field_kind_t& out_k,
+                                              unitas_vm_class_t& out_c) {
+                    out_k = UNITAS_FIELD_SERIALIZABLE_CLASS;
+                    if (ts) {
+                        auto kr = leanclr::vm::Class::get_class_from_typesig(ts);
+                        if (kr.is_ok() && kr.unwrap()) {
+                            out_c = intern_class_handle(impl, kr.unwrap());
+                        }
+                    }
+                };
+                if (f->type_sig->ele_type == leanclr::metadata::RtElementType::SZArray &&
+                    f->type_sig->data.element_type) {
+                    desc.kind = UNITAS_FIELD_ARRAY;
+                    set_ser_ref_target(f->type_sig->data.element_type, desc.elem_kind,
+                                       desc.value_class);
+                } else {
+                    const leanclr::metadata::RtTypeSig* list_elem = nullptr;
+                    auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
+                    if (fcls_r.is_ok() && fcls_r.unwrap() &&
+                        is_list_generic_inst(fcls_r.unwrap(), &list_elem)) {
+                        desc.kind = UNITAS_FIELD_LIST;
+                        set_ser_ref_target(list_elem, desc.elem_kind, desc.value_class);
+                    } else {
+                        set_ser_ref_target(f->type_sig, desc.kind, desc.value_class);
+                    }
+                }
             } else if (f->type_sig->ele_type == leanclr::metadata::RtElementType::SZArray &&
                        f->type_sig->data.element_type) {
                 desc.kind = UNITAS_FIELD_ARRAY;

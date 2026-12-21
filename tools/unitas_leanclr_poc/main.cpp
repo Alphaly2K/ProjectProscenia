@@ -322,9 +322,24 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(m_aw_upd),
                                 static_cast<unsigned long long>(m_aw_eof),
                                 static_cast<unsigned long long>(m_sync_exec));
+                    unitas_vm_class_t cls_thread = 0;
+                    unitas_vm_method_t m_sleep = 0;
+                    if (host->vtable->find_class(host, asm_mscorlib, "System.Threading", "Thread",
+                                                 &cls_thread) == UNITAS_SCRIPT_OK) {
+                        (void)host->vtable->find_method(host, cls_thread, "Sleep", 1u, &m_sleep);
+                    }
                     for (int pump = 0; pump < 120; ++pump) {
-                        if (pump < 5) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        if (pump < 20) {
+                            if (m_sleep != 0) {
+                                unitas_value_t ms_arg{};
+                                ms_arg.kind = UNITAS_VAL_I32;
+                                ms_arg.as.i32 = 5;
+                                (void)host->vtable->invoke_method(host, m_sleep,
+                                                                  UNITAS_VM_HANDLE_NULL, 1u,
+                                                                  &ms_arg, nullptr, &err);
+                            } else {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            }
                         }
                         (void)runtime.step_frame(1.0f / 60.0f);
                         obj_bridge.pump_async_operations(host);

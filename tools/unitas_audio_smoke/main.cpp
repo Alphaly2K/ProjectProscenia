@@ -1,16 +1,21 @@
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/fsb5.hpp"
 #include "unitas/assets/fsb5_vorbis_ogg.hpp"
+#if defined(UNITAS_HAS_AVAUDIO)
+#include "unitas/audio/av_audio_backend.hpp"
+#endif
 
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -18,13 +23,18 @@ namespace fs = std::filesystem;
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: unitas_audio_smoke <resources.resource> <vorbis_headers_dir> [--limit N]\n");
+        std::fprintf(stderr,
+                     "Usage: unitas_audio_smoke <resources.resource> <vorbis_headers_dir> "
+                     "[--limit N] [--play-ms N]\n");
         return 2;
     }
     size_t limit = 0;
+    uint32_t play_ms = 0;
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--limit" && i + 1 < argc) {
             limit = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (std::string(argv[i]) == "--play-ms" && i + 1 < argc) {
+            play_ms = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
     }
 
@@ -114,7 +124,35 @@ int main(int argc, char** argv) {
                 }
                 const double rms = std::sqrt(sum_sq / static_cast<double>(n));
                 if (rms > 1e-5) ++nonzero_rms;
-                if (decoded_ok == 1u) first_rms = rms;
+                if (decoded_ok == 1u) {
+                    first_rms = rms;
+#if defined(UNITAS_HAS_AVAUDIO)
+                    if (play_ms > 0u) {
+                        unitas::AVAudioEngineBackend av;
+                        if (auto ir = av.initialize(); ir) {
+                            unitas::PcmAudioBuffer buf_desc{};
+                            buf_desc.sample_rate = static_cast<uint32_t>(rate);
+                            buf_desc.channels = static_cast<uint32_t>(ch);
+                            buf_desc.samples =
+                                std::span<const int16_t>(pcm, static_cast<size_t>(n));
+                            buf_desc.gain = 0.0f; // Silent gain for CI/automated verification.
+                            auto vr = av.play_pcm_s16(buf_desc);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(play_ms));
+                            av.update(static_cast<float>(play_ms) / 1000.0f);
+                            std::printf("avaudio_play: ok=%d voice=%llu active=%u rate=%d ch=%d frames=%d\n",
+                                        vr.has_value() ? 1 : 0,
+                                        static_cast<unsigned long long>(vr ? vr.value() : 0u),
+                                        av.active_voice_count(), rate, ch, frames);
+                            av.stop_all();
+                            av.shutdown();
+                        } else {
+                            std::printf("avaudio_play: init_failed=%s\n",
+                                        ir.error().message.c_str());
+                            ++fail;
+                        }
+                    }
+#endif
+                }
                 std::free(pcm);
             } else {
                 ++fail;
