@@ -233,14 +233,29 @@ void register_asset_tests() {
         UNITAS_EXPECT(r2.value().scripting_backend == unitas::DetectedScriptingBackend::Il2Cpp);
         UNITAS_EXPECT(r2.value().support == unitas::PlayerSupportStatus::UnsupportedScriptingBackend);
 
-        // 3. Win32 Mono
+        // 3. Win32 Mono (legacy Mono/ layout)
         const fs::path mono32 = base / "mono32";
         write_bytes(mono32 / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
+        fs::create_directories(mono32 / "Mono");
         write_bytes(mono32 / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
         auto r3 = unitas::probe_player_directory(mono32.string());
         UNITAS_EXPECT(r3.has_value());
         UNITAS_EXPECT(r3.value().pointer_bits == 32u);
-        UNITAS_EXPECT(r3.value().support == unitas::PlayerSupportStatus::UnsupportedArchitecture);
+        UNITAS_EXPECT(r3.value().scripting_backend == unitas::DetectedScriptingBackend::Mono);
+        UNITAS_EXPECT(r3.value().has_mono_dir);
+        UNITAS_EXPECT(!r3.value().has_mono_bleeding_edge);
+        UNITAS_EXPECT(r3.value().support == unitas::PlayerSupportStatus::SupportedTarget);
+
+        // 3b. Win32 IL2CPP remains unsupported.
+        const fs::path il2cpp32 = base / "il2cpp32";
+        write_bytes(il2cpp32 / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
+        write_bytes(il2cpp32 / "GameAssembly.dll", make_minimal_pe(0x014Cu));
+        write_bytes(il2cpp32 / "Demo_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat",
+                    {0});
+        auto r3b = unitas::probe_player_directory(il2cpp32.string());
+        UNITAS_EXPECT(r3b.has_value());
+        UNITAS_EXPECT(r3b.value().pointer_bits == 32u);
+        UNITAS_EXPECT(r3b.value().support == unitas::PlayerSupportStatus::UnsupportedArchitecture);
 
         // 4. Android APK layout
         const fs::path droid = base / "android";
@@ -796,6 +811,25 @@ void register_asset_tests() {
         }
         UNITAS_EXPECT(!unitas::extract_shader_dxbc(payload, 99u).has_value());
 
+        // Pre-2019.3 flat 1D blob table (Unity 2018.2 layout).
+        std::vector<uint8_t> payload_1d;
+        push_zeros(payload_1d, 16u);
+        push_u32_le(payload_1d, 1u); // platforms.size = 1
+        push_u32_le(payload_1d, 4u); // D3D11
+        push_u32_le(payload_1d, 1u);
+        push_u32_le(payload_1d, 0u); // offsets[0]
+        push_u32_le(payload_1d, 1u);
+        push_u32_le(payload_1d, static_cast<uint32_t>(lz4.size())); // compressedLengths[0]
+        push_u32_le(payload_1d, 1u);
+        push_u32_le(payload_1d, static_cast<uint32_t>(dxbc.size())); // decompressedLengths[0]
+        push_u32_le(payload_1d, static_cast<uint32_t>(lz4.size()));
+        payload_1d.insert(payload_1d.end(), lz4.begin(), lz4.end());
+        auto ext_1d = unitas::extract_shader_dxbc(payload_1d, 4u);
+        UNITAS_EXPECT(ext_1d.has_value());
+        if (ext_1d && ext_1d.value().blobs.size() == 1u) {
+            UNITAS_EXPECT(ext_1d.value().blobs[0].stage == unitas::DxbcStage::Vertex);
+        }
+
         // Synthesizing RDEF on a stripped DXBC must add a valid RDEF chunk detected by scan.
         auto patched = unitas::synthesize_dxbc_rdef(dxbc);
         auto pscan = unitas::scan_dxbc_containers(patched);
@@ -910,5 +944,403 @@ void register_asset_tests() {
             UNITAS_EXPECT(fr.value().font_names.size() == 1u &&
                           fr.value().font_names[0] == "Test Family");
         }
+    });
+
+    unitas::test::register_test("assets.object_decoders_unity2018_2", [] {
+        auto v2018 = unitas::UnityVersion::parse("2018.2.19f1").value();
+        auto v6000 = unitas::UnityVersion::parse("6000.3.11f1").value();
+
+        // Camera: 24B physical camera block in 2018.2 vs 64B in 6000.x.
+        auto make_camera = [&](size_t phys_bytes) {
+            std::vector<uint8_t> buf;
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 86u);   // m_GameObject
+            push_u8(buf, 1u);        // m_Enabled
+            push_zeros(buf, 3u);     // align 4
+            push_u32_le(buf, 2u);    // m_ClearFlags
+            push_f32_le(buf, 0.1f);
+            push_f32_le(buf, 0.2f);
+            push_f32_le(buf, 0.3f);
+            push_f32_le(buf, 1.0f);  // m_BackGroundColor
+            push_zeros(buf, phys_bytes);
+            push_f32_le(buf, 0.0f);
+            push_f32_le(buf, 0.0f);
+            push_f32_le(buf, 1.0f);
+            push_f32_le(buf, 1.0f);  // m_NormalizedViewPortRect
+            push_f32_le(buf, 0.3f);  // near
+            push_f32_le(buf, 1002.0f); // far
+            push_f32_le(buf, 60.0f); // fov
+            push_u8(buf, 1u);        // orthographic
+            push_zeros(buf, 3u);     // align 4
+            push_f32_le(buf, 360.0f); // orthographic size
+            push_f32_le(buf, 100.0f); // depth
+            push_u32_le(buf, 0x37u);  // culling mask
+            return buf;
+        };
+        auto cam18 = unitas::decode_camera(make_camera(24u), v2018, false);
+        UNITAS_EXPECT(cam18.has_value());
+        if (cam18) {
+            UNITAS_EXPECT(cam18.value().game_object.path_id == 86);
+            UNITAS_EXPECT(cam18.value().enabled && cam18.value().orthographic);
+            UNITAS_EXPECT_NEAR(cam18.value().orthographic_size, 360.0f, 1e-4f);
+            UNITAS_EXPECT_NEAR(cam18.value().far_clip, 1002.0f, 1e-4f);
+            UNITAS_EXPECT(cam18.value().culling_mask == 0x37u);
+        }
+        auto cam6_buf = make_camera(64u);
+        auto cam6 = unitas::decode_camera(cam6_buf, v6000, false);
+        auto cam_def = unitas::decode_camera(cam6_buf, false);
+        UNITAS_EXPECT(cam6.has_value() && cam_def.has_value());
+        if (cam6 && cam_def) {
+            UNITAS_EXPECT_NEAR(cam6.value().orthographic_size, 360.0f, 1e-4f);
+            UNITAS_EXPECT_NEAR(cam_def.value().orthographic_size, 360.0f, 1e-4f);
+            UNITAS_EXPECT(cam6.value().culling_mask == 0x37u);
+        }
+
+        // Canvas: 55B in 2018.2 (no gammaSpace / updateRectTransformForStandalone) vs 63B in 6000.x.
+        auto make_canvas = [&](bool modern_fields) {
+            std::vector<uint8_t> buf;
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 128u);  // m_GameObject
+            push_u8(buf, 1u);        // m_Enabled
+            push_zeros(buf, 3u);
+            push_i32_le(buf, 1);     // m_RenderMode = ScreenSpaceCamera
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 458u);  // m_Camera
+            push_f32_le(buf, 1.0f);  // m_PlaneDistance
+            push_u8(buf, 1u);        // m_PixelPerfect
+            push_u8(buf, 1u);        // m_ReceivesEvents
+            push_u8(buf, 0u);        // m_OverrideSorting
+            push_u8(buf, 0u);        // m_OverridePixelPerfect
+            push_f32_le(buf, 0.0f);  // m_SortingBucketNormalizedSize
+            if (modern_fields) {
+                push_u8(buf, 0u);    // m_VertexColorAlwaysGammaSpace
+                push_zeros(buf, 3u);
+            }
+            push_i32_le(buf, 25);    // m_AdditionalShaderChannelsFlag
+            if (modern_fields) {
+                push_i32_le(buf, 0); // m_UpdateRectTransformForStandalone
+            }
+            push_i32_le(buf, 7);     // m_SortingLayerID
+            push_u16_le(buf, 3u);    // m_SortingOrder
+            push_u8(buf, 2u);        // m_TargetDisplay
+            return buf;
+        };
+        auto cv18_buf = make_canvas(false);
+        UNITAS_EXPECT(cv18_buf.size() == 55u);
+        auto cv18 = unitas::decode_canvas(cv18_buf, v2018, false);
+        UNITAS_EXPECT(cv18.has_value());
+        if (cv18) {
+            UNITAS_EXPECT(cv18.value().camera.path_id == 458);
+            UNITAS_EXPECT(cv18.value().sorting_layer_id == 7);
+            UNITAS_EXPECT(cv18.value().sorting_order == 3);
+            UNITAS_EXPECT(cv18.value().target_display == 2);
+        }
+        auto cv6_buf = make_canvas(true);
+        UNITAS_EXPECT(cv6_buf.size() == 63u);
+        auto cv6 = unitas::decode_canvas(cv6_buf, v6000, false);
+        auto cv_def = unitas::decode_canvas(cv6_buf, false);
+        UNITAS_EXPECT(cv6.has_value() && cv_def.has_value());
+        if (cv6 && cv_def) {
+            UNITAS_EXPECT(cv6.value().sorting_layer_id == 7 && cv_def.value().sorting_order == 3);
+        }
+
+        // Texture2D: 2018.2 has no m_IsPreProcessed; m_IsReadable shares 4B slot with m_StreamingMipmaps.
+        std::vector<uint8_t> tex18;
+        push_aligned_str(tex18, "UISprite");
+        push_i32_le(tex18, 4);         // m_ForcedFallbackFormat
+        push_u8(tex18, 0u);            // m_DownscaleFallback
+        push_zeros(tex18, 3u);         // align 4
+        push_i32_le(tex18, 32);        // width
+        push_i32_le(tex18, 32);        // height
+        push_u32_le(tex18, 4u);        // completeImageSize
+        push_i32_le(tex18, 4);         // RGBA32
+        push_i32_le(tex18, 1);         // mipCount
+        push_u8(tex18, 1u);            // m_IsReadable
+        push_u8(tex18, 0u);            // m_StreamingMipmaps
+        push_zeros(tex18, 2u);         // align 4
+        push_i32_le(tex18, 0);         // m_StreamingMipmapsPriority
+        push_i32_le(tex18, 1);         // m_ImageCount
+        push_i32_le(tex18, 2);         // m_TextureDimension
+        push_zeros(tex18, 24u);        // GLTextureSettings
+        push_i32_le(tex18, 6);         // m_LightmapFormat
+        push_i32_le(tex18, 1);         // m_ColorSpace
+        push_u32_le(tex18, 0u);        // inline image data len
+        push_u32_le(tex18, 128u);      // StreamingInfo.offset (u32 pre-2020.1)
+        push_u32_le(tex18, 4096u);     // StreamingInfo.size
+        push_aligned_str(tex18, "sharedassets0.assets.resS");
+        auto tm18 = unitas::decode_texture2d_meta(tex18, v2018, false);
+        UNITAS_EXPECT(tm18.has_value());
+        if (tm18) {
+            UNITAS_EXPECT(tm18.value().name == "UISprite");
+            UNITAS_EXPECT(tm18.value().width == 32 && tm18.value().height == 32);
+            UNITAS_EXPECT(tm18.value().texture_format == 4);
+            UNITAS_EXPECT(tm18.value().is_readable);
+            UNITAS_EXPECT(tm18.value().stream_data.offset == 128u);
+            UNITAS_EXPECT(tm18.value().stream_data.size == 4096u);
+            UNITAS_EXPECT(tm18.value().stream_data.path == "sharedassets0.assets.resS");
+        }
+
+        // SpriteRenderer: 2018.2 has 6 u8 flags + align(4) + u32 m_RenderingLayerMask.
+        std::vector<uint8_t> sr18;
+        push_i32_le(sr18, 0);
+        push_u64_le(sr18, 1u);       // m_GameObject
+        push_u8(sr18, 1u);           // m_Enabled
+        push_zeros(sr18, 6u);        // 6 u8 flags
+        push_u8(sr18, 0u);           // align 4
+        push_u32_le(sr18, 0xFFFFFFFFu); // m_RenderingLayerMask
+        push_zeros(sr18, 36u);       // lightmap indices + 2 Vec4
+        push_u32_le(sr18, 1u);       // 1 material
+        push_zeros(sr18, 12u);       // material PPtr
+        push_zeros(sr18, 40u);       // static batch + probe anchor + light probe override
+        push_i32_le(sr18, 3);        // m_SortingLayerID
+        push_u16_le(sr18, 0u);       // m_SortingLayer
+        push_u16_le(sr18, 9u);       // m_SortingOrder
+        push_i32_le(sr18, 2);
+        push_u64_le(sr18, 56u);      // m_Sprite
+        push_f32_le(sr18, 1.0f);
+        push_f32_le(sr18, 1.0f);
+        push_f32_le(sr18, 1.0f);
+        push_f32_le(sr18, 0.5f);     // m_Color
+        push_u8(sr18, 0u);           // m_FlipX
+        push_u8(sr18, 1u);           // m_FlipY
+        auto sr_r = unitas::decode_sprite_renderer(sr18, v2018, false);
+        UNITAS_EXPECT(sr_r.has_value());
+        if (sr_r) {
+            UNITAS_EXPECT(sr_r.value().sorting_layer_id == 3);
+            UNITAS_EXPECT(sr_r.value().sorting_order == 9);
+            UNITAS_EXPECT(sr_r.value().sprite.path_id == 56);
+            UNITAS_EXPECT_NEAR(sr_r.value().color.a, 0.5f, 1e-5f);
+            UNITAS_EXPECT(!sr_r.value().flip_x && sr_r.value().flip_y);
+        }
+    });
+
+    unitas::test::register_test("assets.database_mounts_unity3d_v17", [] {
+        auto make_sf_v17 = [&](const std::vector<std::pair<int32_t, std::vector<uint8_t>>>& objs,
+                               const std::string& ext_name) {
+            std::vector<uint8_t> meta;
+            push_cstr(meta, "2018.2.19f1");
+            push_i32_le(meta, 5); // StandaloneWindows
+            push_u8(meta, 0u);    // type_tree_enabled = false
+            push_u32_le(meta, static_cast<uint32_t>(objs.size()));
+            for (const auto& [cid, _] : objs) {
+                push_i32_le(meta, cid);
+                push_u8(meta, 0u);
+                push_u16_le(meta, 0xFFFFu);
+                if (cid == 114) push_zeros(meta, 16u);
+                push_zeros(meta, 16u);
+            }
+            push_u32_le(meta, static_cast<uint32_t>(objs.size()));
+            std::vector<uint8_t> data;
+            for (size_t i = 0; i < objs.size(); ++i) {
+                while ((meta.size() % 4u) != 0u) push_u8(meta, 0u);
+                const uint32_t bstart = static_cast<uint32_t>(data.size());
+                const uint32_t bsize = static_cast<uint32_t>(objs[i].second.size());
+                data.insert(data.end(), objs[i].second.begin(), objs[i].second.end());
+                push_u64_le(meta, static_cast<uint64_t>(i + 1)); // path_id
+                push_u32_le(meta, bstart);
+                push_u32_le(meta, bsize);
+                push_i32_le(meta, static_cast<int32_t>(i));
+            }
+            push_u32_le(meta, 0u); // script types
+            if (ext_name.empty()) {
+                push_u32_le(meta, 0u);
+            } else {
+                push_u32_le(meta, 1u);
+                push_cstr(meta, ext_name);
+                push_zeros(meta, 16u);
+                push_i32_le(meta, 0);
+                push_cstr(meta, ext_name);
+            }
+            const uint32_t data_offset = static_cast<uint32_t>(20u + meta.size());
+            const uint32_t total_size = data_offset + static_cast<uint32_t>(data.size());
+            std::vector<uint8_t> file;
+            push_u32_be(file, static_cast<uint32_t>(meta.size()));
+            push_u32_be(file, total_size);
+            push_u32_be(file, 17u); // format_version = 17
+            push_u32_be(file, data_offset);
+            push_u8(file, 0u); // little-endian
+            push_zeros(file, 3u);
+            file.insert(file.end(), meta.begin(), meta.end());
+            file.insert(file.end(), data.begin(), data.end());
+            return file;
+        };
+
+        auto lz4_literals = [](const std::vector<uint8_t>& raw) {
+            std::vector<uint8_t> out;
+            if (raw.size() < 15u) {
+                out.push_back(static_cast<uint8_t>(raw.size() << 4u));
+            } else {
+                out.push_back(0xF0u);
+                size_t rem = raw.size() - 15u;
+                while (rem >= 255u) {
+                    out.push_back(255u);
+                    rem -= 255u;
+                }
+                out.push_back(static_cast<uint8_t>(rem));
+            }
+            out.insert(out.end(), raw.begin(), raw.end());
+            return out;
+        };
+
+        std::vector<uint8_t> bs_payload;
+        push_u32_le(bs_payload, 1u);
+        push_aligned_str(bs_payload, "Assets/Scenes/main.unity");
+        std::vector<uint8_t> rm_payload;
+        push_u32_le(rm_payload, 1u);
+        push_aligned_str(rm_payload, "ui/main");
+        push_i32_le(rm_payload, 1);
+        push_u64_le(rm_payload, 1u);
+        const auto ggm = make_sf_v17({{141, bs_payload}, {147, rm_payload}}, "level0");
+
+        std::vector<uint8_t> cam_payload;
+        push_i32_le(cam_payload, 0);
+        push_u64_le(cam_payload, 0u);
+        push_u8(cam_payload, 1u);
+        push_zeros(cam_payload, 3u);
+        push_u32_le(cam_payload, 2u);
+        push_zeros(cam_payload, 16u);
+        push_zeros(cam_payload, 24u); // 2018.2 physical camera block
+        push_f32_le(cam_payload, 0.0f);
+        push_f32_le(cam_payload, 0.0f);
+        push_f32_le(cam_payload, 1.0f);
+        push_f32_le(cam_payload, 1.0f);
+        push_f32_le(cam_payload, 0.3f);
+        push_f32_le(cam_payload, 500.0f);
+        push_f32_le(cam_payload, 60.0f);
+        push_u8(cam_payload, 1u);
+        push_zeros(cam_payload, 3u);
+        push_f32_le(cam_payload, 360.0f);
+        push_f32_le(cam_payload, 5.0f);
+        push_u32_le(cam_payload, 0xFFu);
+        const auto lvl0 = make_sf_v17({{20, cam_payload}}, "");
+
+        const std::string ress_str = "PIXELDATA123";
+        const std::vector<uint8_t> ress(ress_str.begin(), ress_str.end());
+        const std::vector<uint8_t> builtin{'B', 'I', 'N', '!'};
+
+        std::vector<uint8_t> uncomp;
+        const uint64_t off_ggm = uncomp.size();
+        uncomp.insert(uncomp.end(), ggm.begin(), ggm.end());
+        const uint64_t off_lvl0 = uncomp.size();
+        uncomp.insert(uncomp.end(), lvl0.begin(), lvl0.end());
+        const uint64_t off_ress = uncomp.size();
+        uncomp.insert(uncomp.end(), ress.begin(), ress.end());
+        const uint64_t off_builtin = uncomp.size();
+        uncomp.insert(uncomp.end(), builtin.begin(), builtin.end());
+
+        // Split into 2 blocks: block 0 LZ4HC-tagged, block 1 uncompressed.
+        const size_t split = uncomp.size() / 2u;
+        const std::vector<uint8_t> blk0_raw(uncomp.begin(), uncomp.begin() + static_cast<ptrdiff_t>(split));
+        const std::vector<uint8_t> blk0_comp = lz4_literals(blk0_raw);
+        const std::vector<uint8_t> blk1_raw(uncomp.begin() + static_cast<ptrdiff_t>(split), uncomp.end());
+
+        std::vector<uint8_t> info;
+        push_zeros(info, 16u);
+        push_u32_be(info, 2u); // 2 blocks
+        push_u32_be(info, static_cast<uint32_t>(blk0_raw.size()));
+        push_u32_be(info, static_cast<uint32_t>(blk0_comp.size()));
+        info.push_back(0u);
+        info.push_back(3u); // Lz4Hc
+        push_u32_be(info, static_cast<uint32_t>(blk1_raw.size()));
+        push_u32_be(info, static_cast<uint32_t>(blk1_raw.size()));
+        info.push_back(0u);
+        info.push_back(0u); // None
+        push_u32_be(info, 4u); // 4 nodes
+        push_u64_be(info, off_ggm);
+        push_u64_be(info, ggm.size());
+        push_u32_be(info, 4u);
+        push_cstr(info, "globalgamemanagers");
+        push_u64_be(info, off_lvl0);
+        push_u64_be(info, lvl0.size());
+        push_u32_be(info, 4u);
+        push_cstr(info, "level0");
+        push_u64_be(info, off_ress);
+        push_u64_be(info, ress.size());
+        push_u32_be(info, 0u);
+        push_cstr(info, "sharedassets0.assets.resS");
+        push_u64_be(info, off_builtin);
+        push_u64_be(info, builtin.size());
+        push_u32_be(info, 4u);
+        push_cstr(info, "Resources/unity_builtin_extra");
+
+        const auto info_comp = lz4_literals(info);
+        std::vector<uint8_t> bundle;
+        push_cstr(bundle, "UnityFS");
+        push_u32_be(bundle, 6u);
+        push_cstr(bundle, "5.x.x");
+        push_cstr(bundle, "2018.2.19f1");
+        const size_t total_pos = bundle.size();
+        push_u64_be(bundle, 0u);
+        push_u32_be(bundle, static_cast<uint32_t>(info_comp.size()));
+        push_u32_be(bundle, static_cast<uint32_t>(info.size()));
+        push_u32_be(bundle, 0x43u); // Lz4Hc (3) | combined (0x40)
+        bundle.insert(bundle.end(), info_comp.begin(), info_comp.end());
+        bundle.insert(bundle.end(), blk0_comp.begin(), blk0_comp.end());
+        bundle.insert(bundle.end(), blk1_raw.begin(), blk1_raw.end());
+        const uint64_t total_sz = bundle.size();
+        for (int i = 0; i < 8; ++i) {
+            bundle[total_pos + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((total_sz >> ((7 - i) * 8)) & 0xFFu);
+        }
+
+        const fs::path base = fs::temp_directory_path() / "unitas_unity3d_db_test";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        write_bytes(base / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
+        fs::create_directories(base / "Mono");
+        write_bytes(base / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
+        write_bytes(base / "Demo_Data" / "data.unity3d", bundle);
+
+        auto probe_r = unitas::probe_player_directory(base.string());
+        UNITAS_EXPECT(probe_r.has_value());
+        if (probe_r) {
+            const auto& pr = probe_r.value();
+            UNITAS_EXPECT(pr.support == unitas::PlayerSupportStatus::SupportedTarget);
+            UNITAS_EXPECT(pr.pointer_bits == 32u);
+            UNITAS_EXPECT(pr.has_mono_dir && !pr.has_mono_bleeding_edge);
+            UNITAS_EXPECT(pr.has_data_unity3d);
+            UNITAS_EXPECT(pr.unity_version.raw == "2018.2.19f1");
+            UNITAS_EXPECT(pr.serialized_asset_files.size() == 2u);
+        }
+
+        unitas::AssetDatabase db((base / "Demo_Data").string());
+        auto g_r = db.load_global_indices();
+        UNITAS_EXPECT(g_r.has_value());
+        UNITAS_EXPECT(db.build_scenes().size() == 1u &&
+                      db.build_scenes()[0] == "Assets/Scenes/main.unity");
+        UNITAS_EXPECT(db.resource_entry_count() == 1u);
+
+        auto res_r = db.load_resource("ui/main");
+        UNITAS_EXPECT(res_r.has_value());
+        if (res_r) {
+            const auto& ref = res_r.value();
+            UNITAS_EXPECT(ref.file->full_path.find("data.unity3d::level0") != std::string::npos);
+            UNITAS_EXPECT(ref.file->file.header.format_version == 17u);
+            auto cam_r = unitas::decode_camera(ref.payload, ref.file->file.unity_version, false);
+            UNITAS_EXPECT(cam_r.has_value());
+            if (cam_r) {
+                UNITAS_EXPECT_NEAR(cam_r.value().orthographic_size, 360.0f, 1e-4f);
+            }
+        }
+
+        auto builtin_r = db.load_file("Resources/unity_builtin_extra");
+        UNITAS_EXPECT(!builtin_r.has_value() &&
+                      builtin_r.error().code == unitas::ErrorCode::Unsupported);
+
+        auto slice_r = db.read_stream_slice("sharedassets0.assets.resS", 5u, 4u);
+        UNITAS_EXPECT(slice_r.has_value());
+        if (slice_r) {
+            UNITAS_EXPECT(std::string(slice_r.value().begin(), slice_r.value().end()) == "DATA");
+        }
+
+        // Loose file on disk takes precedence over bundled node.
+        write_bytes(base / "Demo_Data" / "sharedassets0.assets.resS", {'O', 'V', 'E', 'R'});
+        auto over_r = db.read_stream_slice("sharedassets0.assets.resS", 0u, 4u);
+        UNITAS_EXPECT(over_r.has_value());
+        if (over_r) {
+            UNITAS_EXPECT(std::string(over_r.value().begin(), over_r.value().end()) == "OVER");
+        }
+
+        fs::remove_all(base, ec);
     });
 }

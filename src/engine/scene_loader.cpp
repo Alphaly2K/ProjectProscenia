@@ -98,7 +98,7 @@ Result<SceneLoadStats> load_scene_into_world(AssetDatabase& db, const std::strin
         auto payload_r = sf.file.object_payload(sf.raw_bytes, obj);
         if (!payload_r) continue;
         if (obj.class_id == 20) {
-            if (decode_camera(payload_r.value(), be)) {
+            if (decode_camera(payload_r.value(), sf.file.unity_version, be)) {
                 ++stats.cameras;
             } else {
                 ++stats.decode_errors;

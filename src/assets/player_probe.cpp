@@ -72,6 +72,16 @@ fs::path find_data_dir(const fs::path& root) {
     return {};
 }
 
+bool is_serialized_container_name(const std::string& name) {
+    return name == "globalgamemanagers" || name == "globalgamemanagers.assets" ||
+           ends_with_ci(name, ".assets") ||
+           (name.rfind("level", 0) == 0 && name.find('.') == std::string::npos);
+}
+
+bool is_builtin_unity_resource_name(const std::string& name) {
+    return name == "unity default resources" || name == "unity_builtin_extra";
+}
+
 } // namespace
 
 Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
@@ -154,6 +164,7 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
         const fs::path unity3d_path = data_dir / "data.unity3d";
         report.has_data_unity3d = fs::is_regular_file(unity3d_path, ec);
         report.has_mono_bleeding_edge = fs::is_directory(game_root / "MonoBleedingEdge", ec);
+        report.has_mono_dir = fs::is_directory(game_root / "Mono", ec);
 
         // Read app.info (line 1: company, line 2: product).
         const fs::path app_info = data_dir / "app.info";
@@ -191,19 +202,30 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
             if (ec) break;
             if (!entry.is_regular_file()) continue;
             const std::string name = entry.path().filename().string();
-            if (name == "globalgamemanagers" || name == "globalgamemanagers.assets" ||
-                ends_with_ci(name, ".assets") ||
-                (name.rfind("level", 0) == 0 && name.find('.') == std::string::npos)) {
+            if (is_serialized_container_name(name)) {
                 report.serialized_asset_files.push_back(name);
             }
         }
-        std::sort(report.serialized_asset_files.begin(), report.serialized_asset_files.end());
 
         if (report.has_data_unity3d) {
-            if (auto hdr = AssetBundleHeader::probe_file(unity3d_path.string()); hdr) {
+            if (auto dir_r = AssetBundleDirectory::parse_file(unity3d_path.string()); dir_r) {
+                report.unity_version = dir_r.value().header.engine_version;
+                for (const auto& node : dir_r.value().nodes) {
+                    const std::string base = fs::path(node.path).filename().string();
+                    if (!is_builtin_unity_resource_name(base) &&
+                        is_serialized_container_name(base)) {
+                        report.serialized_asset_files.push_back(base);
+                    }
+                }
+            } else if (auto hdr = AssetBundleHeader::probe_file(unity3d_path.string()); hdr) {
                 report.unity_version = hdr.value().engine_version;
             }
         }
+        std::sort(report.serialized_asset_files.begin(), report.serialized_asset_files.end());
+        report.serialized_asset_files.erase(
+            std::unique(report.serialized_asset_files.begin(),
+                        report.serialized_asset_files.end()),
+            report.serialized_asset_files.end());
         if (!report.unity_version.is_valid()) {
             const fs::path ggm = data_dir / "globalgamemanagers";
             if (fs::is_regular_file(ggm, ec)) {
@@ -220,9 +242,10 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
     } else if (report.platform != DetectedPlatform::Windows) {
         report.support = PlayerSupportStatus::UnsupportedPlatform;
         report.summary = "Only Windows 64-bit Unity builds are targeted initially.";
-    } else if (report.pointer_bits == 32) {
+    } else if (report.pointer_bits == 32 &&
+               report.scripting_backend != DetectedScriptingBackend::Mono) {
         report.support = PlayerSupportStatus::UnsupportedArchitecture;
-        report.summary = "32-bit Windows Unity builds are unsupported (64-bit only).";
+        report.summary = "32-bit Windows non-Mono Unity builds are unsupported.";
     } else if (report.scripting_backend == DetectedScriptingBackend::Il2Cpp) {
         report.support = PlayerSupportStatus::UnsupportedScriptingBackend;
         report.summary =
@@ -231,6 +254,11 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
         if (report.pointer_bits == 64u) {
             report.support = PlayerSupportStatus::SupportedTarget;
             report.summary = "Windows 64-bit Mono target detected.";
+        } else if (report.pointer_bits == 32u) {
+            report.support = PlayerSupportStatus::SupportedTarget;
+            report.summary = (report.has_mono_dir && !report.has_mono_bleeding_edge)
+                                 ? "Windows 32-bit Mono target detected (legacy Mono/ layout)."
+                                 : "Windows 32-bit Mono target detected.";
         } else {
             report.support = PlayerSupportStatus::IncompleteLayout;
             report.summary = "Windows Mono target detected, but PE architecture could not be verified.";
@@ -241,6 +269,16 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
     }
 
     return Result<PlayerProbeReport>::ok(std::move(report));
+}
+
+bool is_serialized_container_name(const std::string& name) {
+    return name == "globalgamemanagers" || name == "globalgamemanagers.assets" ||
+           ends_with_ci(name, ".assets") ||
+           (name.rfind("level", 0) == 0 && name.find('.') == std::string::npos);
+}
+
+bool is_builtin_unity_resource_name(const std::string& name) {
+    return name == "unity default resources" || name == "unity_builtin_extra";
 }
 
 } // namespace unitas

@@ -181,7 +181,8 @@ Result<RectTransformAsset> decode_rect_transform(std::span<const uint8_t> payloa
         tr_r.value(), amin.value(), amax.value(), apos.value(), sd.value(), piv.value()});
 }
 
-Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload, bool big_endian) {
+Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload,
+                                  const UnityVersion& version, bool big_endian) {
     BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
     auto go_r = read_pptr(r);
     auto en_r = read_bool(r);
@@ -196,17 +197,30 @@ Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload, bool big_end
     auto ovs_r = read_bool(r);
     auto ovp_r = read_bool(r);
     auto bucket_r = r.read_f32();
-    auto gamma_r = read_bool(r);
-    if (auto a = r.align(4); !a) {
-        return Result<CanvasAsset>::fail(a.error().code, a.error().message);
+    // m_VertexColorAlwaysGammaSpace (bool, align 4) and m_UpdateRectTransformForStandalone (i32)
+    // were added in Unity 2022.2. Verified absent black-box on 2018.2.19f1 level0 (55B) and
+    // present on 6000.3.2f1 level0 (63B).
+    if (version_at_least(version, 2022, 2)) {
+        auto gamma_r = read_bool(r);
+        if (!gamma_r) {
+            return Result<CanvasAsset>::fail(gamma_r.error().code, gamma_r.error().message);
+        }
+        if (auto a = r.align(4); !a) {
+            return Result<CanvasAsset>::fail(a.error().code, a.error().message);
+        }
     }
     auto shader_ch_r = r.read_i32();
-    auto upd_rt_r = r.read_i32();
+    if (version_at_least(version, 2022, 2)) {
+        auto upd_rt_r = r.read_i32();
+        if (!upd_rt_r) {
+            return Result<CanvasAsset>::fail(upd_rt_r.error().code, upd_rt_r.error().message);
+        }
+    }
     auto layer_r = r.read_i32();
     auto order_bytes = r.read_bytes(2);
     auto disp_r = r.read_u8();
     if (!go_r || !en_r || !mode_r || !cam_r || !dist_r || !pp_r || !recv_r || !ovs_r || !ovp_r ||
-        !bucket_r || !gamma_r || !shader_ch_r || !upd_rt_r || !layer_r || !order_bytes || !disp_r) {
+        !bucket_r || !shader_ch_r || !layer_r || !order_bytes || !disp_r) {
         return Result<CanvasAsset>::fail(ErrorCode::FormatError, "Truncated Canvas fields");
     }
     const auto ob = order_bytes.value();
@@ -225,6 +239,10 @@ Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload, bool big_end
         static_cast<int16_t>(raw_ord),
         static_cast<int8_t>(disp_r.value()),
     });
+}
+
+Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload, bool big_endian) {
+    return decode_canvas(payload, UnityVersion{6000, 0, 0, 'f', 0, "6000.0.0f0"}, big_endian);
 }
 
 Result<CanvasGroupAsset> decode_canvas_group(std::span<const uint8_t> payload, bool big_endian) {
@@ -247,7 +265,8 @@ Result<CanvasGroupAsset> decode_canvas_group(std::span<const uint8_t> payload, b
         ignore_r.value()});
 }
 
-Result<CameraAsset> decode_camera(std::span<const uint8_t> payload, bool big_endian) {
+Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
+                                  const UnityVersion& version, bool big_endian) {
     BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
     auto go_r = read_pptr(r);
     auto en_r = read_bool(r);
@@ -256,12 +275,24 @@ Result<CameraAsset> decode_camera(std::span<const uint8_t> payload, bool big_end
     }
     auto clear_r = r.read_u32();
     auto bg_r = read_vec4(r);
-    // Physical camera block verified black-box against 6000.3.11f1 level0 (offset 0x24..0x64):
-    // projectionMatrixMode, gateFitMode, fovAxisMode, iso, shutterSpeed, aperture, focusDistance,
-    // focalLength, bladeCount, curvature(2), barrelClipping, anamorphism, sensorSize(2),
-    // lensShift(2) = 16 * 4 = 64 bytes.
-    if (auto s = r.skip(64u); !s) {
-        return Result<CameraAsset>::fail(s.error().code, s.error().message);
+    // Physical camera block before m_NormalizedViewPortRect (offset 0x24):
+    // - < 2018.2: 0 bytes
+    // - 2018.2: 24 bytes (projectionMatrixMode, sensorSize(2), lensShift(2), focalLength);
+    //   verified black-box on 2018.2.19f1 level0 (all 4 Camera objects = 144B).
+    // - 2018.3..2022.1: 28 bytes (+ gateFitMode).
+    // - 2022.2..6000.x: 64 bytes (16 * 4); verified black-box on 6000.3.x level0 (184B).
+    size_t physical_block_bytes = 0u;
+    if (version_at_least(version, 2022, 2)) {
+        physical_block_bytes = 64u;
+    } else if (version_at_least(version, 2018, 3)) {
+        physical_block_bytes = 28u;
+    } else if (version_at_least(version, 2018, 2)) {
+        physical_block_bytes = 24u;
+    }
+    if (physical_block_bytes > 0u) {
+        if (auto s = r.skip(physical_block_bytes); !s) {
+            return Result<CameraAsset>::fail(s.error().code, s.error().message);
+        }
     }
     auto vp_r = read_rect(r);
     auto near_r = r.read_f32();
@@ -292,6 +323,10 @@ Result<CameraAsset> decode_camera(std::span<const uint8_t> payload, bool big_end
         depth_r.value(),
         mask_r.value(),
     });
+}
+
+Result<CameraAsset> decode_camera(std::span<const uint8_t> payload, bool big_endian) {
+    return decode_camera(payload, UnityVersion{6000, 0, 0, 'f', 0, "6000.0.0f0"}, big_endian);
 }
 
 Result<MonoBehaviourHeader> decode_mono_behaviour_header(std::span<const uint8_t> payload,
@@ -377,17 +412,27 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
                                                  "Truncated SpriteRenderer header");
     }
     // Count trailing uint8 flags in Renderer base class before 4-byte alignment.
-    size_t u8_flags = 9u; // 2018-2022: cast..rayTraceProcedural
-    if (version.major >= 6000) {
-        u8_flags = 12u; // +accelStructOverride, accelStructFlags, smallMeshCulling
-    } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
-        u8_flags = 11u;
-    } else if (version.major < 2018) {
-        u8_flags = 7u;
-    }
-    if (!r.skip(u8_flags) || !r.align(4u)) {
-        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
-                                                 "Truncated SpriteRenderer flags");
+    // On Unity 2018.2, m_RenderingLayerMask (u32) follows 6 u8 flags (cast, receive,
+    // dynamicOccludee, motionVectors, lightProbeUsage, reflectionProbeUsage) + align(4);
+    // verified black-box on 2018.2.19f1 level0 (all 29 SpriteRenderer objects = 188B).
+    if (version.major == 2018 && version.minor <= 2) {
+        if (!r.skip(6u) || !r.align(4u) || !r.skip(4u)) {
+            return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                     "Truncated SpriteRenderer flags/mask");
+        }
+    } else {
+        size_t u8_flags = 9u; // 2018.3-2022: cast..rayTraceProcedural
+        if (version.major >= 6000) {
+            u8_flags = 12u; // +accelStructOverride, accelStructFlags, smallMeshCulling
+        } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
+            u8_flags = 11u;
+        } else if (version.major < 2018) {
+            u8_flags = 7u;
+        }
+        if (!r.skip(u8_flags) || !r.align(4u)) {
+            return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                     "Truncated SpriteRenderer flags");
+        }
     }
     // m_LightmapIndex(2) + m_LightmapIndexDynamic(2) + 2*Vec4(32).
     if (!r.skip(36u)) {
@@ -561,32 +606,55 @@ Result<Texture2DMeta> decode_texture2d_meta(std::span<const uint8_t> payload,
     auto fmt_r = r.read_i32();
     auto mip_count_r = r.read_i32();
     auto readable_r = read_bool(r);
-    auto is_pre_processed_r = read_bool(r);
-    auto ignore_mipmap_limit_r = version_at_least(version, 2022, 2) ? read_bool(r) : Result<bool>::ok(false);
-    if (auto a = r.align(4); !a) {
-        return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
-    }
-    if (!name_r || !width_r || !height_r || !complete_sz_r ||
-        !fmt_r || !mip_count_r || !readable_r || !is_pre_processed_r || !ignore_mipmap_limit_r) {
+    if (!name_r || !width_r || !height_r || !complete_sz_r || !fmt_r || !mip_count_r ||
+        !readable_r) {
         return Result<Texture2DMeta>::fail(ErrorCode::FormatError,
                                            "Truncated Texture2D metadata");
     }
 
-    if (version_at_least(version, 2022, 2)) {
-        if (auto s = r.read_aligned_string(); !s) { // m_MipmapLimitGroupName
+    // m_IsPreProcessed was introduced in Unity 2019.3. In 2018.2..2019.2, m_IsReadable (1B)
+    // shares the same 4-byte aligned slot with m_StreamingMipmaps (1B) immediately before
+    // m_StreamingMipmapsPriority (i32). Verified black-box on 2018.2.19f1 (14/14 Texture2D).
+    if (version_at_least(version, 2019, 3)) {
+        auto is_pre_processed_r = read_bool(r);
+        auto ignore_mipmap_limit_r =
+            version_at_least(version, 2022, 2) ? read_bool(r) : Result<bool>::ok(false);
+        if (!is_pre_processed_r || !ignore_mipmap_limit_r) {
+            return Result<Texture2DMeta>::fail(ErrorCode::FormatError,
+                                               "Truncated Texture2D flags");
+        }
+        if (auto a = r.align(4); !a) {
+            return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
+        }
+        if (version_at_least(version, 2022, 2)) {
+            if (auto s = r.read_aligned_string(); !s) { // m_MipmapLimitGroupName
+                return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
+            }
+        }
+        if (auto s = r.skip(4); !s) { // m_StreamingMipmaps bool + pad
             return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
+        }
+        if (auto s = r.skip(4); !s) { // m_StreamingMipmapsPriority
+            return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
+        }
+    } else if (version_at_least(version, 2018, 2)) {
+        if (auto s = r.skip(1); !s) { // m_StreamingMipmaps
+            return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
+        }
+        if (auto a = r.align(4); !a) {
+            return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
+        }
+        if (auto s = r.skip(4); !s) { // m_StreamingMipmapsPriority
+            return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
+        }
+    } else {
+        if (auto a = r.align(4); !a) {
+            return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
         }
     }
 
-    // m_StreamingMipmaps (bool aligned 4), m_StreamingMipmapsPriority (i32),
-    // m_ImageCount (i32), m_TextureDimension (i32), GLTextureSettings (24..28 bytes),
+    // m_ImageCount (i32), m_TextureDimension (i32), GLTextureSettings (24 bytes),
     // m_LightmapFormat (i32), m_ColorSpace (i32).
-    if (auto s = r.skip(4); !s) { // streaming mipmaps bool + pad
-        return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
-    }
-    if (auto s = r.skip(4); !s) { // streaming priority
-        return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
-    }
     if (auto s = r.skip(8); !s) { // imageCount + textureDimension
         return Result<Texture2DMeta>::fail(s.error().code, s.error().message);
     }

@@ -58,8 +58,17 @@ struct AssetBundleDirectory {
     std::vector<AssetBundleNodeInfo> nodes;
 
     [[nodiscard]] static Result<AssetBundleDirectory> parse(std::span<const uint8_t> bytes);
+    [[nodiscard]] static Result<AssetBundleDirectory> parse_file(const std::string& path_utf8);
     [[nodiscard]] Result<std::vector<uint8_t>> extract_node(
         std::span<const uint8_t> bundle_bytes, const std::string& node_path) const;
+    [[nodiscard]] Result<std::vector<uint8_t>> extract_node_range(
+        std::span<const uint8_t> bundle_bytes, const std::string& node_path, uint64_t offset,
+        uint64_t size) const;
+    [[nodiscard]] Result<std::vector<uint8_t>> extract_node_from_file(
+        const std::string& path_utf8, const std::string& node_path) const;
+    [[nodiscard]] Result<std::vector<uint8_t>> extract_node_range_from_file(
+        const std::string& path_utf8, const std::string& node_path, uint64_t offset,
+        uint64_t size) const;
 };
 
 } // namespace unitas

@@ -40,6 +40,7 @@ struct PlayerProbeReport {
     bool has_data_unity3d = false;
     bool has_global_metadata = false;
     bool has_mono_bleeding_edge = false;
+    bool has_mono_dir = false;
     std::string company_name;
     std::string product_name;
     std::vector<std::string> managed_dll_names;

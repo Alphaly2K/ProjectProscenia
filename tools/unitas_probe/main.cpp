@@ -216,7 +216,8 @@ void dump_decoded_section(const unitas::SerializedFile& sf, std::span<const uint
                     ++rt_fail;
                 }
             } else if (obj.class_id == 223) {
-                if (unitas::decode_canvas(payload.value(), sf.header.big_endian)) {
+                if (unitas::decode_canvas(payload.value(), sf.unity_version,
+                                          sf.header.big_endian)) {
                     ++cv_ok;
                 } else {
                     ++cv_fail;
@@ -250,7 +251,8 @@ void dump_decoded_section(const unitas::SerializedFile& sf, std::span<const uint
         for (const auto& obj : sf.objects) {
             if (obj.class_id != 20) continue;
             auto payload = sf.object_payload(raw, obj);
-            auto cam = payload ? unitas::decode_camera(payload.value(), sf.header.big_endian)
+            auto cam = payload ? unitas::decode_camera(payload.value(), sf.unity_version,
+                                                       sf.header.big_endian)
                                : unitas::Result<unitas::CameraAsset>::fail(
                                      unitas::ErrorCode::FormatError, "payload error");
             if (!cam) {
@@ -566,6 +568,7 @@ int main(int argc, char** argv) {
         std::printf("version=%s\n",
                     r.unity_version.is_valid() ? r.unity_version.raw.c_str() : "unknown");
         std::printf("mono_bleeding_edge=%s\n", r.has_mono_bleeding_edge ? "yes" : "no");
+        std::printf("mono_dir=%s\n", r.has_mono_dir ? "yes" : "no");
         std::printf("managed_dlls=%zu\n", r.managed_dll_names.size());
         std::printf("native_plugins=%zu\n", r.native_plugin_names.size());
         for (const auto& plugin : r.native_plugin_names) {

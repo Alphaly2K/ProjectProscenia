@@ -197,9 +197,15 @@ struct ResourceManagerAsset {
 [[nodiscard]] Result<RectTransformAsset> decode_rect_transform(std::span<const uint8_t> payload,
                                                                bool big_endian = false);
 [[nodiscard]] Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload,
+                                                const UnityVersion& version,
+                                                bool big_endian = false);
+[[nodiscard]] Result<CanvasAsset> decode_canvas(std::span<const uint8_t> payload,
                                                 bool big_endian = false);
 [[nodiscard]] Result<CanvasGroupAsset> decode_canvas_group(std::span<const uint8_t> payload,
                                                            bool big_endian = false);
+[[nodiscard]] Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
+                                                const UnityVersion& version,
+                                                bool big_endian = false);
 [[nodiscard]] Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
                                                 bool big_endian = false);
 [[nodiscard]] Result<MonoBehaviourHeader> decode_mono_behaviour_header(

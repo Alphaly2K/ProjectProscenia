@@ -1,5 +1,6 @@
 #include "unitas/assets/asset_database.hpp"
 
+#include "unitas/assets/asset_bundle.hpp"
 #include "unitas/assets/binary_reader.hpp"
 
 #include <algorithm>
@@ -46,9 +47,66 @@ bool is_builtin_unity_resource(const std::string& lower_name) noexcept {
     return lower_name == "unity default resources" || lower_name == "unity_builtin_extra";
 }
 
+std::string normalize_lower_path(std::string s) {
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
 } // namespace
 
+struct AssetDatabase::MountedUnityFs {
+    std::string archive_path;
+    AssetBundleDirectory directory;
+    std::unordered_map<std::string, size_t> node_by_base;
+    std::unordered_map<std::string, size_t> node_by_path;
+
+    [[nodiscard]] const AssetBundleNodeInfo* find_node(const std::string& ref_path) const {
+        const std::string norm_path = normalize_lower_path(ref_path);
+        if (auto it = node_by_path.find(norm_path); it != node_by_path.end()) {
+            return &directory.nodes[it->second];
+        }
+        const std::string base_key = to_lower_ascii(basename_of(ref_path));
+        if (auto it = node_by_base.find(base_key); it != node_by_base.end()) {
+            return &directory.nodes[it->second];
+        }
+        return nullptr;
+    }
+};
+
 AssetDatabase::AssetDatabase(std::string data_dir_utf8) : data_dir_(std::move(data_dir_utf8)) {}
+AssetDatabase::~AssetDatabase() = default;
+AssetDatabase::AssetDatabase(AssetDatabase&&) noexcept = default;
+AssetDatabase& AssetDatabase::operator=(AssetDatabase&&) noexcept = default;
+
+void AssetDatabase::ensure_unity3d_mounted() const {
+    if (unity3d_checked_) {
+        return;
+    }
+    unity3d_checked_ = true;
+
+    const std::string bundle_path = resolve_disk_path("data.unity3d");
+    if (bundle_path.empty()) {
+        return;
+    }
+    auto dir_r = AssetBundleDirectory::parse_file(bundle_path);
+    if (!dir_r) {
+        return;
+    }
+    auto mounted = std::make_unique<MountedUnityFs>();
+    mounted->archive_path = bundle_path;
+    mounted->directory = std::move(dir_r.value());
+    mounted->node_by_base.reserve(mounted->directory.nodes.size());
+    mounted->node_by_path.reserve(mounted->directory.nodes.size());
+    for (size_t i = 0; i < mounted->directory.nodes.size(); ++i) {
+        const auto& node = mounted->directory.nodes[i];
+        mounted->node_by_path.emplace(normalize_lower_path(node.path), i);
+        mounted->node_by_base.emplace(to_lower_ascii(basename_of(node.path)), i);
+    }
+    unity3d_ = std::move(mounted);
+}
 
 std::string AssetDatabase::resolve_disk_path(const std::string& ref_path) const {
     const std::string base = basename_of(ref_path);
@@ -85,26 +143,42 @@ Result<const LoadedSerializedFile*> AssetDatabase::load_file(const std::string& 
             "Built-in Unity resource file intentionally not bundled: " + base);
     }
 
+    std::string source_label;
+    std::vector<uint8_t> raw_bytes;
     const std::string full = resolve_disk_path(name_or_path);
-    if (full.empty()) {
-        return Result<const LoadedSerializedFile*>::fail(
-            ErrorCode::NotFound, "SerializedFile not found in data dir: " + base);
+    if (!full.empty()) {
+        auto raw_r = read_file_bytes(full);
+        if (!raw_r) {
+            return Result<const LoadedSerializedFile*>::fail(raw_r.error().code,
+                                                             raw_r.error().message);
+        }
+        source_label = full;
+        raw_bytes = std::move(raw_r.value());
+    } else {
+        ensure_unity3d_mounted();
+        const AssetBundleNodeInfo* node = unity3d_ ? unity3d_->find_node(name_or_path) : nullptr;
+        if (!node) {
+            return Result<const LoadedSerializedFile*>::fail(
+                ErrorCode::NotFound, "SerializedFile not found in data dir: " + base);
+        }
+        auto node_r = unity3d_->directory.extract_node_from_file(unity3d_->archive_path, node->path);
+        if (!node_r) {
+            return Result<const LoadedSerializedFile*>::fail(node_r.error().code,
+                                                             node_r.error().message);
+        }
+        source_label = unity3d_->archive_path + "::" + node->path;
+        raw_bytes = std::move(node_r.value());
     }
 
-    auto raw_r = read_file_bytes(full);
-    if (!raw_r) {
-        return Result<const LoadedSerializedFile*>::fail(raw_r.error().code,
-                                                         raw_r.error().message);
-    }
-    auto sf_r = SerializedFile::parse(raw_r.value());
+    auto sf_r = SerializedFile::parse(raw_bytes);
     if (!sf_r) {
         return Result<const LoadedSerializedFile*>::fail(sf_r.error().code, sf_r.error().message);
     }
 
     auto entry = std::make_unique<LoadedSerializedFile>();
     entry->key = key;
-    entry->full_path = full;
-    entry->raw_bytes = std::move(raw_r.value());
+    entry->full_path = std::move(source_label);
+    entry->raw_bytes = std::move(raw_bytes);
     entry->file = std::move(sf_r.value());
     entry->object_index.reserve(entry->file.objects.size());
     for (size_t i = 0; i < entry->file.objects.size(); ++i) {
@@ -239,6 +313,19 @@ Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string&
     }
     const std::string full = resolve_disk_path(stream_path);
     if (full.empty()) {
+        const std::string base_lower = to_lower_ascii(basename_of(stream_path));
+        if (is_builtin_unity_resource(base_lower)) {
+            return Result<std::vector<uint8_t>>::fail(
+                ErrorCode::Unsupported,
+                "Built-in Unity resource file intentionally not bundled: " + stream_path);
+        }
+        ensure_unity3d_mounted();
+        if (unity3d_) {
+            if (const AssetBundleNodeInfo* node = unity3d_->find_node(stream_path)) {
+                return unity3d_->directory.extract_node_range_from_file(
+                    unity3d_->archive_path, node->path, offset, size);
+            }
+        }
         return Result<std::vector<uint8_t>>::fail(ErrorCode::NotFound,
                                                   "Stream file not found: " + stream_path);
     }

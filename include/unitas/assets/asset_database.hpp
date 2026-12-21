@@ -33,6 +33,11 @@ struct ResolvedAssetRef {
 class AssetDatabase {
 public:
     explicit AssetDatabase(std::string data_dir_utf8);
+    ~AssetDatabase();
+    AssetDatabase(AssetDatabase&&) noexcept;
+    AssetDatabase& operator=(AssetDatabase&&) noexcept;
+    AssetDatabase(const AssetDatabase&) = delete;
+    AssetDatabase& operator=(const AssetDatabase&) = delete;
 
     [[nodiscard]] const std::string& data_dir() const noexcept { return data_dir_; }
 
@@ -68,6 +73,9 @@ public:
         std::span<const uint8_t> object_payload = {}) const;
 
 private:
+    struct MountedUnityFs;
+
+    void ensure_unity3d_mounted() const;
     [[nodiscard]] std::string resolve_disk_path(const std::string& ref_path) const;
 
     std::string data_dir_;
@@ -76,6 +84,8 @@ private:
     size_t resource_total_entries_ = 0;
     std::string ggm_key_;
     std::vector<std::string> build_scenes_;
+    mutable bool unity3d_checked_ = false;
+    mutable std::unique_ptr<MountedUnityFs> unity3d_;
 };
 
 } // namespace unitas

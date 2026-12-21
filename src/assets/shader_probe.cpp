@@ -211,6 +211,54 @@ Result<ShaderBlobTable> find_shader_blob_table(std::span<const uint8_t> payload)
                         }
                     }
                 }
+                // Pre-2019.3 SerializedShader uses flat 1D vectors (offsets[], compressedLengths[],
+                // decompressedLengths[]) of length n rather than nested 2D vectors.
+                size_t cur1 = aligned + 4u + static_cast<size_t>(n) * 4u;
+                std::vector<uint32_t> flat[3];
+                bool flat_ok = true;
+                for (int t = 0; t < 3 && flat_ok; ++t) {
+                    if (cur1 + 4u > payload.size()) {
+                        flat_ok = false;
+                        break;
+                    }
+                    const uint32_t m = s_u32_le(payload, cur1);
+                    cur1 += 4u;
+                    if (m != n || static_cast<size_t>(m) * 4u > payload.size() - cur1) {
+                        flat_ok = false;
+                        break;
+                    }
+                    flat[t].resize(m);
+                    for (uint32_t i = 0; i < m; ++i) {
+                        flat[t][i] = s_u32_le(payload, cur1);
+                        cur1 += 4u;
+                    }
+                }
+                if (flat_ok && cur1 + 4u <= payload.size()) {
+                    const uint32_t blob_len = s_u32_le(payload, cur1);
+                    const size_t blob_off = cur1 + 4u;
+                    const size_t rem = payload.size() - blob_off;
+                    if (blob_len > 0u && blob_len <= rem) {
+                        bool ranges_ok = true;
+                        ShaderBlobTable out{};
+                        out.blob_data_offset = blob_off;
+                        out.blob_data_size = blob_len;
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const uint32_t off = flat[0][i];
+                            const uint32_t cl = flat[1][i];
+                            const uint32_t dl = flat[2][i];
+                            if (off > blob_len || cl > blob_len - off || dl == 0u ||
+                                dl > 128u * 1024u * 1024u) {
+                                ranges_ok = false;
+                                break;
+                            }
+                            out.programs.push_back(
+                                ShaderCompressedProgram{plats[i], off, cl, dl});
+                        }
+                        if (ranges_ok && !out.programs.empty()) {
+                            return Result<ShaderBlobTable>::ok(std::move(out));
+                        }
+                    }
+                }
             }
         }
         if (o < 4u) break;
