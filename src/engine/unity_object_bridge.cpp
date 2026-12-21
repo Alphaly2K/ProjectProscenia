@@ -1919,16 +1919,104 @@ bool UnityObjectBridge::invoke_pointer_handler(unitas_script_host_t* host,
     unitas_vm_object_t ped = UNITAS_VM_HANDLE_NULL;
     const auto cls_ped =
         resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "PointerEventData");
+    const auto cls_es =
+        resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "EventSystem");
+    unitas_vm_object_t hit_go_obj = UNITAS_VM_HANDLE_NULL;
+    if (comp->owner_go && comp->owner_go->gc_handle != UNITAS_VM_HANDLE_NULL) {
+        (void)host->vtable->resolve_handle(host, comp->owner_go->gc_handle, &hit_go_obj);
+    }
+    unitas_vm_object_t ev_sys = UNITAS_VM_HANDLE_NULL;
+    if (cls_es != UNITAS_VM_HANDLE_NULL) {
+        unitas_vm_method_t m_cur = UNITAS_VM_HANDLE_NULL;
+        unitas_value_t es_val{};
+        char ebuf[128] = {};
+        unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->find_method(host, cls_es, "get_current", 0u, &m_cur) ==
+                UNITAS_SCRIPT_OK &&
+            m_cur != UNITAS_VM_HANDLE_NULL &&
+            host->vtable->invoke_method(host, m_cur, UNITAS_VM_HANDLE_NULL, 0u, nullptr, &es_val,
+                                        &eb) == UNITAS_SCRIPT_OK &&
+            es_val.as.obj != UNITAS_VM_HANDLE_NULL) {
+            ev_sys = es_val.as.obj;
+        }
+        if (ev_sys != UNITAS_VM_HANDLE_NULL && hit_go_obj != UNITAS_VM_HANDLE_NULL) {
+            unitas_vm_method_t m_sel = UNITAS_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_es, "SetSelectedGameObject", 1u, &m_sel) ==
+                    UNITAS_SCRIPT_OK &&
+                m_sel != UNITAS_VM_HANDLE_NULL) {
+                unitas_value_t sarg{};
+                sarg.kind = UNITAS_VAL_OBJECT;
+                sarg.as.obj = hit_go_obj;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_sel, ev_sys, 1u, &sarg, nullptr, &eb);
+            }
+        }
+    }
     if (cls_ped != UNITAS_VM_HANDLE_NULL && host->vtable->create_object) {
         char ebuf[128] = {};
         unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
-        (void)host->vtable->create_object(host, cls_ped, &ped, &eb);
+        if (host->vtable->create_object(host, cls_ped, &ped, &eb) == UNITAS_SCRIPT_OK &&
+            ped != UNITAS_VM_HANDLE_NULL) {
+            if (ev_sys != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_method_t m_ctor = UNITAS_VM_HANDLE_NULL;
+                if (host->vtable->find_method(host, cls_ped, ".ctor", 1u, &m_ctor) ==
+                        UNITAS_SCRIPT_OK &&
+                    m_ctor != UNITAS_VM_HANDLE_NULL) {
+                    unitas_value_t carg{};
+                    carg.kind = UNITAS_VAL_OBJECT;
+                    carg.as.obj = ev_sys;
+                    ebuf[0] = '\0';
+                    (void)host->vtable->invoke_method(host, m_ctor, ped, 1u, &carg, nullptr, &eb);
+                }
+            }
+            if (hit_go_obj != UNITAS_VM_HANDLE_NULL) {
+                const char* go_setters[4]{"set_pointerPress", "set_rawPointerPress",
+                                          "set_pointerEnter", "set_pointerDrag"};
+                for (const char* sn : go_setters) {
+                    unitas_vm_method_t ms = UNITAS_VM_HANDLE_NULL;
+                    if (host->vtable->find_method(host, cls_ped, sn, 1u, &ms) == UNITAS_SCRIPT_OK &&
+                        ms != UNITAS_VM_HANDLE_NULL) {
+                        unitas_value_t garg{};
+                        garg.kind = UNITAS_VAL_OBJECT;
+                        garg.as.obj = hit_go_obj;
+                        ebuf[0] = '\0';
+                        (void)host->vtable->invoke_method(host, ms, ped, 1u, &garg, nullptr, &eb);
+                    }
+                }
+            }
+            unitas_vm_method_t m_cc = UNITAS_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_ped, "set_clickCount", 1u, &m_cc) ==
+                    UNITAS_SCRIPT_OK &&
+                m_cc != UNITAS_VM_HANDLE_NULL) {
+                unitas_value_t iarg{};
+                iarg.kind = UNITAS_VAL_I32;
+                iarg.as.i32 = 1;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_cc, ped, 1u, &iarg, nullptr, &eb);
+            }
+            unitas_vm_method_t m_pos = UNITAS_VM_HANDLE_NULL;
+            unitas_value_t parg{};
+            parg.kind = UNITAS_VAL_VEC2;
+            parg.as.v2 = {input_.mouse_x, input_.mouse_y};
+            if (host->vtable->find_method(host, cls_ped, "set_position", 1u, &m_pos) ==
+                    UNITAS_SCRIPT_OK &&
+                m_pos != UNITAS_VM_HANDLE_NULL) {
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_pos, ped, 1u, &parg, nullptr, &eb);
+            }
+            if (host->vtable->find_method(host, cls_ped, "set_pressPosition", 1u, &m_pos) ==
+                    UNITAS_SCRIPT_OK &&
+                m_pos != UNITAS_VM_HANDLE_NULL) {
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_pos, ped, 1u, &parg, nullptr, &eb);
+            }
+        }
     }
     unitas_value_t arg{};
     arg.kind = UNITAS_VAL_OBJECT;
     arg.as.obj = ped;
     bool invoked = false;
-    const char* handlers[2]{"OnPointerDown", "OnPointerClick"};
+    const char* handlers[3]{"OnPointerDown", "OnPointerUp", "OnPointerClick"};
     for (const char* hname : handlers) {
         unitas_vm_method_t m = UNITAS_VM_HANDLE_NULL;
         if (host->vtable->find_method(host, cls, hname, 1u, &m) == UNITAS_SCRIPT_OK &&
@@ -5618,6 +5706,12 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 }
                 if (has_m("get_normalizedValue", 0u) && has_m("set_normalizedValue", 1u)) {
                     comp_nat->is_slider = true;
+                }
+                if (!comp_nat->is_button && !comp_nat->is_toggle && !comp_nat->is_dropdown &&
+                    !comp_nat->is_slider &&
+                    (has_m("OnPointerDown", 1u) || has_m("OnPointerUp", 1u) ||
+                     has_m("OnPointerClick", 1u))) {
+                    comp_nat->is_pointer_handler = true;
                 }
                 // Check Canvas after lazy-resolving UIModule class handles as well.
                 if (comp_nat->class_id == 114 && has_m("get_overrideSorting", 0u)) {
