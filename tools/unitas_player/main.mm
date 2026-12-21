@@ -3477,6 +3477,21 @@ int main(int argc, char** argv) {
                                             }
                                         }
                                     }
+                                    if (th != unitas::kNullTextureHandle) {
+                                        unitas::Vec2 st_scale{1.0f, 1.0f};
+                                        unitas::Vec2 st_offset{0.0f, 0.0f};
+                                        if (obj_bridge.read_live_ui_material_st(
+                                                host, *comp, st_scale, st_offset)) {
+                                            const float v_bu_min =
+                                                1.0f - (uv.y + uv.height) +
+                                                uv.height * st_offset.y;
+                                            const float new_h = uv.height * st_scale.y;
+                                            uv.x = uv.x + uv.width * st_offset.x;
+                                            uv.width = uv.width * st_scale.x;
+                                            uv.y = 1.0f - (v_bu_min + new_h);
+                                            uv.height = new_h;
+                                        }
+                                    }
                                     // Unity Image and RawImage render a solid m_Color quad (using
                                     // the 1x1 white fallback texture) when no Sprite/Texture is
                                     // assigned or a tiny built-in white sprite is used.

@@ -82,6 +82,7 @@ struct NativeAssetObject {
     bool vp_loop = false;
     double vp_time = 0.0;
     uint32_t vp_generation = 0;
+    NativeAssetObject* vp_clip = nullptr;
     float canvas_alpha = 1.0f;
     float cr_alpha = 1.0f;
     Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -237,6 +238,8 @@ public:
         unitas_script_host_t* host, const NativeAssetObject& comp) const;
     [[nodiscard]] Rect read_live_ui_uv_rect(unitas_script_host_t* host,
                                             const NativeAssetObject& comp) const;
+    bool read_live_ui_material_st(unitas_script_host_t* host, const NativeAssetObject& comp,
+                                  Vec2& out_scale, Vec2& out_offset) const;
     // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
     void set_screen_size(int32_t width, int32_t height) noexcept {
         screen_width_ = width > 0 ? width : 1280;
@@ -386,6 +389,10 @@ private:
     std::unordered_map<const NativeAssetObject*,
                        std::vector<std::pair<int32_t, NativeAssetObject*>>>
         material_textures_;
+    std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, Vec2>>>
+        material_tex_offsets_;
+    std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, Vec2>>>
+        material_tex_scales_;
     std::unordered_map<const NativeAssetObject*, NativeMeshData> meshes_;
     struct NativeAnimEvent {
         float time = 0.0f;
@@ -463,6 +470,7 @@ private:
         NativeAssetObject* native = nullptr;
         VideoEventKind kind = VideoEventKind::PrepareCompleted;
         uint32_t generation = 0;
+        int32_t delay_ticks = 0;
     };
     std::vector<PendingVideoEvent> pending_video_events_;
     struct ActiveCoroutine {

@@ -324,6 +324,67 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                 dst.as.ptr = p;
                 break;
             }
+            case leanclr::metadata::RtElementType::ValueType: {
+                auto vcls_r = leanclr::vm::Class::get_class_from_typesig(param_sig);
+                if (vcls_r.is_ok()) {
+                    const auto* vk = vcls_r.unwrap();
+                    if (vk && vk->namespaze && vk->name &&
+                        std::strcmp(vk->namespaze, "UnityEngine") == 0) {
+                        if (std::strcmp(vk->name, "Vector3") == 0) {
+                            float v[3] = {};
+                            leanclr_get_argument(args, &offset, v, sizeof(v));
+                            dst.kind = UNITAS_VAL_VEC3;
+                            dst.as.v3 = {v[0], v[1], v[2]};
+                            break;
+                        }
+                        if (std::strcmp(vk->name, "Vector2") == 0) {
+                            float v[2] = {};
+                            leanclr_get_argument(args, &offset, v, sizeof(v));
+                            dst.kind = UNITAS_VAL_VEC2;
+                            dst.as.v2 = {v[0], v[1]};
+                            break;
+                        }
+                        if (std::strcmp(vk->name, "Vector4") == 0 ||
+                            std::strcmp(vk->name, "Color") == 0) {
+                            float v[4] = {};
+                            leanclr_get_argument(args, &offset, v, sizeof(v));
+                            dst.kind = UNITAS_VAL_VEC4;
+                            dst.as.v4 = {v[0], v[1], v[2], v[3]};
+                            break;
+                        }
+                        if (std::strcmp(vk->name, "Quaternion") == 0) {
+                            float v[4] = {};
+                            leanclr_get_argument(args, &offset, v, sizeof(v));
+                            dst.kind = UNITAS_VAL_QUAT;
+                            dst.as.v4 = {v[0], v[1], v[2], v[3]};
+                            break;
+                        }
+                    }
+                    if (vk) {
+                        const uint32_t sz =
+                            leanclr::vm::Class::get_instance_size_without_object_header(vk);
+                        if (sz == 4u) {
+                            int32_t v = 0;
+                            leanclr_get_argument(args, &offset, &v, sizeof(v));
+                            dst.kind = UNITAS_VAL_I32;
+                            dst.as.i32 = v;
+                            break;
+                        }
+                        if (sz > 0u && sz <= 64u) {
+                            uint8_t scratch[64] = {};
+                            leanclr_get_argument(args, &offset, scratch, sz);
+                            dst.kind = UNITAS_VAL_PTR;
+                            dst.as.ptr = nullptr;
+                            break;
+                        }
+                    }
+                }
+                void* p = nullptr;
+                leanclr_get_argument(args, &offset, &p, sizeof(p));
+                dst.kind = UNITAS_VAL_OBJECT;
+                dst.as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                break;
+            }
             default: {
                 void* p = nullptr;
                 leanclr_get_argument(args, &offset, &p, sizeof(p));
