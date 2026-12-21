@@ -851,6 +851,15 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("PlatformApi::InitAspect(System.IntPtr)", nullptr,
                                   posix_win32_noop_void);
     leanclr_register_pinvoke_func("PlatformApi::InitAspect", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func("PlatformApi::MovePointerPos", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func("PlatformApi::ClientToScreen", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::ClientToScreen", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::ClientToScreen", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::SetCursorPos", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::SetCursorPos", nullptr,
+                                  posix_win32_return_zero_i32);
     auto win32_ui_lang_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                 const LeanclrStackObject*, LeanclrStackObject* ret,
                                 LeanclrException**) {

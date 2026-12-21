@@ -159,6 +159,7 @@ struct NativeAssetObject {
     bool is_button = false;
     bool is_toggle = false;
     bool is_dropdown = false;
+    bool is_slider = false;
     bool is_pointer_handler = false;
 
     // MeshFilter / Renderer runtime bindings (class_id == 33 / 23 / 212).
@@ -213,6 +214,14 @@ public:
     [[nodiscard]] bool invoke_button_click(unitas_script_host_t* host,
                                            const NativeAssetObject* btn_comp,
                                            unitas_error_buf_t* out_err);
+    // Updates UnityEngine.UI.Slider normalized value [0, 1] and invokes its visual/event update.
+    [[nodiscard]] bool invoke_slider_set(unitas_script_host_t* host,
+                                         const NativeAssetObject* slider_comp,
+                                         float normalized_value,
+                                         unitas_error_buf_t* out_err);
+    // Returns the native RectTransform assigned to Slider.m_HandleRect (if any).
+    [[nodiscard]] const NativeAssetObject* get_slider_handle_transform(
+        unitas_script_host_t* host, const NativeAssetObject& slider_comp) const;
     // Dispatches generic EventSystem OnPointerDown/OnPointerClick(PointerEventData) to a component.
     [[nodiscard]] bool invoke_pointer_handler(unitas_script_host_t* host,
                                               const NativeAssetObject* comp,

@@ -104,7 +104,9 @@ struct TextTextureEntry {
 struct UiHitEntry {
     const unitas::NativeAssetObject* btn_comp = nullptr; // nullptr = modal raycast blocker
     bool is_pointer_only = false;
+    bool is_slider = false;
     unitas::Rect rect;
+    unitas::Rect value_rect; // slider track bounds used for [0, 1] normalization
     std::string name;
 };
 
@@ -1606,6 +1608,8 @@ int main(int argc, char** argv) {
         int frame_idx = 0;
         bool quit_requested = false;
         std::vector<UiHitEntry> ui_hits;
+        const unitas::NativeAssetObject* active_slider_comp = nullptr;
+        unitas::Rect active_slider_rect{};
         std::unordered_map<std::string, unitas::Vec2> text_size_cache;
         uint64_t button_clicks = 0;
         size_t last_ui_quads = 0;
@@ -1641,31 +1645,58 @@ int main(int argc, char** argv) {
                     switch (ev.type) {
                         case NSEventTypeMouseMoved:
                         case NSEventTypeLeftMouseDragged:
-                        case NSEventTypeRightMouseDragged:
-                            (void)update_mouse_coords(ev);
+                        case NSEventTypeRightMouseDragged: {
+                            const auto [mx, my_top] = update_mouse_coords(ev);
+                            if (ev.type == NSEventTypeLeftMouseDragged && active_slider_comp &&
+                                active_slider_rect.width > 1.0f) {
+                                const float norm = std::clamp(
+                                    (mx - active_slider_rect.x) / active_slider_rect.width, 0.0f,
+                                    1.0f);
+                                err_buf[0] = '\0';
+                                (void)obj_bridge.invoke_slider_set(host, active_slider_comp, norm,
+                                                                   &err);
+                            }
                             break;
+                        }
                         case NSEventTypeLeftMouseDown: {
                             const auto [mx, my_top] = update_mouse_coords(ev);
                             obj_bridge.set_mouse_button(0, true);
                             if (splash_active) {
                                 splash_active = false;
                             } else {
+                                active_slider_comp = nullptr;
                                 for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
                                     const auto& rc = it->rect;
                                     if (mx >= rc.x && mx <= rc.x + rc.width &&
                                         my_top >= rc.y && my_top <= rc.y + rc.height) {
                                         if (it->btn_comp) {
                                             err_buf[0] = '\0';
-                                            const bool ok =
-                                                it->is_pointer_only
-                                                    ? obj_bridge.invoke_pointer_handler(
-                                                          host, it->btn_comp, &err)
-                                                    : obj_bridge.invoke_button_click(
-                                                          host, it->btn_comp, &err);
+                                            bool ok = false;
+                                            if (it->is_slider) {
+                                                active_slider_comp = it->btn_comp;
+                                                active_slider_rect = it->value_rect;
+                                                if (active_slider_rect.width > 1.0f) {
+                                                    const float vnorm = std::clamp(
+                                                        (mx - active_slider_rect.x) /
+                                                            active_slider_rect.width,
+                                                        0.0f, 1.0f);
+                                                    ok = obj_bridge.invoke_slider_set(
+                                                        host, it->btn_comp, vnorm, &err);
+                                                }
+                                            } else if (it->is_pointer_only) {
+                                                ok = obj_bridge.invoke_pointer_handler(
+                                                    host, it->btn_comp, &err);
+                                            } else {
+                                                ok = obj_bridge.invoke_button_click(
+                                                    host, it->btn_comp, &err);
+                                            }
                                             ++button_clicks;
                                             std::printf("[UI] %s name=\"%s\" ok=%d %s\n",
-                                                        it->is_pointer_only ? "Pointer.Click"
-                                                                            : "Button.onClick",
+                                                        it->is_slider
+                                                            ? "Slider.value"
+                                                            : (it->is_pointer_only
+                                                                   ? "Pointer.Click"
+                                                                   : "Button.onClick"),
                                                         it->name.c_str(), ok ? 1 : 0, err_buf);
                                             if (it->is_pointer_only) continue;
                                         } else {
@@ -1679,6 +1710,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         case NSEventTypeLeftMouseUp:
+                            active_slider_comp = nullptr;
                             (void)update_mouse_coords(ev);
                             obj_bridge.set_mouse_button(0, false);
                             break;
@@ -2948,16 +2980,21 @@ int main(int argc, char** argv) {
                         }
                     };
 
-                    auto compute_rect = [&](const unitas::NativeAssetObject* tr,
-                                            const unitas::Rect& parent_rect) -> unitas::Rect {
+                    auto compute_rect_scaled = [&](const unitas::NativeAssetObject* tr,
+                                                   const unitas::Rect& parent_rect, float sx,
+                                                   float sy) -> unitas::Rect {
                         unitas::UiRectInput ri{};
                         ri.anchor_min = tr->anchor_min;
                         ri.anchor_max = tr->anchor_max;
-                        ri.anchored_position = {tr->anchored_position.x * ui_scale,
-                                                tr->anchored_position.y * ui_scale};
-                        ri.size_delta = {tr->size_delta.x * ui_scale, tr->size_delta.y * ui_scale};
+                        ri.anchored_position = {tr->anchored_position.x * sx,
+                                                tr->anchored_position.y * sy};
+                        ri.size_delta = {tr->size_delta.x * sx, tr->size_delta.y * sy};
                         ri.pivot = tr->pivot;
                         return unitas::solve_rect_transform(parent_rect, ri);
+                    };
+                    auto compute_rect = [&](const unitas::NativeAssetObject* tr,
+                                            const unitas::Rect& parent_rect) -> unitas::Rect {
+                        return compute_rect_scaled(tr, parent_rect, ui_scale, ui_scale);
                     };
 
                     auto get_layout_elem = [](const unitas::NativeAssetObject* go)
@@ -3166,7 +3203,8 @@ int main(int argc, char** argv) {
                         bool interact = true;
                         bool blocks = true;
                         float rot = 0.0f;
-                        float scale = 1.0f;
+                        float scale_x = 1.0f;
+                        float scale_y = 1.0f;
                     };
                     std::vector<DeferredOverlayCanvas> deferred_overlays;
                     const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
@@ -3176,7 +3214,8 @@ int main(int argc, char** argv) {
                                        const unitas::Rect* override_rect, float accum_rot,
                                        int depth, bool dump_tree,
                                        bool inside_interactive,
-                                       bool allow_override_canvas) -> void {
+                                       bool allow_override_canvas,
+                                       float parent_sx, float parent_sy) -> void {
                         if (!go || !go->active_self || depth > 24) return;
                         const unitas::NativeAssetObject* tr = go->transform;
                         if (!tr || tr->class_id != 224) return;
@@ -3195,10 +3234,12 @@ int main(int argc, char** argv) {
                                     comp->canvas_override_sorting) {
                                     const unitas::Rect ov_rect =
                                         override_rect ? *override_rect
-                                                      : compute_rect(tr, parent_rect);
+                                                      : compute_rect_scaled(tr, parent_rect,
+                                                                            parent_sx, parent_sy);
                                     deferred_overlays.push_back(DeferredOverlayCanvas{
                                         go, ov_rect, comp->canvas_sorting_order, parent_alpha,
-                                        parent_interactable, parent_blocks, accum_rot, ui_scale});
+                                        parent_interactable, parent_blocks, accum_rot, parent_sx,
+                                        parent_sy});
                                     return;
                                 }
                             }
@@ -3246,14 +3287,16 @@ int main(int argc, char** argv) {
                                 active_layout = &comp->layout_group;
                             }
                             if (comp->is_button || comp->is_toggle || comp->is_dropdown ||
-                                comp->is_pointer_handler) {
+                                comp->is_slider || comp->is_pointer_handler) {
                                 go_has_button = true;
                             }
                         }
                         if (eff_alpha <= 0.01f && !dump_tree) return;
 
                         unitas::Rect rect =
-                            override_rect ? *override_rect : compute_rect(tr, parent_rect);
+                            override_rect
+                                ? *override_rect
+                                : compute_rect_scaled(tr, parent_rect, parent_sx, parent_sy);
                         // Apply ContentSizeFitter (or zero-sized LayoutGroup fallback) around pivot.
                         // In Unity UGUI, ContentSizeFitter queries enabled ILayoutElements on the
                         // same GameObject only (never recursing into children without a LayoutGroup).
@@ -3274,7 +3317,11 @@ int main(int argc, char** argv) {
                                 rect.height = pref.y;
                             }
                         }
-                        // Honor non-unit localScale around RectTransform.pivot (e.g. pop-in tweens).
+                        // Honor non-unit localScale around RectTransform.pivot and propagate to
+                        // children so child RectTransform sizeDelta/anchoredPosition stay in
+                        // parent local units.
+                        float eff_sx = parent_sx;
+                        float eff_sy = parent_sy;
                         if (depth > 0 && (std::fabs(tr->local_scale.x - 1.0f) > 1e-3f ||
                                           std::fabs(tr->local_scale.y - 1.0f) > 1e-3f)) {
                             const float sx = std::fabs(tr->local_scale.x);
@@ -3285,6 +3332,8 @@ int main(int argc, char** argv) {
                             rect.height *= sy;
                             rect.x = px - rect.width * tr->pivot.x;
                             rect.y = py - rect.height * (1.0f - tr->pivot.y);
+                            eff_sx *= sx;
+                            eff_sy *= sy;
                         }
 
                         const float eff_rot =
@@ -3374,8 +3423,9 @@ int main(int argc, char** argv) {
                                     const unitas::Color hit_col =
                                         obj_bridge.read_live_ui_color(host, *comp, false, false);
                                     if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
-                                        ui_hits.push_back(
-                                            UiHitEntry{nullptr, false, hit_rect, go->name_utf8});
+                                        ui_hits.push_back(UiHitEntry{nullptr, false, false,
+                                                                     hit_rect, hit_rect,
+                                                                     go->name_utf8});
                                         break;
                                     }
                                 }
@@ -3383,16 +3433,59 @@ int main(int argc, char** argv) {
 
                             for (const auto* comp : go->components) {
                                 if (!comp || !comp->enabled) continue;
-                                if ((comp->is_button || comp->is_toggle || comp->is_dropdown) &&
-                                    eff_interact && eff_blocks && hit_rect.width > 1.0f &&
-                                    hit_rect.height > 1.0f) {
-                                    ui_hits.push_back(
-                                        UiHitEntry{comp, false, hit_rect, go->name_utf8});
+                                if (comp->is_slider && eff_interact && eff_blocks) {
+                                    unitas::Rect track = rect;
+                                    unitas::Rect s_hit = rect;
+                                    if (const auto* handle_tr =
+                                            obj_bridge.get_slider_handle_transform(host, *comp)) {
+                                        const auto* cont = handle_tr->parent;
+                                        if (cont && cont != tr) {
+                                            std::vector<const unitas::NativeAssetObject*> chain;
+                                            const auto* cur = cont;
+                                            for (int g = 0; cur && cur != tr && g < 8; ++g) {
+                                                chain.push_back(cur);
+                                                cur = cur->parent;
+                                            }
+                                            if (cur == tr) {
+                                                unitas::Rect cr = rect;
+                                                float csx = eff_sx, csy = eff_sy;
+                                                for (auto ci = chain.rbegin(); ci != chain.rend();
+                                                     ++ci) {
+                                                    cr = compute_rect_scaled(*ci, cr, csx, csy);
+                                                    csx *= std::fabs((*ci)->local_scale.x);
+                                                    csy *= std::fabs((*ci)->local_scale.y);
+                                                }
+                                                track = cr;
+                                                const float hh = std::max(
+                                                    {track.height,
+                                                     std::fabs(handle_tr->size_delta.y) * csy *
+                                                         std::fabs(handle_tr->local_scale.y),
+                                                     40.0f * ui_scale});
+                                                const float pad = 16.0f * ui_scale;
+                                                s_hit = unitas::Rect{
+                                                    track.x - pad,
+                                                    track.y + track.height * 0.5f - hh * 0.5f,
+                                                    track.width + pad * 2.0f, hh};
+                                            }
+                                        }
+                                    }
+                                    s_hit = intersect_rect(current_scissor(), s_hit);
+                                    if (s_hit.width > 1.0f && s_hit.height > 1.0f) {
+                                        ui_hits.push_back(UiHitEntry{comp, false, true, s_hit,
+                                                                     track, go->name_utf8});
+                                        ++ui_button_count;
+                                    }
+                                } else if ((comp->is_button || comp->is_toggle ||
+                                            comp->is_dropdown) &&
+                                           eff_interact && eff_blocks && hit_rect.width > 1.0f &&
+                                           hit_rect.height > 1.0f) {
+                                    ui_hits.push_back(UiHitEntry{comp, false, false, hit_rect,
+                                                                 hit_rect, go->name_utf8});
                                     ++ui_button_count;
                                 } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
                                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                                    ui_hits.push_back(
-                                        UiHitEntry{comp, true, hit_rect, go->name_utf8});
+                                    ui_hits.push_back(UiHitEntry{comp, true, false, hit_rect,
+                                                                 hit_rect, go->name_utf8});
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {
@@ -3691,19 +3784,20 @@ int main(int argc, char** argv) {
                                 rect, scaled, child_sizes, child_flex);
                             for (const auto* fgo : free_children) {
                                 fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
-                                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false);
+                                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false,
+                                   eff_sx, eff_sy);
                             }
                             for (size_t ci = 0; ci < layout_children.size(); ++ci) {
                                 fn(fn, layout_children[ci], rect, eff_alpha, eff_interact,
                                    eff_blocks, &solved[ci], eff_rot, depth + 1, dump_tree,
-                                   next_inside_interactive, false);
+                                   next_inside_interactive, false, eff_sx, eff_sy);
                             }
                         } else {
                             for (const auto* ch_tr : tr->children) {
                                 if (ch_tr && ch_tr->owner_go) {
                                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact,
                                        eff_blocks, nullptr, eff_rot, depth + 1, dump_tree,
-                                       next_inside_interactive, false);
+                                       next_inside_interactive, false, eff_sx, eff_sy);
                                 }
                             }
                         }
@@ -3748,7 +3842,7 @@ int main(int argc, char** argv) {
                         pref_memo.clear();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
                                 rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false,
-                                true);
+                                true, ui_scale, ui_scale);
                     }
                     while (next_world_mesh < world_meshes.size()) {
                         flush_ui_quads();
@@ -3762,10 +3856,11 @@ int main(int argc, char** argv) {
                                              return a.sorting_order < b.sorting_order;
                                          });
                         for (const auto& ov : deferred_overlays) {
-                            ui_scale = ov.scale;
+                            ui_scale = ov.scale_x;
                             pref_memo.clear();
                             walk_ui(walk_ui, ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks,
-                                    &ov.rect, ov.rot, 1, /*dump_tree=*/false, false, true);
+                                    &ov.rect, ov.rot, 1, /*dump_tree=*/false, false, true,
+                                    ov.scale_x, ov.scale_y);
                         }
                     }
                     flush_ui_quads();
@@ -3780,16 +3875,30 @@ int main(int argc, char** argv) {
                                         cy <= rc.y + rc.height) {
                                         if (it->btn_comp) {
                                             err_buf[0] = '\0';
-                                            const bool ok =
-                                                it->is_pointer_only
-                                                    ? obj_bridge.invoke_pointer_handler(
-                                                          host, it->btn_comp, &err)
-                                                    : obj_bridge.invoke_button_click(
-                                                          host, it->btn_comp, &err);
+                                            bool ok = false;
+                                            if (it->is_slider) {
+                                                const auto& vr = it->value_rect;
+                                                const float norm =
+                                                    vr.width > 1.0f
+                                                        ? std::clamp((cx - vr.x) / vr.width, 0.0f,
+                                                                     1.0f)
+                                                        : 0.0f;
+                                                ok = obj_bridge.invoke_slider_set(
+                                                    host, it->btn_comp, norm, &err);
+                                            } else if (it->is_pointer_only) {
+                                                ok = obj_bridge.invoke_pointer_handler(
+                                                    host, it->btn_comp, &err);
+                                            } else {
+                                                ok = obj_bridge.invoke_button_click(
+                                                    host, it->btn_comp, &err);
+                                            }
                                             ++button_clicks;
                                             std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
-                                                        it->is_pointer_only ? "Pointer.Click"
-                                                                            : "Button.onClick",
+                                                        it->is_slider
+                                                            ? "Slider.value"
+                                                            : (it->is_pointer_only
+                                                                   ? "Pointer.Click"
+                                                                   : "Button.onClick"),
                                                         it->name.c_str(), ok ? 1 : 0, err_buf);
                                             if (it->is_pointer_only) continue;
                                         }
@@ -3876,7 +3985,7 @@ int main(int argc, char** argv) {
                             }
                             pref_memo.clear();
                             walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f,
-                                    0, /*dump_tree=*/true, false, true);
+                                    0, /*dump_tree=*/true, false, true, ui_scale, ui_scale);
                         }
                     }
                 }

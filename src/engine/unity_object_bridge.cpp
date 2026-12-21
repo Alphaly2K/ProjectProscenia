@@ -1848,6 +1848,58 @@ bool UnityObjectBridge::invoke_button_click(unitas_script_host_t* host,
                                        out_err) == UNITAS_SCRIPT_OK;
 }
 
+bool UnityObjectBridge::invoke_slider_set(unitas_script_host_t* host,
+                                          const NativeAssetObject* slider_comp,
+                                          float normalized_value,
+                                          unitas_error_buf_t* out_err) {
+    if (!host || !host->vtable || !slider_comp || slider_comp->gc_handle == UNITAS_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return false;
+    }
+    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls = UNITAS_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, slider_comp->gc_handle, &obj) != UNITAS_SCRIPT_OK ||
+        obj == UNITAS_VM_HANDLE_NULL ||
+        host->vtable->get_object_class(host, obj, &cls) != UNITAS_SCRIPT_OK ||
+        cls == UNITAS_VM_HANDLE_NULL) {
+        return false;
+    }
+    unitas_vm_method_t m_set = UNITAS_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls, "set_normalizedValue", 1u, &m_set) !=
+            UNITAS_SCRIPT_OK ||
+        m_set == UNITAS_VM_HANDLE_NULL) {
+        return false;
+    }
+    unitas_value_t arg{};
+    arg.kind = UNITAS_VAL_F32;
+    arg.as.f32 = std::clamp(normalized_value, 0.0f, 1.0f);
+    return host->vtable->invoke_method(host, m_set, obj, 1u, &arg, nullptr, out_err) ==
+           UNITAS_SCRIPT_OK;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_slider_handle_transform(
+    unitas_script_host_t* host, const NativeAssetObject& slider_comp) const {
+    if (!host || !host->vtable || !host->vtable->resolve_handle || !host->vtable->get_field_ptr ||
+        slider_comp.gc_handle == UNITAS_VM_HANDLE_NULL) {
+        return nullptr;
+    }
+    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, slider_comp.gc_handle, &obj) != UNITAS_SCRIPT_OK ||
+        obj == UNITAS_VM_HANDLE_NULL) {
+        return nullptr;
+    }
+    void* handle_raw = nullptr;
+    if (host->vtable->get_field_ptr(host, obj, "m_HandleRect", &handle_raw) != UNITAS_SCRIPT_OK ||
+        !handle_raw) {
+        return nullptr;
+    }
+    unitas_value_t v{};
+    v.kind = UNITAS_VAL_OBJECT;
+    v.as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(handle_raw));
+    return find_native(extract_native_ptr(host, v));
+}
+
 bool UnityObjectBridge::invoke_pointer_handler(unitas_script_host_t* host,
                                                const NativeAssetObject* comp,
                                                unitas_error_buf_t* out_err) {
@@ -2481,7 +2533,19 @@ void UnityObjectBridge::deserialize_managed_fields(
         if (type_label == "TMPro.TMP_Dropdown" || type_label == "UnityEngine.UI.Dropdown") {
             owner_nat->is_dropdown = true;
         }
-        if (!owner_nat->is_button && !owner_nat->is_toggle && !owner_nat->is_dropdown) {
+        probe_m = UNITAS_VM_HANDLE_NULL;
+        if (type_label == "UnityEngine.UI.Slider") {
+            owner_nat->is_slider = true;
+        } else {
+            unitas_vm_method_t m_sn = UNITAS_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "set_normalizedValue", 1u, &m_sn) ==
+                    UNITAS_SCRIPT_OK &&
+                m_sn != UNITAS_VM_HANDLE_NULL) {
+                owner_nat->is_slider = true;
+            }
+        }
+        if (!owner_nat->is_button && !owner_nat->is_toggle && !owner_nat->is_dropdown &&
+            !owner_nat->is_slider) {
             unitas_vm_method_t m_pd = UNITAS_VM_HANDLE_NULL;
             unitas_vm_method_t m_pc = UNITAS_VM_HANDLE_NULL;
             const bool has_pd =
@@ -5552,6 +5616,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 if (has_m("get_isOn", 0u)) {
                     comp_nat->is_toggle = true;
                 }
+                if (has_m("get_normalizedValue", 0u) && has_m("set_normalizedValue", 1u)) {
+                    comp_nat->is_slider = true;
+                }
                 // Check Canvas after lazy-resolving UIModule class handles as well.
                 if (comp_nat->class_id == 114 && has_m("get_overrideSorting", 0u)) {
                     comp_nat->class_id = 223;
@@ -5583,6 +5650,32 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         comp_nat->owner_go = go_nat;
         go_nat->components.push_back(comp_nat);
+        // Unity UGUI Graphic subclasses carry [RequireComponent(typeof(CanvasRenderer))].
+        // Native AddComponent creates CanvasRenderer implicitly when missing so Graphic.canvasRenderer
+        // (and Toggle/CrossFadeAlpha/SetColor) works on dynamically constructed UI hierarchies.
+        if ((comp_nat->ui_has_graphic || comp_nat->ui_has_text) &&
+            self->cls_canvas_renderer_ != UNITAS_VM_HANDLE_NULL && h->vtable->create_object) {
+            bool has_cr = false;
+            for (const auto* existing : go_nat->components) {
+                if (existing && existing->class_id == 222) {
+                    has_cr = true;
+                    break;
+                }
+            }
+            if (!has_cr) {
+                unitas_vm_object_t cr_obj = UNITAS_VM_HANDLE_NULL;
+                char cr_err_buf[128] = {};
+                unitas_error_buf_t cr_err{cr_err_buf, sizeof(cr_err_buf)};
+                if (h->vtable->create_object(h, self->cls_canvas_renderer_, &cr_obj, &cr_err) ==
+                        UNITAS_SCRIPT_OK &&
+                    cr_obj != UNITAS_VM_HANDLE_NULL) {
+                    NativeAssetObject* cr_nat =
+                        self->attach_native(h, cr_obj, 222, go_nat->name_utf8);
+                    cr_nat->owner_go = go_nat;
+                    go_nat->components.push_back(cr_nat);
+                }
+            }
+        }
         if (comp_nat->gc_handle != UNITAS_VM_HANDLE_NULL && out_res) {
             if (return_object && h->vtable->resolve_handle) {
                 unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
@@ -9584,37 +9677,52 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_get_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
-                           const unitas_value_t* argv, unitas_value_t*,
+    auto cr_get_color = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t* out_res,
                            unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        Color col{1.0f, 1.0f, 1.0f, 1.0f};
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                col = nat->cr_color;
+            }
+        }
         if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
-            auto* self = static_cast<UnityObjectBridge*>(ud);
-            Color col{1.0f, 1.0f, 1.0f, 1.0f};
-            if (self && argv[0].kind == UNITAS_VAL_PTR) {
-                if (const auto* nat = self->find_native(argv[0].as.ptr)) col = nat->cr_color;
-            }
             std::memcpy(argv[1].as.ptr, &col, sizeof(col));
+        } else if (out_res) {
+            out_res->kind = UNITAS_VAL_VEC4;
+            out_res->as.v4 = {col.r, col.g, col.b, col.a};
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_set_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cr_set_color = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t*,
                            unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
-            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
-            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
-                std::memcpy(&nat->cr_color, argv[1].as.ptr, sizeof(Color));
+        if (self && argc >= 2) {
+            Color col{};
+            bool ok = false;
+            if (argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+                std::memcpy(&col, argv[1].as.ptr, sizeof(Color));
+                ok = true;
+            } else if (argv[1].kind == UNITAS_VAL_VEC4) {
+                col = Color{argv[1].as.v4.x, argv[1].as.v4.y, argv[1].as.v4.z, argv[1].as.v4.w};
+                ok = true;
+            }
+            if (ok) {
+                if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                    nat->cr_color = col;
+                }
             }
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_set_alpha = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cr_set_alpha = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t*,
                            unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+        if (self && argc >= 2) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 if (argv[1].kind == UNITAS_VAL_F32) {
                     nat->cr_alpha = std::clamp(argv[1].as.f32, 0.0f, 1.0f);
                 }
@@ -9622,13 +9730,15 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_get_alpha = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cr_get_alpha = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t* out_res,
                            unitas_error_buf_t*) -> unitas_script_status_t {
         float a = 1.0f;
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) a = nat->cr_alpha;
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                a = nat->cr_alpha;
+            }
         }
         if (out_res) {
             out_res->kind = UNITAS_VAL_F32;
@@ -9953,19 +10063,20 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cam_screen_to_viewport = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cam_screen_to_viewport = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                      const unitas_value_t* argv, unitas_value_t* out_res,
                                      unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
         const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
-        const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
-                            ? self->find_native(argv[0].as.ptr)
-                            : nullptr;
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
         const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
         const float rw = (r.width > 1e-6f) ? r.width : 1.0f;
         const float rh = (r.height > 1e-6f) ? r.height : 1.0f;
@@ -9980,21 +10091,191 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cam_viewport_to_screen = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cam_viewport_to_screen = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                      const unitas_value_t* argv, unitas_value_t* out_res,
                                      unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
         const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
-        const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
-                            ? self->find_native(argv[0].as.ptr)
-                            : nullptr;
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
         const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
         const Vec3 v{(r.x + p.x * r.width) * sw, (r.y + p.y * r.height) * sh, p.z};
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
+        } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, &v, sizeof(Vec3));
+        } else if (out_res) {
+            out_res->kind = UNITAS_VAL_VEC3;
+            out_res->as.v3 = {v.x, v.y, v.z};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_world_to_viewport = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                    const unitas_value_t* argv, unitas_value_t* out_res,
+                                    unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        Vec3 p = Vec3::zero();
+        if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+        }
+        Vec3 cw = Vec3::zero();
+        if (n && n->owner_go && n->owner_go->transform) {
+            const auto* tr = n->owner_go->transform;
+            int g = 0;
+            while (tr && g++ < 32) {
+                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
+                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
+                cw.z += tr->local_position.z;
+                tr = tr->parent;
+            }
+        }
+        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
+        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
+        const float half_w = std::max(0.01f, half_h * aspect);
+        const Vec3 v{0.5f + (p.x - cw.x) / (2.0f * half_w),
+                     0.5f + (p.y - cw.y) / (2.0f * half_h), p.z - cw.z};
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
+        } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, &v, sizeof(Vec3));
+        } else if (out_res) {
+            out_res->kind = UNITAS_VAL_VEC3;
+            out_res->as.v3 = {v.x, v.y, v.z};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_world_to_screen = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        Vec3 p = Vec3::zero();
+        if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+        }
+        Vec3 cw = Vec3::zero();
+        if (n && n->owner_go && n->owner_go->transform) {
+            const auto* tr = n->owner_go->transform;
+            int g = 0;
+            while (tr && g++ < 32) {
+                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
+                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
+                cw.z += tr->local_position.z;
+                tr = tr->parent;
+            }
+        }
+        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
+        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
+        const float half_w = std::max(0.01f, half_h * aspect);
+        const float vx = 0.5f + (p.x - cw.x) / (2.0f * half_w);
+        const float vy = 0.5f + (p.y - cw.y) / (2.0f * half_h);
+        const Vec3 v{(r.x + vx * r.width) * sw, (r.y + vy * r.height) * sh, p.z - cw.z};
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
+        } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, &v, sizeof(Vec3));
+        } else if (out_res) {
+            out_res->kind = UNITAS_VAL_VEC3;
+            out_res->as.v3 = {v.x, v.y, v.z};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_viewport_to_world = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                    const unitas_value_t* argv, unitas_value_t* out_res,
+                                    unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        Vec3 p = Vec3::zero();
+        if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+        }
+        Vec3 cw = Vec3::zero();
+        if (n && n->owner_go && n->owner_go->transform) {
+            const auto* tr = n->owner_go->transform;
+            int g = 0;
+            while (tr && g++ < 32) {
+                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
+                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
+                cw.z += tr->local_position.z;
+                tr = tr->parent;
+            }
+        }
+        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
+        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
+        const float half_w = std::max(0.01f, half_h * aspect);
+        const Vec3 v{cw.x + (p.x - 0.5f) * (2.0f * half_w),
+                     cw.y + (p.y - 0.5f) * (2.0f * half_h), cw.z + p.z};
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
+        } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, &v, sizeof(Vec3));
+        } else if (out_res) {
+            out_res->kind = UNITAS_VAL_VEC3;
+            out_res->as.v3 = {v.x, v.y, v.z};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_screen_to_world = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        Vec3 p = Vec3::zero();
+        if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
+        } else if (argc >= 2 && argv[1].kind == UNITAS_VAL_VEC3) {
+            p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+        }
+        Vec3 cw = Vec3::zero();
+        if (n && n->owner_go && n->owner_go->transform) {
+            const auto* tr = n->owner_go->transform;
+            int g = 0;
+            while (tr && g++ < 32) {
+                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
+                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
+                cw.z += tr->local_position.z;
+                tr = tr->parent;
+            }
+        }
+        const float rw = (r.width > 1e-6f) ? r.width : 1.0f;
+        const float rh = (r.height > 1e-6f) ? r.height : 1.0f;
+        const float vx = (p.x / sw - r.x) / rw;
+        const float vy = (p.y / sh - r.y) / rh;
+        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
+        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
+        const float half_w = std::max(0.01f, half_h * aspect);
+        const Vec3 v{cw.x + (vx - 0.5f) * (2.0f * half_w),
+                     cw.y + (vy - 0.5f) * (2.0f * half_h), cw.z + p.z};
         if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
@@ -10425,11 +10706,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 out_res->as.ptr = nullptr;
             }
             auto* self = static_cast<UnityObjectBridge*>(ud);
-            if (!self || !h || argc < 2 || argv[0].kind != UNITAS_VAL_PTR ||
-                !h->vtable->resolve_handle || !h->vtable->get_gc_handle_intptr) {
+            if (!self || !h || argc < 2 || !h->vtable->resolve_handle ||
+                !h->vtable->get_gc_handle_intptr) {
                 return UNITAS_SCRIPT_OK;
             }
-            const auto* nat = self->find_native(argv[0].as.ptr);
+            const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
             const auto* start_go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
             if (!start_go) return UNITAS_SCRIPT_OK;
             const unitas_vm_object_t req_type =
@@ -10673,15 +10954,14 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cg_get_blocks = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cg_get_blocks = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                             const unitas_value_t* argv, unitas_value_t* out_res,
                             unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
             out_res->kind = UNITAS_VAL_BOOL;
-            const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
-                                ? self->find_native(argv[0].as.ptr)
-                                : nullptr;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
             out_res->as.b = (!n || n->canvas_blocks_raycasts) ? 1 : 0;
         }
         return UNITAS_SCRIPT_OK;
@@ -12641,6 +12921,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.GameObject::get_activeInHierarchy_Injected", go_get_active},
         {"UnityEngine.GameObject::set_layer_Injected", go_set_layer},
         {"UnityEngine.GameObject::get_layer_Injected", go_get_layer},
+        {"UnityEngine.Behaviour::set_enabled", beh_set_enabled},
         {"UnityEngine.Behaviour::set_enabled_Injected", beh_set_enabled},
         {"UnityEngine.Behaviour::get_enabled", beh_get_enabled},
         {"UnityEngine.Behaviour::get_enabled_Injected", beh_get_enabled},
@@ -12670,8 +12951,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
          cr_get_cull_transparent_mesh},
         {"UnityEngine.CanvasRenderer::Clear", tr_noop},
         {"UnityEngine.CanvasRenderer::Clear_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetAlpha", cr_set_alpha},
         {"UnityEngine.CanvasRenderer::SetAlpha_Injected", cr_set_alpha},
+        {"UnityEngine.CanvasRenderer::GetAlpha", cr_get_alpha},
         {"UnityEngine.CanvasRenderer::GetAlpha_Injected", cr_get_alpha},
+        {"UnityEngine.CanvasRenderer::SetColor", cr_set_color},
         {"UnityEngine.CanvasRenderer::SetColor_Injected", cr_set_color},
         {"UnityEngine.CanvasRenderer::GetColor", cr_get_color},
         {"UnityEngine.CanvasRenderer::GetColor_Injected", cr_get_color},
@@ -12760,6 +13044,14 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Camera::ScreenToViewportPoint_Injected", cam_screen_to_viewport},
         {"UnityEngine.Camera::ViewportToScreenPoint", cam_viewport_to_screen},
         {"UnityEngine.Camera::ViewportToScreenPoint_Injected", cam_viewport_to_screen},
+        {"UnityEngine.Camera::WorldToScreenPoint", cam_world_to_screen},
+        {"UnityEngine.Camera::WorldToScreenPoint_Injected", cam_world_to_screen},
+        {"UnityEngine.Camera::ScreenToWorldPoint", cam_screen_to_world},
+        {"UnityEngine.Camera::ScreenToWorldPoint_Injected", cam_screen_to_world},
+        {"UnityEngine.Camera::WorldToViewportPoint", cam_world_to_viewport},
+        {"UnityEngine.Camera::WorldToViewportPoint_Injected", cam_world_to_viewport},
+        {"UnityEngine.Camera::ViewportToWorldPoint", cam_viewport_to_world},
+        {"UnityEngine.Camera::ViewportToWorldPoint_Injected", cam_viewport_to_world},
         {"UnityEngine.Profiling.Profiler::get_usedHeapSize", cam_zero_i32},
         {"UnityEngine.Profiling.Profiler::get_usedHeapSizeLong", zero_i64},
         {"UnityEngine.Profiling.Profiler::GetMonoUsedSize", cam_zero_i32},
@@ -13190,7 +13482,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Material::EnableKeyword_Injected", tr_noop},
         {"UnityEngine.Material::DisableKeyword_Injected", tr_noop},
         {"UnityEngine.Material::IsKeywordEnabled_Injected", app_get_is_editor},
+        {"UnityEngine.Material::get_shaderKeywords", mat_get_keywords},
+        {"UnityEngine.Material::set_shaderKeywords", tr_noop},
+        {"UnityEngine.Material::GetShaderKeywords", mat_get_keywords},
         {"UnityEngine.Material::GetShaderKeywords_Injected", mat_get_keywords},
+        {"UnityEngine.Material::SetShaderKeywords", tr_noop},
         {"UnityEngine.Material::SetShaderKeywords_Injected", tr_noop},
         {"UnityEngine.Material::set_renderQueue_Injected", tr_noop},
         {"UnityEngine.Material::get_renderQueue_Injected", cam_zero_i32},
