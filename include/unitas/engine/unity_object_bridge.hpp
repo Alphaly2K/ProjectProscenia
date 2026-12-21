@@ -60,6 +60,7 @@ struct NativeAssetObject {
     int32_t cam_clear_flags = 1;
     bool cam_ortho = false;
     Rect cam_rect{0.0f, 0.0f, 1.0f, 1.0f};
+    Color cam_bg_color{0.192f, 0.302f, 0.475f, 0.0f};
     float audio_length = 0.0f;
     int32_t audio_channels = 0;
     int32_t audio_frequency = 0;
@@ -71,6 +72,12 @@ struct NativeAssetObject {
     float audio_time = 0.0f;
     bool audio_playing = false;
     bool audio_mute = false;
+    bool vp_prepared = false;
+    bool vp_playing = false;
+    bool vp_paused = false;
+    bool vp_loop = false;
+    double vp_time = 0.0;
+    uint32_t vp_generation = 0;
     float canvas_alpha = 1.0f;
     float cr_alpha = 1.0f;
     Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -342,6 +349,13 @@ private:
         unitas_vm_gc_handle_t op_gc_handle = UNITAS_VM_HANDLE_NULL;
     };
     std::vector<PendingAsyncOp> pending_async_ops_;
+    enum class VideoEventKind : uint8_t { PrepareCompleted, Started, LoopPointReached };
+    struct PendingVideoEvent {
+        NativeAssetObject* native = nullptr;
+        VideoEventKind kind = VideoEventKind::PrepareCompleted;
+        uint32_t generation = 0;
+    };
+    std::vector<PendingVideoEvent> pending_video_events_;
     struct ActiveCoroutine {
         NativeAssetObject* owner = nullptr;
         unitas_vm_gc_handle_t coroutine_gc = UNITAS_VM_HANDLE_NULL;

@@ -526,6 +526,7 @@ void UnityObjectBridge::release_all(unitas_script_host_t* host) {
     }
     coroutines_.clear();
     pending_async_ops_.clear();
+    pending_video_events_.clear();
     by_resource_key_.clear();
     by_asset_key_.clear();
     by_ptr_.clear();
@@ -659,8 +660,74 @@ void UnityObjectBridge::awaken_hierarchy_immediate(unitas_script_host_t* host,
 }
 
 void UnityObjectBridge::pump_async_operations(unitas_script_host_t* host) {
-    if (!host || !host->vtable || pending_async_ops_.empty() || !host->vtable->resolve_handle ||
-        !host->vtable->find_method || !host->vtable->invoke_method) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    if (!pending_video_events_.empty() && host->vtable->get_object_class) {
+        std::vector<PendingVideoEvent> vbatch;
+        vbatch.swap(pending_video_events_);
+        std::vector<PendingVideoEvent> next_vbatch;
+        for (const auto& ev : vbatch) {
+            if (!ev.native || ev.native->vp_generation != ev.generation) continue;
+            if (ev.kind == VideoEventKind::Started) {
+                ev.native->vp_time = 0.016;
+            } else if (ev.kind == VideoEventKind::LoopPointReached && !ev.native->vp_loop) {
+                ev.native->vp_time = 0.032;
+                ev.native->vp_playing = false;
+            }
+            const char* cb_name = nullptr;
+            if (ev.kind == VideoEventKind::PrepareCompleted) {
+                cb_name = "InvokePrepareCompletedCallback_Internal";
+            } else if (ev.kind == VideoEventKind::Started) {
+                cb_name = "InvokeStartedCallback_Internal";
+            } else {
+                cb_name = "InvokeLoopPointReachedCallback_Internal";
+            }
+            if (ev.native->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_object_t vp_obj = UNITAS_VM_HANDLE_NULL;
+                unitas_vm_class_t vp_cls = UNITAS_VM_HANDLE_NULL;
+                unitas_vm_method_t m_cb = UNITAS_VM_HANDLE_NULL;
+                if (host->vtable->resolve_handle(host, ev.native->gc_handle, &vp_obj) ==
+                        UNITAS_SCRIPT_OK &&
+                    vp_obj != UNITAS_VM_HANDLE_NULL &&
+                    host->vtable->get_object_class(host, vp_obj, &vp_cls) == UNITAS_SCRIPT_OK &&
+                    host->vtable->find_method(host, vp_cls, cb_name, 1u, &m_cb) ==
+                        UNITAS_SCRIPT_OK &&
+                    m_cb != UNITAS_VM_HANDLE_NULL) {
+                    unitas_value_t arg{};
+                    arg.kind = UNITAS_VAL_OBJECT;
+                    arg.as.obj = vp_obj;
+                    char err_buf[512] = {};
+                    unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+                    const auto st = host->vtable->invoke_method(host, m_cb, UNITAS_VM_HANDLE_NULL,
+                                                                1u, &arg, nullptr, &err);
+                    if (st != UNITAS_SCRIPT_OK) {
+                        log_message(LogLevel::Warning,
+                                    std::string("VideoPlayer callback ") + cb_name +
+                                        " error: " + err_buf);
+                    }
+                } else {
+                    log_message(LogLevel::Warning,
+                                std::string("VideoPlayer callback not found: ") + cb_name);
+                }
+            } else {
+                log_message(LogLevel::Warning,
+                            std::string("VideoPlayer missing gc_handle for ") + cb_name);
+            }
+            if (ev.kind == VideoEventKind::Started && ev.native->vp_playing &&
+                !ev.native->vp_loop) {
+                // Keep vp_playing true through this frame's Update/coroutines so Unity scripts
+                // polling isPlaying observe true -> false; end playback on the following tick.
+                next_vbatch.push_back(
+                    {ev.native, VideoEventKind::LoopPointReached, ev.generation});
+            }
+        }
+        for (const auto& nv : next_vbatch) {
+            pending_video_events_.push_back(nv);
+        }
+    }
+    if (pending_async_ops_.empty()) {
         return;
     }
     const auto cls_op = resolve_class(host, "UnityEngine.CoreModule", "UnityEngine",
@@ -7021,6 +7088,43 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
+    auto cam_get_clear = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t* out_res,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
+                                ? self->find_native(argv[0].as.ptr)
+                                : nullptr;
+            out_res->as.i32 = n ? n->cam_clear_flags : 1;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_set_bg = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                         const unitas_value_t* argv, unitas_value_t*,
+                         unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
+            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                std::memcpy(&n->cam_bg_color, argv[1].as.ptr, sizeof(Color));
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cam_get_bg = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                         const unitas_value_t* argv, unitas_value_t*,
+                         unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
+            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            const Color c = n ? n->cam_bg_color : Color{0.192f, 0.302f, 0.475f, 0.0f};
+            std::memcpy(argv[1].as.ptr, &c, sizeof(Color));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto beh_set_enabled = [](void* ud, unitas_script_host_t*, uint32_t argc,
                               const unitas_value_t* argv, unitas_value_t*,
                               unitas_error_buf_t*) -> unitas_script_status_t {
@@ -8477,6 +8581,181 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                       unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
         return UNITAS_SCRIPT_OK;
     };
+    auto rt_false = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto zero_i32 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto zero_u64 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_U64;
+            out_res->as.u64 = 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto zero_f32 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = 0.0f;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto one_f32 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                      unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = 1.0f;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto zero_f64 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F64;
+            out_res->as.f64 = 0.0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto null_ptr = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_set_loop = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t*,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* vp = self->find_native_mut(argv[0].as.ptr)) {
+                vp->vp_loop = (argv[1].as.b != 0);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_get_loop = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            const auto* vp = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
+                                 ? self->find_native(argv[0].as.ptr)
+                                 : nullptr;
+            out_res->as.b = (vp && vp->vp_loop) ? 1 : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_prepare = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                         const unitas_value_t* argv, unitas_value_t*,
+                         unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* vp = self->find_native_mut(argv[0].as.ptr)) {
+                vp->vp_prepared = true;
+                self->pending_video_events_.push_back(
+                    {vp, VideoEventKind::PrepareCompleted, vp->vp_generation});
+                log_message(LogLevel::Info, "[VIDEO] Prepare \"" + vp->name_utf8 + "\"");
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_play = [](void* ud, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
+                      unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* vp = self->find_native_mut(argv[0].as.ptr)) {
+                vp->vp_prepared = true;
+                vp->vp_playing = true;
+                vp->vp_paused = false;
+                vp->vp_time = 0.0;
+                ++vp->vp_generation;
+                self->pending_video_events_.push_back(
+                    {vp, VideoEventKind::Started, vp->vp_generation});
+                log_message(LogLevel::Info, "[VIDEO] Play \"" + vp->name_utf8 +
+                                                "\" (no decoder backend; auto-completing)");
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_pause = [](void* ud, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
+                       unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* vp = self->find_native_mut(argv[0].as.ptr)) {
+                vp->vp_playing = false;
+                vp->vp_paused = true;
+                ++vp->vp_generation;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_stop = [](void* ud, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
+                      unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* vp = self->find_native_mut(argv[0].as.ptr)) {
+                vp->vp_playing = false;
+                vp->vp_paused = false;
+                ++vp->vp_generation;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_get_time = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F64;
+            const auto* vp = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
+                                 ? self->find_native(argv[0].as.ptr)
+                                 : nullptr;
+            out_res->as.f64 = vp ? vp->vp_time : 0.0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_get_playing = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                             const unitas_value_t* argv, unitas_value_t* out_res,
+                             unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            const auto* vp = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
+                                 ? self->find_native(argv[0].as.ptr)
+                                 : nullptr;
+            out_res->as.b = (vp && vp->vp_playing) ? 1 : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto vp_get_paused = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t* out_res,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            const auto* vp = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
+                                 ? self->find_native(argv[0].as.ptr)
+                                 : nullptr;
+            out_res->as.b = (vp && vp->vp_paused) ? 1 : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
 
     auto mat_set_texture = [](void* ud, unitas_script_host_t*, uint32_t argc,
                               const unitas_value_t* argv, unitas_value_t*,
@@ -9144,7 +9423,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Camera::set_cullingMask_Injected", cam_set_culling},
         {"UnityEngine.Camera::get_cullingMask_Injected", cam_get_culling},
         {"UnityEngine.Camera::set_clearFlags_Injected", cam_set_clear},
-        {"UnityEngine.Camera::set_backgroundColor_Injected", cam_set_f32},
+        {"UnityEngine.Camera::get_clearFlags_Injected", cam_get_clear},
+        {"UnityEngine.Camera::set_backgroundColor_Injected", cam_set_bg},
+        {"UnityEngine.Camera::get_backgroundColor_Injected", cam_get_bg},
         {"UnityEngine.Camera::set_allowHDR_Injected", cam_set_f32},
         {"UnityEngine.Camera::set_allowMSAA_Injected", cam_set_f32},
         {"UnityEngine.Camera::set_useOcclusionCulling_Injected", cam_set_f32},
@@ -9563,23 +9844,82 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Audio.AudioMixer::SetFloat_Injected", rt_true},
         {"UnityEngine.Audio.AudioMixer::GetFloat_Injected", rt_true},
         {"UnityEngine.Audio.AudioMixer::ClearFloat_Injected", rt_true},
+        // UnityEngine.Video.VideoPlayer (public Unity API; graceful no-decoder stub so
+        // Prepare/Play coroutines finish without throwing NotSupportedException or hanging).
         {"UnityEngine.Video.VideoPlayer::set_playOnAwake_Injected", tr_noop},
-        {"UnityEngine.Video.VideoPlayer::set_isLooping_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_playOnAwake_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::set_isLooping_Injected", vp_set_loop},
+        {"UnityEngine.Video.VideoPlayer::get_isLooping_Injected", vp_get_loop},
         {"UnityEngine.Video.VideoPlayer::set_skipOnDrop_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_skipOnDrop_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::set_renderMode_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_renderMode_Injected", zero_i32},
         {"UnityEngine.Video.VideoPlayer::set_aspectRatio_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_aspectRatio_Injected", zero_i32},
         {"UnityEngine.Video.VideoPlayer::set_audioOutputMode_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_audioOutputMode_Injected", zero_i32},
         {"UnityEngine.Video.VideoPlayer::set_source_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_source_Injected", zero_i32},
         {"UnityEngine.Video.VideoPlayer::set_waitForFirstFrame_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_waitForFirstFrame_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::set_targetTexture_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_targetTexture_Injected", null_ptr},
         {"UnityEngine.Video.VideoPlayer::set_targetCamera_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_targetCamera_Injected", null_ptr},
         {"UnityEngine.Video.VideoPlayer::set_targetCameraAlpha_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_targetCameraAlpha_Injected", one_f32},
+        {"UnityEngine.Video.VideoPlayer::set_targetMaterialRenderer_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_targetMaterialProperty_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_clip_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_clip_Injected", null_ptr},
+        {"UnityEngine.Video.VideoPlayer::set_url_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_playbackSpeed_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_playbackSpeed_Injected", one_f32},
+        {"UnityEngine.Video.VideoPlayer::set_time_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_time_Injected", vp_get_time},
+        {"UnityEngine.Video.VideoPlayer::set_frame_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_frame_Injected", zero_i64},
+        {"UnityEngine.Video.VideoPlayer::get_length_Injected", zero_f64},
+        {"UnityEngine.Video.VideoPlayer::get_frameCount_Injected", zero_u64},
+        {"UnityEngine.Video.VideoPlayer::get_frameRate_Injected", zero_f32},
+        {"UnityEngine.Video.VideoPlayer::get_width_Injected", zero_i32},
+        {"UnityEngine.Video.VideoPlayer::get_height_Injected", zero_i32},
+        {"UnityEngine.Video.VideoPlayer::get_isPrepared_Injected", rt_true},
+        {"UnityEngine.Video.VideoPlayer::get_isPlaying_Injected", vp_get_playing},
+        {"UnityEngine.Video.VideoPlayer::get_isPaused_Injected", vp_get_paused},
+        {"UnityEngine.Video.VideoPlayer::get_canSetDirectAudioVolume_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::get_canSetSkipOnDrop_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::get_canSetTime_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::get_canSetPlaybackSpeed_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::get_canStep_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::get_audioTrackCount_Injected", zero_i32},
         {"UnityEngine.Video.VideoPlayer::set_controlledAudioTrackCount_Injected", tr_noop},
-        {"UnityEngine.Video.VideoPlayer::Stop_Injected", tr_noop},
-        {"UnityEngine.Video.VideoPlayer::Prepare_Injected", tr_noop},
-        {"UnityEngine.Video.VideoPlayer::Pause_Injected", tr_noop},
-        {"UnityEngine.Video.VideoPlayer::Play_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_controlledAudioTrackCount_Injected", zero_i32},
+        {"UnityEngine.Video.VideoPlayer::set_sendFrameReadyEvents_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_sendFrameReadyEvents_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::set_timeReference_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_timeUpdateMode_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_externalReferenceTime_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_externalReferenceTime_Injected", zero_f64},
+        {"UnityEngine.Video.VideoPlayer::Stop_Injected", vp_stop},
+        {"UnityEngine.Video.VideoPlayer::Prepare_Injected", vp_prepare},
+        {"UnityEngine.Video.VideoPlayer::Pause_Injected", vp_pause},
+        {"UnityEngine.Video.VideoPlayer::Play_Injected", vp_play},
+        {"UnityEngine.Video.VideoPlayer::StepForward_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::SetTargetAudioSource_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::GetTargetAudioSource_Injected", null_ptr},
+        {"UnityEngine.Video.VideoPlayer::SetDirectAudioVolume", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::SetDirectAudioVolume_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::GetDirectAudioVolume", zero_f32},
+        {"UnityEngine.Video.VideoPlayer::GetDirectAudioVolume_Injected", zero_f32},
+        {"UnityEngine.Video.VideoPlayer::SetDirectAudioMute", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::SetDirectAudioMute_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::GetDirectAudioMute", rt_false},
+        {"UnityEngine.Video.VideoPlayer::GetDirectAudioMute_Injected", rt_false},
+        {"UnityEngine.Video.VideoPlayer::EnableAudioTrack", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::EnableAudioTrack_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::IsAudioTrackEnabled", rt_false},
+        {"UnityEngine.Video.VideoPlayer::IsAudioTrackEnabled_Injected", rt_false},
         {"UnityEngine.AudioSource::set_playOnAwake_Injected", tr_noop},
         {"UnityEngine.AudioSource::set_loop_Injected", audio_set_loop},
         {"UnityEngine.AudioSource::get_loop_Injected", audio_get_loop},
