@@ -1,4 +1,7 @@
 #include "leanclr_backend.h"
+#if defined(UNITAS_HAS_PURISM)
+#include "purism_pinvoke_bridge.h"
+#endif
 
 #include "alloc/general_allocation.h"
 #include "bcl/mono/managed_layouts.h"
@@ -658,6 +661,9 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
     }
 #if !defined(_WIN32)
     register_posix_bcl_shims();
+#endif
+#if defined(UNITAS_HAS_PURISM)
+    unitas_leanclr_register_purism_pinvokes();
 #endif
     impl->initialized = true;
     return UNITAS_SCRIPT_OK;

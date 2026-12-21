@@ -178,6 +178,39 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Probe Live2D.Cubism P/Invoke through PurismCore v5 when linked.
+    unitas_vm_assembly_t asm_l2d = 0;
+    if (host->vtable->load_assembly_bytes(host, "Live2D.Cubism", nullptr, 0, &asm_l2d, &err) ==
+        UNITAS_SCRIPT_OK) {
+        unitas_vm_class_t cls_cub = 0;
+        unitas_vm_method_t m_ver = 0;
+        const auto fc_st = host->vtable->find_class(host, asm_l2d, "Live2D.Cubism.Core.Unmanaged",
+                                                    "CubismCoreDll", &cls_cub);
+        const auto fm_st = (fc_st == UNITAS_SCRIPT_OK)
+                               ? host->vtable->find_method(host, cls_cub, "GetVersion", 0u, &m_ver)
+                               : UNITAS_SCRIPT_ERR_NOT_FOUND;
+        std::printf("  [LIVE2D] probe find_class=%d find_method=%d\n", static_cast<int>(fc_st),
+                    static_cast<int>(fm_st));
+        if (fc_st == UNITAS_SCRIPT_OK && fm_st == UNITAS_SCRIPT_OK) {
+            unitas_value_t ver_res{};
+            err_buf[0] = '\0';
+            const auto vr = host->vtable->invoke_method(host, m_ver, UNITAS_VM_HANDLE_NULL, 0u,
+                                                        nullptr, &ver_res, &err);
+            std::printf("  [LIVE2D] CubismCoreDll.GetVersion() -> status=%d version=0x%08x %s\n",
+                        static_cast<int>(vr), ver_res.as.u32, err_buf);
+            unitas_vm_method_t m_moc = 0;
+            if (host->vtable->find_method(host, cls_cub, "GetLatestMocVersion", 0u, &m_moc) ==
+                UNITAS_SCRIPT_OK) {
+                unitas_value_t moc_res{};
+                err_buf[0] = '\0';
+                const auto mr = host->vtable->invoke_method(host, m_moc, UNITAS_VM_HANDLE_NULL, 0u,
+                                                            nullptr, &moc_res, &err);
+                std::printf("  [LIVE2D] CubismCoreDll.GetLatestMocVersion() -> status=%d moc=0x%08x %s\n",
+                            static_cast<int>(mr), moc_res.as.u32, err_buf);
+            }
+        }
+    }
+
     // Initialize Unity's main-thread SynchronizationContext so async continuations run
     // synchronously on the main thread when pumped via ExecuteTasks().
     unitas_vm_class_t cls_sync = 0;
@@ -348,8 +381,22 @@ int main(int argc, char** argv) {
                 err_buf[0] = '\0';
                 const auto ir2 = host->vtable->invoke_method(
                     host, m_init3, UNITAS_VM_HANDLE_NULL, 3u, nulls, &init_res, &err);
-                std::printf("  [EXEC] Initialize(3) -> status=%d %s\n",
-                            static_cast<int>(ir2), err_buf);
+                std::printf("  [EXEC] Initialize(3) -> status=%d obj=%llu %s\n",
+                            static_cast<int>(ir2), static_cast<unsigned long long>(init_res.as.obj),
+                            err_buf);
+                if (ir2 == UNITAS_SCRIPT_OK && init_res.as.obj != UNITAS_VM_HANDLE_NULL) {
+                    unitas_vm_class_t cls_aw = 0;
+                    unitas_vm_method_t m_done = 0;
+                    if (host->vtable->find_class(host, asm_core, "UnityEngine", "Awaitable",
+                                                 &cls_aw) == UNITAS_SCRIPT_OK &&
+                        host->vtable->find_method(host, cls_aw, "get_IsCompleted", 0u, &m_done) ==
+                            UNITAS_SCRIPT_OK) {
+                        unitas_value_t done_v{};
+                        (void)host->vtable->invoke_method(host, m_done, init_res.as.obj, 0u,
+                                                          nullptr, &done_v, &err);
+                        std::printf("  [CHECK] Initialize(3).IsCompleted=%d\n", done_v.as.b);
+                    }
+                }
             }
         } else {
             std::printf("  [PROBE] Naninovel.RuntimeInitializer class not found\n");

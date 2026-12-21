@@ -19,6 +19,8 @@ option(UNITAS_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
 set(UNITAS_HLSLCC_DIR "" CACHE PATH "Path to HLSLcc source root (optional DXBC->MSL tool)")
 set(UNITAS_HLSLCC_BUILD_DIR "" CACHE PATH "Path to prebuilt HLSLcc build directory containing libhlslcc.a")
 set(UNITAS_STB_DIR "" CACHE PATH "Path to directory containing stb_vorbis.c (optional FSB5 Vorbis smoke)")
+set(UNITAS_PURISM_DIR "" CACHE PATH "Path to PurismCore source root (optional MIT Live2D Core v5)")
+set(UNITAS_PURISM_BUILD_DIR "" CACHE PATH "Path to prebuilt PurismCore v5 build dir containing libPurismCore-v5.a")
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -144,6 +146,18 @@ if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
         unitas_script_abi
         ${UNITAS_LEANCLR_BUILD_DIR}/libleanclr.a
     )
+    if(UNITAS_PURISM_DIR AND UNITAS_PURISM_BUILD_DIR)
+        target_sources(unitas_backend_leanclr PRIVATE
+            src/script_backends/leanclr/purism_pinvoke_bridge.cpp
+        )
+        target_include_directories(unitas_backend_leanclr SYSTEM PRIVATE
+            ${UNITAS_PURISM_DIR}/include
+        )
+        target_compile_definitions(unitas_backend_leanclr PRIVATE UNITAS_HAS_PURISM=1)
+        target_link_libraries(unitas_backend_leanclr PRIVATE
+            ${UNITAS_PURISM_BUILD_DIR}/libPurismCore-v5.a
+        )
+    endif()
     unitas_apply_warnings(unitas_backend_leanclr)
 endif()
 
