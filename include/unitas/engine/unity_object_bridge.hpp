@@ -51,6 +51,8 @@ struct NativeAssetObject {
     int32_t rt_graphics_format = 0;
     int32_t rt_depth_format = 0;
     int32_t rt_mip_count = 1;
+    std::vector<uint8_t> runtime_rgba;
+    uint32_t runtime_tex_gen = 0;
     float cam_depth = 0.0f;
     float cam_fov = 60.0f;
     float cam_ortho_size = 5.0f;
@@ -61,6 +63,7 @@ struct NativeAssetObject {
     bool cam_ortho = false;
     Rect cam_rect{0.0f, 0.0f, 1.0f, 1.0f};
     Color cam_bg_color{0.192f, 0.302f, 0.475f, 0.0f};
+    NativeAssetObject* cam_target_texture = nullptr;
     float audio_length = 0.0f;
     int32_t audio_channels = 0;
     int32_t audio_frequency = 0;
@@ -308,10 +311,14 @@ public:
 
     using AudioVolumeCallback =
         std::function<void(const NativeAssetObject& source, float effective_volume)>;
+    using ImageDecodeCallback = std::function<bool(const uint8_t* raw_data, size_t raw_len,
+                                                   uint32_t& out_w, uint32_t& out_h,
+                                                   std::vector<uint8_t>& out_rgba)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
     void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
+    void set_image_decode_callback(ImageDecodeCallback cb) { image_decode_cb_ = std::move(cb); }
 
 private:
     NativeAssetObject* attach_native(unitas_script_host_t* host, unitas_vm_object_t vm_obj,
@@ -475,6 +482,7 @@ private:
     AudioStopCallback audio_stop_cb_;
     AudioVolumeCallback audio_volume_cb_;
     TextureBoundCallback texture_bound_cb_;
+    ImageDecodeCallback image_decode_cb_;
     std::unordered_map<std::string, int32_t> prefs_int_;
     std::unordered_map<std::string, float> prefs_float_;
     std::unordered_map<std::string, std::string> prefs_str_;

@@ -1224,6 +1224,79 @@ int main(int argc, char** argv) {
         uint64_t tex_uploaded = 0;
         std::unordered_map<std::string, GpuTextureEntry> gpu_textures;
         std::unordered_set<std::string> failed_textures;
+        auto decode_image_appkit = [](const uint8_t* raw_data, size_t raw_len, uint8_t* out_buf,
+                                      int32_t out_len, int32_t stride, int32_t* out_w,
+                                      int32_t* out_h) -> int {
+            if (!raw_data || raw_len == 0) return 0;
+            @autoreleasepool {
+                NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(raw_data)
+                                                    length:raw_len
+                                              freeWhenDone:NO];
+                NSImage* img = [[NSImage alloc] initWithData:data];
+                if (!img) return 0;
+                CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
+                if (!cg) return 0;
+                const size_t w = CGImageGetWidth(cg);
+                const size_t h = CGImageGetHeight(cg);
+                if (w == 0 || h == 0 || w > 8192 || h > 8192) return 0;
+                if (out_w) *out_w = static_cast<int32_t>(w);
+                if (out_h) *out_h = static_cast<int32_t>(h);
+                if (!out_buf) return 1;
+                const int64_t row_bytes = static_cast<int64_t>(w) * 4;
+                const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
+                if (abs_stride < row_bytes || out_len <= 0) return 0;
+                std::vector<uint8_t> tmp(w * h * 4u, 0u);
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(
+                    tmp.data(), w, h, 8, w * 4u, cs,
+                    static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) |
+                        kCGBitmapByteOrder32Big);
+                CGColorSpaceRelease(cs);
+                if (!ctx) return 0;
+                CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w),
+                                                   static_cast<CGFloat>(h)),
+                                   cg);
+                CGContextRelease(ctx);
+                // Convert premultiplied RGBA8 back to straight alpha expected by Unitas shaders.
+                for (size_t i = 0; i < tmp.size(); i += 4u) {
+                    const uint32_t a = tmp[i + 3u];
+                    if (a > 0u && a < 255u) {
+                        tmp[i + 0u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (tmp[i + 0u] * 255u + a / 2u) / a));
+                        tmp[i + 1u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (tmp[i + 1u] * 255u + a / 2u) / a));
+                        tmp[i + 2u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (tmp[i + 2u] * 255u + a / 2u) / a));
+                    }
+                }
+                for (size_t y = 0; y < h; ++y) {
+                    uint8_t* dst = out_buf + static_cast<int64_t>(y) * stride;
+                    std::memcpy(dst, tmp.data() + y * static_cast<size_t>(row_bytes),
+                                static_cast<size_t>(row_bytes));
+                }
+                return 1;
+            }
+        };
+        unitas_leanclr_set_image_decoder(decode_image_appkit);
+        obj_bridge.set_image_decode_callback(
+            [decode_image_appkit](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w,
+                                  uint32_t& out_h, std::vector<uint8_t>& out_rgba) -> bool {
+                int32_t w = 0, h = 0;
+                if (!decode_image_appkit(raw_data, raw_len, nullptr, 0, 0, &w, &h) || w <= 0 ||
+                    h <= 0) {
+                    return false;
+                }
+                out_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                const int32_t stride = w * 4;
+                if (!decode_image_appkit(raw_data, raw_len, out_rgba.data(),
+                                         static_cast<int32_t>(out_rgba.size()), stride, &w, &h)) {
+                    out_rgba.clear();
+                    return false;
+                }
+                out_w = static_cast<uint32_t>(w);
+                out_h = static_cast<uint32_t>(h);
+                return true;
+            });
         std::unordered_map<std::string, TextTextureEntry> text_textures;
         std::vector<unitas::TextureHandle> mask_rt_pool;
         uint32_t mask_rt_w = 0u;
@@ -1705,6 +1778,36 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                auto ensure_gpu_texture_obj =
+                    [&](const unitas::NativeAssetObject* tex_nat,
+                        int name_id) -> const GpuTextureEntry* {
+                    if (!tex_nat) return nullptr;
+                    (void)name_id;
+                    if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 &&
+                        tex_nat->rt_height > 0) {
+                        const std::string key = "rt#" + std::to_string(tex_nat->instance_id) + "#" +
+                                                std::to_string(tex_nat->runtime_tex_gen);
+                        if (auto it = gpu_textures.find(key); it != gpu_textures.end()) {
+                            it->second.last_frame = frame_idx;
+                            return &it->second;
+                        }
+                        auto th_r = metal.create_texture_rgba8(
+                            static_cast<uint32_t>(tex_nat->rt_width),
+                            static_cast<uint32_t>(tex_nat->rt_height), tex_nat->runtime_rgba);
+                        if (!th_r) return nullptr;
+                        ++tex_uploaded;
+                        auto [it, _] = gpu_textures.emplace(
+                            key, GpuTextureEntry{
+                                     th_r.value(),
+                                     static_cast<uint32_t>(tex_nat->rt_width),
+                                     static_cast<uint32_t>(tex_nat->rt_height),
+                                     tex_nat->name_utf8,
+                                     frame_idx,
+                                 });
+                        return &it->second;
+                    }
+                    return nullptr;
+                };
                 // Lazy Texture2D upload helper shared by Materials and UGUI Sprites/RawImages.
                 auto ensure_gpu_texture = [&](const std::string& fkey, int64_t pid,
                                               int name_id) -> const GpuTextureEntry* {
@@ -3196,9 +3299,14 @@ int main(int argc, char** argv) {
                                             obj_bridge.read_live_ui_sprite(host, *comp);
                                         if (live_sp && live_sp->class_id == 213) {
                                             sp = live_sp;
-                                            if (const auto* te = ensure_gpu_texture(
+                                            const auto* te =
+                                                ensure_gpu_texture_obj(sp->sprite_texture, -1);
+                                            if (!te) {
+                                                te = ensure_gpu_texture(
                                                     sp->sprite_tex_file_key,
-                                                    sp->sprite_tex_path_id, -1)) {
+                                                    sp->sprite_tex_path_id, -1);
+                                            }
+                                            if (te) {
                                                 th = te->handle;
                                                 tex_w = te->width;
                                                 tex_h = te->height;
@@ -3210,8 +3318,12 @@ int main(int argc, char** argv) {
                                         const auto* live_tex =
                                             obj_bridge.read_live_ui_texture(host, *comp);
                                         if (live_tex && live_tex->class_id == 28) {
-                                            if (const auto* te = ensure_gpu_texture(
-                                                    live_tex->file_key, live_tex->path_id, -1)) {
+                                            const auto* te = ensure_gpu_texture_obj(live_tex, -1);
+                                            if (!te) {
+                                                te = ensure_gpu_texture(
+                                                    live_tex->file_key, live_tex->path_id, -1);
+                                            }
+                                            if (te) {
                                                 th = te->handle;
                                                 tex_w = te->width;
                                                 tex_h = te->height;
