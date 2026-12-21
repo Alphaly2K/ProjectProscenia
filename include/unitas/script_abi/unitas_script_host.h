@@ -396,6 +396,15 @@ typedef struct unitas_script_host_vtable {
         unitas_vm_object_t *out_array,
         unitas_error_buf_t *out_err
     );
+    /* Optional raw scalar/struct instance-field reader (e.g. UnityEngine.Color m_Color; may be NULL). */
+    unitas_script_status_t (*get_field_bytes)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        const char *field_name_utf8,
+        void *out_buf,
+        size_t buf_size,
+        size_t *out_size
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

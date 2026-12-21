@@ -1239,6 +1239,31 @@ unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_get_field_bytes(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                          const char* field_name_utf8, void* out_buf,
+                                          size_t buf_size, size_t* out_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj || !rt_obj->klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
+    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
+    }
+    const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
+    if (!field) return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    auto fsz_r = leanclr::vm::Field::get_field_size(field);
+    if (fsz_r.is_err()) return UNITAS_SCRIPT_ERR_INTERNAL;
+    const size_t fsz = fsz_r.unwrap();
+    if (out_size) *out_size = fsz;
+    if (!out_buf || buf_size < fsz) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    return leanclr::vm::Field::get_instance_value(field, rt_obj, out_buf).is_ok()
+               ? UNITAS_SCRIPT_OK
+               : UNITAS_SCRIPT_ERR_INTERNAL;
+}
+
 unitas_script_status_t lc_create_byte_array(unitas_script_host_t* host, const uint8_t* data,
                                             size_t length, unitas_vm_object_t* out_array,
                                             unitas_error_buf_t* out_err) {
@@ -2041,6 +2066,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_set_field_list_or_array,
     lc_create_object_array,
     lc_create_object_array_from_type,
+    lc_get_field_bytes,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

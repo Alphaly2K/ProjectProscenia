@@ -993,6 +993,30 @@ int32_t UnityObjectBridge::read_live_ui_alignment(unitas_script_host_t* host,
     return -1;
 }
 
+Color UnityObjectBridge::read_live_ui_color(unitas_script_host_t* host,
+                                            const NativeAssetObject& comp, bool is_text,
+                                            bool is_tmp) const {
+    const Color fallback = is_text ? comp.ui_text_color : comp.ui_color;
+    if (!host || !host->vtable || !host->vtable->get_field_bytes ||
+        !host->vtable->resolve_handle || comp.gc_handle == UNITAS_VM_HANDLE_NULL) {
+        return fallback;
+    }
+    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) != UNITAS_SCRIPT_OK ||
+        obj == UNITAS_VM_HANDLE_NULL) {
+        return fallback;
+    }
+    Color out = fallback;
+    size_t sz = 0;
+    const char* fname = (is_text && is_tmp) ? "m_fontColor" : "m_Color";
+    if (host->vtable->get_field_bytes(host, obj, fname, &out, sizeof(out), &sz) ==
+            UNITAS_SCRIPT_OK &&
+        sz == sizeof(out)) {
+        return out;
+    }
+    return fallback;
+}
+
 bool UnityObjectBridge::invoke_behaviour_method(unitas_script_host_t* host,
                                                 const std::string& full_name,
                                                 const std::string& method_name,
@@ -4933,11 +4957,80 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_get_color = [](void*, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
-                           unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+    auto cr_get_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
         if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
-            const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
-            std::memcpy(argv[1].as.ptr, white, sizeof(white));
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            Color col{1.0f, 1.0f, 1.0f, 1.0f};
+            if (self && argv[0].kind == UNITAS_VAL_PTR) {
+                if (const auto* nat = self->find_native(argv[0].as.ptr)) col = nat->cr_color;
+            }
+            std::memcpy(argv[1].as.ptr, &col, sizeof(col));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cr_set_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
+            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+                std::memcpy(&nat->cr_color, argv[1].as.ptr, sizeof(Color));
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cr_set_alpha = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+                if (argv[1].kind == UNITAS_VAL_F32) {
+                    nat->cr_alpha = std::clamp(argv[1].as.f32, 0.0f, 1.0f);
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cr_get_alpha = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t* out_res,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        float a = 1.0f;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) a = nat->cr_alpha;
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = a;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cr_set_cull = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t*,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+                nat->cr_cull = (argv[1].as.b != 0);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto cr_get_cull = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        uint8_t c = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) c = nat->cr_cull ? 1u : 0u;
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = c;
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -6291,12 +6384,12 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.CanvasRenderer::get_hasPopInstruction_Injected", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_absoluteDepth", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_absoluteDepth_Injected", cam_zero_i32},
-        {"UnityEngine.CanvasRenderer::set_cull_Injected", tr_noop},
-        {"UnityEngine.CanvasRenderer::get_cull_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::set_cull_Injected", cr_set_cull},
+        {"UnityEngine.CanvasRenderer::get_cull_Injected", cr_get_cull},
         {"UnityEngine.CanvasRenderer::Clear_Injected", tr_noop},
-        {"UnityEngine.CanvasRenderer::SetAlpha_Injected", tr_noop},
-        {"UnityEngine.CanvasRenderer::GetAlpha_Injected", canvas_one_f32},
-        {"UnityEngine.CanvasRenderer::SetColor_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetAlpha_Injected", cr_set_alpha},
+        {"UnityEngine.CanvasRenderer::GetAlpha_Injected", cr_get_alpha},
+        {"UnityEngine.CanvasRenderer::SetColor_Injected", cr_set_color},
         {"UnityEngine.CanvasRenderer::GetColor", cr_get_color},
         {"UnityEngine.CanvasRenderer::GetColor_Injected", cr_get_color},
         {"UnityEngine.CanvasRenderer::SetMaterial_Injected", tr_noop},

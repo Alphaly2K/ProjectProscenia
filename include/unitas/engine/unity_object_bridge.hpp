@@ -70,6 +70,9 @@ struct NativeAssetObject {
     bool audio_playing = false;
     bool audio_mute = false;
     float canvas_alpha = 1.0f;
+    float cr_alpha = 1.0f;
+    Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
+    bool cr_cull = false;
     bool canvas_interactable = true;
     bool canvas_blocks_raycasts = true;
     bool canvas_ignore_parent_groups = false;
@@ -188,6 +191,10 @@ public:
                                                const NativeAssetObject& comp) const;
     [[nodiscard]] int32_t read_live_ui_alignment(unitas_script_host_t* host,
                                                  const NativeAssetObject& comp) const;
+    // Reads live Graphic.m_Color (or TMP_Text.m_fontColor when is_tmp=true) with cached fallback.
+    [[nodiscard]] Color read_live_ui_color(unitas_script_host_t* host,
+                                           const NativeAssetObject& comp,
+                                           bool is_text = false, bool is_tmp = false) const;
     // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
     void set_screen_size(int32_t width, int32_t height) noexcept {
         screen_width_ = width > 0 ? width : 1280;

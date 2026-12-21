@@ -1029,7 +1029,7 @@ int main(int argc, char** argv) {
                     auto meta_r = unitas::decode_texture2d_meta(
                         ref_r.value().payload, sf_r.value()->file.unity_version,
                         sf_r.value()->file.header.big_endian);
-                    if (!meta_r || meta_r.value().width < 4 || meta_r.value().height < 4 ||
+                    if (!meta_r || meta_r.value().width < 1 || meta_r.value().height < 1 ||
                         meta_r.value().width > 4096 || meta_r.value().height > 4096) {
                         failed_textures.insert(key);
                         return nullptr;
@@ -1599,11 +1599,19 @@ int main(int argc, char** argv) {
                         bool show_mask_graphic = true;
                         bool has_rect_mask_2d = false;
                         bool go_has_button = false;
+                        bool cr_cull = false;
+                        float cr_alpha = 1.0f;
+                        unitas::Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
                         const unitas::LayoutGroupSpec* active_layout = nullptr;
                         int32_t fit_h = 0, fit_v = 0;
 
                         for (const auto* comp : go->components) {
                             if (!comp || !comp->enabled) continue;
+                            if (comp->class_id == 222) {
+                                cr_cull = comp->cr_cull;
+                                cr_alpha = comp->cr_alpha;
+                                cr_color = comp->cr_color;
+                            }
                             if (comp->class_id == 225) {
                                 eff_alpha = unitas::combine_canvas_group_alpha(
                                     eff_alpha, comp->canvas_alpha,
@@ -1739,15 +1747,17 @@ int main(int argc, char** argv) {
                             // Push non-button Graphic blockers only outside interactive controls so
                             // child Images inside Buttons/Toggles/Dropdowns bubble clicks cleanly
                             // while opaque modal panels block clicks behind.
-                            if (!next_inside_interactive && eff_blocks && hit_rect.width > 1.0f &&
-                                hit_rect.height > 1.0f) {
+                            if (!next_inside_interactive && !cr_cull && cr_alpha > 0.01f &&
+                                eff_blocks && hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
                                 for (const auto* comp : go->components) {
                                     if (!comp || !comp->enabled || !comp->ui_has_graphic ||
                                         !comp->ui_raycast_target) {
                                         continue;
                                     }
                                     if (has_mask && !show_mask_graphic) continue;
-                                    if (comp->ui_color.a * eff_alpha > 0.05f) {
+                                    const unitas::Color hit_col =
+                                        obj_bridge.read_live_ui_color(host, *comp, false, false);
+                                    if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
                                         ui_hits.push_back(
                                             UiHitEntry{nullptr, hit_rect, go->name_utf8});
                                         break;
@@ -1763,8 +1773,17 @@ int main(int argc, char** argv) {
                                     ui_hits.push_back(UiHitEntry{comp, hit_rect, go->name_utf8});
                                     ++ui_button_count;
                                 }
-                                if (comp->ui_has_graphic && comp->ui_color.a > 0.01f &&
+                                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {
+                                    const unitas::Color live_col =
+                                        obj_bridge.read_live_ui_color(host, *comp, false, false);
+                                    const unitas::Color draw_col{
+                                        std::clamp(live_col.r * cr_color.r, 0.0f, 1.0f),
+                                        std::clamp(live_col.g * cr_color.g, 0.0f, 1.0f),
+                                        std::clamp(live_col.b * cr_color.b, 0.0f, 1.0f),
+                                        std::clamp(live_col.a * cr_color.a, 0.0f, 1.0f) * cr_alpha,
+                                    };
+                                    if (draw_col.a <= 0.01f) continue;
                                     unitas::TextureHandle th = unitas::kNullTextureHandle;
                                     unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
                                     unitas::Rect draw_rect = rect;
@@ -1793,9 +1812,12 @@ int main(int argc, char** argv) {
                                             uv = comp->ui_uv_rect;
                                         }
                                     }
-                                    if (th != unitas::kNullTextureHandle &&
-                                        draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
-                                        if (comp->ui_preserve_aspect && sp &&
+                                    // Unity Image and RawImage render a solid m_Color quad (using
+                                    // the 1x1 white fallback texture) when no Sprite/Texture is
+                                    // assigned or a tiny built-in white sprite is used.
+                                    if (draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
+                                        if (th != unitas::kNullTextureHandle &&
+                                            comp->ui_preserve_aspect && sp &&
                                             sp->sprite_rect.width > 0.5f &&
                                             sp->sprite_rect.height > 0.5f) {
                                             const float sa =
@@ -1812,21 +1834,31 @@ int main(int argc, char** argv) {
                                             }
                                         }
                                         if (diag_ui && frame_idx == 25) {
-                                            std::printf("[UI-DRAW] go=\"%s\" "
+                                            std::string root_nm =
+                                                (go->transform && go->transform->parent &&
+                                                 go->transform->parent->owner_go)
+                                                    ? go->transform->parent->owner_go->name_utf8
+                                                    : "";
+                                            std::printf("[UI-DRAW] go=\"%s\" p=\"%s\" "
                                                         "rect=(%.0f,%.0f,%.0f,%.0f) "
-                                                        "type=%d alpha=%.2f\n",
-                                                        go->name_utf8.c_str(), draw_rect.x,
-                                                        draw_rect.y, draw_rect.width,
+                                                        "type=%d tex=%llu col=(%.2f,%.2f,%.2f) "
+                                                        "alpha=%.2f cr_a=%.2f cr_ca=%.2f\n",
+                                                        go->name_utf8.c_str(), root_nm.c_str(),
+                                                        draw_rect.x, draw_rect.y, draw_rect.width,
                                                         draw_rect.height, comp->ui_image_type,
-                                                        eff_alpha * comp->ui_color.a);
+                                                        static_cast<unsigned long long>(th),
+                                                        draw_col.r, draw_col.g, draw_col.b,
+                                                        eff_alpha * draw_col.a, cr_alpha,
+                                                        cr_color.a);
                                         }
-                                        if (!comp->ui_is_raw_image && comp->ui_image_type == 1 &&
+                                        if (th != unitas::kNullTextureHandle &&
+                                            !comp->ui_is_raw_image && comp->ui_image_type == 1 &&
                                             sp) {
                                             const size_t before = ui_quads.size();
                                             unitas::append_nine_slice_quads(
                                                 ui_quads, th, draw_rect, sp->sprite_rect,
                                                 sp->sprite_border, tex_w, tex_h, ui_scale,
-                                                comp->ui_color, eff_alpha, eff_rot);
+                                                draw_col, eff_alpha, eff_rot);
                                             if (ui_quads.size() > before + 1u) {
                                                 ++ui_nine_slice_count;
                                             }
@@ -1840,23 +1872,31 @@ int main(int argc, char** argv) {
                                                 uv.width *= f;
                                             }
                                             ui_quads.push_back(unitas::UiQuadItem{
-                                                th, draw_rect, uv, comp->ui_color, eff_alpha,
+                                                th, draw_rect, uv, draw_col, eff_alpha,
                                                 eff_rot});
                                         }
                                     }
                                 }
-                                if (comp->ui_has_text && comp->ui_text_color.a > 0.01f &&
+                                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text &&
                                     rect.width >= 8.0f && rect.height >= 8.0f) {
+                                    const bool is_tmp =
+                                        (comp->script_full_name.find("TMP") != std::string::npos ||
+                                         comp->script_full_name.find("TMPro") !=
+                                             std::string::npos ||
+                                         comp->script_full_name.find("TextMeshPro") !=
+                                             std::string::npos);
+                                    const unitas::Color live_txt_col =
+                                        obj_bridge.read_live_ui_color(host, *comp, true, is_tmp);
+                                    const unitas::Color draw_txt_col{
+                                        live_txt_col.r * cr_color.r,
+                                        live_txt_col.g * cr_color.g,
+                                        live_txt_col.b * cr_color.b,
+                                        live_txt_col.a * cr_color.a * cr_alpha,
+                                    };
+                                    if (draw_txt_col.a <= 0.01f) continue;
                                     const std::string live =
                                         obj_bridge.read_live_ui_text(host, *comp);
                                     if (!live.empty()) {
-                                        const bool is_tmp =
-                                            (comp->script_full_name.find("TMP") !=
-                                                 std::string::npos ||
-                                             comp->script_full_name.find("TMPro") !=
-                                                 std::string::npos ||
-                                             comp->script_full_name.find("TextMeshPro") !=
-                                                 std::string::npos);
                                         const float live_fs =
                                             obj_bridge.read_live_ui_font_size(host, *comp);
                                         const int32_t live_al =
@@ -1901,7 +1941,7 @@ int main(int argc, char** argv) {
                                             ui_quads.push_back(unitas::UiQuadItem{
                                                 te->handle, unitas::Rect{tx, ty, tw, th},
                                                 unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                                                comp->ui_text_color, eff_alpha, eff_rot});
+                                                draw_txt_col, eff_alpha, eff_rot});
                                             ++ui_text_count;
                                         }
                                     }
