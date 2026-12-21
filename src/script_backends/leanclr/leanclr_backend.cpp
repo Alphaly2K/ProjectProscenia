@@ -7,6 +7,7 @@
 #include "public/leanclr.hpp"
 #include "utils/string_builder.h"
 #include "vm/class.h"
+#include "vm/customattribute.h"
 #include "vm/field.h"
 #include "vm/gchandle.h"
 #include "vm/object.h"
@@ -45,6 +46,13 @@ struct LeanClrImpl {
     std::unordered_map<unitas_vm_class_t, LeanclrClass*> classes;
     std::unordered_map<unitas_vm_method_t, const LeanclrMethodInfo*> methods;
     std::unordered_map<unitas_vm_object_t, void*> active_handles;
+    std::unordered_map<const leanclr::metadata::RtClass*, unitas_vm_class_t> class_handles_by_ptr;
+    std::vector<const leanclr::metadata::RtFieldInfo*> field_defs;
+    std::unordered_map<const leanclr::metadata::RtFieldInfo*, uint32_t> field_ids_by_ptr;
+    const leanclr::metadata::RtClass* cls_unity_object = nullptr;
+    const leanclr::metadata::RtClass* cls_serialize_field = nullptr;
+    const leanclr::metadata::RtClass* cls_serialize_ref = nullptr;
+    bool unity_meta_resolved = false;
     unitas_script_stats_t stats{};
 };
 
@@ -479,6 +487,13 @@ unitas_script_status_t lc_shutdown(unitas_script_host_t* host) {
     impl->active_handles.clear();
     impl->methods.clear();
     impl->classes.clear();
+    impl->class_handles_by_ptr.clear();
+    impl->field_defs.clear();
+    impl->field_ids_by_ptr.clear();
+    impl->cls_unity_object = nullptr;
+    impl->cls_serialize_field = nullptr;
+    impl->cls_serialize_ref = nullptr;
+    impl->unity_meta_resolved = false;
     impl->assemblies.clear();
     impl->icalls.clear();
     impl->memory_assemblies.clear();
@@ -1104,6 +1119,473 @@ unitas_script_status_t lc_get_gc_handle_intptr(unitas_script_host_t* host,
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_is_instance_of_type(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                              unitas_vm_object_t system_type_obj,
+                                              int32_t* out_is_instance) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_is_instance) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    *out_is_instance = 0;
+    if (obj == UNITAS_VM_HANDLE_NULL || system_type_obj == UNITAS_VM_HANDLE_NULL) {
+        return UNITAS_SCRIPT_OK;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    auto* rt_type =
+        reinterpret_cast<leanclr::vm::RtReflectionType*>(static_cast<uintptr_t>(system_type_obj));
+    if (!rt_obj || !rt_obj->klass || !rt_type || !rt_type->type_handle) {
+        return UNITAS_SCRIPT_OK;
+    }
+    auto klass_r = leanclr::vm::Class::get_class_from_typesig(rt_type->type_handle);
+    if (klass_r.is_err() || !klass_r.unwrap()) {
+        return UNITAS_SCRIPT_OK;
+    }
+    *out_is_instance = leanclr::vm::Object::is_inst(rt_obj, klass_r.unwrap()) ? 1 : 0;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_vm_class_t intern_class_handle(LeanClrImpl* impl, const leanclr::metadata::RtClass* klass) {
+    if (!impl || !klass) return UNITAS_VM_HANDLE_NULL;
+    if (auto it = impl->class_handles_by_ptr.find(klass); it != impl->class_handles_by_ptr.end()) {
+        return it->second;
+    }
+    const unitas_vm_class_t h = impl->next_handle_id++;
+    impl->classes.emplace(h, const_cast<LeanclrClass*>(reinterpret_cast<const LeanclrClass*>(klass)));
+    impl->class_handles_by_ptr.emplace(klass, h);
+    return h;
+}
+
+uint32_t intern_field_id(LeanClrImpl* impl, const leanclr::metadata::RtFieldInfo* field) {
+    if (auto it = impl->field_ids_by_ptr.find(field); it != impl->field_ids_by_ptr.end()) {
+        return it->second;
+    }
+    const uint32_t id = static_cast<uint32_t>(impl->field_defs.size() + 1u);
+    impl->field_defs.push_back(field);
+    impl->field_ids_by_ptr.emplace(field, id);
+    return id;
+}
+
+void ensure_unity_meta_classes(LeanClrImpl* impl) {
+    if (!impl || impl->unity_meta_resolved) return;
+    impl->unity_meta_resolved = true;
+    LeanclrException* ex = nullptr;
+    LeanclrAssembly* core = leanclr_load_assembly("UnityEngine.CoreModule", &ex);
+    if (ex || !core) return;
+    LeanclrModuleDef* mod = leanclr_get_module_by_assembly(core);
+    if (!mod) return;
+    ex = nullptr;
+    impl->cls_unity_object = reinterpret_cast<const leanclr::metadata::RtClass*>(
+        leanclr_get_class_by_name(mod, "UnityEngine.Object", false, &ex));
+    ex = nullptr;
+    impl->cls_serialize_field = reinterpret_cast<const leanclr::metadata::RtClass*>(
+        leanclr_get_class_by_name(mod, "UnityEngine.SerializeField", false, &ex));
+    ex = nullptr;
+    impl->cls_serialize_ref = reinterpret_cast<const leanclr::metadata::RtClass*>(
+        leanclr_get_class_by_name(mod, "UnityEngine.SerializeReference", false, &ex));
+}
+
+bool is_unity_serialization_base_stop(const leanclr::metadata::RtClass* k) {
+    if (!k || !k->name) return true;
+    const char* ns = k->namespaze ? k->namespaze : "";
+    if (std::strcmp(ns, "System") == 0 &&
+        (std::strcmp(k->name, "Object") == 0 || std::strcmp(k->name, "ValueType") == 0)) {
+        return true;
+    }
+    if (std::strcmp(ns, "UnityEngine") == 0 &&
+        (std::strcmp(k->name, "Object") == 0 || std::strcmp(k->name, "ScriptableObject") == 0 ||
+         std::strcmp(k->name, "MonoBehaviour") == 0 || std::strcmp(k->name, "Behaviour") == 0 ||
+         std::strcmp(k->name, "Component") == 0)) {
+        return true;
+    }
+    return false;
+}
+
+bool is_builtin_unity_struct(const leanclr::metadata::RtClass* k) {
+    if (!k || !k->namespaze || !k->name) return false;
+    if (std::strcmp(k->namespaze, "UnityEngine") != 0) return false;
+    return std::strcmp(k->name, "Vector2") == 0 || std::strcmp(k->name, "Vector3") == 0 ||
+           std::strcmp(k->name, "Vector4") == 0 || std::strcmp(k->name, "Quaternion") == 0 ||
+           std::strcmp(k->name, "Color") == 0 || std::strcmp(k->name, "Color32") == 0 ||
+           std::strcmp(k->name, "Rect") == 0 || std::strcmp(k->name, "RectInt") == 0 ||
+           std::strcmp(k->name, "Vector2Int") == 0 || std::strcmp(k->name, "Vector3Int") == 0 ||
+           std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0 ||
+           std::strcmp(k->name, "Matrix4x4") == 0;
+}
+
+bool is_list_generic_inst(const leanclr::metadata::RtClass* k,
+                          const leanclr::metadata::RtTypeSig** out_elem_sig) {
+    if (!k || !leanclr::vm::Class::is_generic_inst(k) || !k->by_val ||
+        !k->by_val->data.generic_class) {
+        return false;
+    }
+    const auto* gcls = k->by_val->data.generic_class;
+    if (!gcls->cache_base_klass || !gcls->class_inst || gcls->class_inst->generic_arg_count != 1u) {
+        return false;
+    }
+    const auto* base = gcls->cache_base_klass;
+    const char* ns = base->namespaze ? base->namespaze : "";
+    const char* name = base->name ? base->name : "";
+    if (std::strcmp(ns, "System.Collections.Generic") == 0 && std::strcmp(name, "List`1") == 0) {
+        if (out_elem_sig) {
+            *out_elem_sig = gcls->class_inst->generic_args[0];
+        }
+        return true;
+    }
+    return false;
+}
+
+void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts,
+                       unitas_field_kind_t& out_kind, uint32_t& out_scalar_size,
+                       unitas_vm_class_t& out_class) {
+    out_kind = UNITAS_FIELD_UNSUPPORTED;
+    out_scalar_size = 0;
+    out_class = UNITAS_VM_HANDLE_NULL;
+    if (!ts) return;
+
+    using ET = leanclr::metadata::RtElementType;
+    switch (ts->ele_type) {
+        case ET::Boolean: out_kind = UNITAS_FIELD_BOOL; out_scalar_size = 1; return;
+        case ET::I1: out_kind = UNITAS_FIELD_I8; out_scalar_size = 1; return;
+        case ET::U1: out_kind = UNITAS_FIELD_U8; out_scalar_size = 1; return;
+        case ET::I2: out_kind = UNITAS_FIELD_I16; out_scalar_size = 2; return;
+        case ET::U2: out_kind = UNITAS_FIELD_U16; out_scalar_size = 2; return;
+        case ET::Char: out_kind = UNITAS_FIELD_CHAR; out_scalar_size = 2; return;
+        case ET::I4: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; return;
+        case ET::U4: out_kind = UNITAS_FIELD_U32; out_scalar_size = 4; return;
+        case ET::I8: out_kind = UNITAS_FIELD_I64; out_scalar_size = 8; return;
+        case ET::U8: out_kind = UNITAS_FIELD_U64; out_scalar_size = 8; return;
+        case ET::R4: out_kind = UNITAS_FIELD_F32; out_scalar_size = 4; return;
+        case ET::R8: out_kind = UNITAS_FIELD_F64; out_scalar_size = 8; return;
+        case ET::String: out_kind = UNITAS_FIELD_STRING; return;
+        default: break;
+    }
+
+    auto klass_r = leanclr::vm::Class::get_class_from_typesig(ts);
+    if (klass_r.is_err() || !klass_r.unwrap()) return;
+    auto* klass = klass_r.unwrap();
+    (void)leanclr::vm::Class::initialize_super_types(klass).is_ok();
+
+    if (leanclr::vm::Class::is_enum_type(klass)) {
+        const auto et = leanclr::vm::Class::get_element_type(klass->element_class);
+        switch (et) {
+            case ET::I1: out_kind = UNITAS_FIELD_I8; out_scalar_size = 1; break;
+            case ET::U1: out_kind = UNITAS_FIELD_U8; out_scalar_size = 1; break;
+            case ET::I2: out_kind = UNITAS_FIELD_I16; out_scalar_size = 2; break;
+            case ET::U2: out_kind = UNITAS_FIELD_U16; out_scalar_size = 2; break;
+            case ET::I4: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; break;
+            case ET::U4: out_kind = UNITAS_FIELD_U32; out_scalar_size = 4; break;
+            case ET::I8: out_kind = UNITAS_FIELD_I64; out_scalar_size = 8; break;
+            case ET::U8: out_kind = UNITAS_FIELD_U64; out_scalar_size = 8; break;
+            default: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; break;
+        }
+        out_class = intern_class_handle(impl, klass);
+        return;
+    }
+
+    if (impl->cls_unity_object &&
+        leanclr::vm::Class::is_assignable_from(klass, impl->cls_unity_object)) {
+        out_kind = UNITAS_FIELD_UNITY_OBJECT;
+        out_class = intern_class_handle(impl, klass);
+        return;
+    }
+
+    if (is_builtin_unity_struct(klass)) {
+        out_kind = UNITAS_FIELD_SERIALIZABLE_VALUE;
+        out_class = intern_class_handle(impl, klass);
+        return;
+    }
+
+    const uint32_t ser_flag = static_cast<uint32_t>(leanclr::metadata::RtTypeAttribute::Serializable);
+    if ((klass->flags & ser_flag) != 0u) {
+        const char* ns = klass->namespaze ? klass->namespaze : "";
+        if (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0) {
+            return;
+        }
+        out_kind = leanclr::vm::Class::is_value_type(klass) ? UNITAS_FIELD_SERIALIZABLE_VALUE
+                                                            : UNITAS_FIELD_SERIALIZABLE_CLASS;
+        out_class = intern_class_handle(impl, klass);
+    }
+}
+
+unitas_script_status_t lc_get_object_class(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                           unitas_vm_class_t* out_class) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_class || obj == UNITAS_VM_HANDLE_NULL) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj || !rt_obj->klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    *out_class = intern_class_handle(impl, rt_obj->klass);
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
+                                                  unitas_vm_class_t klass_h,
+                                                  unitas_field_desc_t* out_fields,
+                                                  size_t max_fields, size_t* out_count) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_count) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+    auto it = impl->classes.find(klass_h);
+    if (it == impl->classes.end() || !it->second) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    ensure_unity_meta_classes(impl);
+
+    std::vector<leanclr::metadata::RtClass*> chain;
+    for (auto* k = reinterpret_cast<leanclr::metadata::RtClass*>(it->second);
+         k && !is_unity_serialization_base_stop(k);
+         k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
+        chain.push_back(k);
+    }
+
+    size_t written = 0;
+    for (auto rit = chain.rbegin(); rit != chain.rend(); ++rit) {
+        auto* k = *rit;
+        for (uint16_t i = 0; i < k->field_count; ++i) {
+            const auto* f = &k->fields[i];
+            if (!f->name || !f->type_sig) continue;
+            using FA = leanclr::metadata::RtFieldAttribute;
+            const uint32_t fl = f->flags;
+            if ((fl & static_cast<uint32_t>(FA::Static)) != 0u ||
+                (fl & static_cast<uint32_t>(FA::InitOnly)) != 0u ||
+                (fl & static_cast<uint32_t>(FA::Literal)) != 0u ||
+                (fl & static_cast<uint32_t>(FA::NotSerialized)) != 0u) {
+                continue;
+            }
+            const bool is_public =
+                (fl & static_cast<uint32_t>(FA::FieldAccessMask)) ==
+                static_cast<uint32_t>(FA::Public);
+            bool has_ser_field = false;
+            bool has_ser_ref = false;
+            if (k->image && f->token != 0u) {
+                if (impl->cls_serialize_field) {
+                    auto r = leanclr::vm::CustomAttribute::has_customattribute_on_target(
+                        k->image, f->token, impl->cls_serialize_field);
+                    if (r.is_ok()) has_ser_field = r.unwrap();
+                }
+                if (impl->cls_serialize_ref) {
+                    auto r = leanclr::vm::CustomAttribute::has_customattribute_on_target(
+                        k->image, f->token, impl->cls_serialize_ref);
+                    if (r.is_ok()) has_ser_ref = r.unwrap();
+                }
+            }
+            if (!is_public && !has_ser_field && !has_ser_ref) {
+                continue;
+            }
+
+            unitas_field_desc_t desc{};
+            desc.name = f->name;
+            desc.field_id = intern_field_id(impl, f);
+            desc.is_serialize_reference = has_ser_ref ? 1u : 0u;
+
+            if (has_ser_ref) {
+                desc.kind = UNITAS_FIELD_UNSUPPORTED;
+            } else if (f->type_sig->ele_type == leanclr::metadata::RtElementType::SZArray &&
+                       f->type_sig->data.element_type) {
+                desc.kind = UNITAS_FIELD_ARRAY;
+                classify_type_sig(impl, f->type_sig->data.element_type, desc.elem_kind,
+                                  desc.scalar_size, desc.value_class);
+            } else {
+                const leanclr::metadata::RtTypeSig* list_elem = nullptr;
+                auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
+                if (fcls_r.is_ok() && fcls_r.unwrap() &&
+                    is_list_generic_inst(fcls_r.unwrap(), &list_elem)) {
+                    desc.kind = UNITAS_FIELD_LIST;
+                    classify_type_sig(impl, list_elem, desc.elem_kind, desc.scalar_size,
+                                      desc.value_class);
+                } else {
+                    classify_type_sig(impl, f->type_sig, desc.kind, desc.scalar_size,
+                                      desc.value_class);
+                }
+            }
+
+            if (out_fields && written < max_fields) {
+                out_fields[written] = desc;
+            }
+            ++written;
+        }
+    }
+    *out_count = written;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t lc_set_field_data(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                         uint32_t field_id, unitas_field_kind_t kind,
+                                         const void* data_ptr, size_t data_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || field_id == 0 ||
+        field_id > impl->field_defs.size()) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    const auto* field = impl->field_defs[field_id - 1u];
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!field || !rt_obj) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+
+    switch (kind) {
+        case UNITAS_FIELD_STRING: {
+            leanclr::vm::RtString* s = nullptr;
+            if (data_ptr) {
+                const auto* uv = static_cast<const unitas_utf8_view_t*>(data_ptr);
+                s = uv->data ? leanclr::vm::String::create_string_from_utf8chars(
+                                   uv->data, static_cast<int32_t>(uv->length))
+                             : leanclr::vm::String::create_string_from_utf8chars("", 0);
+            }
+            void* p = s;
+            return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
+                       ? UNITAS_SCRIPT_OK
+                       : UNITAS_SCRIPT_ERR_INTERNAL;
+        }
+        case UNITAS_FIELD_UNITY_OBJECT:
+        case UNITAS_FIELD_SERIALIZABLE_CLASS: {
+            unitas_vm_object_t val_obj = UNITAS_VM_HANDLE_NULL;
+            if (data_ptr && data_size >= sizeof(unitas_vm_object_t)) {
+                std::memcpy(&val_obj, data_ptr, sizeof(val_obj));
+            }
+            void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(val_obj));
+            return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
+                       ? UNITAS_SCRIPT_OK
+                       : UNITAS_SCRIPT_ERR_INTERNAL;
+        }
+        case UNITAS_FIELD_SERIALIZABLE_VALUE: {
+            unitas_vm_object_t boxed = UNITAS_VM_HANDLE_NULL;
+            if (data_ptr && data_size >= sizeof(unitas_vm_object_t)) {
+                std::memcpy(&boxed, data_ptr, sizeof(boxed));
+            }
+            if (boxed == UNITAS_VM_HANDLE_NULL) return UNITAS_SCRIPT_OK;
+            auto fcls_r = leanclr::vm::Class::get_class_from_typesig(field->type_sig);
+            if (fcls_r.is_err() || !fcls_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+            auto unbox_r = leanclr::vm::Object::unbox_ex(
+                reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(boxed)),
+                fcls_r.unwrap());
+            if (unbox_r.is_err() || !unbox_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+            return leanclr::vm::Field::set_instance_value(field, rt_obj, unbox_r.unwrap()).is_ok()
+                       ? UNITAS_SCRIPT_OK
+                       : UNITAS_SCRIPT_ERR_INTERNAL;
+        }
+        default: {
+            if (!data_ptr || data_size == 0) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+            return leanclr::vm::Field::set_instance_value(field, rt_obj, data_ptr).is_ok()
+                       ? UNITAS_SCRIPT_OK
+                       : UNITAS_SCRIPT_ERR_INTERNAL;
+        }
+    }
+}
+
+unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                                  uint32_t field_id,
+                                                  unitas_field_kind_t container_kind,
+                                                  unitas_vm_class_t elem_class_h,
+                                                  unitas_field_kind_t elem_kind,
+                                                  const unitas_value_t* elements,
+                                                  size_t element_count) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || field_id == 0 ||
+        field_id > impl->field_defs.size()) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    const auto* field = impl->field_defs[field_id - 1u];
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!field || !rt_obj) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+
+    const auto& cor = leanclr::vm::Class::get_corlib_types();
+    leanclr::metadata::RtClass* elem_klass = nullptr;
+    if (auto it = impl->classes.find(elem_class_h); it != impl->classes.end()) {
+        elem_klass = reinterpret_cast<leanclr::metadata::RtClass*>(it->second);
+    } else {
+        switch (elem_kind) {
+            case UNITAS_FIELD_BOOL: elem_klass = cor.cls_boolean; break;
+            case UNITAS_FIELD_I8: elem_klass = cor.cls_sbyte; break;
+            case UNITAS_FIELD_U8: elem_klass = cor.cls_byte; break;
+            case UNITAS_FIELD_I16: elem_klass = cor.cls_int16; break;
+            case UNITAS_FIELD_U16: elem_klass = cor.cls_uint16; break;
+            case UNITAS_FIELD_CHAR: elem_klass = cor.cls_char; break;
+            case UNITAS_FIELD_I32: elem_klass = cor.cls_int32; break;
+            case UNITAS_FIELD_U32: elem_klass = cor.cls_uint32; break;
+            case UNITAS_FIELD_I64: elem_klass = cor.cls_int64; break;
+            case UNITAS_FIELD_U64: elem_klass = cor.cls_uint64; break;
+            case UNITAS_FIELD_F32: elem_klass = cor.cls_single; break;
+            case UNITAS_FIELD_F64: elem_klass = cor.cls_double; break;
+            case UNITAS_FIELD_STRING: elem_klass = cor.cls_string; break;
+            default: break;
+        }
+    }
+    if (!elem_klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        elem_klass, static_cast<int32_t>(element_count), "lc_set_field_list_or_array");
+    if (arr_r.is_err() || !arr_r.unwrap()) return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    auto* arr = arr_r.unwrap();
+    const size_t elem_size = leanclr::vm::Array::get_array_element_size(arr);
+    auto* base = leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr);
+
+    for (size_t i = 0; i < element_count; ++i) {
+        const auto& v = elements[i];
+        uint8_t* dst = base + i * elem_size;
+        if (elem_kind == UNITAS_FIELD_STRING) {
+            auto* s = (v.kind == UNITAS_VAL_UTF8_VIEW && v.as.utf8.data)
+                          ? leanclr::vm::String::create_string_from_utf8chars(
+                                v.as.utf8.data, static_cast<int32_t>(v.as.utf8.length))
+                          : leanclr::vm::String::create_string_from_utf8chars("", 0);
+            void* p = s;
+            std::memcpy(dst, &p, sizeof(p));
+        } else if (elem_kind == UNITAS_FIELD_UNITY_OBJECT ||
+                   elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
+            void* p = (v.kind == UNITAS_VAL_OBJECT)
+                          ? reinterpret_cast<void*>(static_cast<uintptr_t>(v.as.obj))
+                          : nullptr;
+            std::memcpy(dst, &p, sizeof(p));
+        } else if (elem_kind == UNITAS_FIELD_SERIALIZABLE_VALUE) {
+            if (v.kind == UNITAS_VAL_OBJECT && v.as.obj != UNITAS_VM_HANDLE_NULL) {
+                auto unbox_r = leanclr::vm::Object::unbox_ex(
+                    reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(v.as.obj)),
+                    elem_klass);
+                if (unbox_r.is_ok() && unbox_r.unwrap()) {
+                    std::memcpy(dst, unbox_r.unwrap(), elem_size);
+                }
+            }
+        } else {
+            uint64_t raw = v.as.u64;
+            std::memcpy(dst, &raw, elem_size <= sizeof(raw) ? elem_size : sizeof(raw));
+        }
+    }
+
+    if (container_kind == UNITAS_FIELD_ARRAY) {
+        void* p = arr;
+        return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
+                   ? UNITAS_SCRIPT_OK
+                   : UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+
+    // List<T>: allocate instance and populate Mono BCL _items / _size / _version fields.
+    auto list_cls_r = leanclr::vm::Class::get_class_from_typesig(field->type_sig);
+    if (list_cls_r.is_err() || !list_cls_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+    auto* list_cls = list_cls_r.unwrap();
+    (void)leanclr::vm::Class::initialize_fields(list_cls).is_ok();
+    auto list_obj_r = LEANCLR_NEWOBJ_INTERNAL(list_cls, "lc_set_field_list");
+    if (list_obj_r.is_err() || !list_obj_r.unwrap()) return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    auto* list_obj = list_obj_r.unwrap();
+    if (const auto* f_items = leanclr::vm::Class::get_field_for_name(list_cls, "_items", false)) {
+        void* ap = arr;
+        (void)leanclr::vm::Field::set_instance_value(f_items, list_obj, &ap).is_ok();
+    }
+    if (const auto* f_size = leanclr::vm::Class::get_field_for_name(list_cls, "_size", false)) {
+        int32_t sz = static_cast<int32_t>(element_count);
+        (void)leanclr::vm::Field::set_instance_value(f_size, list_obj, &sz).is_ok();
+    }
+    if (const auto* f_ver = leanclr::vm::Class::get_field_for_name(list_cls, "_version", false)) {
+        int32_t ver = 0;
+        (void)leanclr::vm::Field::set_instance_value(f_ver, list_obj, &ver).is_ok();
+    }
+    void* lp = list_obj;
+    return leanclr::vm::Field::set_instance_value(field, rt_obj, &lp).is_ok()
+               ? UNITAS_SCRIPT_OK
+               : UNITAS_SCRIPT_ERR_INTERNAL;
+}
+
 const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
                               UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
                               UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
@@ -1138,6 +1620,11 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_set_field_object,
     lc_create_string_array,
     lc_get_gc_handle_intptr,
+    lc_is_instance_of_type,
+    lc_get_object_class,
+    lc_get_serializable_fields,
+    lc_set_field_data,
+    lc_set_field_list_or_array,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

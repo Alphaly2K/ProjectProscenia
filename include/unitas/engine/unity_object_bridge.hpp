@@ -1,6 +1,7 @@
 #pragma once
 
 #include "unitas/assets/asset_database.hpp"
+#include "unitas/core/math.hpp"
 #include "unitas/core/result.hpp"
 #include "unitas/script_abi/unitas_script_host.h"
 
@@ -24,12 +25,35 @@ struct NativeAssetObject {
     std::u16string name_utf16;
     std::vector<uint8_t> text_bytes;
     unitas_vm_gc_handle_t gc_handle = UNITAS_VM_HANDLE_NULL;
+
+    // Asset identity & minimal scene/component graph metadata.
+    std::string file_key;
+    int64_t path_id = 0;
+    bool active_self = true;
+    bool enabled = true;
+    uint32_t layer = 0;
+    uint16_t tag = 0;
+    Vec3 local_position = Vec3::zero();
+    Quat local_rotation = Quat::identity();
+    Vec3 local_scale = Vec3::one();
+    NativeAssetObject* owner_go = nullptr;
+    NativeAssetObject* transform = nullptr;
+    NativeAssetObject* parent = nullptr;
+    std::vector<NativeAssetObject*> children;
+    std::vector<NativeAssetObject*> components;
+    std::string script_full_name;
+    int32_t rt_width = 0;
+    int32_t rt_height = 0;
+    int32_t rt_graphics_format = 0;
+    int32_t rt_depth_format = 0;
+    int32_t rt_mip_count = 1;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
               "instance_id must sit at byte offset 8 for UnityEngine.Object compatibility");
 
-// Bridges UnityEngine.Object, TextAsset, and ResourcesAPIInternal::Load across the pure C11 ABI.
+// Bridges UnityEngine.Object, TextAsset, GameObject, Transform, ScriptableObject, and
+// ResourcesAPIInternal::Load across the pure C11 ABI.
 class UnityObjectBridge {
 public:
     UnityObjectBridge() = default;
@@ -47,15 +71,48 @@ public:
 
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
+    [[nodiscard]] NativeAssetObject* find_native_mut(const void* cached_ptr) noexcept;
 
 private:
+    NativeAssetObject* attach_native(unitas_script_host_t* host, unitas_vm_object_t vm_obj,
+                                     int32_t class_id, std::string name);
+    unitas_vm_assembly_t resolve_assembly(unitas_script_host_t* host, const std::string& name);
+    unitas_vm_class_t resolve_class(unitas_script_host_t* host, const std::string& asm_name,
+                                    const std::string& ns, const std::string& cls_name);
+    Result<NativeAssetObject*> materialize_object(unitas_script_host_t* host,
+                                                  const ResolvedAssetRef& ref,
+                                                  unitas_error_buf_t* out_err, int depth = 0);
+    void deserialize_managed_fields(unitas_script_host_t* host, unitas_vm_object_t target_obj,
+                                    const ResolvedAssetRef& ref, size_t custom_data_offset,
+                                    const std::string& type_label, unitas_error_buf_t* out_err);
+
     AssetDatabase* assets_ = nullptr;
     unitas_vm_assembly_t core_module_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_text_asset_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_game_object_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_transform_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_rect_transform_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_component_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_camera_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_canvas_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_canvas_group_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_canvas_renderer_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_audio_mixer_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_audio_mixer_group_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_audio_clip_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
     int32_t next_instance_id_ = 1;
     std::vector<std::unique_ptr<NativeAssetObject>> objects_;
-    std::unordered_map<const void*, const NativeAssetObject*> by_ptr_;
-    std::unordered_map<std::string, const NativeAssetObject*> by_resource_key_;
+    std::unordered_map<const void*, NativeAssetObject*> by_ptr_;
+    std::unordered_map<std::string, NativeAssetObject*> by_resource_key_;
+    std::unordered_map<std::string, NativeAssetObject*> by_asset_key_;
+    std::unordered_map<std::string, unitas_vm_assembly_t> assemblies_;
+    std::unordered_map<std::string, unitas_vm_class_t> classes_;
+    std::u16string data_path_utf16_;
+    std::u16string streaming_assets_path_utf16_;
+    std::u16string persistent_data_path_utf16_;
+    std::u16string temp_cache_path_utf16_;
 };
 
 } // namespace unitas

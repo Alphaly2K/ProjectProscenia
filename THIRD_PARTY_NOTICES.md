@@ -20,6 +20,7 @@ The default build has zero external dependencies. When explicitly configured wit
 - **Commit**: `a448a57af98884d5706353ceb351b4ffe8efe32c` (`2026-12-19T12:04:33Z`, branch `mono-full`)
 - **Upstream URL**: `https://github.com/focus-creative-games/leanclr`
 - **SPDX License**: `MIT`
+- **Local patches documented**: [leanclr_patches.md](docs/leanclr_patches.md) (ECMA-335 null `System.Type` custom attribute argument + interface `InterfaceImpl` loading and transitive assignability)
 
 ```text
 MIT License

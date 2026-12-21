@@ -215,6 +215,65 @@ void register_script_abi_tests() {
         UNITAS_EXPECT(load_res.kind == UNITAS_VAL_OBJECT &&
                       load_res.as.obj == UNITAS_VM_HANDLE_NULL);
 
+        // Verify Unity 6 graphics/format/allocator/path icall contracts.
+        unitas_value_t cs_res{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.QualitySettings::get_activeColorSpace", 0, nullptr,
+                          &cs_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(cs_res.kind == UNITAS_VAL_I32 && cs_res.as.i32 == 0);
+
+        unitas_value_t gf_args[2]{};
+        gf_args[0].kind = UNITAS_VAL_I32;
+        gf_args[0].as.i32 = 0; // ARGB32
+        gf_args[1].kind = UNITAS_VAL_BOOL;
+        gf_args[1].as.b = 0;
+        unitas_value_t gf_res{};
+        UNITAS_EXPECT(
+            host->vtable->invoke_icall(
+                host,
+                "UnityEngine.Experimental.Rendering.GraphicsFormatUtility::"
+                "GetGraphicsFormat_Native_RenderTextureFormat",
+                2, gf_args, &gf_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(gf_res.kind == UNITAS_VAL_I32 && gf_res.as.i32 == 8); // R8G8B8A8_UNorm
+
+        unitas_value_t depth_arg{};
+        depth_arg.kind = UNITAS_VAL_I32;
+        depth_arg.as.i32 = 24;
+        unitas_value_t depth_res{};
+        UNITAS_EXPECT(
+            host->vtable->invoke_icall(
+                host,
+                "UnityEngine.Experimental.Rendering.GraphicsFormatUtility::"
+                "GetDepthStencilFormatFromBitsLegacy_Native",
+                1, &depth_arg, &depth_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(depth_res.kind == UNITAS_VAL_I32 && depth_res.as.i32 == 93);
+
+        unitas_value_t srgb_arg{};
+        srgb_arg.kind = UNITAS_VAL_I32;
+        srgb_arg.as.i32 = 4;
+        unitas_value_t srgb_res{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host,
+                          "UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsSRGBFormat",
+                          1, &srgb_arg, &srgb_res, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(srgb_res.kind == UNITAS_VAL_BOOL && srgb_res.as.b == 1);
+
+        struct SpanOut {
+            const void* begin = nullptr;
+            int32_t length = 0;
+        } span{};
+        unitas_value_t span_arg{};
+        span_arg.kind = UNITAS_VAL_PTR;
+        span_arg.as.ptr = &span;
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_persistentDataPath_Injected", 1,
+                          &span_arg, nullptr, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(span.begin != nullptr && span.length > 0);
+
+        UNITAS_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Bindings.BindingsAllocator::Free", 1, &span_arg,
+                          nullptr, nullptr) == UNITAS_SCRIPT_OK);
+
         bridge.release_all(host);
         runtime.shutdown();
         host->vtable->destroy(host);

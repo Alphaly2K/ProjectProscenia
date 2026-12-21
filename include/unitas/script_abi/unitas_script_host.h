@@ -79,6 +79,38 @@ typedef struct unitas_utf8_view {
     size_t length;
 } unitas_utf8_view_t;
 
+typedef enum unitas_field_kind {
+    UNITAS_FIELD_UNSUPPORTED = 0,
+    UNITAS_FIELD_BOOL = 1,
+    UNITAS_FIELD_I8 = 2,
+    UNITAS_FIELD_U8 = 3,
+    UNITAS_FIELD_I16 = 4,
+    UNITAS_FIELD_U16 = 5,
+    UNITAS_FIELD_CHAR = 6,
+    UNITAS_FIELD_I32 = 7,
+    UNITAS_FIELD_U32 = 8,
+    UNITAS_FIELD_I64 = 9,
+    UNITAS_FIELD_U64 = 10,
+    UNITAS_FIELD_F32 = 11,
+    UNITAS_FIELD_F64 = 12,
+    UNITAS_FIELD_STRING = 13,
+    UNITAS_FIELD_UNITY_OBJECT = 14,
+    UNITAS_FIELD_SERIALIZABLE_VALUE = 15,
+    UNITAS_FIELD_SERIALIZABLE_CLASS = 16,
+    UNITAS_FIELD_ARRAY = 17,
+    UNITAS_FIELD_LIST = 18
+} unitas_field_kind_t;
+
+typedef struct unitas_field_desc {
+    const char *name;
+    uint32_t field_id;
+    uint32_t is_serialize_reference;
+    unitas_field_kind_t kind;
+    unitas_field_kind_t elem_kind;
+    uint32_t scalar_size;
+    unitas_vm_class_t value_class;
+} unitas_field_desc_t;
+
 typedef struct unitas_abi_vec2 {
     float x;
     float y;
@@ -304,6 +336,47 @@ typedef struct unitas_script_host_vtable {
         unitas_script_host_t *host,
         unitas_vm_gc_handle_t handle,
         void **out_intptr
+    );
+    /* Optional managed assignability check against a runtime System.Type object. */
+    unitas_script_status_t (*is_instance_of_type)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        unitas_vm_object_t system_type_obj,
+        int32_t *out_is_instance
+    );
+    /* Optional class handle query for an existing managed object instance. */
+    unitas_script_status_t (*get_object_class)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        unitas_vm_class_t *out_class
+    );
+    /* Optional Unity-serializable field enumeration (base-to-derived declaration order). */
+    unitas_script_status_t (*get_serializable_fields)(
+        unitas_script_host_t *host,
+        unitas_vm_class_t klass,
+        unitas_field_desc_t *out_fields,
+        size_t max_fields,
+        size_t *out_count
+    );
+    /* Optional typed field setter by opaque field_id (supports scalars, UTF-8 string, object, boxed struct). */
+    unitas_script_status_t (*set_field_data)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        uint32_t field_id,
+        unitas_field_kind_t kind,
+        const void *data_ptr,
+        size_t data_size
+    );
+    /* Optional array (T[]) or List<T> field populator from an array of unitas_value_t elements. */
+    unitas_script_status_t (*set_field_list_or_array)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t obj,
+        uint32_t field_id,
+        unitas_field_kind_t container_kind,
+        unitas_vm_class_t elem_class,
+        unitas_field_kind_t elem_kind,
+        const unitas_value_t *elements,
+        size_t element_count
     );
 } unitas_script_host_vtable_t;
 
