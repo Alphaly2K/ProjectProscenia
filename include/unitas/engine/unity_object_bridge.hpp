@@ -114,6 +114,10 @@ private:
     unitas_vm_class_t cls_audio_clip_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_gc_handle_t cached_rp_gc_handle_ = UNITAS_VM_HANDLE_NULL;
+    bool rp_lookup_attempted_ = false;
+    unitas_vm_gc_handle_t cached_rp_global_gc_handle_ = UNITAS_VM_HANDLE_NULL;
+    bool rp_global_lookup_attempted_ = false;
     int32_t next_instance_id_ = 1;
     std::vector<std::unique_ptr<NativeAssetObject>> objects_;
     std::unordered_map<const void*, NativeAssetObject*> by_ptr_;

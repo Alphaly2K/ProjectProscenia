@@ -228,6 +228,27 @@ int main(int argc, char** argv) {
         }
         (void)host->vtable->find_method(host, cls_sync, "ExecuteTasks", 0u, &m_sync_exec);
     }
+    // Bind UnitySynchronizationContext to Awaitable so async continuations execute on main thread.
+    {
+        unitas_vm_class_t cls_sc = 0, cls_aw_init = 0;
+        unitas_vm_method_t m_cur = 0, m_set_sc = 0;
+        if (host->vtable->find_class(host, asm_mscorlib, "System.Threading",
+                                     "SynchronizationContext", &cls_sc) == UNITAS_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_sc, "get_Current", 0u, &m_cur) ==
+                UNITAS_SCRIPT_OK &&
+            host->vtable->find_class(host, asm_core, "UnityEngine", "Awaitable",
+                                     &cls_aw_init) == UNITAS_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_aw_init, "SetSynchronizationContext", 1u,
+                                      &m_set_sc) == UNITAS_SCRIPT_OK) {
+            unitas_value_t cur_sc{};
+            if (host->vtable->invoke_method(host, m_cur, UNITAS_VM_HANDLE_NULL, 0u, nullptr,
+                                            &cur_sc, &err) == UNITAS_SCRIPT_OK &&
+                cur_sc.as.obj != UNITAS_VM_HANDLE_NULL) {
+                (void)host->vtable->invoke_method(host, m_set_sc, UNITAS_VM_HANDLE_NULL, 1u,
+                                                  &cur_sc, nullptr, &err);
+            }
+        }
+    }
 
     unitas_vm_assembly_t asm_nani = 0;
     if (host->vtable->load_assembly_bytes(host, "Elringus.Naninovel.Runtime", nullptr, 0,
@@ -250,6 +271,7 @@ int main(int argc, char** argv) {
             std::printf("  [PROBE] Naninovel.RuntimeInitializer::OnApplicationLoaded -> status=%d\n",
                         static_cast<int>(ms));
             if (ms == UNITAS_SCRIPT_OK) {
+                (void)runtime.step_frame(1.0f / 60.0f);
                 err_buf[0] = '\0';
                 const auto ir = host->vtable->invoke_method(
                     host, m, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);

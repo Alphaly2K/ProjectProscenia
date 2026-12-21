@@ -1080,6 +1080,29 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto obj_set_name = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
+            argv[1].kind != UNITAS_VAL_PTR || !argv[1].as.ptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        auto* nat = self->find_native_mut(argv[0].as.ptr);
+        if (!nat) return UNITAS_SCRIPT_OK;
+        const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
+        nat->name_utf16.clear();
+        nat->name_utf8.clear();
+        if (span->begin && span->length > 0) {
+            const auto* u16 = static_cast<const char16_t*>(span->begin);
+            nat->name_utf16.assign(u16, u16 + static_cast<size_t>(span->length));
+            for (char16_t ch : nat->name_utf16) {
+                nat->name_utf8.push_back(ch < 0x80u ? static_cast<char>(ch) : '?');
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
     auto obj_get_name = [](void* ud, unitas_script_host_t*, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t*,
                            unitas_error_buf_t*) -> unitas_script_status_t {
@@ -1383,6 +1406,136 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto graphics_current_rp = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                  const unitas_value_t*, unitas_value_t* out_res,
+                                  unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !self->assets_ || !h || !h->vtable || !h->vtable->resolve_handle) {
+            return UNITAS_SCRIPT_OK;
+        }
+        if (self->cached_rp_gc_handle_ != UNITAS_VM_HANDLE_NULL) {
+            unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, self->cached_rp_gc_handle_, &resolved) ==
+                    UNITAS_SCRIPT_OK &&
+                resolved != UNITAS_VM_HANDLE_NULL) {
+                if (out_res) out_res->as.obj = resolved;
+                return UNITAS_SCRIPT_OK;
+            }
+        }
+        if (self->rp_lookup_attempted_) {
+            return UNITAS_SCRIPT_OK;
+        }
+        self->rp_lookup_attempted_ = true;
+        // Dynamically locate the active RenderPipelineAsset ScriptableObject (e.g. URP) in
+        // globalgamemanagers.assets by matching MonoScript class name — no hardcoded path IDs.
+        auto ggm_r = self->assets_->load_file("globalgamemanagers.assets");
+        if (!ggm_r) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* ggm = ggm_r.value();
+        for (const auto& obj : ggm->file.objects) {
+            if (obj.class_id != 114) continue;
+            auto pl_r = ggm->file.object_payload(ggm->raw_bytes, obj);
+            if (!pl_r) continue;
+            auto mb_r = decode_mono_behaviour_header(pl_r.value(), ggm->file.header.big_endian);
+            if (!mb_r || mb_r.value().script.path_id == 0) continue;
+            auto ms_ref = self->assets_->resolve_pptr(*ggm, mb_r.value().script);
+            if (!ms_ref || ms_ref.value().object->class_id != 115) continue;
+            auto ms_pl = ms_ref.value().file->file.object_payload(ms_ref.value().file->raw_bytes,
+                                                                 *ms_ref.value().object);
+            if (!ms_pl) continue;
+            auto ms_r = decode_mono_script(ms_pl.value(), ms_ref.value().file->file.header.big_endian);
+            if (!ms_r) continue;
+            if (ms_r.value().class_name == "UniversalRenderPipelineAsset" ||
+                ms_r.value().class_name == "HDRenderPipelineAsset") {
+                ResolvedAssetRef rp_ref{ggm, &obj, pl_r.value()};
+                auto mat_r = self->materialize_object(h, rp_ref, out_err, 0);
+                if (mat_r && mat_r.value() && mat_r.value()->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                    self->cached_rp_gc_handle_ = mat_r.value()->gc_handle;
+                    unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, self->cached_rp_gc_handle_, &resolved) ==
+                            UNITAS_SCRIPT_OK &&
+                        out_res) {
+                        out_res->as.obj = resolved;
+                    }
+                    log_message(LogLevel::Info,
+                                "GraphicsSettings resolved RenderPipelineAsset: " +
+                                    ms_r.value().class_name + " (" + mb_r.value().name + ")");
+                }
+                break;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto graphics_global_settings = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                       const unitas_value_t*, unitas_value_t* out_res,
+                                       unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !self->assets_ || !h || !h->vtable || !h->vtable->resolve_handle) {
+            return UNITAS_SCRIPT_OK;
+        }
+        if (self->cached_rp_global_gc_handle_ != UNITAS_VM_HANDLE_NULL) {
+            unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, self->cached_rp_global_gc_handle_, &resolved) ==
+                    UNITAS_SCRIPT_OK &&
+                resolved != UNITAS_VM_HANDLE_NULL) {
+                if (out_res) out_res->as.obj = resolved;
+                return UNITAS_SCRIPT_OK;
+            }
+        }
+        if (self->rp_global_lookup_attempted_) {
+            return UNITAS_SCRIPT_OK;
+        }
+        self->rp_global_lookup_attempted_ = true;
+        auto ggm_r = self->assets_->load_file("globalgamemanagers.assets");
+        if (!ggm_r) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* ggm = ggm_r.value();
+        for (const auto& obj : ggm->file.objects) {
+            if (obj.class_id != 114) continue;
+            auto pl_r = ggm->file.object_payload(ggm->raw_bytes, obj);
+            if (!pl_r) continue;
+            auto mb_r = decode_mono_behaviour_header(pl_r.value(), ggm->file.header.big_endian);
+            if (!mb_r || mb_r.value().script.path_id == 0) continue;
+            auto ms_ref = self->assets_->resolve_pptr(*ggm, mb_r.value().script);
+            if (!ms_ref || ms_ref.value().object->class_id != 115) continue;
+            auto ms_pl = ms_ref.value().file->file.object_payload(ms_ref.value().file->raw_bytes,
+                                                                 *ms_ref.value().object);
+            if (!ms_pl) continue;
+            auto ms_r = decode_mono_script(ms_pl.value(), ms_ref.value().file->file.header.big_endian);
+            if (!ms_r) continue;
+            if (ms_r.value().class_name == "UniversalRenderPipelineGlobalSettings" ||
+                ms_r.value().class_name == "HDRenderPipelineGlobalSettings") {
+                ResolvedAssetRef gs_ref{ggm, &obj, pl_r.value()};
+                auto mat_r = self->materialize_object(h, gs_ref, out_err, 0);
+                if (mat_r && mat_r.value() && mat_r.value()->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                    self->cached_rp_global_gc_handle_ = mat_r.value()->gc_handle;
+                    unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, self->cached_rp_global_gc_handle_, &resolved) ==
+                            UNITAS_SCRIPT_OK &&
+                        out_res) {
+                        out_res->as.obj = resolved;
+                    }
+                    log_message(LogLevel::Info,
+                                "GraphicsSettings resolved global settings: " +
+                                    ms_r.value().class_name + " (" + mb_r.value().name + ")");
+                }
+                break;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
     auto awaitable_wireup = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
                                unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
         // Unitas drives Awaitable.OnUpdate() / OnEndOfFrame() explicitly from the frame loop.
@@ -1631,6 +1784,83 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto sysinfo_gfx_device_type = [](void*, unitas_script_host_t*, uint32_t,
+                                      const unitas_value_t*, unitas_value_t* out_res,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+#if defined(__APPLE__)
+            out_res->as.i32 = 16; // GraphicsDeviceType.Metal
+#else
+            out_res->as.i32 = 4; // GraphicsDeviceType.Null
+#endif
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto sysinfo_vendor = [](void*, unitas_script_host_t*, uint32_t argc,
+                             const unitas_value_t* argv, unitas_value_t*,
+                             unitas_error_buf_t*) -> unitas_script_status_t {
+        static const char16_t kV[] = u"Apple";
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = kV;
+            span->length = 5;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sysinfo_gpu_name = [](void*, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        static const char16_t kN[] = u"Unitas Metal";
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = kN;
+            span->length = 12;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sysinfo_gpu_ver = [](void*, unitas_script_host_t*, uint32_t argc,
+                              const unitas_value_t* argv, unitas_value_t*,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        static const char16_t kVer[] = u"Metal";
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = kVer;
+            span->length = 5;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto gfx_max_instances = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 1023;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto sysinfo_shader_level = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                   unitas_value_t* out_res,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 50;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto sysinfo_max_tex_size = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                   unitas_value_t* out_res,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 16384;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
     auto sysinfo_format_supported = [](void*, unitas_script_host_t*, uint32_t,
                                        const unitas_value_t*, unitas_value_t* out_res,
                                        unitas_error_buf_t*) -> unitas_script_status_t {
@@ -1738,6 +1968,17 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (out_res) {
             out_res->kind = UNITAS_VAL_BOOL;
             out_res->as.b = 1;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto gfx_is_depth_stencil = [](void*, unitas_script_host_t*, uint32_t argc,
+                                 const unitas_value_t* argv, unitas_value_t* out_res,
+                                 unitas_error_buf_t*) -> unitas_script_status_t {
+        const int32_t fmt = (argc >= 1) ? argv[0].as.i32 : 0;
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = (fmt >= 90 && fmt <= 95) ? 1 : 0;
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -1997,9 +2238,100 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
     auto profiler_create_marker = [](void*, unitas_script_host_t*, uint32_t,
                                      const unitas_value_t*, unitas_value_t* out_res,
                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        static uint8_t kDummyMarker[64] = {};
         if (out_res) {
             out_res->kind = UNITAS_VAL_PTR;
-            out_res->as.ptr = nullptr;
+            out_res->as.ptr = kDummyMarker;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto profiler_recorder_create = [](void*, unitas_script_host_t*, uint32_t argc,
+                                       const unitas_value_t* argv, unitas_value_t*,
+                                       unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            uint64_t h = 1u;
+            std::memcpy(argv[3].as.ptr, &h, sizeof(h));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto shader_name_to_id = [](void*, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        static std::unordered_map<std::string, int32_t> s_ids;
+        static int32_t s_next_id = 1;
+        int32_t id = 0;
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+            std::string key;
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                key.reserve(static_cast<size_t>(span->length));
+                for (int32_t i = 0; i < span->length; ++i) {
+                    const uint16_t c = static_cast<uint16_t>(u16[i]);
+                    key.push_back(c < 0x80u ? static_cast<char>(c) : '?');
+                }
+            } else {
+                key = "<empty>";
+            }
+            auto [it, inserted] = s_ids.emplace(std::move(key), s_next_id);
+            if (inserted) ++s_next_id;
+            id = it->second;
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = id;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto mat_create = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                         const unitas_value_t* argv, unitas_value_t*,
+                         unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_OBJECT &&
+            argv[0].as.obj != UNITAS_VM_HANDLE_NULL) {
+            (void)self->attach_native(h, argv[0].as.obj, 21, "Material");
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto mpb_create_impl = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                              unitas_value_t* out_res,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = new uint64_t(1u);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto mpb_destroy_impl = [](void*, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            delete static_cast<uint64_t*>(argv[0].as.ptr);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto shader_zero_f32 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                              unitas_value_t* out_res,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = 0.0f;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto cam_zero_i64 = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                           unitas_value_t* out_res,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I64;
+            out_res->as.i64 = 0;
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -2584,6 +2916,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject", obj_offset},
         {"UnityEngine.Object::CurrentThreadIsMainThread", obj_main_thread},
         {"UnityEngine.Object::GetName_Injected", obj_get_name},
+        {"UnityEngine.Object::SetName_Injected", obj_set_name},
+        {"UnityEngine.Object::set_hideFlags_Injected", tr_noop},
+        {"UnityEngine.Object::get_hideFlags_Injected", cam_zero_i32},
         {"UnityEngine.Object::Internal_CloneSingle_Injected", obj_clone_single},
         {"UnityEngine.Object::DontDestroyOnLoad_Injected", obj_dont_destroy_on_load},
         {"UnityEngine.Object::Internal_InstantiateAsyncWithParams_Injected", obj_instantiate_async},
@@ -2595,6 +2930,27 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
          profiler_create_marker},
         {"Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::BeginSample", tr_noop},
         {"Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::EndSample", tr_noop},
+        {"Unity.Profiling.ProfilerRecorder::Create_Injected", profiler_recorder_create},
+        {"Unity.Profiling.ProfilerRecorder::Control_Injected", tr_noop},
+        {"Unity.Profiling.ProfilerRecorder::GetValid_Injected", rt_true},
+        {"Unity.Profiling.ProfilerRecorder::GetRunning_Injected", app_get_is_editor},
+        {"Unity.Profiling.ProfilerRecorder::GetWrapped_Injected", app_get_is_editor},
+        {"Unity.Profiling.ProfilerRecorder::GetCount_Injected", cam_zero_i32},
+        {"Unity.Profiling.ProfilerRecorder::GetValueUnitType_Injected", cam_zero_i32},
+        {"Unity.Profiling.ProfilerRecorder::GetValueDataType_Injected", cam_zero_i32},
+        {"Unity.Profiling.ProfilerRecorder::GetCurrentValue_Injected", cam_zero_i64},
+        {"Unity.Profiling.ProfilerRecorder::GetLastValue_Injected", cam_zero_i64},
+        {"Unity.Profiling.ProfilerRecorder::GetCurrentValueAsDouble_Injected", input_zero_f64},
+        {"Unity.Profiling.ProfilerRecorder::GetLastValueAsDouble_Injected", input_zero_f64},
+        {"Unity.Profiling.ProfilerRecorder::GetSampleInternal_Injected", tr_noop},
+        {"Unity.Profiling.ProfilerRecorder::CopyTo_List_Injected", cam_zero_i32},
+        {"Unity.Profiling.ProfilerRecorder::CopyTo_Pointer_Injected", cam_zero_i32},
+        {"Unity.Profiling.LowLevel.Unsafe.ProfilerRecorderHandle::GetDescriptionInternal_Injected",
+         tr_noop},
+        {"Unity.Profiling.LowLevel.Unsafe.ProfilerRecorderHandle::GetByName__Unmanaged",
+         tr_noop},
+        {"Unity.Profiling.LowLevel.Unsafe.ProfilerRecorderHandle::GetAvailable_Injected",
+         tr_noop},
         {"UnityEngineInternal.Input.NativeInputSystem::set_hasDeviceDiscoveredCallback", tr_noop},
         {"UnityEngineInternal.Input.NativeInputSystem::get_currentTime", input_zero_f64},
         {"UnityEngineInternal.Input.NativeInputSystem::get_currentTimeOffsetToRealtimeSinceStartup",
@@ -2688,8 +3044,32 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetDepthStencilFormatFromBitsLegacy_Native",
          gfx_depth_from_bits},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsSRGBFormat", gfx_is_srgb},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsDepthStencilFormat",
+         gfx_is_depth_stencil},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsDepthFormat",
+         gfx_is_depth_stencil},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsStencilFormat",
+         app_get_is_editor},
         {"UnityEngine.SystemInfo::GetCompatibleFormat", sysinfo_compatible_fmt},
         {"UnityEngine.SystemInfo::IsFormatSupported", sysinfo_format_supported},
+        {"UnityEngine.SystemInfo::GetGraphicsDeviceType", sysinfo_gfx_device_type},
+        {"UnityEngine.SystemInfo::GetGraphicsDeviceVendor_Injected", sysinfo_vendor},
+        {"UnityEngine.SystemInfo::GetGraphicsDeviceName_Injected", sysinfo_gpu_name},
+        {"UnityEngine.SystemInfo::GetGraphicsDeviceVersion_Injected", sysinfo_gpu_ver},
+        {"UnityEngine.SystemInfo::GetGraphicsShaderLevel", sysinfo_shader_level},
+        {"UnityEngine.SystemInfo::SupportsComputeShaders", rt_true},
+        {"UnityEngine.SystemInfo::SupportsInstancing", rt_true},
+        {"UnityEngine.Graphics::Internal_GetMaxDrawMeshInstanceCount", gfx_max_instances},
+        {"UnityEngine.Graphics::get_activeTier", cam_zero_i32},
+        {"UnityEngine.Graphics::set_activeTier", tr_noop},
+        {"UnityEngine.SystemInfo::GetDeviceModel_Injected", sysinfo_gpu_name},
+        {"UnityEngine.SystemInfo::GetOperatingSystem_Injected", sysinfo_vendor},
+        {"UnityEngine.SystemInfo::GetProcessorType_Injected", sysinfo_vendor},
+        {"UnityEngine.SystemInfo::SupportsRenderTextureFormat", rt_true},
+        {"UnityEngine.SystemInfo::SupportsTextureFormat", rt_true},
+        {"UnityEngine.SystemInfo::GetMaxTextureSize", sysinfo_max_tex_size},
+        {"UnityEngine.SystemInfo::UsesReversedZBuffer", app_get_is_editor},
+        {"UnityEngine.SystemInfo::HasHiddenSurfaceRemovalOnGPU", app_get_is_editor},
         {"UnityEngine.RenderTexture::Internal_Create", rt_internal_create},
         {"UnityEngine.RenderTexture::set_width_Injected", rt_set_width},
         {"UnityEngine.RenderTexture::get_width_Injected", rt_get_width},
@@ -2714,9 +3094,77 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.RenderTexture::Create_Injected", rt_true},
         {"UnityEngine.RenderTexture::Release_Injected", rt_noop},
         {"UnityEngine.RenderTexture::IsCreated_Injected", rt_true},
+        {"UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected", rt_noop},
+        {"UnityEngine.RenderTexture::GetDescriptor_Injected", rt_noop},
+        {"UnityEngine.Texture::set_filterMode_Injected", rt_noop},
+        {"UnityEngine.Texture::get_filterMode_Injected", cam_zero_i32},
+        {"UnityEngine.Texture::set_wrapMode_Injected", rt_noop},
+        {"UnityEngine.Texture::set_wrapModeU_Injected", rt_noop},
+        {"UnityEngine.Texture::set_wrapModeV_Injected", rt_noop},
+        {"UnityEngine.Texture::set_wrapModeW_Injected", rt_noop},
+        {"UnityEngine.Texture::set_anisoLevel_Injected", rt_noop},
+        {"UnityEngine.Texture::set_mipMapBias_Injected", rt_noop},
+        {"UnityEngine.Texture::get_mipMapBias_Injected", shader_zero_f32},
+        {"UnityEngine.Texture::get_width_Injected", rt_get_width},
+        {"UnityEngine.Texture::get_height_Injected", rt_get_height},
         {"UnityEngine.DebugLogHandler::Internal_Log_Injected", debug_internal_log},
         {"UnityEngine.Debug::get_isDebugBuild", app_get_is_editor},
         {"UnityEngine.Awaitable::WireupNextFrameAndEndOfFrameCallbacks", awaitable_wireup},
+        {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_currentRenderPipeline",
+         graphics_current_rp},
+        {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_defaultRenderPipeline",
+         graphics_current_rp},
+        {"UnityEngine.Rendering.GraphicsSettings::Internal_GetSettingsForRenderPipeline_Injected",
+         graphics_global_settings},
+        {"UnityEngine.Rendering.GraphicsSettings::HasShaderDefine", app_get_is_editor},
+        {"UnityEngine.Rendering.GraphicsSettings::set_lightsUseLinearIntensity", tr_noop},
+        {"UnityEngine.Rendering.GraphicsSettings::set_useScriptableRenderPipelineBatching",
+         tr_noop},
+        {"UnityEngine.Rendering.GraphicsSettings::get_useScriptableRenderPipelineBatching",
+         app_get_is_editor},
+        {"UnityEngine.RenderAs2DUtil::InitializeCanRenderAs2D", tr_noop},
+        {"UnityEngine.RenderAs2DUtil::DisposeCanRenderAs2D", tr_noop},
+        {"UnityEngine.Shader::TagToID_Injected", shader_name_to_id},
+        {"UnityEngine.Shader::PropertyToID_Injected", shader_name_to_id},
+        {"UnityEngine.Shader::EnableKeyword_Injected", tr_noop},
+        {"UnityEngine.Shader::DisableKeyword_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalFloatImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalIntImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalVectorImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalColorImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalMatrixImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalTextureImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::GetGlobalFloatImpl", shader_zero_f32},
+        {"UnityEngine.Shader::GetGlobalIntImpl", cam_zero_i32},
+        {"UnityEngine.Shader::get_isSupported_Injected", rt_true},
+        {"UnityEngine.Shader::get_passCount_Injected", rt_true},
+        {"UnityEngine.Shader::GetPropertyCount_Injected", cam_zero_i32},
+        {"UnityEngine.MaterialPropertyBlock::CreateImpl", mpb_create_impl},
+        {"UnityEngine.MaterialPropertyBlock::DestroyImpl", mpb_destroy_impl},
+        {"UnityEngine.MaterialPropertyBlock::Clear_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetFloatImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetIntImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetTextureImpl_Injected", tr_noop},
+        {"UnityEngine.Material::CreateWithShader_Injected", mat_create},
+        {"UnityEngine.Material::CreateWithMaterial_Injected", mat_create},
+        {"UnityEngine.Material::CreateWithString_Injected", mat_create},
+        {"UnityEngine.Material::SetFloatImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetIntImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetVectorImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetColorImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetMatrixImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetTextureImpl_Injected", tr_noop},
+        {"UnityEngine.Material::EnableKeyword_Injected", tr_noop},
+        {"UnityEngine.Material::DisableKeyword_Injected", tr_noop},
+        {"UnityEngine.Material::set_renderQueue_Injected", tr_noop},
+        {"UnityEngine.Material::get_renderQueue_Injected", cam_zero_i32},
+        {"UnityEngine.Material::set_shader_Injected", tr_noop},
+        {"UnityEngine.Material::HasPropertyImpl_Injected", app_get_is_editor},
+        {"UnityEngine.Material::SetPass_Injected", rt_true},
+        {"UnityEngine.Material::CopyPropertiesFromMaterial_Injected", tr_noop},
         {"UnityEngine.Application::get_platform", app_get_platform},
         {"UnityEngine.Application::get_isPlaying", app_get_is_playing},
         {"UnityEngine.Application::get_isFocused", app_get_is_playing},

@@ -651,7 +651,17 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
         g_active_impl = impl;
     }
 
-    (void)leanclr::host::Services::set_file_loader(leanclr_file_loader);
+    leanclr::host::ServiceCallbacks host_cb{};
+    host_cb.load_assembly = leanclr_file_loader;
+    host_cb.log = [](leanclr::host::LogLevel lvl, const char* msg) {
+        if (!msg) return;
+        if (lvl >= leanclr::host::LogLevel::Warning || std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+            std::fprintf(stderr, "[LeanCLR] %s", msg);
+            const size_t n = std::strlen(msg);
+            if (n == 0 || msg[n - 1] != '\n') std::fputc('\n', stderr);
+        }
+    };
+    (void)leanclr::host::Services::configure(host_cb);
     const int32_t rc = leanclr_initialize_runtime();
     if (rc != 0) {
         char msg[128];
@@ -1568,7 +1578,14 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                     if (r.is_ok()) has_ser_ref = r.unwrap();
                 }
             }
-            if (!is_public && !has_ser_field && !has_ser_ref) {
+            // Built-in Unity sequential structs (e.g. Rect, LayerMask, Vector2Int, Bounds)
+            // serialize their private backing fields directly without [SerializeField].
+            const bool is_builtin_fields =
+                k->namespaze && std::strcmp(k->namespaze, "UnityEngine") == 0 && k->name &&
+                (std::strcmp(k->name, "Rect") == 0 || std::strcmp(k->name, "RectInt") == 0 ||
+                 std::strcmp(k->name, "Vector2Int") == 0 || std::strcmp(k->name, "Vector3Int") == 0 ||
+                 std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0);
+            if (!is_builtin_fields && !is_public && !has_ser_field && !has_ser_ref) {
                 continue;
             }
 
