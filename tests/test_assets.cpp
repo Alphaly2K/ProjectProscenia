@@ -870,4 +870,45 @@ void register_asset_tests() {
             }
         }
     });
+
+    unitas::test::register_test("assets.decode_font", [] {
+        std::vector<uint8_t> buf;
+        push_aligned_str(buf, "TestFont");
+        push_f32_le(buf, 19.5f); // m_LineSpacing
+        push_i32_le(buf, 0);     // m_DefaultMaterial
+        push_u64_le(buf, 10u);
+        push_f32_le(buf, 16.0f); // m_FontSize
+        push_i32_le(buf, 0);     // m_Texture
+        push_u64_le(buf, 11u);
+        push_i32_le(buf, 0);     // m_AsciiStartOffset
+        push_f32_le(buf, 1.0f);  // m_Tracking
+        push_i32_le(buf, 0);     // m_CharacterSpacing
+        push_i32_le(buf, 1);     // m_CharacterPadding
+        push_i32_le(buf, -2);    // m_ConvertCase
+        push_u32_le(buf, 0u);    // m_CharacterRects
+        push_u32_le(buf, 1u);    // m_KerningValues (8B entry)
+        push_u32_le(buf, 0x00410020u);
+        push_f32_le(buf, -1.0f);
+        push_f32_le(buf, 0.1f);  // m_PixelScale
+        const std::vector<uint8_t> fake_ttf{0x00, 0x01, 0x00, 0x00, 0xAA, 0xBB};
+        push_u32_le(buf, static_cast<uint32_t>(fake_ttf.size()));
+        buf.insert(buf.end(), fake_ttf.begin(), fake_ttf.end());
+        while ((buf.size() % 4u) != 0u) buf.push_back(0u);
+        push_f32_le(buf, 15.0f); // m_Ascent
+        push_f32_le(buf, -4.0f); // m_Descent
+        push_u32_le(buf, 0u);    // m_DefaultStyle
+        push_u32_le(buf, 1u);    // m_FontNames
+        push_aligned_str(buf, "Test Family");
+
+        auto fr = unitas::decode_font(buf);
+        UNITAS_EXPECT(fr.has_value());
+        if (fr) {
+            UNITAS_EXPECT(fr.value().name == "TestFont");
+            UNITAS_EXPECT_NEAR(fr.value().font_size, 16.0f, 1e-5f);
+            UNITAS_EXPECT_NEAR(fr.value().line_spacing, 19.5f, 1e-5f);
+            UNITAS_EXPECT(fr.value().font_data == fake_ttf);
+            UNITAS_EXPECT(fr.value().font_names.size() == 1u &&
+                          fr.value().font_names[0] == "Test Family");
+        }
+    });
 }

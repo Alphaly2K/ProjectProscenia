@@ -1171,6 +1171,42 @@ Color UnityObjectBridge::read_live_ui_color(unitas_script_host_t* host,
     return fallback;
 }
 
+const NativeAssetObject* UnityObjectBridge::read_live_ui_font(
+    unitas_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != UNITAS_VM_HANDLE_NULL) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL) {
+            void* font_raw = nullptr;
+            if (comp.ui_is_tmp) {
+                (void)host->vtable->get_field_ptr(host, obj, "m_fontAsset", &font_raw);
+            }
+            if (!font_raw) {
+                void* fd_raw = nullptr;
+                if (host->vtable->get_field_ptr(host, obj, "m_FontData", &fd_raw) ==
+                        UNITAS_SCRIPT_OK &&
+                    fd_raw) {
+                    (void)host->vtable->get_field_ptr(
+                        host, static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(fd_raw)),
+                        "m_Font", &font_raw);
+                }
+            }
+            if (font_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(font_raw)),
+                        "m_CachedPtr", &cached) == UNITAS_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_font_asset;
+}
+
 bool UnityObjectBridge::invoke_behaviour_method(unitas_script_host_t* host,
                                                 const std::string& full_name,
                                                 const std::string& method_name,
@@ -1206,9 +1242,61 @@ bool UnityObjectBridge::invoke_behaviour_method(unitas_script_host_t* host,
 
 int32_t UnityObjectBridge::intern_shader_prop_id(std::string_view name) {
     std::string key = name.empty() ? "<empty>" : std::string(name);
-    auto [it, inserted] = shader_prop_ids_.emplace(std::move(key), next_shader_prop_id_);
-    if (inserted) ++next_shader_prop_id_;
+    auto [it, inserted] = shader_prop_ids_.emplace(key, next_shader_prop_id_);
+    if (inserted) {
+        if (shader_prop_names_.size() < static_cast<size_t>(next_shader_prop_id_)) {
+            shader_prop_names_.resize(static_cast<size_t>(next_shader_prop_id_));
+        }
+        shader_prop_names_[static_cast<size_t>(next_shader_prop_id_ - 1)] = std::move(key);
+        ++next_shader_prop_id_;
+    }
     return it->second;
+}
+
+std::string_view UnityObjectBridge::shader_prop_name(int32_t prop_id) const noexcept {
+    if (prop_id <= 0 || static_cast<size_t>(prop_id - 1) >= shader_prop_names_.size()) {
+        return {};
+    }
+    return shader_prop_names_[static_cast<size_t>(prop_id - 1)];
+}
+
+std::optional<float> UnityObjectBridge::get_material_float(const NativeAssetObject* mat,
+                                                           std::string_view name) const noexcept {
+    if (!mat) return std::nullopt;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return std::nullopt;
+    const auto mit = material_floats_.find(mat);
+    if (mit == material_floats_.end()) return std::nullopt;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return std::nullopt;
+}
+
+std::optional<Color> UnityObjectBridge::get_material_color(const NativeAssetObject* mat,
+                                                           std::string_view name) const noexcept {
+    if (!mat) return std::nullopt;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return std::nullopt;
+    const auto mit = material_colors_.find(mat);
+    if (mit == material_colors_.end()) return std::nullopt;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return std::nullopt;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_material_texture(
+    const NativeAssetObject* mat, std::string_view name) const noexcept {
+    if (!mat) return nullptr;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return nullptr;
+    const auto mit = material_textures_.find(mat);
+    if (mit == material_textures_.end()) return nullptr;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return nullptr;
 }
 
 NativeAssetObject* UnityObjectBridge::attach_native(unitas_script_host_t* host,
@@ -1605,6 +1693,12 @@ void UnityObjectBridge::deserialize_managed_fields(
                 if (track_ui && depth == 0 && f.name) {
                     if (std::strcmp(f.name, "m_Sprite") == 0) owner_nat->ui_sprite = ptr_nat;
                     else if (std::strcmp(f.name, "m_Texture") == 0) owner_nat->ui_texture = ptr_nat;
+                }
+                if (track_text && f.name && ptr_nat &&
+                    ((depth == 0 && std::strcmp(f.name, "m_fontAsset") == 0) ||
+                     (depth == 1 && std::strcmp(f.name, "m_Font") == 0))) {
+                    owner_nat->ui_font_asset = ptr_nat;
+                    owner_nat->ui_font_name = ptr_nat->name_utf8;
                 }
                 if (track_scroll_rect && depth == 0 && f.name && ptr_nat &&
                     std::strcmp(f.name, "m_Viewport") == 0) {
@@ -4380,6 +4474,101 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    struct RectTransformHelper {
+        static Vec2 calc_size(const UnityObjectBridge* self, const NativeAssetObject* tr,
+                              int depth = 0) {
+            if (!self || !tr || depth > 24) {
+                return Vec2{self ? static_cast<float>(self->screen_width_) : 1280.0f,
+                            self ? static_cast<float>(self->screen_height_) : 720.0f};
+            }
+            bool is_root_canvas = false;
+            if (tr->owner_go) {
+                for (const auto* c : tr->owner_go->components) {
+                    if (c && c->class_id == 223 && c->enabled) {
+                        is_root_canvas = true;
+                        break;
+                    }
+                }
+            }
+            if (is_root_canvas && !tr->parent) {
+                float rw = static_cast<float>(self->screen_width_);
+                float rh = static_cast<float>(self->screen_height_);
+                for (const auto* c : tr->owner_go->components) {
+                    if (c && c->class_id == 114 && c->enabled && c->canvas_scale_mode == 1 &&
+                        c->canvas_ref_resolution.x > 1.0f && c->canvas_ref_resolution.y > 1.0f) {
+                        const float lw = std::log2(rw / c->canvas_ref_resolution.x);
+                        const float lh = std::log2(rh / c->canvas_ref_resolution.y);
+                        const float sc = std::pow(2.0f, lw * (1.0f - c->canvas_match_wh) +
+                                                            lh * c->canvas_match_wh);
+                        if (sc > 0.01f) {
+                            rw /= sc;
+                            rh /= sc;
+                        }
+                        break;
+                    }
+                }
+                return Vec2{rw, rh};
+            }
+            const Vec2 p = tr->parent ? calc_size(self, tr->parent, depth + 1)
+                                      : Vec2{static_cast<float>(self->screen_width_),
+                                             static_cast<float>(self->screen_height_)};
+            const float w = (tr->anchor_max.x - tr->anchor_min.x) * p.x + tr->size_delta.x;
+            const float h = (tr->anchor_max.y - tr->anchor_min.y) * p.y + tr->size_delta.y;
+            return Vec2{std::max(0.0f, w), std::max(0.0f, h)};
+        }
+
+        // Anchor reference offset in parent local space (Unity Y-up, origin at parent pivot).
+        static Vec2 calc_anchor_ref(const UnityObjectBridge* self, const NativeAssetObject* tr) {
+            if (!self || !tr || tr->class_id != 224 || !tr->parent ||
+                tr->parent->class_id != 224) {
+                return Vec2{0.0f, 0.0f};
+            }
+            const Vec2 psz = calc_size(self, tr->parent, 0);
+            const Vec2 pp = tr->parent->pivot;
+            return Vec2{
+                (tr->anchor_min.x + (tr->anchor_max.x - tr->anchor_min.x) * tr->pivot.x - pp.x) *
+                    psz.x,
+                (tr->anchor_min.y + (tr->anchor_max.y - tr->anchor_min.y) * tr->pivot.y - pp.y) *
+                    psz.y,
+            };
+        }
+    };
+    auto tr_set_local_pos = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
+            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+                std::memcpy(&nat->local_position, argv[1].as.ptr, sizeof(Vec3));
+                if (nat->class_id == 224) {
+                    const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, nat);
+                    nat->anchored_position.x = nat->local_position.x - aref.x;
+                    nat->anchored_position.y = nat->local_position.y - aref.y;
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto tr_get_local_pos = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR &&
+            argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            Vec3 pos = Vec3::zero();
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                pos = nat->local_position;
+                if (nat->class_id == 224) {
+                    const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, nat);
+                    pos.x = aref.x + nat->anchored_position.x;
+                    pos.y = aref.y + nat->anchored_position.y;
+                }
+            }
+            std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto tr_set_vec3 = [](void* ud, unitas_script_host_t*, uint32_t argc,
                           const unitas_value_t* argv, unitas_value_t*,
                           unitas_error_buf_t*) -> unitas_script_status_t {
@@ -5358,13 +5547,154 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto mat_get_color = [](void*, unitas_script_host_t*, uint32_t argc,
+    auto mat_get_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
                             const unitas_value_t* argv, unitas_value_t*,
                             unitas_error_buf_t*) -> unitas_script_status_t {
         if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
-            const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
-            std::memcpy(argv[2].as.ptr, white, sizeof(white));
+            Color out{1.0f, 1.0f, 1.0f, 1.0f};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+                const auto* mat = self->find_native(argv[0].as.ptr);
+                const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+                if (auto it = self->material_colors_.find(mat); it != self->material_colors_.end()) {
+                    for (const auto& kv : it->second) {
+                        if (kv.first == name_id) {
+                            out = kv.second;
+                            break;
+                        }
+                    }
+                }
+            }
+            std::memcpy(argv[2].as.ptr, &out, sizeof(out));
         }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_set_color = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t*,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 3 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
+            argv[2].kind != UNITAS_VAL_PTR || !argv[2].as.ptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* mat = self->find_native(argv[0].as.ptr);
+        if (!mat) return UNITAS_SCRIPT_OK;
+        const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+        Color col{};
+        std::memcpy(&col, argv[2].as.ptr, sizeof(col));
+        auto& slots = self->material_colors_[mat];
+        bool found = false;
+        for (auto& kv : slots) {
+            if (kv.first == name_id) { kv.second = col; found = true; break; }
+        }
+        if (!found) slots.emplace_back(name_id, col);
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_set_float = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t*,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 3 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* mat = self->find_native(argv[0].as.ptr);
+        if (!mat) return UNITAS_SCRIPT_OK;
+        const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+        const float val = (argv[2].kind == UNITAS_VAL_F32) ? argv[2].as.f32 : 0.0f;
+        auto& slots = self->material_floats_[mat];
+        bool found = false;
+        for (auto& kv : slots) {
+            if (kv.first == name_id) { kv.second = val; found = true; break; }
+        }
+        if (!found) slots.emplace_back(name_id, val);
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_get_float = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t* out_res,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        float val = 0.0f;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            const auto* mat = self->find_native(argv[0].as.ptr);
+            const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+            if (auto it = self->material_floats_.find(mat); it != self->material_floats_.end()) {
+                for (const auto& kv : it->second) {
+                    if (kv.first == name_id) { val = kv.second; break; }
+                }
+            }
+        }
+        if (out_res) { out_res->kind = UNITAS_VAL_F32; out_res->as.f32 = val; }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_set_int = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t*,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 3 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* mat = self->find_native(argv[0].as.ptr);
+        if (!mat) return UNITAS_SCRIPT_OK;
+        const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+        const int32_t val = argv[2].as.i32;
+        auto& slots = self->material_ints_[mat];
+        bool found = false;
+        for (auto& kv : slots) {
+            if (kv.first == name_id) { kv.second = val; found = true; break; }
+        }
+        if (!found) slots.emplace_back(name_id, val);
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_get_int = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        int32_t val = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            const auto* mat = self->find_native(argv[0].as.ptr);
+            const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+            if (auto it = self->material_ints_.find(mat); it != self->material_ints_.end()) {
+                for (const auto& kv : it->second) {
+                    if (kv.first == name_id) { val = kv.second; break; }
+                }
+            }
+        }
+        if (out_res) { out_res->kind = UNITAS_VAL_I32; out_res->as.i32 = val; }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_has_property = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        uint8_t has = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            const auto* mat = self->find_native(argv[0].as.ptr);
+            int32_t pid = -1;
+            if (argv[1].kind == UNITAS_VAL_I32) {
+                pid = argv[1].as.i32;
+            } else if (argv[1].kind == UNITAS_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
+                if (auto it = self->shader_prop_ids_.find(
+                        std::string(argv[1].as.utf8.data, argv[1].as.utf8.length));
+                    it != self->shader_prop_ids_.end()) {
+                    pid = it->second;
+                }
+            }
+            if (mat && pid > 0) {
+                auto check = [&](const auto& map) {
+                    if (auto it = map.find(mat); it != map.end()) {
+                        for (const auto& kv : it->second) {
+                            if (kv.first == pid) return true;
+                        }
+                    }
+                    return false;
+                };
+                if (check(self->material_textures_) || check(self->material_floats_) ||
+                    check(self->material_colors_) || check(self->material_ints_)) {
+                    has = 1;
+                }
+            }
+        }
+        if (out_res) { out_res->kind = UNITAS_VAL_BOOL; out_res->as.b = has; }
         return UNITAS_SCRIPT_OK;
     };
     auto mat_get_scale = [](void*, unitas_script_host_t*, uint32_t argc,
@@ -6980,56 +7310,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             argv[1].as.ptr) {
             const auto* n = self->find_native(argv[0].as.ptr);
             if (n) {
-                // Compute true RectTransform size recursively honoring parent stretch anchors.
-                std::function<Vec2(const NativeAssetObject*, int)> calc_size =
-                    [&](const NativeAssetObject* tr, int depth) -> Vec2 {
-                    if (!tr || depth > 24) {
-                        return Vec2{static_cast<float>(self->screen_width_),
-                                    static_cast<float>(self->screen_height_)};
-                    }
-                    bool is_root_canvas = false;
-                    if (tr->owner_go) {
-                        for (const auto* c : tr->owner_go->components) {
-                            if (c && c->class_id == 223 && c->enabled) {
-                                is_root_canvas = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (is_root_canvas && !tr->parent) {
-                        float rw = static_cast<float>(self->screen_width_);
-                        float rh = static_cast<float>(self->screen_height_);
-                        for (const auto* c : tr->owner_go->components) {
-                            if (c && c->class_id == 114 && c->enabled &&
-                                c->canvas_scale_mode == 1 &&
-                                c->canvas_ref_resolution.x > 1.0f &&
-                                c->canvas_ref_resolution.y > 1.0f) {
-                                const float lw = std::log2(rw / c->canvas_ref_resolution.x);
-                                const float lh = std::log2(rh / c->canvas_ref_resolution.y);
-                                const float sc =
-                                    std::pow(2.0f, lw * (1.0f - c->canvas_match_wh) +
-                                                       lh * c->canvas_match_wh);
-                                if (sc > 0.01f) {
-                                    rw /= sc;
-                                    rh /= sc;
-                                }
-                                break;
-                            }
-                        }
-                        return Vec2{rw, rh};
-                    }
-                    const Vec2 p =
-                        tr->parent
-                            ? calc_size(tr->parent, depth + 1)
-                            : Vec2{static_cast<float>(self->screen_width_),
-                                   static_cast<float>(self->screen_height_)};
-                    const float w =
-                        (tr->anchor_max.x - tr->anchor_min.x) * p.x + tr->size_delta.x;
-                    const float h =
-                        (tr->anchor_max.y - tr->anchor_min.y) * p.y + tr->size_delta.y;
-                    return Vec2{std::max(0.0f, w), std::max(0.0f, h)};
-                };
-                const Vec2 sz = calc_size(n, 0);
+                const Vec2 sz = RectTransformHelper::calc_size(self, n, 0);
                 *static_cast<Rect*>(argv[1].as.ptr) =
                     Rect{-sz.x * n->pivot.x, -sz.y * n->pivot.y, sz.x, sz.y};
             } else {
@@ -7868,8 +8149,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Transform::SetAsLastSibling_Injected", tr_noop},
         {"UnityEngine.Transform::get_root_Injected", tr_get_root},
         {"UnityEngine.Transform::set_localPosition", tr_noop},
-        {"UnityEngine.Transform::set_localPosition_Injected", tr_set_vec3},
-        {"UnityEngine.Transform::get_localPosition_Injected", tr_get_vec3},
+        {"UnityEngine.Transform::set_localPosition_Injected", tr_set_local_pos},
+        {"UnityEngine.Transform::get_localPosition_Injected", tr_get_local_pos},
         {"UnityEngine.Transform::set_position_Injected", tr_set_vec3},
         {"UnityEngine.Transform::get_position", tr_noop},
         {"UnityEngine.Transform::get_position_Injected", tr_get_vec3},
@@ -8067,10 +8348,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Material::CreateWithShader_Injected", mat_create},
         {"UnityEngine.Material::CreateWithMaterial_Injected", mat_create},
         {"UnityEngine.Material::CreateWithString_Injected", mat_create},
-        {"UnityEngine.Material::SetFloatImpl_Injected", tr_noop},
-        {"UnityEngine.Material::SetIntImpl_Injected", tr_noop},
-        {"UnityEngine.Material::SetVectorImpl_Injected", tr_noop},
-        {"UnityEngine.Material::SetColorImpl_Injected", tr_noop},
+        {"UnityEngine.Material::SetFloatImpl_Injected", mat_set_float},
+        {"UnityEngine.Material::SetIntImpl_Injected", mat_set_int},
+        {"UnityEngine.Material::SetVectorImpl_Injected", mat_set_color},
+        {"UnityEngine.Material::SetColorImpl_Injected", mat_set_color},
         {"UnityEngine.Material::SetMatrixImpl_Injected", tr_noop},
         {"UnityEngine.Material::SetTextureImpl_Injected", mat_set_texture},
         {"UnityEngine.Material::SetTextureOffsetImpl", tr_noop},
@@ -8083,8 +8364,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Material::GetTextureScaleImpl_Injected", mat_get_scale},
         {"UnityEngine.Material::GetColorImpl_Injected", mat_get_color},
         {"UnityEngine.Material::GetVectorImpl_Injected", mat_get_color},
-        {"UnityEngine.Material::GetFloatImpl_Injected", shader_zero_f32},
-        {"UnityEngine.Material::GetIntImpl_Injected", cam_zero_i32},
+        {"UnityEngine.Material::GetFloatImpl_Injected", mat_get_float},
+        {"UnityEngine.Material::GetIntImpl_Injected", mat_get_int},
         {"UnityEngine.Material::GetTextureImpl_Injected", mat_get_texture},
         {"UnityEngine.Material::GetFirstPropertyNameIdByAttribute_Injected", mat_minus_one_i32},
         {"UnityEngine.Material::EnableKeyword_Injected", tr_noop},
@@ -8095,10 +8376,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Material::set_renderQueue_Injected", tr_noop},
         {"UnityEngine.Material::get_renderQueue_Injected", cam_zero_i32},
         {"UnityEngine.Material::set_shader_Injected", tr_noop},
-        {"UnityEngine.Material::HasPropertyImpl_Injected", app_get_is_editor},
-        {"UnityEngine.Material::HasPropertyImpl", app_get_is_editor},
-        {"UnityEngine.Material::HasProperty", app_get_is_editor},
-        {"UnityEngine.Material::HasProperty_Injected", app_get_is_editor},
+        {"UnityEngine.Material::HasPropertyImpl_Injected", mat_has_property},
+        {"UnityEngine.Material::HasPropertyImpl", mat_has_property},
+        {"UnityEngine.Material::HasProperty", mat_has_property},
+        {"UnityEngine.Material::HasProperty_Injected", mat_has_property},
         {"UnityEngine.Object::FindObjectsByType", obj_find_objects},
         {"UnityEngine.Object::FindObjectsByType_Injected", obj_find_objects},
         {"UnityEngine.Object::FindObjectsOfType", obj_find_objects},

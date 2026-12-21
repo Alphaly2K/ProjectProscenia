@@ -174,6 +174,14 @@ struct MaterialAsset {
     std::vector<MaterialTexEnv> tex_envs;
 };
 
+struct FontAsset {
+    std::string name;
+    float line_spacing = 0.0f;
+    float font_size = 0.0f;
+    std::vector<uint8_t> font_data;
+    std::vector<std::string> font_names;
+};
+
 struct BuildSettingsAsset {
     std::vector<std::string> scenes;
 };
@@ -203,6 +211,8 @@ struct ResourceManagerAsset {
 [[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
                                                     const UnityVersion& version,
                                                     bool big_endian = false);
+[[nodiscard]] Result<FontAsset> decode_font(std::span<const uint8_t> payload,
+                                            bool big_endian = false);
 [[nodiscard]] Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
                                                                bool big_endian = false);
 [[nodiscard]] Result<ResourceManagerAsset> decode_resource_manager(

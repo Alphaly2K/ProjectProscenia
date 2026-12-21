@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -135,6 +136,8 @@ struct NativeAssetObject {
     bool ui_has_text = false;
     bool ui_is_tmp = false;
     std::string ui_text;
+    NativeAssetObject* ui_font_asset = nullptr;
+    std::string ui_font_name;
     float ui_font_size = 0.0f; // 0 = unset (use live getter or sensible default)
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
     int32_t ui_text_alignment = -1; // -1 = unset (Center default for both UGUI Text & TMP)
@@ -207,6 +210,9 @@ public:
     [[nodiscard]] Color read_live_ui_color(unitas_script_host_t* host,
                                            const NativeAssetObject& comp,
                                            bool is_text = false, bool is_tmp = false) const;
+    // Reads live Font or TMP_FontAsset attached to a Text/TMP_Text component.
+    [[nodiscard]] const NativeAssetObject* read_live_ui_font(unitas_script_host_t* host,
+                                                             const NativeAssetObject& comp) const;
     // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
     void set_screen_size(int32_t width, int32_t height) noexcept {
         screen_width_ = width > 0 ? width : 1280;
@@ -230,6 +236,13 @@ public:
         return objects_;
     }
     [[nodiscard]] const NativeAssetObject* find_go_by_name(std::string_view name) const noexcept;
+    [[nodiscard]] std::string_view shader_prop_name(int32_t prop_id) const noexcept;
+    [[nodiscard]] std::optional<float> get_material_float(const NativeAssetObject* mat,
+                                                          std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<Color> get_material_color(const NativeAssetObject* mat,
+                                                          std::string_view name) const noexcept;
+    [[nodiscard]] const NativeAssetObject* get_material_texture(
+        const NativeAssetObject* mat, std::string_view name) const noexcept;
 
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
@@ -307,8 +320,15 @@ private:
                        std::vector<std::pair<int32_t, NativeAssetObject*>>>
         material_textures_;
     std::unordered_map<std::string, int32_t> shader_prop_ids_;
+    std::vector<std::string> shader_prop_names_;
     int32_t next_shader_prop_id_ = 1;
     int32_t intern_shader_prop_id(std::string_view name);
+    std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, float>>>
+        material_floats_;
+    std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, Color>>>
+        material_colors_;
+    std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, int32_t>>>
+        material_ints_;
     std::unordered_map<std::string, unitas_vm_assembly_t> assemblies_;
     std::unordered_map<std::string, unitas_vm_class_t> classes_;
     std::u16string data_path_utf16_;

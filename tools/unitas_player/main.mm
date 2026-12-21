@@ -33,10 +33,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -77,6 +81,7 @@ struct BoundTexRequest {
     int64_t path_id = 0;
     int32_t name_id = 0;
     int32_t material_id = 0;
+    const unitas::NativeAssetObject* mat_ptr = nullptr;
     int32_t w = 0;
     int32_t h = 0;
     std::string name;
@@ -219,15 +224,587 @@ UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
     return out;
 }
 
+// Normalizes Unity Font / TMP_FontAsset names for fuzzy family lookup.
+std::string normalize_font_key(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') continue;
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (out.size() > 3u && out.ends_with("sdf")) out.resize(out.size() - 3u);
+    return out;
+}
+
+struct EmbeddedFontRegistry {
+    std::vector<CTFontDescriptorRef> owned_descs;
+    std::unordered_map<std::string, CTFontDescriptorRef> by_key;
+
+    ~EmbeddedFontRegistry() {
+        for (auto d : owned_descs) {
+            if (d) CFRelease(d);
+        }
+    }
+
+    void add_key(std::string_view raw, CTFontDescriptorRef desc) {
+        if (raw.empty() || !desc) return;
+        std::string k = normalize_font_key(raw);
+        if (!k.empty()) by_key.emplace(std::move(k), desc);
+    }
+
+    void load_from_assets(unitas::AssetDatabase& assets) {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(assets.data_dir(), ec)) {
+            if (ec || !entry.is_regular_file()) continue;
+            const std::string fname = entry.path().filename().string();
+            if (!fname.ends_with(".assets")) continue;
+            auto sf_r = assets.load_file(fname);
+            if (!sf_r) continue;
+            const auto* sf = sf_r.value();
+            for (const auto& obj : sf->file.objects) {
+                if (obj.class_id != 128) continue;
+                auto pl_r = sf->file.object_payload(sf->raw_bytes, obj);
+                if (!pl_r) continue;
+                auto fr = unitas::decode_font(pl_r.value(), sf->file.header.big_endian);
+                if (!fr || fr.value().font_data.empty()) continue;
+                const auto& fa = fr.value();
+                CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, fa.font_data.data(),
+                                                 static_cast<CFIndex>(fa.font_data.size()));
+                if (!cf_data) continue;
+                CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(cf_data);
+                CFRelease(cf_data);
+                if (!descs || CFArrayGetCount(descs) <= 0) {
+                    if (descs) CFRelease(descs);
+                    continue;
+                }
+                auto desc = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, 0));
+                if (desc) {
+                    CFRetain(desc);
+                    owned_descs.push_back(desc);
+                    add_key(fa.name, desc);
+                    for (const auto& fn : fa.font_names) add_key(fn, desc);
+                    if (auto ps = static_cast<CFStringRef>(
+                            CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute))) {
+                        char buf[256] = {};
+                        if (CFStringGetCString(ps, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                            add_key(buf, desc);
+                        }
+                        CFRelease(ps);
+                    }
+                    if (auto fam = static_cast<CFStringRef>(
+                            CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute))) {
+                        char buf[256] = {};
+                        if (CFStringGetCString(fam, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                            add_key(buf, desc);
+                        }
+                        CFRelease(fam);
+                    }
+                }
+                CFRelease(descs);
+            }
+        }
+    }
+
+    CTFontRef create_font(const std::string& preferred_name, CGFloat font_px) const {
+        CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
+        if (!sys) sys = CTFontCreateWithName(CFSTR("Helvetica"), font_px, NULL);
+        if (preferred_name.empty()) return sys;
+        auto it = by_key.find(normalize_font_key(preferred_name));
+        if (it == by_key.end()) return sys;
+        CTFontDescriptorRef base_desc = it->second;
+        if (sys) {
+            CTFontDescriptorRef sys_desc = CTFontCopyFontDescriptor(sys);
+            if (sys_desc) {
+                CFArrayRef cascade = CFArrayCreate(
+                    kCFAllocatorDefault, reinterpret_cast<const void**>(&sys_desc), 1,
+                    &kCFTypeArrayCallBacks);
+                if (cascade) {
+                    NSDictionary* attrs = @{
+                        (__bridge NSString*)kCTFontCascadeListAttribute:
+                            (__bridge NSArray*)cascade,
+                    };
+                    CTFontDescriptorRef with_fb = CTFontDescriptorCreateCopyWithAttributes(
+                        base_desc, (__bridge CFDictionaryRef)attrs);
+                    CFRelease(cascade);
+                    CFRelease(sys_desc);
+                    if (with_fb) {
+                        CTFontRef out = CTFontCreateWithFontDescriptor(with_fb, font_px, NULL);
+                        CFRelease(with_fb);
+                        if (out) {
+                            CFRelease(sys);
+                            return out;
+                        }
+                    }
+                } else {
+                    CFRelease(sys_desc);
+                }
+            }
+        }
+        CTFontRef out = CTFontCreateWithFontDescriptor(base_desc, font_px, NULL);
+        if (out) {
+            if (sys) CFRelease(sys);
+            return out;
+        }
+        return sys;
+    }
+};
+
+struct TmpGlyph {
+    float w = 0.0f;
+    float h = 0.0f;
+    float bx = 0.0f;
+    float by = 0.0f;
+    float adv = 0.0f;
+    int32_t rx = 0;
+    int32_t ry = 0;
+    int32_t rw = 0;
+    int32_t rh = 0;
+    float scale = 1.0f;
+};
+
+struct TmpSdfFont {
+    std::string name;
+    std::string family;
+    float pt_size = 54.0f;
+    float line_height = 64.0f;
+    float ascent = 48.0f;
+    int32_t atlas_w = 0;
+    int32_t atlas_h = 0;
+    int32_t atlas_pad = 7;
+    std::unordered_map<uint32_t, TmpGlyph> glyphs;
+    std::unordered_map<char32_t, uint32_t> char_to_glyph;
+    void* mmap_base = nullptr;
+    size_t mmap_len = 0;
+    const uint8_t* atlas_data = nullptr;
+    std::vector<uint8_t> inline_atlas;
+
+    ~TmpSdfFont() {
+        if (mmap_base && mmap_len > 0) {
+            munmap(mmap_base, mmap_len);
+        }
+    }
+
+    float sample_bilinear(float fx, float fy) const noexcept {
+        if (!atlas_data || atlas_w <= 0 || atlas_h <= 0) return 0.0f;
+        const float cx = std::clamp(fx, 0.0f, static_cast<float>(atlas_w - 1));
+        const float cy = std::clamp(fy, 0.0f, static_cast<float>(atlas_h - 1));
+        const int32_t x0 = static_cast<int32_t>(cx);
+        const int32_t y0 = static_cast<int32_t>(cy);
+        const int32_t x1 = std::min(x0 + 1, atlas_w - 1);
+        const int32_t y1 = std::min(y0 + 1, atlas_h - 1);
+        const float tx = cx - static_cast<float>(x0);
+        const float ty = cy - static_cast<float>(y0);
+        const size_t stride = static_cast<size_t>(atlas_w);
+        const float p00 = static_cast<float>(atlas_data[static_cast<size_t>(y0) * stride + static_cast<size_t>(x0)]);
+        const float p10 = static_cast<float>(atlas_data[static_cast<size_t>(y0) * stride + static_cast<size_t>(x1)]);
+        const float p01 = static_cast<float>(atlas_data[static_cast<size_t>(y1) * stride + static_cast<size_t>(x0)]);
+        const float p11 = static_cast<float>(atlas_data[static_cast<size_t>(y1) * stride + static_cast<size_t>(x1)]);
+        const float top = p00 + (p10 - p00) * tx;
+        const float bot = p01 + (p11 - p01) * tx;
+        return (top + (bot - top) * ty) / 255.0f;
+    }
+
+    bool decode_utf8(std::string_view utf8, std::u32string& out) const {
+        out.clear();
+        size_t i = 0;
+        while (i < utf8.size()) {
+            const uint8_t b0 = static_cast<uint8_t>(utf8[i]);
+            char32_t cp = 0;
+            size_t len = 1;
+            if ((b0 & 0x80u) == 0u) {
+                cp = b0;
+            } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < utf8.size()) {
+                cp = ((b0 & 0x1Fu) << 6u) | (static_cast<uint8_t>(utf8[i + 1u]) & 0x3Fu);
+                len = 2;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < utf8.size()) {
+                cp = ((b0 & 0x0Fu) << 12u) |
+                     ((static_cast<uint8_t>(utf8[i + 1u]) & 0x3Fu) << 6u) |
+                     (static_cast<uint8_t>(utf8[i + 2u]) & 0x3Fu);
+                len = 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < utf8.size()) {
+                cp = ((b0 & 0x07u) << 18u) |
+                     ((static_cast<uint8_t>(utf8[i + 1u]) & 0x3Fu) << 12u) |
+                     ((static_cast<uint8_t>(utf8[i + 2u]) & 0x3Fu) << 6u) |
+                     (static_cast<uint8_t>(utf8[i + 3u]) & 0x3Fu);
+                len = 4;
+            } else {
+                ++i;
+                continue;
+            }
+            i += len;
+            if (cp == U'\r') continue;
+            if (cp != U'\n' && cp != U' ' && cp != U'\t' && !char_to_glyph.contains(cp)) {
+                return false;
+            }
+            out.push_back(cp);
+        }
+        return !out.empty();
+    }
+
+    float char_advance(char32_t cp, float scale) const noexcept {
+        if (cp == U'\t') return pt_size * 1.1f * scale;
+        auto it = char_to_glyph.find(cp);
+        if (it == char_to_glyph.end()) {
+            return (cp == U' ') ? (pt_size * 0.28f * scale) : 0.0f;
+        }
+        auto git = glyphs.find(it->second);
+        return (git != glyphs.end()) ? (git->second.adv * scale) : 0.0f;
+    }
+
+    bool layout_lines(const std::u32string& text, float scale, float avail_w,
+                      std::vector<std::u32string>& lines, std::vector<float>& line_ws) const {
+        lines.clear();
+        line_ws.clear();
+        std::u32string cur;
+        float cur_w = 0.0f;
+        for (char32_t cp : text) {
+            if (cp == U'\n') {
+                lines.push_back(std::move(cur));
+                line_ws.push_back(cur_w);
+                cur.clear();
+                cur_w = 0.0f;
+                continue;
+            }
+            const float adv = char_advance(cp, scale);
+            if (!cur.empty() && cur_w + adv > avail_w + 0.5f && avail_w > pt_size * scale) {
+                lines.push_back(std::move(cur));
+                line_ws.push_back(cur_w);
+                cur.clear();
+                cur_w = 0.0f;
+                if (cp == U' ') continue;
+            }
+            cur.push_back(cp);
+            cur_w += adv;
+        }
+        lines.push_back(std::move(cur));
+        line_ws.push_back(cur_w);
+        return true;
+    }
+
+    bool measure(const std::string& utf8, float px_size, float max_w, unitas::Vec2& out) const {
+        std::u32string u32;
+        if (!atlas_data || !decode_utf8(utf8, u32)) return false;
+        const float cur_px = std::clamp(px_size, 10.0f, 160.0f);
+        const float sc = cur_px / std::max(1.0f, pt_size);
+        const float lim_w = (max_w > 16.0f) ? max_w : 2048.0f;
+        std::vector<std::u32string> lines;
+        std::vector<float> line_ws;
+        layout_lines(u32, sc, lim_w, lines, line_ws);
+        float max_lw = 1.0f;
+        for (float lw : line_ws) max_lw = std::max(max_lw, lw);
+        const float lh = std::max(line_height, pt_size * 1.15f) * sc;
+        out = unitas::Vec2{
+            std::ceil(max_lw + 8.0f),
+            std::ceil(std::max<float>(lh, static_cast<float>(lines.size()) * lh) + 8.0f),
+        };
+        return true;
+    }
+
+    bool rasterize_rgba8(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
+                         CTTextAlignment align, std::vector<uint8_t>& out_pixels,
+                         uint32_t& out_w, uint32_t& out_h) const {
+        std::u32string u32;
+        if (!atlas_data || !decode_utf8(utf8, u32)) return false;
+        constexpr float kPad = 4.0f;
+        const float box_w = static_cast<float>(std::max<uint32_t>(16u, max_w));
+        const float box_h = static_cast<float>(std::max<uint32_t>(16u, max_h));
+        const float avail_w = std::max(8.0f, box_w - kPad * 2.0f);
+        const float avail_h = std::max(8.0f, box_h - kPad * 2.0f);
+
+        float cur_px = std::clamp(px_size, 10.0f, 160.0f);
+        float sc = cur_px / std::max(1.0f, pt_size);
+        float lh = std::max(line_height, pt_size * 1.15f) * sc;
+        std::vector<std::u32string> lines;
+        std::vector<float> line_ws;
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            sc = cur_px / std::max(1.0f, pt_size);
+            lh = std::max(line_height, pt_size * 1.15f) * sc;
+            layout_lines(u32, sc, avail_w, lines, line_ws);
+            float max_lw = 0.0f;
+            for (float lw : line_ws) max_lw = std::max(max_lw, lw);
+            const float total_h = static_cast<float>(lines.size()) * lh;
+            if ((max_lw <= avail_w + 0.5f && total_h <= avail_h + 0.5f) || cur_px <= 10.5f) {
+                break;
+            }
+            cur_px = std::max(10.0f, cur_px * 0.88f);
+        }
+        float max_lw = 1.0f;
+        for (float lw : line_ws) max_lw = std::max(max_lw, lw);
+        const float total_h = std::max(lh, static_cast<float>(lines.size()) * lh);
+        const uint32_t w = static_cast<uint32_t>(std::clamp<float>(
+            std::ceil(max_lw + kPad * 2.0f), 8.0f, box_w));
+        const uint32_t h = static_cast<uint32_t>(std::clamp<float>(
+            std::ceil(total_h + kPad * 2.0f), 8.0f, box_h));
+        out_w = w;
+        out_h = h;
+        out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+
+        const float pad_px = static_cast<float>(atlas_pad) * sc;
+        const float aa = std::clamp(0.45f / std::max(1.0f, pad_px), 0.03f, 0.16f);
+        const float edge_lo = 0.5f - aa;
+        const float edge_hi = 0.5f + aa;
+        const float asc_scaled = ascent * sc;
+        const float inner_w = static_cast<float>(w) - kPad * 2.0f;
+
+        for (size_t li = 0; li < lines.size(); ++li) {
+            float pen_x = kPad;
+            if (align == kCTTextAlignmentCenter) {
+                pen_x += std::max(0.0f, (inner_w - line_ws[li]) * 0.5f);
+            } else if (align == kCTTextAlignmentRight) {
+                pen_x += std::max(0.0f, inner_w - line_ws[li]);
+            }
+            const float baseline_y = kPad + static_cast<float>(li) * lh + asc_scaled;
+            for (char32_t cp : lines[li]) {
+                auto cit = char_to_glyph.find(cp);
+                if (cit != char_to_glyph.end()) {
+                    if (auto git = glyphs.find(cit->second); git != glyphs.end()) {
+                        const auto& g = git->second;
+                        if (g.rw > 0 && g.rh > 0) {
+                            const float gx0 = pen_x + g.bx * sc - pad_px;
+                            const float gy0 = baseline_y - g.by * sc - pad_px;
+                            const float gw = g.w * sc + pad_px * 2.0f;
+                            const float gh = g.h * sc + pad_px * 2.0f;
+                            const int32_t ix0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(gx0)));
+                            const int32_t iy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(gy0)));
+                            const int32_t ix1 = std::min<int32_t>(static_cast<int32_t>(w), static_cast<int32_t>(std::ceil(gx0 + gw)));
+                            const int32_t iy1 = std::min<int32_t>(static_cast<int32_t>(h), static_cast<int32_t>(std::ceil(gy0 + gh)));
+                            const float u_min = static_cast<float>(g.rx - atlas_pad);
+                            const float v_max = static_cast<float>(g.ry + g.rh + atlas_pad);
+                            const float span_u = static_cast<float>(g.rw + atlas_pad * 2);
+                            const float span_v = static_cast<float>(g.rh + atlas_pad * 2);
+                            for (int32_t py = iy0; py < iy1; ++py) {
+                                const float vt = (static_cast<float>(py) + 0.5f - gy0) / std::max(0.01f, gh);
+                                const float sy = v_max - vt * span_v;
+                                for (int32_t px = ix0; px < ix1; ++px) {
+                                    const float ut = (static_cast<float>(px) + 0.5f - gx0) / std::max(0.01f, gw);
+                                    const float sx = u_min + ut * span_u;
+                                    const float d = sample_bilinear(sx, sy);
+                                    float t = std::clamp((d - edge_lo) / (edge_hi - edge_lo), 0.0f, 1.0f);
+                                    t = t * t * (3.0f - 2.0f * t);
+                                    const uint8_t a = static_cast<uint8_t>(std::round(t * 255.0f));
+                                    if (a == 0u) continue;
+                                    const size_t o = (static_cast<size_t>(py) * static_cast<size_t>(w) +
+                                                      static_cast<size_t>(px)) * 4u;
+                                    out_pixels[o + 0] = 255u;
+                                    out_pixels[o + 1] = 255u;
+                                    out_pixels[o + 2] = 255u;
+                                    out_pixels[o + 3] = std::max(out_pixels[o + 3], a);
+                                }
+                            }
+                        }
+                    }
+                }
+                pen_x += char_advance(cp, sc);
+            }
+        }
+        return true;
+    }
+};
+
+// Loads a TMP_FontAsset (v1.1.0) static Alpha8 SDF atlas generically via SerializedFile + resS mmap.
+std::unique_ptr<TmpSdfFont> try_load_tmp_sdf_font(unitas::AssetDatabase& assets,
+                                                  const std::string& file_key,
+                                                  int64_t path_id) {
+    if (file_key.empty() || path_id == 0) return nullptr;
+    auto sf_r = assets.load_file(file_key);
+    if (!sf_r) return nullptr;
+    const auto* sf = sf_r.value();
+    auto ref_r = assets.find_object(*sf, path_id);
+    if (!ref_r || !ref_r.value().object || ref_r.value().object->class_id != 114) return nullptr;
+    const auto payload = ref_r.value().payload;
+    if (payload.size() < 200u) return nullptr;
+
+    auto read_u32 = [&](size_t o) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, payload.data() + o, 4);
+        return v;
+    };
+    auto read_i32 = [&](size_t o) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, payload.data() + o, 4);
+        return v;
+    };
+    auto read_i64 = [&](size_t o) -> int64_t {
+        int64_t v = 0;
+        std::memcpy(&v, payload.data() + o, 8);
+        return v;
+    };
+    auto read_f32 = [&](size_t o) -> float {
+        float v = 0.0f;
+        std::memcpy(&v, payload.data() + o, 4);
+        return v;
+    };
+
+    const uint32_t name_len = read_u32(28u);
+    if (name_len > 256u || 32u + ((name_len + 3u) & ~3u) + 80u > payload.size()) return nullptr;
+    auto font = std::make_unique<TmpSdfFont>();
+    font->name.assign(reinterpret_cast<const char*>(payload.data() + 32u), name_len);
+    size_t r = 32u + ((name_len + 3u) & ~3u);
+    const uint32_t ver_len = read_u32(r);
+    if (ver_len > 32u || r + 4u + ((ver_len + 3u) & ~3u) + 80u > payload.size()) return nullptr;
+    const std::string_view ver(reinterpret_cast<const char*>(payload.data() + r + 4u), ver_len);
+    if (!ver.starts_with("1.1.")) return nullptr;
+    r += 4u + ((ver_len + 3u) & ~3u) + 4u; // skip m_FaceIndex
+
+    const uint32_t fam_len = read_u32(r);
+    if (fam_len > 256u || r + 4u + ((fam_len + 3u) & ~3u) + 64u > payload.size()) return nullptr;
+    font->family.assign(reinterpret_cast<const char*>(payload.data() + r + 4u), fam_len);
+    r += 4u + ((fam_len + 3u) & ~3u);
+    const uint32_t sty_len = read_u32(r);
+    if (sty_len > 128u || r + 4u + ((sty_len + 3u) & ~3u) + 56u > payload.size()) return nullptr;
+    r += 4u + ((sty_len + 3u) & ~3u);
+    font->pt_size = read_f32(r); r += 4u;
+    r += 8u; // scale, unitsPerEM
+    font->line_height = read_f32(r); r += 4u;
+    font->ascent = read_f32(r);
+
+    // Locate m_AtlasTextures[0] + trailing (m_AtlasWidth, m_AtlasHeight, m_AtlasPadding) marker.
+    size_t ti = 0;
+    int32_t tex_fid = 0;
+    int64_t tex_pid = 0;
+    for (size_t off = r; off + 44u <= payload.size(); off += 4u) {
+        if (read_u32(off) != 1u) continue;
+        const int32_t fid = read_i32(off + 4u);
+        const int64_t pid = read_i64(off + 8u);
+        if (fid < 0 || fid > 16 || pid <= 0) continue;
+        const int32_t aw = read_i32(off + 32u);
+        const int32_t ah = read_i32(off + 36u);
+        const int32_t pad = read_i32(off + 40u);
+        if (read_u32(off + 16u) == 0u && read_u32(off + 20u) == 0u &&
+            aw >= 256 && aw <= 16384 && ah >= 256 && ah <= 16384 &&
+            (aw & (aw - 1)) == 0 && (ah & (ah - 1)) == 0 && pad >= 1 && pad <= 64) {
+            ti = off + 4u;
+            tex_fid = fid;
+            tex_pid = pid;
+            font->atlas_w = aw;
+            font->atlas_h = ah;
+            font->atlas_pad = pad;
+            break;
+        }
+    }
+    if (ti == 0u || tex_pid <= 0) return nullptr;
+
+    // Walk backwards across m_CharacterTable (16B) and m_GlyphTable (52B), verifying counts.
+    size_t ct_pos = ti - 4u;
+    size_t chars_walked = 0;
+    while (ct_pos >= 16u) {
+        const uint32_t et = read_u32(ct_pos - 16u);
+        const uint32_t uni = read_u32(ct_pos - 12u);
+        const float sc = read_f32(ct_pos - 4u);
+        if (et == 1u && uni > 0u && uni <= 0x10FFFFu && sc >= 0.1f && sc <= 10.0f) {
+            ct_pos -= 16u;
+            ++chars_walked;
+        } else {
+            break;
+        }
+    }
+    if (chars_walked == 0u || ct_pos < 4u || read_u32(ct_pos - 4u) != chars_walked) {
+        return nullptr;
+    }
+    size_t gt_pos = ct_pos - 4u;
+    size_t glyphs_walked = 0;
+    while (gt_pos >= 52u) {
+        const float w = read_f32(gt_pos - 48u);
+        const float h = read_f32(gt_pos - 44u);
+        const int32_t rw = read_i32(gt_pos - 20u);
+        const int32_t rh = read_i32(gt_pos - 16u);
+        const float sc = read_f32(gt_pos - 12u);
+        const int32_t aidx = read_i32(gt_pos - 8u);
+        if (w >= 0.0f && w < 2000.0f && h >= 0.0f && h < 2000.0f &&
+            rw >= 0 && rw < 2000 && rh >= 0 && rh < 2000 &&
+            sc >= 0.1f && sc <= 10.0f && aidx >= 0 && aidx < 16) {
+            gt_pos -= 52u;
+            ++glyphs_walked;
+        } else {
+            break;
+        }
+    }
+    if (glyphs_walked == 0u || gt_pos < 4u || read_u32(gt_pos - 4u) != glyphs_walked) {
+        return nullptr;
+    }
+
+    // Resolve and mmap the Alpha8 atlas Texture2D.
+    auto tex_ref = assets.resolve_pptr(*sf, unitas::PPtr{tex_fid, tex_pid});
+    if (!tex_ref || !tex_ref.value().file || !tex_ref.value().object ||
+        tex_ref.value().object->class_id != 28) {
+        return nullptr;
+    }
+    auto tmeta_r = unitas::decode_texture2d_meta(
+        tex_ref.value().payload, tex_ref.value().file->file.unity_version,
+        tex_ref.value().file->file.header.big_endian);
+    if (!tmeta_r || tmeta_r.value().texture_format != 1 ||
+        tmeta_r.value().width != font->atlas_w || tmeta_r.value().height != font->atlas_h) {
+        return nullptr;
+    }
+    const auto& tm = tmeta_r.value();
+    const size_t need_bytes = static_cast<size_t>(font->atlas_w) * static_cast<size_t>(font->atlas_h);
+    if (!tm.stream_data.path.empty() && tm.stream_data.size >= need_bytes) {
+        const fs::path res_path = fs::path(assets.data_dir()) / tm.stream_data.path;
+        const int fd = ::open(res_path.c_str(), O_RDONLY);
+        if (fd < 0) return nullptr;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 ||
+            static_cast<uint64_t>(st.st_size) < tm.stream_data.offset + need_bytes) {
+            ::close(fd);
+            return nullptr;
+        }
+        void* mapped = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED) return nullptr;
+        font->mmap_base = mapped;
+        font->mmap_len = static_cast<size_t>(st.st_size);
+        font->atlas_data = static_cast<const uint8_t*>(mapped) + tm.stream_data.offset;
+    } else if (tm.image_data_size >= need_bytes &&
+               tm.image_data_offset + need_bytes <= tex_ref.value().payload.size()) {
+        font->inline_atlas.assign(
+            tex_ref.value().payload.data() + tm.image_data_offset,
+            tex_ref.value().payload.data() + tm.image_data_offset + need_bytes);
+        font->atlas_data = font->inline_atlas.data();
+    } else {
+        return nullptr;
+    }
+
+    font->glyphs.reserve(glyphs_walked);
+    for (size_t i = 0; i < glyphs_walked; ++i) {
+        const size_t q = gt_pos + i * 52u;
+        const uint32_t idx = read_u32(q);
+        TmpGlyph g{};
+        g.w = read_f32(q + 4u);
+        g.h = read_f32(q + 8u);
+        g.bx = read_f32(q + 12u);
+        g.by = read_f32(q + 16u);
+        g.adv = read_f32(q + 20u);
+        g.rx = read_i32(q + 24u);
+        g.ry = read_i32(q + 28u);
+        g.rw = read_i32(q + 32u);
+        g.rh = read_i32(q + 36u);
+        g.scale = read_f32(q + 40u);
+        font->glyphs.emplace(idx, g);
+    }
+    font->char_to_glyph.reserve(chars_walked);
+    for (size_t i = 0; i < chars_walked; ++i) {
+        const size_t q = ct_pos + i * 16u;
+        const uint32_t uni = read_u32(q + 4u);
+        const uint32_t gidx = read_u32(q + 8u);
+        font->char_to_glyph.emplace(static_cast<char32_t>(uni), gidx);
+    }
+    std::printf("[FONT] loaded TMP SDF \"%s\" (%zu glyphs, %dx%d pad=%d)\n",
+                font->name.c_str(), glyphs_walked, font->atlas_w, font->atlas_h, font->atlas_pad);
+    return font;
+}
+
 // Measures UTF-8 text natural pixel bounds via CoreText for 2-pass layout preferred sizing.
-unitas::Vec2 measure_text_size_ct(const std::string& utf8, float px_size, float max_w) {
+unitas::Vec2 measure_text_size_ct(const std::string& utf8, float px_size, float max_w,
+                                  const EmbeddedFontRegistry* reg = nullptr,
+                                  const std::string& font_name = {}) {
     if (utf8.empty()) return unitas::Vec2{0.0f, 0.0f};
     NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
                                             length:utf8.size()
                                           encoding:NSUTF8StringEncoding];
     if (!ns || ns.length == 0) return unitas::Vec2{0.0f, 0.0f};
     const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
-    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
+    CTFontRef font = reg ? reg->create_font(font_name, font_px)
+                         : CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
     if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), font_px, NULL);
     if (!font) return unitas::Vec2{0.0f, 0.0f};
     NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName: (__bridge id)font};
@@ -254,7 +831,9 @@ unitas::Vec2 measure_text_size_ct(const std::string& utf8, float px_size, float 
 // on each side so descenders and CJK strokes are never clipped.
 bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
                           CTTextAlignment align, std::vector<uint8_t>& out_pixels,
-                          uint32_t& out_w, uint32_t& out_h) {
+                          uint32_t& out_w, uint32_t& out_h,
+                          const EmbeddedFontRegistry* reg = nullptr,
+                          const std::string& font_name = {}) {
     if (utf8.empty()) return false;
     NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
                                             length:utf8.size()
@@ -283,7 +862,8 @@ bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w
     for (int attempt = 0; attempt < 12; ++attempt) {
         if (framesetter) CFRelease(framesetter);
         if (font) CFRelease(font);
-        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, cur_px, NULL);
+        font = reg ? reg->create_font(font_name, cur_px)
+                   : CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, cur_px, NULL);
         if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), cur_px, NULL);
         if (!font) break;
         NSDictionary* attrs = @{
@@ -594,14 +1174,36 @@ int main(int argc, char** argv) {
         std::unordered_set<std::string> failed_textures;
         std::unordered_map<std::string, TextTextureEntry> text_textures;
         std::string active_bg_key;
+        std::vector<const unitas::NativeAssetObject*> bg_materials;
+        EmbeddedFontRegistry font_registry;
+        font_registry.load_from_assets(assets);
+        std::printf("[FONT] registered %zu embedded font descriptors (%zu keys)\n",
+                    font_registry.owned_descs.size(), font_registry.by_key.size());
+        std::unordered_map<std::string, std::unique_ptr<TmpSdfFont>> sdf_fonts;
+        auto get_tmp_sdf_font = [&](const unitas::NativeAssetObject* font_nat)
+            -> const TmpSdfFont* {
+            if (!font_nat || font_nat->class_id != 114 || font_nat->file_key.empty() ||
+                font_nat->path_id == 0) {
+                return nullptr;
+            }
+            const std::string fkey = font_nat->file_key + "#" + std::to_string(font_nat->path_id);
+            if (auto it = sdf_fonts.find(fkey); it != sdf_fonts.end()) {
+                return it->second.get();
+            }
+            auto loaded = try_load_tmp_sdf_font(assets, font_nat->file_key, font_nat->path_id);
+            const TmpSdfFont* raw = loaded.get();
+            sdf_fonts.emplace(fkey, std::move(loaded));
+            return raw;
+        };
 
         obj_bridge.set_texture_bound_callback(
             [&](const unitas::NativeAssetObject& mat, int32_t name_id,
                 const unitas::NativeAssetObject& tex) {
                 ++tex_bound_events;
                 tex_queue.push_back(BoundTexRequest{
-                    tex.file_key, tex.path_id, name_id, mat.instance_id, tex.rt_width,
-                    tex.rt_height, tex.name_utf8});
+                    tex.file_key, tex.path_id, name_id, mat.instance_id,
+                    (mat.instance_id != 0) ? &mat : nullptr,
+                    tex.rt_width, tex.rt_height, tex.name_utf8});
             });
 
         uint64_t audio_play_events = 0;
@@ -794,16 +1396,25 @@ int main(int argc, char** argv) {
         run_init_phase(unitas::RuntimeInitLoadType::AfterSceneLoad);
         obj_bridge.awaken_instantiated_behaviours(host);
 
-        // Text texture cache helper (CoreText -> Metal RGBA8).
+        // Text texture cache helper (TMP SDF atlas -> embedded TTF -> CoreText system fallback).
         auto get_or_create_text_tex = [&](const std::string& raw_text, float px_size,
                                           uint32_t max_w, uint32_t max_h,
-                                          CTTextAlignment align) -> const TextTextureEntry* {
+                                          CTTextAlignment align,
+                                          const unitas::NativeAssetObject* font_nat = nullptr)
+            -> const TextTextureEntry* {
             const std::string clean = strip_rich_text_tags(raw_text);
             if (clean.empty()) return nullptr;
-            const uint32_t bucket_px = static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+            const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
+            const std::string norm_font = normalize_font_key(font_name);
+            const bool has_ttf =
+                !norm_font.empty() && font_registry.by_key.contains(norm_font);
+            const TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
+            const uint32_t bucket_px =
+                static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
             const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
             const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
-            const std::string key = std::to_string(bucket_px) + ":" +
+            const std::string key = (sdf ? ("sdf:" + sdf->name) : ("ct:" + norm_font)) + ":" +
+                                    std::to_string(bucket_px) + ":" +
                                     std::to_string(static_cast<int>(align)) + ":" +
                                     std::to_string(bucket_w) + "x" + std::to_string(bucket_h) +
                                     ":" + clean;
@@ -816,10 +1427,16 @@ int main(int argc, char** argv) {
             }
             std::vector<uint8_t> pixels;
             uint32_t tw = 0, th = 0;
-            if (!rasterize_text_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
-                                      align, pixels, tw, th)) {
-                return nullptr;
+            bool ok = false;
+            if (sdf) {
+                ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                          align, pixels, tw, th);
             }
+            if (!ok) {
+                ok = rasterize_text_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                          align, pixels, tw, th, &font_registry, font_name);
+            }
+            if (!ok) return nullptr;
             auto th_r = metal.create_texture_rgba8(tw, th, pixels);
             if (!th_r) return nullptr;
             auto [it, _] = text_textures.emplace(key, TextTextureEntry{th_r.value(), tw, th});
@@ -1074,11 +1691,24 @@ int main(int argc, char** argv) {
 
                 for (const auto& req : tex_queue) {
                     const auto* entry = ensure_gpu_texture(req.file_key, req.path_id, req.name_id);
-                    if (entry && entry->width >= 640u && entry->height >= 480u) {
+                    const std::string_view pname = obj_bridge.shader_prop_name(req.name_id);
+                    const bool is_bg_slot =
+                        (pname == "_MainTex" || pname == "_TransitionTex" || pname.empty());
+                    if (entry && is_bg_slot && entry->width >= 640u && entry->height >= 480u) {
                         active_bg_key = req.file_key + "#" + std::to_string(req.path_id);
-                    } else if (entry && active_bg_key.empty() && entry->width >= 256u &&
-                               entry->height >= 256u) {
+                        if (req.mat_ptr &&
+                            std::find(bg_materials.begin(), bg_materials.end(), req.mat_ptr) ==
+                                bg_materials.end()) {
+                            bg_materials.push_back(req.mat_ptr);
+                        }
+                    } else if (entry && is_bg_slot && active_bg_key.empty() &&
+                               entry->width >= 256u && entry->height >= 256u) {
                         active_bg_key = req.file_key + "#" + std::to_string(req.path_id);
+                        if (req.mat_ptr &&
+                            std::find(bg_materials.begin(), bg_materials.end(), req.mat_ptr) ==
+                                bg_materials.end()) {
+                            bg_materials.push_back(req.mat_ptr);
+                        }
                     }
                 }
                 tex_queue.clear();
@@ -1129,8 +1759,8 @@ int main(int argc, char** argv) {
                         });
                     }
                 } else {
-                    if (!active_bg_key.empty()) {
-                        const auto& tex = gpu_textures.at(active_bg_key);
+                    auto draw_bg_tex = [&](const GpuTextureEntry& tex, const unitas::Color& col) {
+                        if (col.a <= 0.002f || tex.width == 0u || tex.height == 0u) return;
                         const float src_aspect =
                             static_cast<float>(tex.width) / static_cast<float>(tex.height);
                         const float dst_aspect = vw / vh;
@@ -1146,8 +1776,55 @@ int main(int argc, char** argv) {
                             tex.handle,
                             unitas::Rect{qx, qy, qw, qh},
                             unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                            unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
+                            col,
                         });
+                    };
+                    if (!bg_materials.empty()) {
+                        for (const auto* mat : bg_materials) {
+                            const auto* main_nat = obj_bridge.get_material_texture(mat, "_MainTex");
+                            const auto* trans_nat =
+                                obj_bridge.get_material_texture(mat, "_TransitionTex");
+                            const float progress = std::clamp(
+                                obj_bridge.get_material_float(mat, "_TransitionProgress")
+                                    .value_or(0.0f),
+                                0.0f, 1.0f);
+                            auto tint_opt = obj_bridge.get_material_color(mat, "_TintColor");
+                            if (!tint_opt) tint_opt = obj_bridge.get_material_color(mat, "_Color");
+                            unitas::Color tint =
+                                tint_opt.value_or(unitas::Color{1.0f, 1.0f, 1.0f, 1.0f});
+                            if (!tint_opt) {
+                                if (auto op = obj_bridge.get_material_float(mat, "_Opacity")) {
+                                    tint.a = std::clamp(op.value(), 0.0f, 1.0f);
+                                }
+                            }
+                            tint.a = std::clamp(tint.a, 0.0f, 1.0f);
+                            if (tint.a <= 0.002f) continue;
+                            auto lookup_tex = [&](const unitas::NativeAssetObject* tn)
+                                -> const GpuTextureEntry* {
+                                if (!tn || tn->file_key.empty() || tn->path_id == 0) return nullptr;
+                                const auto* e = ensure_gpu_texture(tn->file_key, tn->path_id, -1);
+                                return (e && e->width >= 256u && e->height >= 256u) ? e : nullptr;
+                            };
+                            const auto* main_e = lookup_tex(main_nat);
+                            const auto* trans_e = lookup_tex(trans_nat);
+                            if (trans_e && progress >= 0.999f) {
+                                draw_bg_tex(*trans_e, tint);
+                            } else if (trans_e && progress > 0.001f) {
+                                if (main_e) {
+                                    draw_bg_tex(*main_e,
+                                                unitas::Color{tint.r, tint.g, tint.b,
+                                                              tint.a * (1.0f - progress)});
+                                }
+                                draw_bg_tex(*trans_e,
+                                            unitas::Color{tint.r, tint.g, tint.b,
+                                                          tint.a * progress});
+                            } else if (main_e) {
+                                draw_bg_tex(*main_e, tint);
+                            }
+                        }
+                    } else if (!active_bg_key.empty()) {
+                        draw_bg_tex(gpu_textures.at(active_bg_key),
+                                    unitas::Color{1.0f, 1.0f, 1.0f, 1.0f});
                     }
 
                     // World-space 2D SpriteRenderer pass (class_id == 212) projected through the
@@ -1416,22 +2093,34 @@ int main(int argc, char** argv) {
                     };
 
                     auto measure_cached_text = [&](const std::string& raw_text, float px_size,
-                                                   float max_w) -> unitas::Vec2 {
+                                                   float max_w,
+                                                   const unitas::NativeAssetObject* font_nat =
+                                                       nullptr) -> unitas::Vec2 {
                         const std::string clean = strip_rich_text_tags(raw_text);
                         if (clean.empty()) return unitas::Vec2{0.0f, 0.0f};
+                        const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
+                        const std::string norm_font = normalize_font_key(font_name);
+                        const bool has_ttf =
+                            !norm_font.empty() && font_registry.by_key.contains(norm_font);
+                        const TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
                         const uint32_t bpx =
                             static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
                         const uint32_t bmw =
                             (max_w > 16.0f) ? ((static_cast<uint32_t>(max_w) + 31u) & ~31u) : 0u;
                         const std::string key =
+                            (sdf ? ("sdf:" + sdf->name) : ("ct:" + norm_font)) + ":" +
                             std::to_string(bpx) + ":" + std::to_string(bmw) + ":" + clean;
                         if (auto it = text_size_cache.find(key); it != text_size_cache.end()) {
                             return it->second;
                         }
                         if (text_size_cache.size() > 512u) text_size_cache.clear();
-                        const unitas::Vec2 measured =
-                            measure_text_size_ct(clean, static_cast<float>(bpx),
-                                                 static_cast<float>(bmw));
+                        unitas::Vec2 measured{};
+                        if (!sdf || !sdf->measure(clean, static_cast<float>(bpx),
+                                                  static_cast<float>(bmw), measured)) {
+                            measured = measure_text_size_ct(clean, static_cast<float>(bpx),
+                                                            static_cast<float>(bmw),
+                                                            &font_registry, font_name);
+                        }
                         text_size_cache.emplace(key, measured);
                         return measured;
                     };
@@ -1544,7 +2233,8 @@ int main(int argc, char** argv) {
                                     ? (tr->size_delta.x * ui_scale)
                                     : (fallback_rect.width > 32.0f ? fallback_rect.width : 0.0f);
                             const unitas::Vec2 tsz =
-                                measure_cached_text(live, live_fs * ui_scale, max_tw);
+                                measure_cached_text(live, live_fs * ui_scale, max_tw,
+                                                    obj_bridge.read_live_ui_font(host, *txt_comp));
                             pw = (!stretched_x && tr->size_delta.x > 1.0f)
                                      ? std::max(nat.width, tsz.x)
                                      : tsz.x;
@@ -1958,9 +2648,12 @@ int main(int argc, char** argv) {
                                             std::max(14.0f, rect.height * 0.85f));
                                         const UiTextAlign align =
                                             map_text_alignment_full(live_al, is_tmp);
+                                        const auto* font_nat =
+                                            obj_bridge.read_live_ui_font(host, *comp);
                                         if (const auto* te = get_or_create_text_tex(
                                                 live, px, static_cast<uint32_t>(rect.width),
-                                                static_cast<uint32_t>(rect.height), align.horiz)) {
+                                                static_cast<uint32_t>(rect.height), align.horiz,
+                                                font_nat)) {
                                             float tw = static_cast<float>(te->width);
                                             float th = static_cast<float>(te->height);
                                             if (tw > rect.width || th > rect.height) {

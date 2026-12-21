@@ -789,6 +789,73 @@ Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
     return Result<MaterialAsset>::ok(std::move(out));
 }
 
+Result<FontAsset> decode_font(std::span<const uint8_t> payload, bool big_endian) {
+    // Public Unity Font (class_id 128) serialized layout (verified black-box on Unity 6000.3):
+    //   m_Name, m_LineSpacing(f32), m_DefaultMaterial(PPtr), m_FontSize(f32), m_Texture(PPtr),
+    //   m_AsciiStartOffset(i32), m_Tracking(f32), m_CharacterSpacing(i32), m_CharacterPadding(i32),
+    //   m_ConvertCase(i32), m_CharacterRects(vec<44B>), m_KerningValues(vec<8B>),
+    //   m_PixelScale(f32), m_FontData(vec<u8>, align4), optional m_Ascent/m_Descent/m_DefaultStyle/m_FontNames.
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    FontAsset out;
+    auto name_r = r.read_aligned_string();
+    auto line_sp_r = r.read_f32();
+    auto def_mat_r = read_pptr(r);
+    auto font_sz_r = r.read_f32();
+    auto tex_r = read_pptr(r);
+    if (!name_r || !line_sp_r || !def_mat_r || !font_sz_r || !tex_r) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font header");
+    }
+    out.name = std::move(name_r.value());
+    out.line_spacing = line_sp_r.value();
+    out.font_size = font_sz_r.value();
+
+    if (!r.read_i32() || !r.read_f32() || !r.read_i32() || !r.read_i32() || !r.read_i32()) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font metrics");
+    }
+    auto char_cnt = r.read_u32();
+    if (!char_cnt || char_cnt.value() > 100000u) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Invalid Font CharacterRects count");
+    }
+    const size_t char_bytes = static_cast<size_t>(char_cnt.value()) * 44u;
+    if (r.remaining() < char_bytes || !r.skip(char_bytes)) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font CharacterRects");
+    }
+    auto kern_cnt = r.read_u32();
+    if (!kern_cnt || kern_cnt.value() > 1000000u) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Invalid Font KerningValues count");
+    }
+    const size_t kern_bytes = static_cast<size_t>(kern_cnt.value()) * 8u;
+    if (r.remaining() < kern_bytes || !r.skip(kern_bytes)) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font KerningValues");
+    }
+    if (!r.read_f32()) { // m_PixelScale
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font pixel scale");
+    }
+    auto data_len = r.read_u32();
+    if (!data_len || data_len.value() > 64u * 1024u * 1024u || r.remaining() < data_len.value()) {
+        return Result<FontAsset>::fail(ErrorCode::FormatError, "Invalid Font m_FontData size");
+    }
+    if (data_len.value() > 0u) {
+        auto span = r.read_bytes(data_len.value());
+        if (!span) {
+            return Result<FontAsset>::fail(ErrorCode::FormatError, "Truncated Font m_FontData");
+        }
+        out.font_data.assign(span.value().begin(), span.value().end());
+    }
+    (void)r.align(4u);
+    if (r.remaining() >= 16u && r.read_f32() && r.read_f32() && r.read_u32()) {
+        if (auto fn_cnt = r.read_u32(); fn_cnt && fn_cnt.value() <= 256u) {
+            out.font_names.reserve(fn_cnt.value());
+            for (uint32_t i = 0; i < fn_cnt.value(); ++i) {
+                auto fn = r.read_aligned_string();
+                if (!fn) break;
+                out.font_names.push_back(std::move(fn.value()));
+            }
+        }
+    }
+    return Result<FontAsset>::ok(std::move(out));
+}
+
 const char* texture_format_name(int32_t fmt) noexcept {
     switch (fmt) {
         case 1: return "Alpha8";
