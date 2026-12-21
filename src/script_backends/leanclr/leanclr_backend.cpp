@@ -1323,6 +1323,28 @@ unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_get_array_data(unitas_script_host_t* host, unitas_vm_object_t array_obj,
+                                         const void** out_data, size_t* out_length,
+                                         size_t* out_elem_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || array_obj == UNITAS_VM_HANDLE_NULL || !out_data ||
+        !out_length || !out_elem_size) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* arr = reinterpret_cast<leanclr::vm::RtArray*>(static_cast<uintptr_t>(array_obj));
+    if (!arr || !arr->klass || !leanclr::vm::Class::is_array_or_szarray(arr->klass)) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    const int32_t len = leanclr::vm::Array::get_array_length(arr);
+    if (len < 0) {
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    *out_data = leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr);
+    *out_length = static_cast<size_t>(len);
+    *out_elem_size = leanclr::vm::Array::get_array_element_size(arr);
+    return UNITAS_SCRIPT_OK;
+}
+
 unitas_script_status_t lc_get_field_bytes(unitas_script_host_t* host, unitas_vm_object_t obj,
                                           const char* field_name_utf8, void* out_buf,
                                           size_t buf_size, size_t* out_size) {
@@ -2151,6 +2173,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_create_object_array,
     lc_create_object_array_from_type,
     lc_get_field_bytes,
+    lc_get_array_data,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

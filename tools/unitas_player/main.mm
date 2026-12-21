@@ -1009,6 +1009,7 @@ int main(int argc, char** argv) {
         uint32_t win_w = 1280u;
         uint32_t win_h = 720u;
 
+        std::vector<std::tuple<int, float, float>> auto_clicks;
         for (int i = 3; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg.starts_with("--frames=")) {
@@ -1023,6 +1024,13 @@ int main(int argc, char** argv) {
                 diag_go_name = parse_str_flag(arg, "--diag-go=");
             } else if (arg.starts_with("--invoke-beh=")) {
                 invoke_beh_spec = parse_str_flag(arg, "--invoke-beh=");
+            } else if (arg.starts_with("--click-norm=")) {
+                const std::string s = parse_str_flag(arg, "--click-norm=");
+                int cf = 0;
+                float nx = 0.5f, ny = 0.5f;
+                if (std::sscanf(s.c_str(), "%d:%f,%f", &cf, &nx, &ny) == 3) {
+                    auto_clicks.emplace_back(cf, nx, ny);
+                }
             } else if (arg.starts_with("--min-loading-ms=")) {
                 min_loading_ms = parse_int_flag(arg, "--min-loading-ms=", 600);
                 explicit_min_loading = true;
@@ -1861,6 +1869,357 @@ int main(int argc, char** argv) {
                                     unitas::Color{1.0f, 1.0f, 1.0f, 1.0f});
                     }
 
+                    // World-space 2D MeshRenderer pass (class_id == 23, e.g. Live2D Cubism / Spine)
+                    // collected per frame and interleaved with Canvases by (cam_depth, layer, order).
+                    struct CamInfo {
+                        const unitas::NativeAssetObject* cam = nullptr;
+                        float cx = 0.0f, cy = 0.0f, ortho_size = 5.0f, depth = 0.0f;
+                        int32_t culling_mask = -1;
+                        bool ortho = false;
+                    };
+                    struct Affine2D {
+                        float a = 1.0f, b = 0.0f, c = 0.0f, d = 1.0f, tx = 0.0f, ty = 0.0f;
+                        float wz = 0.0f;
+                    };
+                    auto compute_world_affine2d = [](const unitas::NativeAssetObject* go) -> Affine2D {
+                        std::vector<const unitas::NativeAssetObject*> chain;
+                        const auto* tr = go ? go->transform : nullptr;
+                        int guard = 0;
+                        while (tr && guard++ < 32) {
+                            chain.push_back(tr);
+                            tr = tr->parent;
+                        }
+                        Affine2D m{};
+                        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                            const auto* t = *it;
+                            const float ang = quat_to_screen_rotation_rad(t->local_rotation);
+                            const float cs = std::cos(ang);
+                            const float sn = std::sin(ang);
+                            const float la = cs * t->local_scale.x;
+                            const float lb = -sn * t->local_scale.y;
+                            const float lc = sn * t->local_scale.x;
+                            const float ld = cs * t->local_scale.y;
+                            const float ltx = t->local_position.x;
+                            const float lty = t->local_position.y;
+                            const float na = m.a * la + m.b * lc;
+                            const float nb = m.a * lb + m.b * ld;
+                            const float nc = m.c * la + m.d * lc;
+                            const float nd = m.c * lb + m.d * ld;
+                            const float ntx = m.a * ltx + m.b * lty + m.tx;
+                            const float nty = m.c * ltx + m.d * lty + m.ty;
+                            m.a = na;
+                            m.b = nb;
+                            m.c = nc;
+                            m.d = nd;
+                            m.tx = ntx;
+                            m.ty = nty;
+                            m.wz += t->local_position.z;
+                        }
+                        return m;
+                    };
+                    auto is_hierarchy_active = [](const unitas::NativeAssetObject* go) -> bool {
+                        if (!go || !go->active_self || go->is_prefab_template) return false;
+                        const auto* tr = go->transform ? go->transform->parent : nullptr;
+                        int g = 0;
+                        while (tr && g++ < 32) {
+                            if (tr->owner_go && !tr->owner_go->active_self) return false;
+                            tr = tr->parent;
+                        }
+                        return true;
+                    };
+                    std::vector<CamInfo> active_cams;
+                    for (const auto& up : obj_bridge.objects()) {
+                        const auto* c = up.get();
+                        if (!c || c->class_id != 20 || !c->enabled || !is_hierarchy_active(c->owner_go)) {
+                            continue;
+                        }
+                        const Affine2D wm = compute_world_affine2d(c->owner_go);
+                        active_cams.push_back(CamInfo{
+                            c, wm.tx, wm.ty,
+                            (c->cam_ortho && c->cam_ortho_size > 0.01f) ? c->cam_ortho_size : 5.0f,
+                            c->cam_depth, c->cam_culling_mask, c->cam_ortho});
+                    }
+                    struct WorldMeshItem {
+                        const unitas::NativeAssetObject* mr = nullptr;
+                        const unitas::UnityObjectBridge::NativeMeshData* md = nullptr;
+                        const unitas::NativeAssetObject* mat = nullptr;
+                        const unitas::NativeAssetObject* tex = nullptr;
+                        CamInfo cam{};
+                        Affine2D world{};
+                        float opacity = 1.0f;
+                        int32_t sort_order = 0;
+                        unitas::Color color{1.0f, 1.0f, 1.0f, 1.0f};
+                        unitas::BlendMode blend = unitas::BlendMode::Alpha;
+                    };
+                    auto try_cubism_fallback = [&](const unitas::NativeAssetObject* go,
+                                                   const unitas::NativeAssetObject*& out_mesh,
+                                                   const unitas::NativeAssetObject*& out_tex,
+                                                   std::optional<float>& out_opacity,
+                                                   std::optional<unitas::Color>& out_color,
+                                                   std::optional<int32_t>& out_blend,
+                                                   std::optional<int32_t>& out_sort) {
+                        if (!go || !host->vtable->resolve_handle ||
+                            !host->vtable->get_object_class || !host->vtable->find_method ||
+                            !host->vtable->invoke_method || !host->vtable->get_field_ptr) {
+                            return;
+                        }
+                        for (const auto* cc : go->components) {
+                            if (!cc || cc->gc_handle == UNITAS_VM_HANDLE_NULL ||
+                                cc->script_full_name.find("CubismRenderer") == std::string::npos) {
+                                continue;
+                            }
+                            unitas_vm_object_t co = UNITAS_VM_HANDLE_NULL;
+                            unitas_vm_class_t ccls = UNITAS_VM_HANDLE_NULL;
+                            if (host->vtable->resolve_handle(host, cc->gc_handle, &co) !=
+                                    UNITAS_SCRIPT_OK ||
+                                !co ||
+                                host->vtable->get_object_class(host, co, &ccls) !=
+                                    UNITAS_SCRIPT_OK ||
+                                !ccls) {
+                                continue;
+                            }
+                            auto call_obj_nat =
+                                [&](const char* mn) -> const unitas::NativeAssetObject* {
+                                unitas_vm_method_t mm = UNITAS_VM_HANDLE_NULL;
+                                if (host->vtable->find_method(host, ccls, mn, 0u, &mm) !=
+                                        UNITAS_SCRIPT_OK ||
+                                    !mm) {
+                                    return nullptr;
+                                }
+                                unitas_value_t rv{};
+                                char eb[128] = {};
+                                unitas_error_buf_t e{eb, sizeof(eb)};
+                                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv,
+                                                                &e) != UNITAS_SCRIPT_OK ||
+                                    rv.kind != UNITAS_VAL_OBJECT || !rv.as.obj) {
+                                    return nullptr;
+                                }
+                                void* cp = nullptr;
+                                if (host->vtable->get_field_ptr(host, rv.as.obj, "m_CachedPtr",
+                                                                &cp) != UNITAS_SCRIPT_OK ||
+                                    !cp) {
+                                    return nullptr;
+                                }
+                                return obj_bridge.find_native(cp);
+                            };
+                            if (!out_mesh) out_mesh = call_obj_nat("get_Mesh");
+                            if (!out_tex) out_tex = call_obj_nat("get_MainTexture");
+                            unitas_vm_method_t mm = UNITAS_VM_HANDLE_NULL;
+                            char eb[128] = {};
+                            unitas_error_buf_t e{eb, sizeof(eb)};
+                            unitas_value_t rv{};
+                            if (!out_opacity &&
+                                host->vtable->find_method(host, ccls, "get_Opacity", 0u, &mm) ==
+                                    UNITAS_SCRIPT_OK &&
+                                mm &&
+                                host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                                    UNITAS_SCRIPT_OK &&
+                                rv.kind == UNITAS_VAL_F32) {
+                                out_opacity = rv.as.f32;
+                            }
+                            if (!out_color &&
+                                host->vtable->find_method(host, ccls, "get_Color", 0u, &mm) ==
+                                    UNITAS_SCRIPT_OK &&
+                                mm &&
+                                host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                                    UNITAS_SCRIPT_OK &&
+                                rv.kind == UNITAS_VAL_VEC4) {
+                                out_color =
+                                    unitas::Color{rv.as.v4.x, rv.as.v4.y, rv.as.v4.z, rv.as.v4.w};
+                            }
+                            if (!out_blend &&
+                                host->vtable->find_method(host, ccls, "get_BlendMode", 0u, &mm) ==
+                                    UNITAS_SCRIPT_OK &&
+                                mm &&
+                                host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                                    UNITAS_SCRIPT_OK &&
+                                rv.kind == UNITAS_VAL_I32) {
+                                out_blend = rv.as.i32;
+                            }
+                            if (!out_sort) {
+                                if (host->vtable->find_method(host, ccls, "get_SortingOrder", 0u,
+                                                              &mm) == UNITAS_SCRIPT_OK &&
+                                    mm &&
+                                    host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv,
+                                                                &e) == UNITAS_SCRIPT_OK &&
+                                    rv.kind == UNITAS_VAL_I32) {
+                                    out_sort = rv.as.i32;
+                                }
+                            }
+                            if (!out_sort || out_sort.value() == 0) {
+                                for (const auto* dc : go->components) {
+                                    if (!dc || dc->gc_handle == UNITAS_VM_HANDLE_NULL ||
+                                        dc->script_full_name.find("CubismDrawable") ==
+                                            std::string::npos) {
+                                        continue;
+                                    }
+                                    unitas_vm_object_t dco = UNITAS_VM_HANDLE_NULL;
+                                    unitas_vm_class_t dcls = UNITAS_VM_HANDLE_NULL;
+                                    unitas_vm_method_t dmm = UNITAS_VM_HANDLE_NULL;
+                                    if (host->vtable->resolve_handle(host, dc->gc_handle, &dco) ==
+                                            UNITAS_SCRIPT_OK &&
+                                        dco &&
+                                        host->vtable->get_object_class(host, dco, &dcls) ==
+                                            UNITAS_SCRIPT_OK &&
+                                        dcls &&
+                                        host->vtable->find_method(host, dcls, "get_RenderOrder", 0u,
+                                                                  &dmm) == UNITAS_SCRIPT_OK &&
+                                        dmm) {
+                                        unitas_value_t drv{};
+                                        if (host->vtable->invoke_method(host, dmm, dco, 0u, nullptr,
+                                                                        &drv, &e) ==
+                                                UNITAS_SCRIPT_OK &&
+                                            drv.kind == UNITAS_VAL_I32 && drv.as.i32 != 0) {
+                                            out_sort = drv.as.i32;
+                                        }
+                                    }
+                                    if ((!out_sort || out_sort.value() == 0) &&
+                                        host->vtable->find_method(host, dcls, "get_DrawOrder", 0u,
+                                                                  &dmm) == UNITAS_SCRIPT_OK &&
+                                        dmm) {
+                                        unitas_value_t drv{};
+                                        if (host->vtable->invoke_method(host, dmm, dco, 0u, nullptr,
+                                                                        &drv, &e) ==
+                                                UNITAS_SCRIPT_OK &&
+                                            drv.kind == UNITAS_VAL_I32 && drv.as.i32 != 0) {
+                                            out_sort = drv.as.i32;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    };
+                    std::vector<WorldMeshItem> world_meshes;
+                    for (const auto& up : obj_bridge.objects()) {
+                        const auto* mr = up.get();
+                        if (!mr || mr->class_id != 23 || !mr->renderer_enabled ||
+                            !is_hierarchy_active(mr->owner_go)) {
+                            continue;
+                        }
+                        const auto* mesh_nat = obj_bridge.find_mesh_filter_mesh(mr->owner_go);
+                        const auto* mat = obj_bridge.get_renderer_material(mr);
+                        const auto* tex = obj_bridge.get_renderer_texture(mr, "_MainTex");
+                        std::optional<float> opt_op = obj_bridge.get_renderer_float(mr, "_Opacity");
+                        std::optional<unitas::Color> opt_col =
+                            obj_bridge.get_renderer_color(mr, "_Color");
+                        std::optional<int32_t> opt_blend;
+                        std::optional<int32_t> opt_sort;
+                        if (!mesh_nat || !tex) {
+                            try_cubism_fallback(mr->owner_go, mesh_nat, tex, opt_op, opt_col,
+                                                opt_blend, opt_sort);
+                        }
+                        if (!mesh_nat) continue;
+                        const auto* md = obj_bridge.get_mesh_data(mesh_nat);
+                        if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
+                        const float opacity = opt_op.value_or(1.0f);
+                        if (opacity <= 0.005f) continue;
+                        if (!tex || tex->class_id != 28) continue;
+                        const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
+                        // Skip Live2D mask-only stencil/render-texture draw passes.
+                        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) {
+                            continue;
+                        }
+                        unitas::BlendMode blend = unitas::BlendMode::Alpha;
+                        if (opt_blend.has_value()) {
+                            if (opt_blend.value() == 1) blend = unitas::BlendMode::Additive;
+                            else if (opt_blend.value() == 2) blend = unitas::BlendMode::Multiply;
+                        } else if (mlow.find("additive") != std::string::npos) {
+                            blend = unitas::BlendMode::Additive;
+                        } else if (mlow.find("multiply") != std::string::npos) {
+                            blend = unitas::BlendMode::Multiply;
+                        }
+                        const uint32_t layer_bit = 1u << (mr->owner_go->layer & 31u);
+                        CamInfo chosen{};
+                        bool found = false;
+                        for (const auto& ci : active_cams) {
+                            if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) == 0u) {
+                                continue;
+                            }
+                            if (!found || ci.depth < chosen.depth) {
+                                chosen = ci;
+                                found = true;
+                            }
+                        }
+                        if (!found) {
+                            for (const auto& ci : active_cams) {
+                                if (ci.ortho && (!found || ci.depth > chosen.depth)) {
+                                    chosen = ci;
+                                    found = true;
+                                }
+                            }
+                        }
+                        if (!found) continue;
+                        const unitas::Color col =
+                            opt_col.value_or(unitas::Color{1.0f, 1.0f, 1.0f, 1.0f});
+                        world_meshes.push_back(WorldMeshItem{
+                            mr, md, mat, tex, chosen, compute_world_affine2d(mr->owner_go),
+                            opacity, opt_sort.value_or(mr->sorting_order), col, blend});
+                    }
+                    std::stable_sort(world_meshes.begin(), world_meshes.end(),
+                                     [](const WorldMeshItem& a, const WorldMeshItem& b) {
+                                         if (std::fabs(a.cam.depth - b.cam.depth) > 1e-4f) {
+                                             return a.cam.depth < b.cam.depth;
+                                         }
+                                         if (a.mr->sorting_layer_id != b.mr->sorting_layer_id) {
+                                             return a.mr->sorting_layer_id < b.mr->sorting_layer_id;
+                                         }
+                                         if (a.sort_order != b.sort_order) {
+                                             return a.sort_order < b.sort_order;
+                                         }
+                                         return a.world.wz > b.world.wz;
+                                     });
+                    static bool s_logged_mesh = false;
+                    std::vector<unitas::Vertex2D> mesh_verts;
+                    size_t next_world_mesh = 0;
+                    auto draw_world_mesh = [&](const WorldMeshItem& wm) {
+                        const auto* te =
+                            ensure_gpu_texture(wm.tex->file_key, wm.tex->path_id, -1);
+                        if (!te) return;
+                        const float ppu = vh / (2.0f * wm.cam.ortho_size);
+                        const size_t vc = wm.md->positions.size();
+                        const bool has_uv = (wm.md->uvs.size() >= vc);
+                        const bool has_col = (wm.md->colors.size() >= vc);
+                        mesh_verts.resize(vc);
+                        for (size_t vi = 0; vi < vc; ++vi) {
+                            const auto& p = wm.md->positions[vi];
+                            const float wx = wm.world.a * p.x + wm.world.b * p.y + wm.world.tx;
+                            const float wy = wm.world.c * p.x + wm.world.d * p.y + wm.world.ty;
+                            const float sx = vw * 0.5f + (wx - wm.cam.cx) * ppu;
+                            const float sy = vh * 0.5f - (wy - wm.cam.cy) * ppu;
+                            const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
+                            const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
+                            const unitas::Color vc_col =
+                                has_col ? wm.md->colors[vi]
+                                        : unitas::Color{1.0f, 1.0f, 1.0f, 1.0f};
+                            mesh_verts[vi] = unitas::Vertex2D{
+                                sx, sy, u, v,
+                                unitas::Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
+                                              wm.color.b * vc_col.b,
+                                              wm.color.a * vc_col.a * wm.opacity}};
+                        }
+                        metal.draw_indexed_triangles(te->handle, mesh_verts, wm.md->indices,
+                                                     wm.blend);
+                        if (!s_logged_mesh) {
+                            s_logged_mesh = true;
+                            float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
+                            for (const auto& mv : mesh_verts) {
+                                mnx = std::min(mnx, mv.x);
+                                mxx = std::max(mxx, mv.x);
+                                mny = std::min(mny, mv.y);
+                                mxy = std::max(mxy, mv.y);
+                            }
+                            std::printf("[MESH] first draw go=\"%s\" mat=\"%s\" tex=\"%s\" "
+                                        "verts=%zu idx=%zu cam_d=%.1f order=%d op=%.2f "
+                                        "rect=(%.0f,%.0f..%.0f,%.0f) count=%zu\n",
+                                        wm.mr->owner_go->name_utf8.c_str(),
+                                        wm.mat ? wm.mat->name_utf8.c_str() : "",
+                                        wm.tex->name_utf8.c_str(), vc, wm.md->indices.size(),
+                                        wm.cam.depth, wm.sort_order, wm.opacity, mnx, mny, mxx, mxy,
+                                        world_meshes.size());
+                        }
+                    };
                     // World-space 2D SpriteRenderer pass (class_id == 212) projected through the
                     // highest-depth active orthographic Camera (default orthoSize=5.0).
                     {
@@ -2846,6 +3205,21 @@ int main(int argc, char** argv) {
                     };
 
                     for (const auto& rc : root_canvases) {
+                        while (next_world_mesh < world_meshes.size()) {
+                            const auto& wm = world_meshes[next_world_mesh];
+                            bool before = false;
+                            if (std::fabs(wm.cam.depth - rc.cam_depth) > 1e-4f) {
+                                before = (wm.cam.depth < rc.cam_depth);
+                            } else if (wm.mr->sorting_layer_id != rc.sorting_layer_id) {
+                                before = (wm.mr->sorting_layer_id < rc.sorting_layer_id);
+                            } else if (wm.sort_order != rc.sorting_order) {
+                                before = (wm.sort_order < rc.sorting_order);
+                            }
+                            if (!before) break;
+                            flush_ui_quads();
+                            draw_world_mesh(wm);
+                            ++next_world_mesh;
+                        }
                         ui_scale = vh / 1080.0f;
                         for (const auto* c : rc.go->components) {
                             if (c && c->class_id == 114 && c->enabled &&
@@ -2864,6 +3238,11 @@ int main(int argc, char** argv) {
                                 rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false,
                                 true);
                     }
+                    while (next_world_mesh < world_meshes.size()) {
+                        flush_ui_quads();
+                        draw_world_mesh(world_meshes[next_world_mesh]);
+                        ++next_world_mesh;
+                    }
                     if (!deferred_overlays.empty()) {
                         std::stable_sort(deferred_overlays.begin(), deferred_overlays.end(),
                                          [](const DeferredOverlayCanvas& a,
@@ -2878,6 +3257,36 @@ int main(int argc, char** argv) {
                         }
                     }
                     flush_ui_quads();
+                    if (auto_clicks.size() > 0 && !splash_active) {
+                        for (const auto& [cf, nx, ny] : auto_clicks) {
+                            if (cf == frame_idx) {
+                                const float cx = nx * vw;
+                                const float cy = ny * vh;
+                                for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
+                                    const auto& rc = it->rect;
+                                    if (cx >= rc.x && cx <= rc.x + rc.width && cy >= rc.y &&
+                                        cy <= rc.y + rc.height) {
+                                        if (it->btn_comp) {
+                                            err_buf[0] = '\0';
+                                            const bool ok =
+                                                it->is_pointer_only
+                                                    ? obj_bridge.invoke_pointer_handler(
+                                                          host, it->btn_comp, &err)
+                                                    : obj_bridge.invoke_button_click(
+                                                          host, it->btn_comp, &err);
+                                            ++button_clicks;
+                                            std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
+                                                        it->is_pointer_only ? "Pointer.Click"
+                                                                            : "Button.onClick",
+                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
+                                            if (it->is_pointer_only) continue;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (ui_quad_total != last_ui_quads || ui_text_count != last_ui_texts ||
                         ui_button_count != last_buttons ||
                         ui_nine_slice_count != last_nine_slices) {

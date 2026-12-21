@@ -60,8 +60,10 @@ struct QuadVertex {
 struct MetalRenderBackend::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLRenderPipelineState> pipeline_rgba = nil;
-    id<MTLRenderPipelineState> pipeline_bgra = nil;
+    id<MTLRenderPipelineState> pipeline_rgba[3]{nil, nil, nil};
+    id<MTLRenderPipelineState> pipeline_bgra[3]{nil, nil, nil};
+    bool target_is_bgra = false;
+    BlendMode active_blend = BlendMode::Alpha;
     id<MTLSamplerState> sampler = nil;
     id<MTLTexture> color_target = nil;
     CAMetalLayer* metal_layer = nil;
@@ -147,24 +149,45 @@ Result<void> MetalRenderBackend::initialize(uint32_t width, uint32_t height) {
         pd.colorAttachments[0].blendingEnabled = YES;
         pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
         pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
-        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-
-        impl_->pipeline_rgba = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!impl_->pipeline_rgba) {
-            const char* msg = err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
-            return Result<void>::fail(ErrorCode::InternalError,
-                                      std::string("Metal RGBA PSO creation failed: ") + msg);
-        }
-
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        impl_->pipeline_bgra = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!impl_->pipeline_bgra) {
-            const char* msg = err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
-            return Result<void>::fail(ErrorCode::InternalError,
-                                      std::string("Metal BGRA PSO creation failed: ") + msg);
+        const BlendMode modes[3]{BlendMode::Alpha, BlendMode::Additive, BlendMode::Multiply};
+        for (int mi = 0; mi < 3; ++mi) {
+            if (modes[mi] == BlendMode::Alpha) {
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
+                pd.colorAttachments[0].destinationRGBBlendFactor =
+                    MTLBlendFactorOneMinusSourceAlpha;
+                pd.colorAttachments[0].destinationAlphaBlendFactor =
+                    MTLBlendFactorOneMinusSourceAlpha;
+            } else if (modes[mi] == BlendMode::Additive) {
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            } else {
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                pd.colorAttachments[0].destinationRGBBlendFactor =
+                    MTLBlendFactorOneMinusSourceAlpha;
+                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            }
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            impl_->pipeline_rgba[mi] =
+                [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
+            if (!impl_->pipeline_rgba[mi]) {
+                const char* msg =
+                    err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
+                return Result<void>::fail(ErrorCode::InternalError,
+                                          std::string("Metal RGBA PSO creation failed: ") + msg);
+            }
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            impl_->pipeline_bgra[mi] =
+                [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
+            if (!impl_->pipeline_bgra[mi]) {
+                const char* msg =
+                    err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
+                return Result<void>::fail(ErrorCode::InternalError,
+                                          std::string("Metal BGRA PSO creation failed: ") + msg);
+            }
         }
 
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
@@ -279,7 +302,7 @@ void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
     }
     @autoreleasepool {
         id<MTLTexture> target = nil;
-        id<MTLRenderPipelineState> pso = impl_->pipeline_rgba;
+        bool is_bgra = false;
         impl_->active_drawable = nil;
         if (impl_->metal_layer) {
             id<CAMetalDrawable> drawable = [impl_->metal_layer nextDrawable];
@@ -288,14 +311,18 @@ void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
             }
             impl_->active_drawable = drawable;
             target = drawable.texture;
-            pso = impl_->pipeline_bgra;
+            is_bgra = true;
         } else {
             target = impl_->color_target;
         }
+        id<MTLRenderPipelineState> pso =
+            is_bgra ? impl_->pipeline_bgra[0] : impl_->pipeline_rgba[0];
         if (!target || !pso) {
             impl_->active_drawable = nil;
             return;
         }
+        impl_->target_is_bgra = is_bgra;
+        impl_->active_blend = BlendMode::Alpha;
         impl_->active_cmd = [impl_->queue commandBuffer];
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
@@ -396,9 +423,67 @@ void MetalRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
         {px[2], py[2], u1, v1, r, g, b, a},
         {px[3], py[3], u0, v1, r, g, b, a},
     };
+    if (impl_->active_blend != BlendMode::Alpha) {
+        impl_->active_blend = BlendMode::Alpha;
+        id<MTLRenderPipelineState> pso =
+            impl_->target_is_bgra ? impl_->pipeline_bgra[0] : impl_->pipeline_rgba[0];
+        if (pso) [impl_->active_enc setRenderPipelineState:pso];
+    }
     [impl_->active_enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
     [impl_->active_enc setFragmentTexture:tex atIndex:0];
     [impl_->active_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+}
+
+void MetalRenderBackend::draw_indexed_triangles(TextureHandle texture,
+                                                std::span<const Vertex2D> vertices,
+                                                std::span<const uint32_t> indices,
+                                                BlendMode blend) {
+    if (!impl_->active_enc || impl_->scissor_empty || vertices.empty() || indices.size() < 3u) {
+        return;
+    }
+    const size_t tri_indices = (indices.size() / 3u) * 3u;
+    if (tri_indices == 0u) return;
+    id<MTLTexture> tex = impl_->white_fallback;
+    if (texture != kNullTextureHandle) {
+        if (auto it = impl_->textures.find(texture); it != impl_->textures.end()) {
+            tex = it->second;
+        }
+    }
+    const int bi = static_cast<int>(blend);
+    if (bi >= 0 && bi < 3 && impl_->active_blend != blend) {
+        impl_->active_blend = blend;
+        id<MTLRenderPipelineState> pso =
+            impl_->target_is_bgra ? impl_->pipeline_bgra[bi] : impl_->pipeline_rgba[bi];
+        if (pso) [impl_->active_enc setRenderPipelineState:pso];
+    }
+    const size_t vcount = vertices.size();
+    for (size_t i = 0; i < tri_indices; ++i) {
+        if (indices[i] >= vcount) return;
+    }
+    static_assert(sizeof(Vertex2D) == sizeof(QuadVertex), "Vertex2D layout must match QuadVertex");
+    const size_t vbytes = vcount * sizeof(Vertex2D);
+    const size_t ibytes = tri_indices * sizeof(uint32_t);
+    @autoreleasepool {
+        if (vbytes <= 4096u) {
+            [impl_->active_enc setVertexBytes:vertices.data() length:vbytes atIndex:0];
+        } else {
+            id<MTLBuffer> vbuf = [impl_->device newBufferWithBytes:vertices.data()
+                                                            length:vbytes
+                                                           options:MTLResourceStorageModeShared];
+            if (!vbuf) return;
+            [impl_->active_enc setVertexBuffer:vbuf offset:0 atIndex:0];
+        }
+        id<MTLBuffer> ibuf = [impl_->device newBufferWithBytes:indices.data()
+                                                        length:ibytes
+                                                       options:MTLResourceStorageModeShared];
+        if (!ibuf) return;
+        [impl_->active_enc setFragmentTexture:tex atIndex:0];
+        [impl_->active_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                      indexCount:tri_indices
+                                       indexType:MTLIndexTypeUInt32
+                                     indexBuffer:ibuf
+                               indexBufferOffset:0];
+    }
 }
 
 void MetalRenderBackend::end_frame() {
@@ -443,8 +528,10 @@ void MetalRenderBackend::shutdown() {
     impl_->white_fallback = nil;
     impl_->color_target = nil;
     impl_->sampler = nil;
-    impl_->pipeline_bgra = nil;
-    impl_->pipeline_rgba = nil;
+    for (int i = 0; i < 3; ++i) {
+        impl_->pipeline_bgra[i] = nil;
+        impl_->pipeline_rgba[i] = nil;
+    }
     impl_->queue = nil;
     impl_->device = nil;
 }

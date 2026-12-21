@@ -156,6 +156,10 @@ struct NativeAssetObject {
     bool is_dropdown = false;
     bool is_pointer_handler = false;
 
+    // MeshFilter / Renderer runtime bindings (class_id == 33 / 23 / 212).
+    NativeAssetObject* mesh_filter_mesh = nullptr;
+    std::vector<NativeAssetObject*> renderer_materials;
+
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
     bool is_prefab_template = false;
     bool awake_called = false;
@@ -260,6 +264,31 @@ public:
     [[nodiscard]] const NativeAssetObject* get_material_texture(
         const NativeAssetObject* mat, std::string_view name) const noexcept;
 
+    struct NativeMeshData {
+        std::vector<Vec3> positions;
+        std::vector<Vec2> uvs;
+        std::vector<Color> colors;
+        std::vector<uint32_t> indices;
+        int32_t submesh_count = 1;
+    };
+    struct NativePropBlock {
+        std::vector<std::pair<int32_t, float>> floats;
+        std::vector<std::pair<int32_t, int32_t>> ints;
+        std::vector<std::pair<int32_t, Color>> colors;
+        std::vector<std::pair<int32_t, const NativeAssetObject*>> textures;
+    };
+    [[nodiscard]] const NativeMeshData* get_mesh_data(const NativeAssetObject* mesh) const noexcept;
+    [[nodiscard]] const NativeAssetObject* find_mesh_filter_mesh(
+        const NativeAssetObject* go) const noexcept;
+    [[nodiscard]] std::optional<float> get_renderer_float(const NativeAssetObject* rend,
+                                                          std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<Color> get_renderer_color(const NativeAssetObject* rend,
+                                                          std::string_view name) const noexcept;
+    [[nodiscard]] const NativeAssetObject* get_renderer_texture(
+        const NativeAssetObject* rend, std::string_view name) const noexcept;
+    [[nodiscard]] const NativeAssetObject* get_renderer_material(
+        const NativeAssetObject* rend) const noexcept;
+
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
     [[nodiscard]] NativeAssetObject* find_native_mut(const void* cached_ptr) noexcept;
@@ -321,6 +350,9 @@ private:
     unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_renderer_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_mesh_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_mesh_filter_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_mesh_renderer_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_material_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_shader_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_font_ = UNITAS_VM_HANDLE_NULL;
@@ -338,6 +370,8 @@ private:
     std::unordered_map<const NativeAssetObject*,
                        std::vector<std::pair<int32_t, NativeAssetObject*>>>
         material_textures_;
+    std::unordered_map<const NativeAssetObject*, NativeMeshData> meshes_;
+    std::unordered_map<const NativeAssetObject*, NativePropBlock> renderer_mpbs_;
     std::unordered_map<std::string, int32_t> shader_prop_ids_;
     std::vector<std::string> shader_prop_names_;
     int32_t next_shader_prop_id_ = 1;

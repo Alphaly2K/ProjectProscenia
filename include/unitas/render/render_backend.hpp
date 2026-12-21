@@ -27,6 +27,20 @@ struct QuadDrawCmd {
     float rotation_rad = 0.0f; // Clockwise rotation in radians around quad center.
 };
 
+enum class BlendMode : uint8_t {
+    Alpha = 0,
+    Additive = 1,
+    Multiply = 2,
+};
+
+struct Vertex2D {
+    float x = 0.0f;
+    float y = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 // Abstract rendering boundary (implementations: NullRenderBackend, MetalRenderBackend;
 // future: VulkanRenderBackend). Zero platform GPU headers allowed in engine core.
 class RenderBackend {
@@ -43,6 +57,15 @@ public:
 
     virtual void begin_frame(const FrameClearParams& clear) = 0;
     virtual void draw_quad(const QuadDrawCmd& cmd) = 0;
+    // Optional indexed 2D triangle list submission in pixel space (origin top-left).
+    virtual void draw_indexed_triangles(TextureHandle texture, std::span<const Vertex2D> vertices,
+                                        std::span<const uint32_t> indices,
+                                        BlendMode blend = BlendMode::Alpha) {
+        (void)texture;
+        (void)vertices;
+        (void)indices;
+        (void)blend;
+    }
     // Optional clip rectangle in pixels (origin top-left); nullptr resets to full framebuffer.
     virtual void set_scissor_rect(const Rect* rect) { (void)rect; }
     virtual void end_frame() = 0;

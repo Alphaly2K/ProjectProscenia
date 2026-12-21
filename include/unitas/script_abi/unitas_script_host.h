@@ -405,6 +405,14 @@ typedef struct unitas_script_host_vtable {
         size_t buf_size,
         size_t *out_size
     );
+    /* Optional read-only view of a managed 1D array's contiguous element buffer (may be NULL). */
+    unitas_script_status_t (*get_array_data)(
+        unitas_script_host_t *host,
+        unitas_vm_object_t array_obj,
+        const void **out_data,
+        size_t *out_length,
+        size_t *out_elem_size
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

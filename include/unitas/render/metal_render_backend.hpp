@@ -26,6 +26,9 @@ public:
 
     void begin_frame(const FrameClearParams& clear) override;
     void draw_quad(const QuadDrawCmd& cmd) override;
+    void draw_indexed_triangles(TextureHandle texture, std::span<const Vertex2D> vertices,
+                                std::span<const uint32_t> indices,
+                                BlendMode blend = BlendMode::Alpha) override;
     void set_scissor_rect(const Rect* rect) override;
     void end_frame() override;
     [[nodiscard]] Result<std::vector<uint8_t>> readback_rgba8() override;

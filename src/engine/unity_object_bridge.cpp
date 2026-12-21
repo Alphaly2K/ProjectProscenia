@@ -527,6 +527,8 @@ void UnityObjectBridge::release_all(unitas_script_host_t* host) {
     coroutines_.clear();
     pending_async_ops_.clear();
     pending_video_events_.clear();
+    meshes_.clear();
+    renderer_mpbs_.clear();
     by_resource_key_.clear();
     by_asset_key_.clear();
     by_ptr_.clear();
@@ -1689,6 +1691,69 @@ const NativeAssetObject* UnityObjectBridge::get_material_texture(
     return nullptr;
 }
 
+const UnityObjectBridge::NativeMeshData* UnityObjectBridge::get_mesh_data(
+    const NativeAssetObject* mesh) const noexcept {
+    if (!mesh) return nullptr;
+    auto it = meshes_.find(mesh);
+    return (it != meshes_.end()) ? &it->second : nullptr;
+}
+
+const NativeAssetObject* UnityObjectBridge::find_mesh_filter_mesh(
+    const NativeAssetObject* go) const noexcept {
+    if (!go) return nullptr;
+    for (const auto* c : go->components) {
+        if (c && c->class_id == 33 && c->mesh_filter_mesh) {
+            return c->mesh_filter_mesh;
+        }
+    }
+    return nullptr;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_renderer_material(
+    const NativeAssetObject* rend) const noexcept {
+    if (!rend || rend->renderer_materials.empty()) return nullptr;
+    return rend->renderer_materials[0];
+}
+
+std::optional<float> UnityObjectBridge::get_renderer_float(const NativeAssetObject* rend,
+                                                           std::string_view name) const noexcept {
+    if (!rend) return std::nullopt;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.floats) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_float(get_renderer_material(rend), name);
+}
+
+std::optional<Color> UnityObjectBridge::get_renderer_color(const NativeAssetObject* rend,
+                                                           std::string_view name) const noexcept {
+    if (!rend) return std::nullopt;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.colors) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_color(get_renderer_material(rend), name);
+}
+
+const NativeAssetObject* UnityObjectBridge::get_renderer_texture(
+    const NativeAssetObject* rend, std::string_view name) const noexcept {
+    if (!rend) return nullptr;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.textures) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_texture(get_renderer_material(rend), name);
+}
+
 NativeAssetObject* UnityObjectBridge::attach_native(unitas_script_host_t* host,
                                                     unitas_vm_object_t vm_obj, int32_t class_id,
                                                     std::string name) {
@@ -2645,8 +2710,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     const int32_t cid = ref.object->class_id;
     bool use_clone_cache = false;
     if (clone_cache) {
-        if (cid == 1 || cid == 4 || cid == 20 || cid == 224 || cid == 222 || cid == 223 ||
-            cid == 225 || cid == 212) {
+        if (cid == 1 || cid == 4 || cid == 20 || cid == 23 || cid == 33 || cid == 224 ||
+            cid == 222 || cid == 223 || cid == 225 || cid == 212) {
             use_clone_cache = true;
         } else if (cid == 114) {
             if (auto mb_hdr = decode_mono_behaviour_header(ref.payload, be);
@@ -2870,6 +2935,9 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     else if (cid == 28) fallback_cls = cls_texture2d_;
     else if (cid == 213) fallback_cls = cls_sprite_;
     else if (cid == 212) fallback_cls = cls_sprite_renderer_;
+    else if (cid == 23) fallback_cls = cls_mesh_renderer_;
+    else if (cid == 33) fallback_cls = cls_mesh_filter_;
+    else if (cid == 43) fallback_cls = cls_mesh_;
     else if (cid == 21) fallback_cls = cls_material_;
     else if (cid == 48) fallback_cls = cls_shader_;
     else if (cid == 128) fallback_cls = cls_font_;
@@ -2963,6 +3031,34 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->canvas_interactable = cg.interactable;
                     nat->canvas_blocks_raycasts = cg.blocks_raycasts;
                     nat->canvas_ignore_parent_groups = cg.ignore_parent_groups;
+                }
+            } else if (cid == 23 || cid == 33) {
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                auto fid_r = r.read_i32();
+                auto pid_r = r.read_i64();
+                if (fid_r && pid_r && pid_r.value() != 0) {
+                    const PPtr go_pptr{fid_r.value(), pid_r.value()};
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pptr); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                               depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                        }
+                    }
+                }
+                if (cid == 33) {
+                    auto mfid_r = r.read_i32();
+                    auto mpid_r = r.read_i64();
+                    if (mfid_r && mpid_r && mpid_r.value() != 0) {
+                        const PPtr mesh_pptr{mfid_r.value(), mpid_r.value()};
+                        if (auto m_ref = assets_->resolve_pptr(*ref.file, mesh_pptr); m_ref) {
+                            if (auto m_nat = materialize_object(host, m_ref.value(), out_err,
+                                                                depth + 1, clone_cache);
+                                m_nat && m_nat.value()) {
+                                nat->mesh_filter_mesh = m_nat.value();
+                            }
+                        }
+                    }
                 }
             } else if (cid == 20) {
                 if (auto cm_r = decode_camera(ref.payload, be); cm_r) {
@@ -3129,6 +3225,15 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(unitas_script_host_t* host
                         cc->canvas_alpha = sc->canvas_alpha;
                         cc->canvas_interactable = sc->canvas_interactable;
                         cc->canvas_blocks_raycasts = sc->canvas_blocks_raycasts;
+                        cc->mesh_filter_mesh = sc->mesh_filter_mesh;
+                        cc->renderer_materials = sc->renderer_materials;
+                        cc->renderer_enabled = sc->renderer_enabled;
+                        cc->sorting_layer_id = sc->sorting_layer_id;
+                        cc->sorting_order = sc->sorting_order;
+                        cc->sr_sprite = sc->sr_sprite;
+                        cc->sr_color = sc->sr_color;
+                        cc->sr_flip_x = sc->sr_flip_x;
+                        cc->sr_flip_y = sc->sr_flip_y;
                         dst_go->components.push_back(cc);
                         orig_to_clone.emplace(sc, cc);
                         copied_pairs.emplace_back(s_obj, c_obj);
@@ -3259,6 +3364,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Sprite", &cls_sprite_);
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "SpriteRenderer",
                                        &cls_sprite_renderer_);
+        (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Mesh", &cls_mesh_);
+        (void)host->vtable->find_class(host, core_module_, "UnityEngine", "MeshFilter",
+                                       &cls_mesh_filter_);
+        (void)host->vtable->find_class(host, core_module_, "UnityEngine", "MeshRenderer",
+                                       &cls_mesh_renderer_);
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Material",
                                        &cls_material_);
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Shader",
@@ -4418,6 +4528,12 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 } else if (actual_cls == self->cls_sprite_renderer_ ||
                            (has_m("get_flipX", 0u) && has_m("get_sprite", 0u))) {
                     comp_nat->class_id = 212;
+                } else if (actual_cls == self->cls_mesh_filter_ ||
+                           has_m("get_sharedMesh", 0u)) {
+                    comp_nat->class_id = 33;
+                } else if (actual_cls == self->cls_mesh_renderer_ ||
+                           has_m("get_subMeshStartIndex", 0u)) {
+                    comp_nat->class_id = 23;
                 } else if (actual_cls == self->cls_camera_ || has_m("get_orthographicSize", 0u)) {
                     comp_nat->class_id = 20;
                 }
@@ -6470,7 +6586,33 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_OBJECT &&
             argv[0].as.obj != UNITAS_VM_HANDLE_NULL) {
-            (void)self->attach_native(h, argv[0].as.obj, 21, "Material");
+            std::string mname = "Material";
+            const NativeAssetObject* src_mat = nullptr;
+            if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+                src_mat = self->find_native(argv[1].as.ptr);
+                if (src_mat && src_mat->class_id == 21 && !src_mat->name_utf8.empty()) {
+                    mname = src_mat->name_utf8;
+                }
+            }
+            NativeAssetObject* dst_mat = self->attach_native(h, argv[0].as.obj, 21, mname);
+            if (src_mat && src_mat->class_id == 21 && dst_mat) {
+                if (auto it = self->material_textures_.find(src_mat);
+                    it != self->material_textures_.end()) {
+                    self->material_textures_[dst_mat] = it->second;
+                }
+                if (auto it = self->material_colors_.find(src_mat);
+                    it != self->material_colors_.end()) {
+                    self->material_colors_[dst_mat] = it->second;
+                }
+                if (auto it = self->material_floats_.find(src_mat);
+                    it != self->material_floats_.end()) {
+                    self->material_floats_[dst_mat] = it->second;
+                }
+                if (auto it = self->material_ints_.find(src_mat);
+                    it != self->material_ints_.end()) {
+                    self->material_ints_[dst_mat] = it->second;
+                }
+            }
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -6480,7 +6622,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                               unitas_error_buf_t*) -> unitas_script_status_t {
         if (out_res) {
             out_res->kind = UNITAS_VAL_PTR;
-            out_res->as.ptr = new uint64_t(1u);
+            out_res->as.ptr = new NativePropBlock();
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -6489,8 +6631,397 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                const unitas_value_t* argv, unitas_value_t*,
                                unitas_error_buf_t*) -> unitas_script_status_t {
         if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
-            delete static_cast<uint64_t*>(argv[0].as.ptr);
+            delete static_cast<NativePropBlock*>(argv[0].as.ptr);
         }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mpb_clear = [](void*, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
+                        unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* mpb = static_cast<NativePropBlock*>(argv[0].as.ptr);
+            mpb->floats.clear();
+            mpb->ints.clear();
+            mpb->colors.clear();
+            mpb->textures.clear();
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mpb_set_float = [](void*, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t*,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 3 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* mpb = static_cast<NativePropBlock*>(argv[0].as.ptr);
+            const int32_t pid = argv[1].as.i32;
+            const float val = argv[2].as.f32;
+            for (auto& kv : mpb->floats) {
+                if (kv.first == pid) {
+                    kv.second = val;
+                    return UNITAS_SCRIPT_OK;
+                }
+            }
+            mpb->floats.emplace_back(pid, val);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mpb_set_int = [](void*, unitas_script_host_t*, uint32_t argc, const unitas_value_t* argv,
+                          unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 3 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* mpb = static_cast<NativePropBlock*>(argv[0].as.ptr);
+            const int32_t pid = argv[1].as.i32;
+            const int32_t val = argv[2].as.i32;
+            for (auto& kv : mpb->ints) {
+                if (kv.first == pid) {
+                    kv.second = val;
+                    return UNITAS_SCRIPT_OK;
+                }
+            }
+            mpb->ints.emplace_back(pid, val);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mpb_set_color = [](void*, unitas_script_host_t*, uint32_t argc,
+                            const unitas_value_t* argv, unitas_value_t*,
+                            unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 3 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr &&
+            argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            auto* mpb = static_cast<NativePropBlock*>(argv[0].as.ptr);
+            const int32_t pid = argv[1].as.i32;
+            Color col{};
+            std::memcpy(&col, argv[2].as.ptr, sizeof(col));
+            for (auto& kv : mpb->colors) {
+                if (kv.first == pid) {
+                    kv.second = col;
+                    return UNITAS_SCRIPT_OK;
+                }
+            }
+            mpb->colors.emplace_back(pid, col);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mpb_set_texture = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                              const unitas_value_t* argv, unitas_value_t*,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 3 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            auto* mpb = static_cast<NativePropBlock*>(argv[0].as.ptr);
+            const int32_t pid = argv[1].as.i32;
+            const NativeAssetObject* tex =
+                (argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr)
+                    ? self->find_native(argv[2].as.ptr)
+                    : nullptr;
+            for (auto& kv : mpb->textures) {
+                if (kv.first == pid) {
+                    kv.second = tex;
+                    return UNITAS_SCRIPT_OK;
+                }
+            }
+            mpb->textures.emplace_back(pid, tex);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mesh_clear = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                         const unitas_value_t* argv, unitas_value_t*,
+                         unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* m = self->find_native(argv[0].as.ptr)) {
+                auto& md = self->meshes_[m];
+                md.positions.clear();
+                md.uvs.clear();
+                md.colors.clear();
+                md.indices.clear();
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mesh_set_channel = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->get_array_data || argc < 5 ||
+            argv[0].kind != UNITAS_VAL_PTR || argv[4].kind != UNITAS_VAL_OBJECT ||
+            argv[4].as.obj == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* m = self->find_native(argv[0].as.ptr);
+        if (!m) return UNITAS_SCRIPT_OK;
+        const int32_t channel = argv[1].as.i32;
+        const int32_t fmt = argv[2].as.i32;
+        const int32_t dim = argv[3].as.i32;
+        const void* raw = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, argv[4].as.obj, &raw, &len, &esz) != UNITAS_SCRIPT_OK ||
+            !raw || len == 0) {
+            return UNITAS_SCRIPT_OK;
+        }
+        size_t start = 0;
+        size_t count = len;
+        if (argc >= 8 && argv[6].kind == UNITAS_VAL_I32 && argv[7].kind == UNITAS_VAL_I32) {
+            if (argv[6].as.i32 > 0) start = static_cast<size_t>(argv[6].as.i32);
+            if (argv[7].as.i32 >= 0) count = static_cast<size_t>(argv[7].as.i32);
+            if (start > len) return UNITAS_SCRIPT_OK;
+            if (count > len - start) count = len - start;
+        }
+        auto& md = self->meshes_[m];
+        const auto* bytes = static_cast<const uint8_t*>(raw) + start * esz;
+        if (channel == 0 && fmt == 0 && dim == 3 && esz == sizeof(Vec3)) {
+            md.positions.resize(count);
+            std::memcpy(md.positions.data(), bytes, count * sizeof(Vec3));
+        } else if (channel == 4 && fmt == 0 && dim == 2 && esz == sizeof(Vec2)) {
+            md.uvs.resize(count);
+            std::memcpy(md.uvs.data(), bytes, count * sizeof(Vec2));
+        } else if (channel == 3 && fmt == 0 && dim == 4 && esz == sizeof(Color)) {
+            md.colors.resize(count);
+            std::memcpy(md.colors.data(), bytes, count * sizeof(Color));
+        } else if (channel == 3 && fmt == 2 && dim == 4 && esz == 4u) {
+            md.colors.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                md.colors[i] = Color{static_cast<float>(bytes[i * 4 + 0]) / 255.0f,
+                                     static_cast<float>(bytes[i * 4 + 1]) / 255.0f,
+                                     static_cast<float>(bytes[i * 4 + 2]) / 255.0f,
+                                     static_cast<float>(bytes[i * 4 + 3]) / 255.0f};
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mesh_set_indices = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->get_array_data || argc < 5 ||
+            argv[0].kind != UNITAS_VAL_PTR || argv[4].kind != UNITAS_VAL_OBJECT ||
+            argv[4].as.obj == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* m = self->find_native(argv[0].as.ptr);
+        if (!m) return UNITAS_SCRIPT_OK;
+        const void* raw = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, argv[4].as.obj, &raw, &len, &esz) != UNITAS_SCRIPT_OK ||
+            !raw) {
+            return UNITAS_SCRIPT_OK;
+        }
+        size_t start = 0;
+        size_t count = len;
+        if (argc >= 7 && argv[5].kind == UNITAS_VAL_I32 && argv[6].kind == UNITAS_VAL_I32) {
+            if (argv[5].as.i32 > 0) start = static_cast<size_t>(argv[5].as.i32);
+            if (argv[6].as.i32 >= 0) count = static_cast<size_t>(argv[6].as.i32);
+            if (start > len) return UNITAS_SCRIPT_OK;
+            if (count > len - start) count = len - start;
+        }
+        auto& md = self->meshes_[m];
+        const auto* bytes = static_cast<const uint8_t*>(raw) + start * esz;
+        md.indices.resize(count);
+        if (esz == 2u) {
+            const auto* s16 = reinterpret_cast<const uint16_t*>(bytes);
+            for (size_t i = 0; i < count; ++i) md.indices[i] = static_cast<uint32_t>(s16[i]);
+        } else if (esz == 4u) {
+            std::memcpy(md.indices.data(), bytes, count * sizeof(uint32_t));
+        } else {
+            md.indices.clear();
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mesh_get_vcount = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                              const unitas_value_t* argv, unitas_value_t* out_res,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t vc = 0;
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* md = self->get_mesh_data(self->find_native(argv[0].as.ptr))) {
+                vc = static_cast<int32_t>(md->positions.size());
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = vc;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mesh_get_icount = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                              const unitas_value_t* argv, unitas_value_t* out_res,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t ic = 0;
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* md = self->get_mesh_data(self->find_native(argv[0].as.ptr))) {
+                ic = static_cast<int32_t>(md->indices.size());
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = ic;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mf_set_mesh = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t*,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* mf = self->find_native_mut(argv[0].as.ptr)) {
+                mf->mesh_filter_mesh = (argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr)
+                                           ? self->find_native_mut(argv[1].as.ptr)
+                                           : nullptr;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mf_get_mesh = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && out_res &&
+            h->vtable->get_gc_handle_intptr) {
+            const auto* mf = self->find_native(argv[0].as.ptr);
+            const auto* m = mf ? mf->mesh_filter_mesh : nullptr;
+            if (m && m->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                void* p = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, m->gc_handle, &p) == UNITAS_SCRIPT_OK) {
+                    out_res->as.ptr = p;
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_set_material = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (auto* r = self->find_native_mut(argv[0].as.ptr)) {
+                auto* mat = (argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr)
+                                ? self->find_native_mut(argv[1].as.ptr)
+                                : nullptr;
+                r->renderer_materials.clear();
+                if (mat) r->renderer_materials.push_back(mat);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_get_material = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && out_res &&
+            h->vtable->get_gc_handle_intptr) {
+            const auto* r = self->find_native(argv[0].as.ptr);
+            const auto* mat = self->get_renderer_material(r);
+            if (mat && mat->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                void* p = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, mat->gc_handle, &p) == UNITAS_SCRIPT_OK) {
+                    out_res->as.ptr = p;
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_set_material_array = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t*,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->get_array_data || !h->vtable->get_field_ptr || argc < 2 ||
+            argv[0].kind != UNITAS_VAL_PTR || argv[1].kind != UNITAS_VAL_OBJECT ||
+            argv[1].as.obj == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        auto* r = self->find_native_mut(argv[0].as.ptr);
+        if (!r) return UNITAS_SCRIPT_OK;
+        const void* raw = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, argv[1].as.obj, &raw, &len, &esz) != UNITAS_SCRIPT_OK ||
+            !raw || esz != sizeof(void*)) {
+            return UNITAS_SCRIPT_OK;
+        }
+        r->renderer_materials.clear();
+        const auto* ptrs = static_cast<void* const*>(raw);
+        for (size_t i = 0; i < len; ++i) {
+            if (!ptrs[i]) {
+                r->renderer_materials.push_back(nullptr);
+                continue;
+            }
+            void* cached = nullptr;
+            if (h->vtable->get_field_ptr(
+                    h, static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(ptrs[i])),
+                    "m_CachedPtr", &cached) == UNITAS_SCRIPT_OK &&
+                cached) {
+                r->renderer_materials.push_back(self->find_native_mut(cached));
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_get_material_array = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t* out_res,
+                                      unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->create_object_array || !h->vtable->resolve_handle ||
+            argc < 1 || argv[0].kind != UNITAS_VAL_PTR || !out_res) {
+            if (out_res) {
+                out_res->kind = UNITAS_VAL_OBJECT;
+                out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+            }
+            return UNITAS_SCRIPT_OK;
+        }
+        std::vector<unitas_vm_object_t> items;
+        if (const auto* r = self->find_native(argv[0].as.ptr)) {
+            for (const auto* mat : r->renderer_materials) {
+                unitas_vm_object_t mo = UNITAS_VM_HANDLE_NULL;
+                if (mat && mat->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                    (void)h->vtable->resolve_handle(h, mat->gc_handle, &mo);
+                }
+                items.push_back(mo);
+            }
+        }
+        unitas_vm_object_t arr = UNITAS_VM_HANDLE_NULL;
+        (void)h->vtable->create_object_array(h, self->cls_material_,
+                                             items.empty() ? nullptr : items.data(), items.size(),
+                                             &arr, out_err);
+        out_res->kind = UNITAS_VAL_OBJECT;
+        out_res->as.obj = arr;
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_set_mpb = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2 || argv[0].kind != UNITAS_VAL_PTR) return UNITAS_SCRIPT_OK;
+        const auto* r = self->find_native(argv[0].as.ptr);
+        if (!r) return UNITAS_SCRIPT_OK;
+        if (argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
+            self->renderer_mpbs_[r] = *static_cast<const NativePropBlock*>(argv[1].as.ptr);
+        } else {
+            self->renderer_mpbs_.erase(r);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rend_get_mpb = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2 || argv[0].kind != UNITAS_VAL_PTR ||
+            argv[1].kind != UNITAS_VAL_PTR || !argv[1].as.ptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* r = self->find_native(argv[0].as.ptr);
+        auto* dst = static_cast<NativePropBlock*>(argv[1].as.ptr);
+        if (r) {
+            if (auto it = self->renderer_mpbs_.find(r); it != self->renderer_mpbs_.end()) {
+                *dst = it->second;
+                return UNITAS_SCRIPT_OK;
+            }
+        }
+        dst->floats.clear();
+        dst->ints.clear();
+        dst->colors.clear();
+        dst->textures.clear();
         return UNITAS_SCRIPT_OK;
     };
 
@@ -9893,13 +10424,13 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Shader::GetPropertyCount_Injected", cam_zero_i32},
         {"UnityEngine.MaterialPropertyBlock::CreateImpl", mpb_create_impl},
         {"UnityEngine.MaterialPropertyBlock::DestroyImpl", mpb_destroy_impl},
-        {"UnityEngine.MaterialPropertyBlock::Clear_Injected", tr_noop},
-        {"UnityEngine.MaterialPropertyBlock::SetFloatImpl_Injected", tr_noop},
-        {"UnityEngine.MaterialPropertyBlock::SetIntImpl_Injected", tr_noop},
-        {"UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected", tr_noop},
-        {"UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::Clear_Injected", mpb_clear},
+        {"UnityEngine.MaterialPropertyBlock::SetFloatImpl_Injected", mpb_set_float},
+        {"UnityEngine.MaterialPropertyBlock::SetIntImpl_Injected", mpb_set_int},
+        {"UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected", mpb_set_color},
+        {"UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected", mpb_set_color},
         {"UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected", tr_noop},
-        {"UnityEngine.MaterialPropertyBlock::SetTextureImpl_Injected", tr_noop},
+        {"UnityEngine.MaterialPropertyBlock::SetTextureImpl_Injected", mpb_set_texture},
         {"UnityEngine.Material::CreateWithShader_Injected", mat_create},
         {"UnityEngine.Material::CreateWithMaterial_Injected", mat_create},
         {"UnityEngine.Material::CreateWithString_Injected", mat_create},
@@ -10109,11 +10640,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Audio.AudioMixer::ClearFloat", app_get_is_editor},
         {"UnityEngine.Audio.AudioMixer::ClearFloat_Injected", app_get_is_editor},
         {"UnityEngine.Mesh::Internal_Create", mesh_internal_create},
-        {"UnityEngine.Mesh::ClearImpl_Injected", tr_noop},
+        {"UnityEngine.Mesh::ClearImpl_Injected", mesh_clear},
         {"UnityEngine.Mesh::MarkDynamicImpl_Injected", tr_noop},
-        {"UnityEngine.Mesh::SetArrayForChannelImpl_Injected", tr_noop},
-        {"UnityEngine.Mesh::SetSizedArrayForChannelImpl_Injected", tr_noop},
-        {"UnityEngine.Mesh::SetIndicesImpl_Injected", tr_noop},
+        {"UnityEngine.Mesh::SetArrayForChannelImpl_Injected", mesh_set_channel},
+        {"UnityEngine.Mesh::SetSizedArrayForChannelImpl_Injected", mesh_set_channel},
+        {"UnityEngine.Mesh::SetIndicesImpl_Injected", mesh_set_indices},
         {"UnityEngine.Mesh::SetSubMeshCount_Injected", tr_noop},
         {"UnityEngine.Mesh::get_subMeshCount", mesh_one_i32},
         {"UnityEngine.Mesh::get_subMeshCount_Injected", mesh_one_i32},
@@ -10123,31 +10654,31 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Mesh::RecalculateBoundsImpl_Injected", tr_noop},
         {"UnityEngine.Mesh::set_bounds_Injected", tr_noop},
         {"UnityEngine.Mesh::get_bounds_Injected", tr_noop},
-        {"UnityEngine.Mesh::get_vertexCount_Injected", cam_zero_i32},
+        {"UnityEngine.Mesh::get_vertexCount_Injected", mesh_get_vcount},
         {"UnityEngine.Mesh::get_canAccess_Injected", rt_true},
         {"UnityEngine.Mesh::get_indexFormat_Injected", cam_zero_i32},
         {"UnityEngine.Mesh::set_indexFormat_Injected", tr_noop},
-        {"UnityEngine.Mesh::GetIndexCountImpl_Injected", cam_zero_i32},
+        {"UnityEngine.Mesh::GetIndexCountImpl_Injected", mesh_get_icount},
         {"UnityEngine.Mesh::UploadMeshDataImpl_Injected", tr_noop},
         {"UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected", tr_noop},
         {"UnityEngine.Mesh::InternalSetVertexBufferData_Injected", tr_noop},
         {"UnityEngine.Mesh::InternalSetIndexBufferData_Injected", tr_noop},
         {"UnityEngine.Mesh::SetIndexBufferParams_Injected", tr_noop},
-        {"UnityEngine.MeshFilter::set_sharedMesh_Injected", tr_noop},
-        {"UnityEngine.MeshFilter::get_sharedMesh_Injected", canvas_null_ptr},
-        {"UnityEngine.MeshFilter::set_mesh_Injected", tr_noop},
-        {"UnityEngine.MeshFilter::get_mesh_Injected", canvas_null_ptr},
-        {"UnityEngine.Renderer::set_sharedMaterial_Injected", tr_noop},
-        {"UnityEngine.Renderer::get_sharedMaterial_Injected", canvas_null_ptr},
-        {"UnityEngine.Renderer::SetMaterialArray_Injected", tr_noop},
-        {"UnityEngine.Renderer::SetMaterial_Injected", tr_noop},
-        {"UnityEngine.Renderer::GetMaterial_Injected", canvas_null_ptr},
-        {"UnityEngine.Renderer::GetSharedMaterial_Injected", canvas_null_ptr},
-        {"UnityEngine.Renderer::GetMaterialArray_Injected", canvas_null_ptr},
-        {"UnityEngine.Renderer::GetSharedMaterialArray_Injected", canvas_null_ptr},
+        {"UnityEngine.MeshFilter::set_sharedMesh_Injected", mf_set_mesh},
+        {"UnityEngine.MeshFilter::get_sharedMesh_Injected", mf_get_mesh},
+        {"UnityEngine.MeshFilter::set_mesh_Injected", mf_set_mesh},
+        {"UnityEngine.MeshFilter::get_mesh_Injected", mf_get_mesh},
+        {"UnityEngine.Renderer::set_sharedMaterial_Injected", rend_set_material},
+        {"UnityEngine.Renderer::get_sharedMaterial_Injected", rend_get_material},
+        {"UnityEngine.Renderer::SetMaterialArray_Injected", rend_set_material_array},
+        {"UnityEngine.Renderer::SetMaterial_Injected", rend_set_material},
+        {"UnityEngine.Renderer::GetMaterial_Injected", rend_get_material},
+        {"UnityEngine.Renderer::GetSharedMaterial_Injected", rend_get_material},
+        {"UnityEngine.Renderer::GetMaterialArray_Injected", rend_get_material_array},
+        {"UnityEngine.Renderer::GetSharedMaterialArray_Injected", rend_get_material_array},
         {"UnityEngine.Renderer::set_allowOcclusionWhenDynamic_Injected", tr_noop},
-        {"UnityEngine.Renderer::set_material_Injected", tr_noop},
-        {"UnityEngine.Renderer::get_material_Injected", canvas_null_ptr},
+        {"UnityEngine.Renderer::set_material_Injected", rend_set_material},
+        {"UnityEngine.Renderer::get_material_Injected", rend_get_material},
         {"UnityEngine.Renderer::set_sortingOrder_Injected", rend_set_sort_order},
         {"UnityEngine.Renderer::get_sortingOrder_Injected", rend_get_sort_order},
         {"UnityEngine.Renderer::set_sortingLayerID_Injected", rend_set_sort_layer},
@@ -10164,8 +10695,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.SpriteRenderer::get_flipY_Injected", sr_get_flip_y},
         {"UnityEngine.Renderer::set_forceRenderingOff_Injected", tr_noop},
         {"UnityEngine.Renderer::get_forceRenderingOff_Injected", app_get_is_editor},
-        {"UnityEngine.Renderer::Internal_SetPropertyBlock_Injected", tr_noop},
-        {"UnityEngine.Renderer::Internal_GetPropertyBlock_Injected", tr_noop},
+        {"UnityEngine.Renderer::Internal_SetPropertyBlock_Injected", rend_set_mpb},
+        {"UnityEngine.Renderer::Internal_GetPropertyBlock_Injected", rend_get_mpb},
+        {"UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex_Injected", rend_set_mpb},
         {"UnityEngine.Renderer::set_shadowCastingMode_Injected", tr_noop},
         {"UnityEngine.Renderer::set_receiveShadows_Injected", tr_noop},
         {"UnityEngine.Renderer::set_lightProbeUsage_Injected", tr_noop},
