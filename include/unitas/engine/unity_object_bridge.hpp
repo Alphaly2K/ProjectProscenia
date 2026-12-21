@@ -115,11 +115,13 @@ struct NativeAssetObject {
     NativeAssetObject* ui_sprite = nullptr;
     NativeAssetObject* ui_texture = nullptr;
     LayoutGroupSpec layout_group{};
+    int32_t content_fit_h = 0; // ContentSizeFitter: 0=Unconstrained, 1=Min, 2=Preferred
+    int32_t content_fit_v = 0;
     bool ui_has_text = false;
     std::string ui_text;
-    float ui_font_size = 24.0f;
+    float ui_font_size = 0.0f; // 0 = unset (use live getter or sensible default)
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
-    int32_t ui_text_alignment = 4; // MiddleCenter default
+    int32_t ui_text_alignment = -1; // -1 = unset (Center default for both UGUI Text & TMP)
     bool is_button = false;
 
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
@@ -171,6 +173,11 @@ public:
     // Reads live text from UnityEngine.UI.Text or TMPro.TMP_Text (fallback: cached ui_text).
     [[nodiscard]] std::string read_live_ui_text(unitas_script_host_t* host,
                                                 const NativeAssetObject& comp) const;
+    // Reads live font size / alignment from UnityEngine.UI.Text or TMPro.TMP_Text when available.
+    [[nodiscard]] float read_live_ui_font_size(unitas_script_host_t* host,
+                                               const NativeAssetObject& comp) const;
+    [[nodiscard]] int32_t read_live_ui_alignment(unitas_script_host_t* host,
+                                                 const NativeAssetObject& comp) const;
     // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
     void set_screen_size(int32_t width, int32_t height) noexcept {
         screen_width_ = width > 0 ? width : 1280;

@@ -164,6 +164,10 @@ std::string strip_rich_text_tags(std::string_view in) {
             out.push_back(ch);
         }
     }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' ||
+                            out.back() == '\n')) {
+        out.pop_back();
+    }
     return out;
 }
 
@@ -176,6 +180,7 @@ float quat_to_screen_rotation_rad(const unitas::Quat& q) noexcept {
 
 // Maps Unity/TMP text alignment enum into CoreText CTTextAlignment.
 CTTextAlignment map_text_alignment(int32_t unity_align, bool is_tmp) noexcept {
+    if (unity_align < 0) return kCTTextAlignmentCenter;
     if (is_tmp) {
         // TMP TextAlignmentOptions horizontal bits: 1=Left, 2=Center, 4=Right, 8=Justified.
         const int32_t h = unity_align & 0xFF;
@@ -330,6 +335,8 @@ int main(int argc, char** argv) {
         bool silent = false;
         bool skip_splash = false;
         bool diag_ui = false;
+        std::string diag_go_name;
+        std::string invoke_beh_spec;
         int min_loading_ms = 600;
         bool explicit_min_loading = false;
         std::string vorbis_dir;
@@ -346,6 +353,10 @@ int main(int argc, char** argv) {
                 skip_splash = true;
             } else if (arg == "--diag-ui") {
                 diag_ui = true;
+            } else if (arg.starts_with("--diag-go=")) {
+                diag_go_name = parse_str_flag(arg, "--diag-go=");
+            } else if (arg.starts_with("--invoke-beh=")) {
+                invoke_beh_spec = parse_str_flag(arg, "--invoke-beh=");
             } else if (arg.starts_with("--min-loading-ms=")) {
                 min_loading_ms = parse_int_flag(arg, "--min-loading-ms=", 600);
                 explicit_min_loading = true;
@@ -743,6 +754,7 @@ int main(int argc, char** argv) {
         size_t last_ui_quads = 0;
         size_t last_ui_texts = 0;
         size_t last_buttons = 0;
+        bool invoke_beh_done = false;
 
         while (!quit_requested && window.visible &&
                (max_frames == 0 || frame_idx < max_frames)) {
@@ -864,17 +876,43 @@ int main(int argc, char** argv) {
                 obj_bridge.awaken_instantiated_behaviours(host);
                 obj_bridge.tick_behaviour_update(host);
                 obj_bridge.tick_coroutines(host);
+                static int async_pump_errs = 0;
                 if (m_aw_upd != 0) {
-                    (void)host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL, 0u,
-                                                      nullptr, nullptr, &err);
+                    err_buf[0] = '\0';
+                    if (host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL, 0u,
+                                                    nullptr, nullptr, &err) != UNITAS_SCRIPT_OK &&
+                        async_pump_errs++ < 5) {
+                        std::printf("[AW_UPD] err=%s\n", err_buf);
+                    }
                 }
                 if (m_aw_eof != 0) {
-                    (void)host->vtable->invoke_method(host, m_aw_eof, UNITAS_VM_HANDLE_NULL, 0u,
-                                                      nullptr, nullptr, &err);
+                    err_buf[0] = '\0';
+                    if (host->vtable->invoke_method(host, m_aw_eof, UNITAS_VM_HANDLE_NULL, 0u,
+                                                    nullptr, nullptr, &err) != UNITAS_SCRIPT_OK &&
+                        async_pump_errs++ < 5) {
+                        std::printf("[AW_EOF] err=%s\n", err_buf);
+                    }
                 }
                 if (m_sync_exec != 0) {
-                    (void)host->vtable->invoke_method(host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u,
-                                                      nullptr, nullptr, &err);
+                    err_buf[0] = '\0';
+                    if (host->vtable->invoke_method(host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u,
+                                                    nullptr, nullptr, &err) != UNITAS_SCRIPT_OK &&
+                        async_pump_errs++ < 5) {
+                        std::printf("[SYNC] err=%s\n", err_buf);
+                    }
+                }
+                if (!invoke_beh_done && !invoke_beh_spec.empty() && frame_idx == 24) {
+                    invoke_beh_done = true;
+                    const auto colon = invoke_beh_spec.find(':');
+                    if (colon != std::string::npos) {
+                        const std::string tname = invoke_beh_spec.substr(0, colon);
+                        const std::string mname = invoke_beh_spec.substr(colon + 1);
+                        err_buf[0] = '\0';
+                        const bool ok = obj_bridge.invoke_behaviour_method(
+                            host, tname, mname, &err);
+                        std::printf("[INVOKE] %s.%s ok=%d %s\n", tname.c_str(), mname.c_str(),
+                                    ok ? 1 : 0, err_buf);
+                    }
                 }
 
                 // Lazy Texture2D upload helper shared by Materials and UGUI Sprites/RawImages.
@@ -1284,8 +1322,11 @@ int main(int argc, char** argv) {
                             accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
 
                         const unitas::LayoutGroupSpec* active_layout = nullptr;
+                        int32_t fit_h = 0, fit_v = 0;
                         for (const auto* comp : go->components) {
                             if (!comp || !comp->enabled) continue;
+                            if (comp->content_fit_h != 0) fit_h = comp->content_fit_h;
+                            if (comp->content_fit_v != 0) fit_v = comp->content_fit_v;
                             if (comp->layout_group.kind != unitas::LayoutGroupKind::None) {
                                 active_layout = &comp->layout_group;
                             }
@@ -1345,9 +1386,14 @@ int main(int argc, char** argv) {
                                          comp->script_full_name.find("TMPro") != std::string::npos ||
                                          comp->script_full_name.find("TextMeshPro") !=
                                              std::string::npos);
-                                    const float px = std::max(10.0f, comp->ui_font_size * ui_scale);
+                                    const float live_fs =
+                                        obj_bridge.read_live_ui_font_size(host, *comp);
+                                    const int32_t live_al =
+                                        obj_bridge.read_live_ui_alignment(host, *comp);
+                                    const float px = std::clamp(live_fs * ui_scale, 12.0f,
+                                                                std::max(16.0f, rect.height * 0.72f));
                                     const CTTextAlignment align =
-                                        map_text_alignment(comp->ui_text_alignment, is_tmp);
+                                        map_text_alignment(live_al, is_tmp);
                                     if (const auto* te = get_or_create_text_tex(
                                             live, px, static_cast<uint32_t>(rect.width),
                                             static_cast<uint32_t>(rect.height), align)) {
@@ -1361,6 +1407,16 @@ int main(int argc, char** argv) {
                                             tx = rect.x + rect.width - tw;
                                         }
                                         const float ty = rect.y + (rect.height - th) * 0.5f;
+                                        if (diag_ui && frame_idx == 35) {
+                                            std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" "
+                                                        "px=%.1f rect=(%.0f,%.0f,%.0f,%.0f) "
+                                                        "col=(%.2f,%.2f,%.2f,%.2f) a=%.2f\n",
+                                                        go->name_utf8.c_str(), live.c_str(), px,
+                                                        tx, ty, tw, th, comp->ui_text_color.r,
+                                                        comp->ui_text_color.g,
+                                                        comp->ui_text_color.b,
+                                                        comp->ui_text_color.a, eff_alpha);
+                                        }
                                         ui_quads.push_back(unitas::UiQuadItem{
                                             te->handle, unitas::Rect{tx, ty, tw, th},
                                             unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
@@ -1394,8 +1450,37 @@ int main(int argc, char** argv) {
                                                    scaled.grid_spacing.y * ui_scale};
                             scaled.cell_size = {scaled.cell_size.x * ui_scale,
                                                 scaled.cell_size.y * ui_scale};
+                            // Apply ContentSizeFitter preferred size using RectTransform.pivot
+                            // (e.g. VerticalLayoutGroup with sizeDelta.y=0 and pivot.y=0 grows UP).
+                            unitas::Rect layout_rect = rect;
+                            if (scaled.kind == unitas::LayoutGroupKind::Vertical &&
+                                !child_sizes.empty()) {
+                                float pref_h = scaled.padding_top + scaled.padding_bottom +
+                                               scaled.spacing *
+                                                   static_cast<float>(child_sizes.size() - 1u);
+                                for (const auto& cs : child_sizes) pref_h += cs.y;
+                                if ((fit_v != 0 || layout_rect.height < 1.0f) &&
+                                    pref_h > layout_rect.height) {
+                                    const float dh = pref_h - layout_rect.height;
+                                    layout_rect.y -= dh * (1.0f - tr->pivot.y);
+                                    layout_rect.height = pref_h;
+                                }
+                            } else if (scaled.kind == unitas::LayoutGroupKind::Horizontal &&
+                                       !child_sizes.empty()) {
+                                float pref_w = scaled.padding_left + scaled.padding_right +
+                                               scaled.spacing *
+                                                   static_cast<float>(child_sizes.size() - 1u);
+                                for (const auto& cs : child_sizes) pref_w += cs.x;
+                                if ((fit_h != 0 || layout_rect.width < 1.0f) &&
+                                    pref_w > layout_rect.width) {
+                                    const float dw = pref_w - layout_rect.width;
+                                    layout_rect.x -= dw * tr->pivot.x;
+                                    layout_rect.width = pref_w;
+                                }
+                            }
                             const auto solved =
-                                unitas::solve_layout_group_children(rect, scaled, child_sizes);
+                                unitas::solve_layout_group_children(layout_rect, scaled,
+                                                                    child_sizes);
                             for (size_t ci = 0; ci < active_children.size(); ++ci) {
                                 fn(fn, active_children[ci], rect, eff_alpha, eff_interact,
                                    eff_blocks, &solved[ci], eff_rot, depth + 1);
@@ -1483,6 +1568,89 @@ int main(int argc, char** argv) {
                         std::printf("[UI-DIAG] components layout_groups=%zu buttons=%zu texts=%zu "
                                     "sample_text=\"%s\"\n",
                                     n_lg, n_btn, n_txt, sample_txt.c_str());
+                    }
+                    if (!diag_go_name.empty() && frame_idx == 25) {
+                        if (const auto* target = obj_bridge.find_go_by_name(diag_go_name)) {
+                            ui_scale = vh / 1080.0f;
+                            for (const auto* c : target->components) {
+                                if (c && c->class_id == 114 && c->enabled &&
+                                    c->canvas_scale_mode == 1 &&
+                                    c->canvas_ref_resolution.x > 1.0f &&
+                                    c->canvas_ref_resolution.y > 1.0f) {
+                                    const float lw = std::log2(vw / c->canvas_ref_resolution.x);
+                                    const float lh = std::log2(vh / c->canvas_ref_resolution.y);
+                                    ui_scale = std::pow(2.0f, lw * (1.0f - c->canvas_match_wh) +
+                                                                  lh * c->canvas_match_wh);
+                                    break;
+                                }
+                            }
+                            auto dump_go = [&](auto&& fn, const unitas::NativeAssetObject* go,
+                                               const unitas::Rect& pr, int depth) -> void {
+                                if (!go || depth > 8 || !go->transform) return;
+                                const auto* tr = go->transform;
+                                const unitas::Rect rc =
+                                    (depth == 0) ? root_rect : compute_rect(tr, pr);
+                                std::string indent(static_cast<size_t>(depth * 2), ' ');
+                                std::string info;
+                                for (const auto* c : go->components) {
+                                    if (!c) continue;
+                                    if (c->class_id == 223) info += " [Canvas]";
+                                    if (c->class_id == 225) {
+                                        info += " [CG a=" + std::to_string(c->canvas_alpha) +
+                                                " t=" + (c->canvas_alpha_touched ? "1" : "0") +
+                                                " e=" + (c->enabled ? "1" : "0") + "]";
+                                    }
+                                    if (c->ui_has_graphic) {
+                                        info += " [Img sp=" +
+                                                std::to_string(c->ui_sprite ? 1 : 0) +
+                                                " a=" + std::to_string(c->ui_color.a) + "]";
+                                    }
+                                    if (c->class_id == 114 && c->canvas_scale_mode != 0) {
+                                        info += " [Scaler m=" +
+                                                std::to_string(c->canvas_scale_mode) + " ref=" +
+                                                std::to_string(
+                                                    static_cast<int>(c->canvas_ref_resolution.x)) +
+                                                "x" +
+                                                std::to_string(
+                                                    static_cast<int>(c->canvas_ref_resolution.y)) +
+                                                " mw=" + std::to_string(c->canvas_match_wh) + "]";
+                                    }
+                                    if (c->layout_group.kind != unitas::LayoutGroupKind::None) {
+                                        info += " [LG kind=" +
+                                                std::to_string(
+                                                    static_cast<int>(c->layout_group.kind)) +
+                                                " sp=" +
+                                                std::to_string(c->layout_group.spacing) +
+                                                " al=" +
+                                                std::to_string(c->layout_group.child_alignment) +
+                                                " cw=" +
+                                                (c->layout_group.control_width ? "1" : "0") +
+                                                " ch=" +
+                                                (c->layout_group.control_height ? "1" : "0") +
+                                                " ew=" +
+                                                (c->layout_group.force_expand_width ? "1" : "0") +
+                                                " eh=" +
+                                                (c->layout_group.force_expand_height ? "1" : "0") +
+                                                "]";
+                                    }
+                                    if (c->is_button) info += " [Btn]";
+                                    if (c->ui_has_text) {
+                                        info += " [Txt=\"" + c->ui_text + "\"]";
+                                    }
+                                }
+                                std::printf("[GO-DUMP] %s\"%s\" act=%d r=(%.0f,%.0f,%.0f,%.0f)"
+                                            " anc=(%.2f,%.2f)-(%.2f,%.2f) sd=(%.0f,%.0f)%s\n",
+                                            indent.c_str(), go->name_utf8.c_str(),
+                                            go->active_self ? 1 : 0, rc.x, rc.y, rc.width,
+                                            rc.height, tr->anchor_min.x, tr->anchor_min.y,
+                                            tr->anchor_max.x, tr->anchor_max.y, tr->size_delta.x,
+                                            tr->size_delta.y, info.c_str());
+                                for (const auto* ch : tr->children) {
+                                    if (ch && ch->owner_go) fn(fn, ch->owner_go, rc, depth + 1);
+                                }
+                            };
+                            dump_go(dump_go, target, root_rect, 0);
+                        }
                     }
                 }
 

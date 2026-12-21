@@ -912,6 +912,57 @@ std::string UnityObjectBridge::read_live_ui_text(unitas_script_host_t* host,
     return read_managed_string_utf8(host, tv.as.obj, 512u);
 }
 
+float UnityObjectBridge::read_live_ui_font_size(unitas_script_host_t* host,
+                                                const NativeAssetObject& comp) const {
+    if (comp.ui_font_size > 1.0f) return comp.ui_font_size;
+    if (host && host->vtable && comp.gc_handle != UNITAS_VM_HANDLE_NULL &&
+        host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_class_t cls = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_method_t m_fs = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL &&
+            host->vtable->get_object_class(host, obj, &cls) == UNITAS_SCRIPT_OK &&
+            host->vtable->find_method(host, cls, "get_fontSize", 0u, &m_fs) == UNITAS_SCRIPT_OK) {
+            char ebuf[128] = {};
+            unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+            unitas_value_t fv{};
+            if (host->vtable->invoke_method(host, m_fs, obj, 0u, nullptr, &fv, &eb) ==
+                UNITAS_SCRIPT_OK) {
+                if (fv.kind == UNITAS_VAL_F32 && fv.as.f32 > 1.0f) return fv.as.f32;
+                if (fv.kind == UNITAS_VAL_I32 && fv.as.i32 > 1) return static_cast<float>(fv.as.i32);
+            }
+        }
+    }
+    return 36.0f;
+}
+
+int32_t UnityObjectBridge::read_live_ui_alignment(unitas_script_host_t* host,
+                                                  const NativeAssetObject& comp) const {
+    if (comp.ui_text_alignment >= 0) return comp.ui_text_alignment;
+    if (host && host->vtable && comp.gc_handle != UNITAS_VM_HANDLE_NULL &&
+        host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_class_t cls = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_method_t m_al = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL &&
+            host->vtable->get_object_class(host, obj, &cls) == UNITAS_SCRIPT_OK &&
+            host->vtable->find_method(host, cls, "get_alignment", 0u, &m_al) == UNITAS_SCRIPT_OK) {
+            char ebuf[128] = {};
+            unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+            unitas_value_t av{};
+            if (host->vtable->invoke_method(host, m_al, obj, 0u, nullptr, &av, &eb) ==
+                UNITAS_SCRIPT_OK) {
+                return av.as.i32;
+            }
+        }
+    }
+    return -1;
+}
+
 bool UnityObjectBridge::invoke_behaviour_method(unitas_script_host_t* host,
                                                 const std::string& full_name,
                                                 const std::string& method_name,
@@ -1074,6 +1125,7 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
         return;
     }
     const bool track_scaler = owner_nat && (type_label == "UnityEngine.UI.CanvasScaler");
+    const bool track_fitter = owner_nat && (type_label == "UnityEngine.UI.ContentSizeFitter");
     const bool track_layout =
         owner_nat && (type_label == "UnityEngine.UI.HorizontalLayoutGroup" ||
                       type_label == "UnityEngine.UI.VerticalLayoutGroup" ||
@@ -1505,6 +1557,13 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                             owner_nat->canvas_scale_mode = static_cast<int32_t>(raw);
                         } else if (std::strcmp(f.name, "m_MatchWidthOrHeight") == 0) {
                             owner_nat->canvas_match_wh = std::clamp(read_f32(), 0.0f, 1.0f);
+                        }
+                    }
+                    if (track_fitter && depth == 0) {
+                        if (std::strcmp(f.name, "m_HorizontalFit") == 0) {
+                            owner_nat->content_fit_h = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_VerticalFit") == 0) {
+                            owner_nat->content_fit_v = static_cast<int32_t>(raw);
                         }
                     }
                     if (track_text) {
