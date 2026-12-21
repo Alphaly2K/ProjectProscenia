@@ -3588,6 +3588,16 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->cam_ortho_size = cm.orthographic_size;
                     nat->cam_depth = cm.depth;
                     nat->cam_culling_mask = static_cast<int32_t>(cm.culling_mask);
+                    if (cm.target_texture.path_id != 0) {
+                        if (auto rt_ref = assets_->resolve_pptr(*ref.file, cm.target_texture);
+                            rt_ref) {
+                            if (auto rt_nat = materialize_object(host, rt_ref.value(), out_err,
+                                                                   depth + 1, clone_cache);
+                                rt_nat && rt_nat.value()) {
+                                nat->cam_target_texture = rt_nat.value();
+                            }
+                        }
+                    }
                     if (cm.game_object.path_id != 0) {
                         if (auto go_ref = assets_->resolve_pptr(*ref.file, cm.game_object);
                             go_ref) {
@@ -7353,6 +7363,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 std::memcpy(tex->runtime_rgba.data() + dst_y * row_bytes, src + y * row_bytes,
                             row_bytes);
             }
+            tex->runtime_rgba_bottom_up = false;
             ++tex->runtime_tex_gen;
         }
         return UNITAS_SCRIPT_OK;
@@ -7379,6 +7390,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                     tex->rt_width = static_cast<int32_t>(w);
                     tex->rt_height = static_cast<int32_t>(ht);
                     tex->runtime_rgba = std::move(rgba);
+                    tex->runtime_rgba_bottom_up = false;
                     ++tex->runtime_tex_gen;
                     ok = true;
                 }
@@ -7523,6 +7535,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (tex->runtime_rgba.size() != sz) {
             tex->runtime_rgba.assign(sz, 0u);
         }
+        // Unity GetWritableImageData/GetRawTextureData expose bottom-to-top rows.
+        tex->runtime_rgba_bottom_up = true;
         ++tex->runtime_tex_gen;
         if (out_res) out_res->as.ptr = tex->runtime_rgba.data();
         return UNITAS_SCRIPT_OK;
@@ -8093,22 +8107,34 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                const unitas_value_t* argv, unitas_value_t*,
                                unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || !h->vtable->get_array_data || argc < 5 ||
-            argv[4].kind != UNITAS_VAL_OBJECT ||
-            argv[4].as.obj == UNITAS_VM_HANDLE_NULL) {
+        if (!self || !h || !h->vtable->get_array_data || argc < 4) {
+            return UNITAS_SCRIPT_OK;
+        }
+        // Unity 6 passes (self, submesh, topology, dims/flags, array, start, count);
+        // Unity 2018.x passes (self, submesh, topology, array, calculateBounds, baseVertex).
+        uint32_t arr_idx = 4u;
+        if (argc >= 5 && argv[4].kind == UNITAS_VAL_OBJECT &&
+            argv[4].as.obj != UNITAS_VM_HANDLE_NULL) {
+            arr_idx = 4u;
+        } else if (argv[3].kind == UNITAS_VAL_OBJECT &&
+                   argv[3].as.obj != UNITAS_VM_HANDLE_NULL) {
+            arr_idx = 3u;
+        } else {
             return UNITAS_SCRIPT_OK;
         }
         const auto* m = self->find_native(extract_native_ptr(h, argv[0]));
         if (!m) return UNITAS_SCRIPT_OK;
         const void* raw = nullptr;
         size_t len = 0, esz = 0;
-        if (h->vtable->get_array_data(h, argv[4].as.obj, &raw, &len, &esz) != UNITAS_SCRIPT_OK ||
+        if (h->vtable->get_array_data(h, argv[arr_idx].as.obj, &raw, &len, &esz) !=
+                UNITAS_SCRIPT_OK ||
             !raw) {
             return UNITAS_SCRIPT_OK;
         }
         size_t start = 0;
         size_t count = len;
-        if (argc >= 7 && argv[5].kind == UNITAS_VAL_I32 && argv[6].kind == UNITAS_VAL_I32) {
+        if (arr_idx == 4u && argc >= 7 && argv[5].kind == UNITAS_VAL_I32 &&
+            argv[6].kind == UNITAS_VAL_I32) {
             if (argv[5].as.i32 > 0) start = static_cast<size_t>(argv[5].as.i32);
             if (argv[6].as.i32 >= 0) count = static_cast<size_t>(argv[6].as.i32);
             if (start > len) return UNITAS_SCRIPT_OK;
@@ -10888,7 +10914,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (!self || argc < 3) return UNITAS_SCRIPT_OK;
         NativeAssetObject* tex = self->find_native_mut(extract_native_ptr(h, argv[2]));
-        if (!tex || tex->class_id != 28) {
+        if (!tex || (tex->class_id != 28 && tex->class_id != 84)) {
             return UNITAS_SCRIPT_OK;
         }
         const NativeAssetObject* mat = self->find_native(extract_native_ptr(h, argv[0]));
@@ -10981,6 +11007,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         src->bound_clip = clip_ptr ? self->find_native_mut(clip_ptr) : nullptr;
         return UNITAS_SCRIPT_OK;
     };
+    static auto* s_job_refl_set = new std::unordered_set<uintptr_t>();
     auto jobs_create_refl_data = [](void*, unitas_script_host_t* h, uint32_t argc,
                                     const unitas_value_t* argv, unitas_value_t* out_res,
                                     unitas_error_buf_t*) -> unitas_script_status_t {
@@ -10989,9 +11016,17 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             unitas_vm_gc_handle_t exec_delegate_gc;
         };
         auto* rec = new NativeJobReflData{0x554E49544A4F4231ULL, UNITAS_VM_HANDLE_NULL};
-        if (h && h->vtable->retain_handle && argc >= 4 && argv[3].kind == UNITAS_VAL_OBJECT &&
-            argv[3].as.obj != UNITAS_VM_HANDLE_NULL) {
-            (void)h->vtable->retain_handle(h, argv[3].as.obj, 0, &rec->exec_delegate_gc);
+        s_job_refl_set->insert(reinterpret_cast<uintptr_t>(rec));
+        // Unity 6 passes (type, type, jobType, managedJobFunction0, ...);
+        // Unity 2018.2 passes (type, jobType, managedJobFunction0, managedJobFunction1, ...).
+        if (h && h->vtable->retain_handle) {
+            if (argc >= 4 && argv[3].kind == UNITAS_VAL_OBJECT &&
+                argv[3].as.obj != UNITAS_VM_HANDLE_NULL) {
+                (void)h->vtable->retain_handle(h, argv[3].as.obj, 0, &rec->exec_delegate_gc);
+            } else if (argc >= 3 && argv[2].kind == UNITAS_VAL_OBJECT &&
+                       argv[2].as.obj != UNITAS_VM_HANDLE_NULL) {
+                (void)h->vtable->retain_handle(h, argv[2].as.obj, 0, &rec->exec_delegate_gc);
+            }
         }
         if (out_res) {
             out_res->kind = UNITAS_VAL_PTR;
@@ -11014,12 +11049,17 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             h->vtable->invoke_method) {
             const auto* words = static_cast<const uintptr_t*>(argv[0].as.ptr);
             void* job_data_ptr = reinterpret_cast<void*>(words[0]);
-            void* refl_ptr = reinterpret_cast<void*>(words[1]);
-            auto* rec = (reinterpret_cast<uintptr_t>(refl_ptr) > 0x10000u)
-                            ? reinterpret_cast<const NativeJobReflData*>(refl_ptr)
-                            : nullptr;
-            if (!rec || rec->magic != 0x554E49544A4F4231ULL) {
-                rec = nullptr;
+            // Unity 2018.2 JobScheduleParameters layout:
+            //   [0..1] JobHandle Dependency (16B), [2] ScheduleMode, [3] ReflectionData, [4] JobDataPtr
+            // Newer layouts:
+            //   [0] JobDataPtr, [1] ReflectionData, ...
+            const NativeJobReflData* rec = nullptr;
+            if (s_job_refl_set->contains(words[3])) {
+                rec = reinterpret_cast<const NativeJobReflData*>(words[3]);
+                job_data_ptr = reinterpret_cast<void*>(words[4]);
+            } else if (s_job_refl_set->contains(words[1])) {
+                rec = reinterpret_cast<const NativeJobReflData*>(words[1]);
+                job_data_ptr = reinterpret_cast<void*>(words[0]);
             }
             if (rec && rec->exec_delegate_gc != UNITAS_VM_HANDLE_NULL && job_data_ptr) {
                 unitas_vm_object_t del_obj = UNITAS_VM_HANDLE_NULL;
@@ -13111,6 +13151,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Renderer::set_motionVectorGenerationMode_Injected", tr_noop},
         {"UnityEngine.Renderer::get_bounds_Injected", tr_noop},
         {"UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected", tr_noop},
+        {"UnityEngine.AssetBundle::LoadFromFile_Internal", null_obj},
+        {"UnityEngine.AssetBundle::LoadFromMemory_Internal", null_obj},
+        {"UnityEngine.AssetBundle::LoadAsset_Internal", null_obj},
+        {"UnityEngine.AssetBundle::LoadAllAssets_Internal", null_obj},
+        {"UnityEngine.AssetBundle::Unload", tr_noop},
         {"UnityEngine.RectOffset::InternalCreate", rect_offset_create},
         {"UnityEngine.RectOffset::InternalDestroy", rect_offset_destroy},
         {"UnityEngine.RectOffset::get_left_Injected", rect_offset_get_l},

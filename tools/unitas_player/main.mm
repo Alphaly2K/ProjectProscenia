@@ -1301,6 +1301,12 @@ int main(int argc, char** argv) {
         std::vector<unitas::TextureHandle> mask_rt_pool;
         uint32_t mask_rt_w = 0u;
         uint32_t mask_rt_h = 0u;
+        struct CamRtEntry {
+            unitas::TextureHandle handle = unitas::kNullTextureHandle;
+            uint32_t width = 0u;
+            uint32_t height = 0u;
+        };
+        std::unordered_map<const unitas::NativeAssetObject*, CamRtEntry> cam_rt_gpu;
         std::string active_bg_key;
         std::vector<const unitas::NativeAssetObject*> bg_materials;
         EmbeddedFontRegistry font_registry;
@@ -1783,6 +1789,20 @@ int main(int argc, char** argv) {
                         int name_id) -> const GpuTextureEntry* {
                     if (!tex_nat) return nullptr;
                     (void)name_id;
+                    if (tex_nat->class_id == 84) {
+                        auto rtit = cam_rt_gpu.find(tex_nat);
+                        if (rtit == cam_rt_gpu.end() ||
+                            rtit->second.handle == unitas::kNullTextureHandle) {
+                            return nullptr;
+                        }
+                        const std::string key =
+                            "camrt#" + std::to_string(tex_nat->instance_id);
+                        auto& entry = gpu_textures[key];
+                        entry = GpuTextureEntry{rtit->second.handle, rtit->second.width,
+                                                rtit->second.height, tex_nat->name_utf8,
+                                                frame_idx};
+                        return &entry;
+                    }
                     if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 &&
                         tex_nat->rt_height > 0) {
                         const std::string key = "rt#" + std::to_string(tex_nat->instance_id) + "#" +
@@ -1791,9 +1811,24 @@ int main(int argc, char** argv) {
                             it->second.last_frame = frame_idx;
                             return &it->second;
                         }
+                        std::vector<uint8_t> flipped;
+                        std::span<const uint8_t> upload_pixels = tex_nat->runtime_rgba;
+                        if (tex_nat->runtime_rgba_bottom_up) {
+                            const size_t w = static_cast<size_t>(tex_nat->rt_width);
+                            const size_t h = static_cast<size_t>(tex_nat->rt_height);
+                            const size_t rb = w * 4u;
+                            if (tex_nat->runtime_rgba.size() >= rb * h) {
+                                flipped.resize(rb * h);
+                                for (size_t y = 0; y < h; ++y) {
+                                    std::memcpy(flipped.data() + (h - 1u - y) * rb,
+                                                tex_nat->runtime_rgba.data() + y * rb, rb);
+                                }
+                                upload_pixels = flipped;
+                            }
+                        }
                         auto th_r = metal.create_texture_rgba8(
                             static_cast<uint32_t>(tex_nat->rt_width),
-                            static_cast<uint32_t>(tex_nat->rt_height), tex_nat->runtime_rgba);
+                            static_cast<uint32_t>(tex_nat->rt_height), upload_pixels);
                         if (!th_r) return nullptr;
                         ++tex_uploaded;
                         auto [it, _] = gpu_textures.emplace(
@@ -2487,8 +2522,10 @@ int main(int argc, char** argv) {
                                 if (!mmd || mmd->positions.empty() || mmd->indices.size() < 3u) {
                                     continue;
                                 }
-                                const auto* mte =
-                                    ensure_gpu_texture(mtex->file_key, mtex->path_id, -1);
+                                const auto* mte = ensure_gpu_texture_obj(mtex, -1);
+                                if (!mte) {
+                                    mte = ensure_gpu_texture(mtex->file_key, mtex->path_id, -1);
+                                }
                                 if (!mte) continue;
                                 const Mat4d mw = compute_world_mat4d(mgo);
                                 const size_t vc = mmd->positions.size();
@@ -2523,11 +2560,14 @@ int main(int argc, char** argv) {
                         }
                     }
                     size_t next_world_mesh = 0;
-                    auto draw_world_mesh = [&](const WorldMeshItem& wm) {
-                        const auto* te =
-                            ensure_gpu_texture(wm.tex->file_key, wm.tex->path_id, -1);
+                    auto draw_world_mesh_to = [&](const WorldMeshItem& wm, float target_w,
+                                                  float target_h) {
+                        const auto* te = ensure_gpu_texture_obj(wm.tex, -1);
+                        if (!te) {
+                            te = ensure_gpu_texture(wm.tex->file_key, wm.tex->path_id, -1);
+                        }
                         if (!te) return;
-                        const double ppu = static_cast<double>(vh) /
+                        const double ppu = static_cast<double>(target_h) /
                                            (2.0 * static_cast<double>(wm.cam.ortho_size));
                         const size_t vc = wm.md->positions.size();
                         const bool has_uv = (wm.md->uvs.size() >= vc);
@@ -2538,9 +2578,9 @@ int main(int argc, char** argv) {
                             double wx = 0.0, wy = 0.0, wz = 0.0;
                             wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
                             const float sx =
-                                static_cast<float>(vw * 0.5 + (wx - wm.cam.cx) * ppu);
+                                static_cast<float>(target_w * 0.5 + (wx - wm.cam.cx) * ppu);
                             const float sy =
-                                static_cast<float>(vh * 0.5 - (wy - wm.cam.cy) * ppu);
+                                static_cast<float>(target_h * 0.5 - (wy - wm.cam.cy) * ppu);
                             const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
                             const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
                             const unitas::Color vc_col =
@@ -2562,6 +2602,79 @@ int main(int argc, char** argv) {
                         metal.draw_indexed_triangles_ex(te->handle, mesh_verts, wm.md->indices,
                                                         opts);
                     };
+                    auto draw_world_mesh = [&](const WorldMeshItem& wm) {
+                        draw_world_mesh_to(wm, vw, vh);
+                    };
+                    // Render active Cameras with an assigned RenderTexture (targetTexture) into
+                    // offscreen RGBA8 targets so downstream RawImage/Material consumers display them.
+                    std::vector<WorldMeshItem> screen_world_meshes;
+                    screen_world_meshes.reserve(world_meshes.size());
+                    {
+                        std::vector<CamInfo> rt_cams;
+                        for (const auto& ci : active_cams) {
+                            if (ci.cam && ci.cam->cam_target_texture &&
+                                ci.cam->cam_target_texture->class_id == 84 &&
+                                ci.cam->cam_target_texture->rt_width > 0 &&
+                                ci.cam->cam_target_texture->rt_height > 0) {
+                                rt_cams.push_back(ci);
+                            }
+                        }
+                        std::stable_sort(rt_cams.begin(), rt_cams.end(),
+                                         [](const CamInfo& a, const CamInfo& b) {
+                                             return a.depth < b.depth;
+                                         });
+                        std::unordered_set<const unitas::NativeAssetObject*> cleared_rts;
+                        for (const auto& ci : rt_cams) {
+                            const auto* rt = ci.cam->cam_target_texture;
+                            const uint32_t rw = static_cast<uint32_t>(std::min(rt->rt_width, 4096));
+                            const uint32_t rh =
+                                static_cast<uint32_t>(std::min(rt->rt_height, 4096));
+                            auto& slot = cam_rt_gpu[rt];
+                            if (slot.handle == unitas::kNullTextureHandle || slot.width != rw ||
+                                slot.height != rh) {
+                                if (slot.handle != unitas::kNullTextureHandle) {
+                                    metal.destroy_texture(slot.handle);
+                                }
+                                auto rtr = metal.create_render_target(rw, rh, false);
+                                if (!rtr) {
+                                    slot = CamRtEntry{};
+                                    continue;
+                                }
+                                slot = CamRtEntry{rtr.value(), rw, rh};
+                            }
+                            const bool first_pass = cleared_rts.insert(rt).second;
+                            const bool do_clear =
+                                first_pass &&
+                                (ci.cam->cam_clear_flags == 1 || ci.cam->cam_clear_flags == 2);
+                            // Ensure textures used inside this RT pass are uploaded before
+                            // switching the active Metal render encoder.
+                            for (const auto& wm : world_meshes) {
+                                if (wm.cam.cam == ci.cam) {
+                                    if (!ensure_gpu_texture_obj(wm.tex, -1)) {
+                                        (void)ensure_gpu_texture(wm.tex->file_key, wm.tex->path_id,
+                                                                 -1);
+                                    }
+                                }
+                            }
+                            if (!metal.begin_render_target(slot.handle, do_clear,
+                                                           ci.cam->cam_bg_color)) {
+                                continue;
+                            }
+                            for (const auto& wm : world_meshes) {
+                                if (wm.cam.cam == ci.cam) {
+                                    draw_world_mesh_to(wm, static_cast<float>(rw),
+                                                       static_cast<float>(rh));
+                                }
+                            }
+                            metal.end_render_target();
+                        }
+                        for (auto& wm : world_meshes) {
+                            if (!wm.cam.cam || !wm.cam.cam->cam_target_texture) {
+                                screen_world_meshes.push_back(std::move(wm));
+                            }
+                        }
+                        world_meshes = std::move(screen_world_meshes);
+                    }
                     // World-space 2D SpriteRenderer pass (class_id == 212) projected through the
                     // highest-depth active orthographic Camera (default orthoSize=5.0).
                     {
@@ -2639,8 +2752,11 @@ int main(int argc, char** argv) {
                             const float px_per_unit = vh / (2.0f * ortho_size);
                             for (const auto& ws : world_sprites) {
                                 const auto* sp = ws.sr->sr_sprite;
-                                const auto* te = ensure_gpu_texture(sp->sprite_tex_file_key,
-                                                                    sp->sprite_tex_path_id, -1);
+                                const auto* te = ensure_gpu_texture_obj(sp->sprite_texture, -1);
+                                if (!te) {
+                                    te = ensure_gpu_texture(sp->sprite_tex_file_key,
+                                                            sp->sprite_tex_path_id, -1);
+                                }
                                 if (!te) continue;
                                 const float ppu = sp->sprite_pixels_to_units > 0.0f
                                                       ? sp->sprite_pixels_to_units
@@ -3280,8 +3396,35 @@ int main(int argc, char** argv) {
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {
-                                    const unitas::Color live_col =
+                                    unitas::Color live_col =
                                         obj_bridge.read_live_ui_color(host, *comp, false, false);
+                                    const unitas::NativeAssetObject* raw_live_tex = nullptr;
+                                    if (comp->ui_is_raw_image) {
+                                        raw_live_tex = obj_bridge.read_live_ui_texture(host, *comp);
+                                        // Custom post-process UI materials on a RenderTexture
+                                        // RawImage (e.g. exposure/whiteout shaders) commonly pack
+                                        // non-RGB parameters into Graphic.m_Color; without custom
+                                        // shader execution, multiplying directly would tint the
+                                        // entire camera feed.
+                                        if (raw_live_tex && raw_live_tex->class_id == 84 &&
+                                            host->vtable->resolve_handle &&
+                                            host->vtable->get_field_ptr) {
+                                            unitas_vm_object_t ro = UNITAS_VM_HANDLE_NULL;
+                                            void* mp = nullptr;
+                                            if (host->vtable->resolve_handle(host, comp->gc_handle,
+                                                                             &ro) ==
+                                                    UNITAS_SCRIPT_OK &&
+                                                ro &&
+                                                host->vtable->get_field_ptr(host, ro, "m_Material",
+                                                                            &mp) ==
+                                                    UNITAS_SCRIPT_OK &&
+                                                mp) {
+                                                live_col.r = 1.0f;
+                                                live_col.g = 1.0f;
+                                                live_col.b = 1.0f;
+                                            }
+                                        }
+                                    }
                                     const unitas::Color draw_col{
                                         std::clamp(live_col.r * cr_color.r, 0.0f, 1.0f),
                                         std::clamp(live_col.g * cr_color.g, 0.0f, 1.0f),
@@ -3315,9 +3458,12 @@ int main(int argc, char** argv) {
                                             }
                                         }
                                     } else {
-                                        const auto* live_tex =
-                                            obj_bridge.read_live_ui_texture(host, *comp);
-                                        if (live_tex && live_tex->class_id == 28) {
+                                        const auto* live_tex = raw_live_tex
+                                                                   ? raw_live_tex
+                                                                   : obj_bridge.read_live_ui_texture(
+                                                                         host, *comp);
+                                        if (live_tex && (live_tex->class_id == 28 ||
+                                                         live_tex->class_id == 84)) {
                                             const auto* te = ensure_gpu_texture_obj(live_tex, -1);
                                             if (!te) {
                                                 te = ensure_gpu_texture(

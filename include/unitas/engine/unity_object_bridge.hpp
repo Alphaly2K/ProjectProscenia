@@ -53,6 +53,7 @@ struct NativeAssetObject {
     int32_t rt_mip_count = 1;
     std::vector<uint8_t> runtime_rgba;
     uint32_t runtime_tex_gen = 0;
+    bool runtime_rgba_bottom_up = false;
     float cam_depth = 0.0f;
     float cam_fov = 60.0f;
     float cam_ortho_size = 5.0f;

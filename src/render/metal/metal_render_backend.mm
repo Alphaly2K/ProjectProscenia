@@ -623,7 +623,7 @@ bool MetalRenderBackend::begin_render_target(TextureHandle target, bool clear_co
         impl_->scissor_empty = false;
         impl_->active_pso = nil;
         [impl_->active_enc setFragmentSamplerState:impl_->sampler atIndex:0];
-        const float vp[2]{static_cast<float>(impl_->width), static_cast<float>(impl_->height)};
+        const float vp[2]{static_cast<float>(tex.width), static_cast<float>(tex.height)};
         [impl_->active_enc setVertexBytes:vp length:sizeof(vp) atIndex:1];
         if (impl_->target_is_r8 && impl_->pipeline_mask_r8) {
             impl_->active_pso = impl_->pipeline_mask_r8;

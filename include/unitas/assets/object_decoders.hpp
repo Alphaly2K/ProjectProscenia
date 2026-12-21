@@ -128,6 +128,7 @@ struct CameraAsset {
     float orthographic_size = 5.0f;
     float depth = 0.0f;
     uint32_t culling_mask = 0xFFFFFFFFu;
+    PPtr target_texture{};
 };
 
 struct MonoBehaviourHeader {

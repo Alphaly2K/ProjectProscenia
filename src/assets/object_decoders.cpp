@@ -309,6 +309,16 @@ Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
         !ortho_sz_r || !depth_r || !mask_r) {
         return Result<CameraAsset>::fail(ErrorCode::FormatError, "Truncated Camera fields");
     }
+    PPtr target_tex{};
+    // Optional trailing m_RenderingPath (int32) + m_TargetTexture (PPtr<RenderTexture>).
+    // Layout verified black-box on Unity 2018.2.19f1 (144B, offset 104) and 6000.3.2f1 (184B, 144).
+    if (r.remaining() >= 16u) {
+        auto rpath_r = r.read_i32();
+        auto tt_r = read_pptr(r);
+        if (rpath_r && tt_r) {
+            target_tex = tt_r.value();
+        }
+    }
     return Result<CameraAsset>::ok(CameraAsset{
         go_r.value(),
         en_r.value(),
@@ -322,6 +332,7 @@ Result<CameraAsset> decode_camera(std::span<const uint8_t> payload,
         ortho_sz_r.value(),
         depth_r.value(),
         mask_r.value(),
+        target_tex,
     });
 }
 
