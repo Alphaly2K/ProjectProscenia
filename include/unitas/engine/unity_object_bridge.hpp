@@ -59,6 +59,7 @@ struct NativeAssetObject {
     int32_t cam_culling_mask = -1;
     int32_t cam_clear_flags = 1;
     bool cam_ortho = false;
+    Rect cam_rect{0.0f, 0.0f, 1.0f, 1.0f};
     float audio_length = 0.0f;
     int32_t audio_channels = 0;
     int32_t audio_frequency = 0;
@@ -80,6 +81,7 @@ struct NativeAssetObject {
     bool canvas_ignore_parent_groups = false;
     bool canvas_alpha_touched = false;
     int32_t canvas_render_mode = 0;
+    NativeAssetObject* canvas_world_camera = nullptr;
     int32_t canvas_sorting_order = 0;
     int32_t canvas_sorting_layer_id = 0;
     int32_t canvas_additional_shader_channels = 0;
@@ -180,7 +182,7 @@ public:
     // Runs Awake -> OnEnable -> Start once on active non-template MonoBehaviours.
     void awaken_instantiated_behaviours(unitas_script_host_t* host);
     // Steps active StartCoroutine() IEnumerators once per frame (Unity coroutine semantics).
-    void tick_coroutines(unitas_script_host_t* host);
+    void tick_coroutines(unitas_script_host_t* host, float delta_seconds = 1.0f / 60.0f);
     // Invokes Update() on materialized active non-template MonoBehaviour instances.
     void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
     // Fires OnCanvasGroupChanged() down a GameObject hierarchy (Unity CanvasGroup.interactable contract).
@@ -343,9 +345,16 @@ private:
     struct ActiveCoroutine {
         NativeAssetObject* owner = nullptr;
         unitas_vm_gc_handle_t coroutine_gc = UNITAS_VM_HANDLE_NULL;
-        unitas_vm_gc_handle_t enum_gc = UNITAS_VM_HANDLE_NULL;
+        std::vector<unitas_vm_gc_handle_t> stack;
+        unitas_vm_gc_handle_t waiting_co_gc = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_gc_handle_t waiting_async_gc = UNITAS_VM_HANDLE_NULL;
+        float wait_timer = 0.0f;
         bool cancelled = false;
     };
+    void release_coroutine_handles(unitas_script_host_t* host, ActiveCoroutine& co);
+    void inspect_coroutine_yield(unitas_script_host_t* host, size_t co_index,
+                                 unitas_vm_object_t enum_obj, unitas_vm_class_t enum_cls,
+                                 int depth);
     std::vector<ActiveCoroutine> coroutines_;
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;

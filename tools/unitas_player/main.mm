@@ -1591,7 +1591,7 @@ int main(int argc, char** argv) {
                 obj_bridge.pump_async_operations(host);
                 obj_bridge.awaken_instantiated_behaviours(host);
                 obj_bridge.tick_behaviour_update(host);
-                obj_bridge.tick_coroutines(host);
+                obj_bridge.tick_coroutines(host, dt);
                 static int async_pump_errs = 0;
                 if (m_aw_upd != 0) {
                     err_buf[0] = '\0';

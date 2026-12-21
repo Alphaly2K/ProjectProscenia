@@ -381,6 +381,28 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                 leanclr_set_return_value(ret, &p, sizeof(void*));
                 break;
             }
+            case UNITAS_VAL_VEC2:
+                if (!rt_m || sizeof(result.as.v2) <=
+                                 static_cast<size_t>(rt_m->ret_stack_object_size) *
+                                     LEANCLR_STACK_OBJECT_SIZE) {
+                    leanclr_set_return_value(ret, &result.as.v2, sizeof(result.as.v2));
+                }
+                break;
+            case UNITAS_VAL_VEC3:
+                if (!rt_m || sizeof(result.as.v3) <=
+                                 static_cast<size_t>(rt_m->ret_stack_object_size) *
+                                     LEANCLR_STACK_OBJECT_SIZE) {
+                    leanclr_set_return_value(ret, &result.as.v3, sizeof(result.as.v3));
+                }
+                break;
+            case UNITAS_VAL_VEC4:
+            case UNITAS_VAL_QUAT:
+                if (!rt_m || sizeof(result.as.v4) <=
+                                 static_cast<size_t>(rt_m->ret_stack_object_size) *
+                                     LEANCLR_STACK_OBJECT_SIZE) {
+                    leanclr_set_return_value(ret, &result.as.v4, sizeof(result.as.v4));
+                }
+                break;
             default: break;
         }
     }
@@ -650,7 +672,62 @@ void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
     }
 }
 
+void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                     const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                     LeanclrException**) {
+    int32_t ok = 0;
+    if (args) {
+        size_t off = 0;
+        void* name_ptr = nullptr;
+        leanclr_get_argument(args, &off, &name_ptr, sizeof(name_ptr));
+        if (name_ptr) {
+            auto* s = static_cast<leanclr::vm::RtString*>(name_ptr);
+            leanclr::utils::Utf8StringBuilder sb;
+            sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
+            sb.sure_null_terminator_but_not_append();
+            std::string path(sb.get_const_chars(), sb.length());
+            for (char& ch : path) {
+                if (ch == '\\') ch = '/';
+            }
+            if (path.rfind("//?/", 0) == 0) {
+                path.erase(0, 4);
+            }
+            std::error_code ec;
+            const bool exists = fs::is_directory(path, ec);
+            if (exists) {
+                leanclr::vm::Marshal::set_last_win32_error(183); // ERROR_ALREADY_EXISTS
+                ok = 0;
+            } else {
+                ec.clear();
+                const bool created = fs::create_directories(path, ec);
+                if (!ec && (created || fs::is_directory(path, ec))) {
+                    leanclr::vm::Marshal::set_last_win32_error(0);
+                    ok = 1;
+                } else {
+                    leanclr::vm::Marshal::set_last_win32_error(3); // ERROR_PATH_NOT_FOUND
+                    ok = 0;
+                }
+            }
+            if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+                std::fprintf(stderr, "[K32] CreateDirectory('%s') -> ok=%d ec=%d\n", path.c_str(),
+                             ok, ec.value());
+            }
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
 void register_posix_bcl_shims() {
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CreateDirectoryPrivate(System.String,Interop/Kernel32/SECURITY_ATTRIBUTES&)",
+        nullptr, posix_kernel32_create_directory);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CreateDirectory(System.String,Interop/Kernel32/SECURITY_ATTRIBUTES&)",
+        nullptr, posix_kernel32_create_directory);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CreateDirectory", nullptr, posix_kernel32_create_directory);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::SetThreadErrorMode(System.UInt32,System.UInt32&)", nullptr,
         posix_kernel32_set_thread_error_mode);
