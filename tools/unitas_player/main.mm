@@ -1126,6 +1126,9 @@ int main(int argc, char** argv) {
                         const unitas::NativeAssetObject* go = nullptr;
                         int32_t sorting_order = 0;
                         bool is_loading = false;
+                        float anc_alpha = 1.0f;
+                        bool anc_interact = true;
+                        bool anc_blocks = true;
                     };
                     std::vector<RootCanvas> root_canvases;
                     for (const auto& up : obj_bridge.objects()) {
@@ -1152,32 +1155,79 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (!has_canvas) continue;
+
+                        // Walk ancestors for nested Canvases, inactive parents, and parent
+                        // CanvasGroups (e.g. TimerUI[CanvasGroup alpha=0] -> Canvas -> Image).
                         bool ancestor_canvas = false;
+                        bool ancestor_inactive = false;
+                        bool self_ignores_parent = false;
+                        for (const auto* c : go->components) {
+                            if (c && c->class_id == 225 && c->enabled &&
+                                c->canvas_ignore_parent_groups) {
+                                self_ignores_parent = true;
+                            }
+                        }
+                        float anc_alpha = 1.0f;
+                        bool anc_interact = true;
+                        bool anc_blocks = true;
+                        bool anc_has_cg = false;
+                        bool anc_touched_visible = false;
+                        bool ignore_higher = self_ignores_parent;
                         for (const auto* p = go->transform->parent; p; p = p->parent) {
                             if (!p->owner_go) continue;
+                            if (!p->owner_go->active_self) {
+                                ancestor_inactive = true;
+                                break;
+                            }
                             for (const auto* c : p->owner_go->components) {
-                                if (c && c->class_id == 223 && c->enabled) {
+                                if (!c) continue;
+                                if (c->class_id == 223 && c->enabled) {
                                     ancestor_canvas = true;
-                                    break;
+                                }
+                                if (c->class_id == 225 && c->enabled && !ignore_higher) {
+                                    anc_has_cg = true;
+                                    anc_alpha = unitas::combine_canvas_group_alpha(
+                                        anc_alpha, c->canvas_alpha,
+                                        c->canvas_ignore_parent_groups);
+                                    anc_interact = c->canvas_ignore_parent_groups
+                                                       ? c->canvas_interactable
+                                                       : (anc_interact && c->canvas_interactable);
+                                    anc_blocks = c->canvas_ignore_parent_groups
+                                                     ? c->canvas_blocks_raycasts
+                                                     : (anc_blocks && c->canvas_blocks_raycasts);
+                                    if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
+                                        anc_touched_visible = true;
+                                    }
+                                    if (c->canvas_ignore_parent_groups) {
+                                        ignore_higher = true;
+                                    }
                                 }
                             }
                             if (ancestor_canvas) break;
                         }
-                        if (ancestor_canvas) continue;
+                        if (ancestor_canvas || ancestor_inactive) continue;
 
                         const std::string low_name = to_lower_ascii(go->name_utf8);
                         const bool is_loading = (low_name.find("loading") != std::string::npos);
-                        if (is_loading && touched_visible && min_loading_ms > 0 &&
-                            loading_hold_until_ms == 0) {
+                        if (is_loading && (touched_visible || anc_touched_visible) &&
+                            min_loading_ms > 0 && loading_hold_until_ms == 0) {
                             loading_hold_until_ms = total_ms + min_loading_ms;
                         }
                         const bool hold_loading =
                             is_loading && min_loading_ms > 0 && total_ms < loading_hold_until_ms;
-                        const bool plain_scene_canvas = !has_cg && !go->is_prefab_template;
-                        if (!(has_cg && touched_visible) && !hold_loading && !plain_scene_canvas) {
+                        const bool any_cg = has_cg || anc_has_cg;
+                        const bool any_touched_visible =
+                            (has_cg ? touched_visible : true) &&
+                            (anc_has_cg ? anc_touched_visible : true) &&
+                            (touched_visible || anc_touched_visible);
+                        const bool plain_scene_canvas = !any_cg && !go->is_prefab_template;
+                        if (!any_touched_visible && !hold_loading && !plain_scene_canvas) {
                             continue;
                         }
-                        root_canvases.push_back(RootCanvas{go, sort_order, is_loading});
+                        if (anc_alpha <= 0.01f && !hold_loading) continue;
+                        root_canvases.push_back(RootCanvas{
+                            go, sort_order, is_loading, hold_loading ? 1.0f : anc_alpha,
+                            anc_interact, anc_blocks});
                     }
                     std::stable_sort(root_canvases.begin(), root_canvases.end(),
                                      [](const RootCanvas& a, const RootCanvas& b) {
@@ -1187,7 +1237,7 @@ int main(int argc, char** argv) {
                     std::vector<unitas::UiQuadItem> ui_quads;
                     size_t ui_text_count = 0;
                     const unitas::Rect root_rect{0.0f, 0.0f, vw, vh};
-                    const float ui_scale = vh / 1080.0f;
+                    float ui_scale = vh / 1080.0f;
 
                     auto compute_rect = [&](const unitas::NativeAssetObject* tr,
                                             const unitas::Rect& parent_rect) -> unitas::Rect {
@@ -1265,6 +1315,23 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 if (th != unitas::kNullTextureHandle) {
+                                    if (diag_ui && frame_idx == 25) {
+                                        std::string chain;
+                                        const auto* p = go;
+                                        for (int d = 0; p && d < 8; ++d) {
+                                            if (!chain.empty()) chain += " <- ";
+                                            chain += p->name_utf8;
+                                            p = (p->transform && p->transform->parent)
+                                                    ? p->transform->parent->owner_go
+                                                    : nullptr;
+                                        }
+                                        std::printf("[UI-DRAW] go=\"%s\" rect=(%.0f,%.0f,%.0f,%.0f) "
+                                                    "alpha=%.2f rot=%.2f chain=\"%s\"\n",
+                                                    go->name_utf8.c_str(), rect.x, rect.y,
+                                                    rect.width, rect.height,
+                                                    eff_alpha * comp->ui_color.a, eff_rot,
+                                                    chain.c_str());
+                                    }
                                     ui_quads.push_back(unitas::UiQuadItem{
                                         th, rect, uv, comp->ui_color, eff_alpha, eff_rot});
                                 }
@@ -1344,7 +1411,23 @@ int main(int argc, char** argv) {
                     };
 
                     for (const auto& rc : root_canvases) {
-                        walk_ui(walk_ui, rc.go, root_rect, 1.0f, true, true, nullptr, 0.0f, 0);
+                        // Compute per-Canvas scale factor from CanvasScaler (ScaleWithScreenSize).
+                        ui_scale = vh / 1080.0f;
+                        for (const auto* c : rc.go->components) {
+                            if (c && c->class_id == 114 && c->enabled &&
+                                c->canvas_scale_mode == 1 &&
+                                c->canvas_ref_resolution.x > 1.0f &&
+                                c->canvas_ref_resolution.y > 1.0f) {
+                                const float log_w = std::log2(vw / c->canvas_ref_resolution.x);
+                                const float log_h = std::log2(vh / c->canvas_ref_resolution.y);
+                                const float m = c->canvas_match_wh;
+                                ui_scale = std::pow(2.0f, log_w * (1.0f - m) + log_h * m);
+                                break;
+                            }
+                        }
+                        // Root ScreenSpace Canvas always fills the viewport rect (matching Unity).
+                        walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
+                                rc.anc_blocks, &root_rect, 0.0f, 0);
                     }
                     if (!ui_quads.empty()) {
                         unitas::submit_ui_quads(metal, ui_quads);

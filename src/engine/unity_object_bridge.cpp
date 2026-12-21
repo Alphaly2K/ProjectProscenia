@@ -1073,6 +1073,7 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
         root_cls == UNITAS_VM_HANDLE_NULL) {
         return;
     }
+    const bool track_scaler = owner_nat && (type_label == "UnityEngine.UI.CanvasScaler");
     const bool track_layout =
         owner_nat && (type_label == "UnityEngine.UI.HorizontalLayoutGroup" ||
                       type_label == "UnityEngine.UI.VerticalLayoutGroup" ||
@@ -1364,8 +1365,10 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                             }
                         }
                     }
-                } else if (track_layout && depth == 0 && f.name && consumed == 8u &&
-                           owner_nat->layout_group.kind == LayoutGroupKind::Grid) {
+                } else if (depth == 0 && f.name && consumed == 8u &&
+                           ((track_layout &&
+                             owner_nat->layout_group.kind == LayoutGroupKind::Grid) ||
+                            track_scaler)) {
                     const size_t abs_off = custom_data_offset + before_pos;
                     if (abs_off + 8u <= ref.payload.size()) {
                         BinaryReader vr(ref.payload.subspan(abs_off, 8u),
@@ -1373,10 +1376,14 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                         auto v0 = vr.read_f32();
                         auto v1 = vr.read_f32();
                         if (v0 && v1) {
-                            if (std::strcmp(f.name, "m_CellSize") == 0) {
+                            if (track_layout && std::strcmp(f.name, "m_CellSize") == 0) {
                                 owner_nat->layout_group.cell_size = Vec2{v0.value(), v1.value()};
-                            } else if (std::strcmp(f.name, "m_Spacing") == 0) {
+                            } else if (track_layout && std::strcmp(f.name, "m_Spacing") == 0) {
                                 owner_nat->layout_group.grid_spacing = Vec2{v0.value(), v1.value()};
+                            } else if (track_scaler &&
+                                       std::strcmp(f.name, "m_ReferenceResolution") == 0 &&
+                                       v0.value() > 1.0f && v1.value() > 1.0f) {
+                                owner_nat->canvas_ref_resolution = Vec2{v0.value(), v1.value()};
                             }
                         }
                     }
@@ -1491,6 +1498,13 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                             owner_nat->layout_group.constraint = static_cast<int32_t>(raw);
                         } else if (std::strcmp(f.name, "m_ConstraintCount") == 0) {
                             owner_nat->layout_group.constraint_count = static_cast<int32_t>(raw);
+                        }
+                    }
+                    if (track_scaler && depth == 0) {
+                        if (std::strcmp(f.name, "m_UiScaleMode") == 0) {
+                            owner_nat->canvas_scale_mode = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_MatchWidthOrHeight") == 0) {
+                            owner_nat->canvas_match_wh = std::clamp(read_f32(), 0.0f, 1.0f);
                         }
                     }
                     if (track_text) {

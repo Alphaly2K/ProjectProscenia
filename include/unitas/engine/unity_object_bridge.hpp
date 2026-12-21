@@ -76,6 +76,9 @@ struct NativeAssetObject {
     bool canvas_alpha_touched = false;
     int32_t canvas_render_mode = 0;
     int32_t canvas_sorting_order = 0;
+    int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize
+    Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
+    float canvas_match_wh = 0.5f;
 
     // RectTransform layout (Unity Y-up normalized anchors + pixel deltas/pivot).
     Vec2 anchor_min{0.5f, 0.5f};
