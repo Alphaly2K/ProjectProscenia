@@ -79,6 +79,7 @@ struct NativeAssetObject {
     bool canvas_alpha_touched = false;
     int32_t canvas_render_mode = 0;
     int32_t canvas_sorting_order = 0;
+    bool canvas_override_sorting = false;
     int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize
     Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
     float canvas_match_wh = 0.5f;
@@ -174,6 +175,8 @@ public:
     void tick_coroutines(unitas_script_host_t* host);
     // Invokes Update() on materialized active non-template MonoBehaviour instances.
     void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
+    // Fires OnCanvasGroupChanged() down a GameObject hierarchy (Unity CanvasGroup.interactable contract).
+    void notify_canvas_group_changed(unitas_script_host_t* host, NativeAssetObject* root_go);
     // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
     [[nodiscard]] bool invoke_behaviour_method(unitas_script_host_t* host,
                                                const std::string& full_name,
@@ -243,13 +246,19 @@ private:
     unitas_vm_assembly_t resolve_assembly(unitas_script_host_t* host, const std::string& name);
     unitas_vm_class_t resolve_class(unitas_script_host_t* host, const std::string& asm_name,
                                     const std::string& ns, const std::string& cls_name);
-    Result<NativeAssetObject*> materialize_object(unitas_script_host_t* host,
-                                                  const ResolvedAssetRef& ref,
-                                                  unitas_error_buf_t* out_err, int depth = 0);
+    Result<NativeAssetObject*> materialize_object(
+        unitas_script_host_t* host, const ResolvedAssetRef& ref, unitas_error_buf_t* out_err,
+        int depth = 0,
+        std::unordered_map<std::string, NativeAssetObject*>* clone_cache = nullptr);
     void deserialize_managed_fields(unitas_script_host_t* host, unitas_vm_object_t target_obj,
                                     const ResolvedAssetRef& ref, size_t custom_data_offset,
                                     const std::string& type_label, unitas_error_buf_t* out_err,
-                                    NativeAssetObject* owner_nat = nullptr);
+                                    NativeAssetObject* owner_nat = nullptr,
+                                    std::unordered_map<std::string, NativeAssetObject*>* clone_cache =
+                                        nullptr);
+    NativeAssetObject* clone_hierarchy(unitas_script_host_t* host, NativeAssetObject* src,
+                                       NativeAssetObject* new_parent_tr,
+                                       unitas_error_buf_t* out_err);
 
     AssetDatabase* assets_ = nullptr;
     unitas_vm_assembly_t core_module_ = UNITAS_VM_HANDLE_NULL;

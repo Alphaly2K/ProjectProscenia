@@ -1575,13 +1575,25 @@ int main(int argc, char** argv) {
                         return result;
                     };
 
+                    struct DeferredOverlayCanvas {
+                        const unitas::NativeAssetObject* go = nullptr;
+                        unitas::Rect rect;
+                        int32_t sorting_order = 0;
+                        float alpha = 1.0f;
+                        bool interact = true;
+                        bool blocks = true;
+                        float rot = 0.0f;
+                        float scale = 1.0f;
+                    };
+                    std::vector<DeferredOverlayCanvas> deferred_overlays;
                     const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
                     auto walk_ui = [&](auto&& fn, const unitas::NativeAssetObject* go,
                                        const unitas::Rect& parent_rect, float parent_alpha,
                                        bool parent_interactable, bool parent_blocks,
                                        const unitas::Rect* override_rect, float accum_rot,
                                        int depth, bool dump_tree,
-                                       bool inside_interactive) -> void {
+                                       bool inside_interactive,
+                                       bool allow_override_canvas) -> void {
                         if (!go || !go->active_self || depth > 24) return;
                         const unitas::NativeAssetObject* tr = go->transform;
                         if (!tr || tr->class_id != 224) return;
@@ -1590,6 +1602,23 @@ int main(int argc, char** argv) {
                         if (depth > 0 && (std::fabs(tr->local_scale.x) < 1e-4f ||
                                           std::fabs(tr->local_scale.y) < 1e-4f)) {
                             return;
+                        }
+
+                        // Defer nested overrideSorting Canvases (e.g. Dropdown List, popup modals)
+                        // so they render and hit-test above sibling controls like ReturnButton.
+                        if (depth > 0 && !dump_tree && !allow_override_canvas) {
+                            for (const auto* comp : go->components) {
+                                if (comp && comp->class_id == 223 && comp->enabled &&
+                                    comp->canvas_override_sorting) {
+                                    const unitas::Rect ov_rect =
+                                        override_rect ? *override_rect
+                                                      : compute_rect(tr, parent_rect);
+                                    deferred_overlays.push_back(DeferredOverlayCanvas{
+                                        go, ov_rect, comp->canvas_sorting_order, parent_alpha,
+                                        parent_interactable, parent_blocks, accum_rot, ui_scale});
+                                    return;
+                                }
+                            }
                         }
 
                         float eff_alpha = parent_alpha;
@@ -1932,10 +1961,17 @@ int main(int argc, char** argv) {
                                                 std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" "
                                                             "raw_al=%d tmp=%d px=%.1f "
                                                             "r=(%.0f,%.0f,%.0f,%.0f) "
+                                                            "col=(%.2f,%.2f,%.2f,%.2f) "
+                                                            "l=(%.2f,%.2f,%.2f) cr=(%.2f,%.2f,%.2f) "
                                                             "al=(%d,%d) a=%.2f\n",
                                                             go->name_utf8.c_str(), live.c_str(),
                                                             live_al, is_tmp ? 1 : 0, px, tx, ty, tw,
-                                                            th, static_cast<int>(align.horiz),
+                                                            th, draw_txt_col.r, draw_txt_col.g,
+                                                            draw_txt_col.b, draw_txt_col.a,
+                                                            live_txt_col.r, live_txt_col.g,
+                                                            live_txt_col.b, cr_color.r, cr_color.g,
+                                                            cr_color.b,
+                                                            static_cast<int>(align.horiz),
                                                             align.vert, eff_alpha);
                                             }
                                             ui_quads.push_back(unitas::UiQuadItem{
@@ -2000,19 +2036,19 @@ int main(int argc, char** argv) {
                                 rect, scaled, child_sizes, child_flex);
                             for (const auto* fgo : free_children) {
                                 fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
-                                   eff_rot, depth + 1, dump_tree, next_inside_interactive);
+                                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false);
                             }
                             for (size_t ci = 0; ci < layout_children.size(); ++ci) {
                                 fn(fn, layout_children[ci], rect, eff_alpha, eff_interact,
                                    eff_blocks, &solved[ci], eff_rot, depth + 1, dump_tree,
-                                   next_inside_interactive);
+                                   next_inside_interactive, false);
                             }
                         } else {
                             for (const auto* ch_tr : tr->children) {
                                 if (ch_tr && ch_tr->owner_go) {
                                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact,
                                        eff_blocks, nullptr, eff_rot, depth + 1, dump_tree,
-                                       next_inside_interactive);
+                                       next_inside_interactive, false);
                                 }
                             }
                         }
@@ -2041,7 +2077,21 @@ int main(int argc, char** argv) {
                         }
                         pref_memo.clear();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
-                                rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false);
+                                rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false,
+                                true);
+                    }
+                    if (!deferred_overlays.empty()) {
+                        std::stable_sort(deferred_overlays.begin(), deferred_overlays.end(),
+                                         [](const DeferredOverlayCanvas& a,
+                                            const DeferredOverlayCanvas& b) {
+                                             return a.sorting_order < b.sorting_order;
+                                         });
+                        for (const auto& ov : deferred_overlays) {
+                            ui_scale = ov.scale;
+                            pref_memo.clear();
+                            walk_ui(walk_ui, ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks,
+                                    &ov.rect, ov.rot, 1, /*dump_tree=*/false, false, true);
+                        }
                     }
                     flush_ui_quads();
                     if (ui_quad_total != last_ui_quads || ui_text_count != last_ui_texts ||
@@ -2056,7 +2106,7 @@ int main(int argc, char** argv) {
                                     last_ui_quads, last_nine_slices, last_ui_texts, last_buttons,
                                     root_canvases.size(), frame_idx);
                     }
-                    if (diag_ui && frame_idx == 20) {
+                    if (diag_ui && (frame_idx == 20 || frame_idx == 65 || frame_idx == 140)) {
                         for (const auto& up : obj_bridge.objects()) {
                             const auto* go = up.get();
                             if (!go || go->class_id != 1) continue;
@@ -2074,9 +2124,14 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (!has_c) continue;
-                            std::printf("[UI-DIAG] canvas=\"%s\" active=%d prefab=%d has_cg=%d "
+                            if (frame_idx == 140 && go->name_utf8 != "Dialogue" &&
+                                go->name_utf8 != "ContinueInputUI" && go->name_utf8 != "TitleUI" &&
+                                go->name_utf8 != "ClickThroughPanel") {
+                                continue;
+                            }
+                            std::printf("[UI-DIAG@%d] canvas=\"%s\" active=%d prefab=%d has_cg=%d "
                                         "alpha=%.2f touched=%d children=%zu\n",
-                                        go->name_utf8.c_str(), go->active_self ? 1 : 0,
+                                        frame_idx, go->name_utf8.c_str(), go->active_self ? 1 : 0,
                                         go->is_prefab_template ? 1 : 0, has_cg ? 1 : 0, alpha,
                                         touched ? 1 : 0,
                                         go->transform ? go->transform->children.size() : 0u);
@@ -2116,19 +2171,11 @@ int main(int argc, char** argv) {
                             }
                             pref_memo.clear();
                             walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f,
-                                    0, /*dump_tree=*/true, false);
+                                    0, /*dump_tree=*/true, false, true);
                         }
                     }
                 }
 
-                // Subtle translucent bottom status strip.
-                const float bar_h = std::max(20.0f, vh * 0.04f);
-                metal.draw_quad(unitas::QuadDrawCmd{
-                    unitas::kNullTextureHandle,
-                    unitas::Rect{0.0f, vh - bar_h, vw, bar_h},
-                    unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                    unitas::Color{0.03f, 0.04f, 0.08f, 0.45f},
-                });
                 metal.end_frame();
                 obj_bridge.end_input_frame();
                 ++frame_idx;
