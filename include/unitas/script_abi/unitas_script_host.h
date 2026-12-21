@@ -378,6 +378,15 @@ typedef struct unitas_script_host_vtable {
         const unitas_value_t *elements,
         size_t element_count
     );
+    /* Optional managed reference-type array allocation (elem_class == 0 uses System.Object). */
+    unitas_script_status_t (*create_object_array)(
+        unitas_script_host_t *host,
+        unitas_vm_class_t elem_class,
+        const unitas_vm_object_t *items,
+        size_t count,
+        unitas_vm_object_t *out_array,
+        unitas_error_buf_t *out_err
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

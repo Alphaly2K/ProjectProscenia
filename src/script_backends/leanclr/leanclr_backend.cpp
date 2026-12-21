@@ -14,8 +14,16 @@
 #include "vm/rt_array.h"
 #include "vm/rt_exception.h"
 #include "vm/rt_string.h"
+#if !defined(_WIN32)
+#include "metadata/module_def.h"
+#include "vm/assembly.h"
+#include "vm/marshal.h"
+#include "vmutils/safehandle.h"
+#include <cerrno>
+#endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +33,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -164,6 +175,14 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     auto* impl = static_cast<LeanClrImpl*>(binding->host->impl);
     if (impl) {
         ++impl->stats.icall_invokes;
+        static const bool trace_icalls = (std::getenv("UNITAS_TRACE_ICALLS") != nullptr);
+        if (trace_icalls && rt_m && rt_m->parent && rt_m->parent->name && rt_m->name) {
+            std::fprintf(stderr, "[ICALL#%llu] %s%s%s::%s\n",
+                         static_cast<unsigned long long>(impl->stats.icall_invokes),
+                         (rt_m->parent->namespaze ? rt_m->parent->namespaze : ""),
+                         (rt_m->parent->namespaze && rt_m->parent->namespaze[0] ? "." : ""),
+                         rt_m->parent->name, rt_m->name);
+        }
     }
 
     const bool is_static = rt_m && ((rt_m->flags & 0x0010u) != 0u);
@@ -433,6 +452,173 @@ void lc_destroy(unitas_script_host_t* host) {
     delete host;
 }
 
+#if !defined(_WIN32)
+void posix_kernel32_set_thread_error_mode(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                          const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                          LeanclrException**) {
+    if (args) {
+        size_t off = 0;
+        uint32_t mode = 0;
+        uint32_t* old_mode = nullptr;
+        leanclr_get_argument(args, &off, &mode, sizeof(mode));
+        leanclr_get_argument(args, &off, &old_mode, sizeof(old_mode));
+        if (old_mode) {
+            *old_mode = 0u;
+        }
+    }
+    if (ret) {
+        int32_t ok = 1;
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
+void posix_kernel32_get_file_attributes_ex(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                           const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                           LeanclrException**) {
+    int32_t ok = 0;
+    if (args) {
+        size_t off = 0;
+        void* name_ptr = nullptr;
+        uint32_t info_level = 0;
+        uint8_t* file_info = nullptr;
+        leanclr_get_argument(args, &off, &name_ptr, sizeof(name_ptr));
+        leanclr_get_argument(args, &off, &info_level, sizeof(info_level));
+        leanclr_get_argument(args, &off, &file_info, sizeof(file_info));
+        if (name_ptr && file_info) {
+            auto* s = static_cast<leanclr::vm::RtString*>(name_ptr);
+            leanclr::utils::Utf8StringBuilder sb;
+            sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
+            sb.sure_null_terminator_but_not_append();
+            std::string path(sb.get_const_chars(), sb.length());
+            for (char& ch : path) {
+                if (ch == '\\') ch = '/';
+            }
+            std::memset(file_info, 0, 36u); // sizeof(WIN32_FILE_ATTRIBUTE_DATA)
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0) {
+                const uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+                const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                const uint32_t hi = static_cast<uint32_t>(fsz >> 32u);
+                const uint32_t lo = static_cast<uint32_t>(fsz & 0xFFFFFFFFu);
+                std::memcpy(file_info + 0u, &attrs, sizeof(attrs));
+                std::memcpy(file_info + 28u, &hi, sizeof(hi));
+                std::memcpy(file_info + 32u, &lo, sizeof(lo));
+                leanclr::vm::Marshal::set_last_win32_error(0);
+                ok = 1;
+            } else {
+                const int32_t werr = (errno == ENOENT) ? 2 : (errno == ENOTDIR) ? 3 : 5;
+                leanclr::vm::Marshal::set_last_win32_error(werr);
+            }
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
+void posix_kernel32_find_first_file_ex(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                       const LeanclrStackObject*, LeanclrStackObject* ret,
+                                       LeanclrException**) {
+    // Return an invalid SafeFindHandle (-1) so DirectoryExists / FileExists treat missing paths
+    // as not found instead of throwing NotSupportedException.
+    leanclr::vm::RtObject* safe_handle = nullptr;
+    auto* corlib = leanclr::vm::Assembly::get_corlib();
+    if (corlib && corlib->mod) {
+        auto cls_r = corlib->mod->get_class_by_name(
+            "Microsoft.Win32.SafeHandles.SafeFindHandle", false, true);
+        if (cls_r.is_ok() && cls_r.unwrap()) {
+            auto sh_r = leanclr::vmutils::SafeHandle::new_safe_handle(cls_r.unwrap(), -1);
+            if (sh_r.is_ok()) {
+                safe_handle = sh_r.unwrap();
+            }
+        }
+    }
+    leanclr::vm::Marshal::set_last_win32_error(2); // ERROR_FILE_NOT_FOUND
+    if (ret) {
+        void* p = safe_handle;
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void posix_kernel32_noop_true(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                              const LeanclrStackObject*, LeanclrStackObject* ret,
+                              LeanclrException**) {
+    if (ret) {
+        int32_t ok = 1;
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
+void posix_kernel32_create_file(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                LeanclrException**) {
+    // Directory enumeration on Mono 4.5 Windows BCL calls CreateFilePrivate with
+    // FILE_FLAG_BACKUP_SEMANTICS (0x02000000) followed by NtQueryDirectoryFile.
+    // Returning a valid sentinel handle for directories lets NtQueryDirectoryFile report
+    // STATUS_NO_MORE_FILES cleanly without failing on missing Windows FormatMessage.
+    intptr_t handle = -1;
+    if (args) {
+        size_t off = 0;
+        void* name_ptr = nullptr;
+        int32_t access = 0, share = 0, mode = 0, flags = 0;
+        void* sec_attr = nullptr;
+        leanclr_get_argument(args, &off, &name_ptr, sizeof(name_ptr));
+        leanclr_get_argument(args, &off, &access, sizeof(access));
+        leanclr_get_argument(args, &off, &share, sizeof(share));
+        leanclr_get_argument(args, &off, &sec_attr, sizeof(sec_attr));
+        leanclr_get_argument(args, &off, &mode, sizeof(mode));
+        leanclr_get_argument(args, &off, &flags, sizeof(flags));
+        (void)name_ptr;
+        (void)access;
+        (void)share;
+        (void)sec_attr;
+        (void)mode;
+        if ((flags & 0x02000000) != 0) {
+            handle = 1;
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &handle, sizeof(handle));
+    }
+}
+
+void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                               const LeanclrStackObject*, LeanclrStackObject* ret,
+                               LeanclrException**) {
+    if (ret) {
+        int32_t status = static_cast<int32_t>(0x80000006u); // STATUS_NO_MORE_FILES
+        leanclr_set_return_value(ret, &status, sizeof(status));
+    }
+}
+
+void register_posix_bcl_shims() {
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::SetThreadErrorMode(System.UInt32,System.UInt32&)", nullptr,
+        posix_kernel32_set_thread_error_mode);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::GetFileAttributesExPrivate(System.String,"
+        "Interop/Kernel32/GET_FILEEX_INFO_LEVELS,Interop/Kernel32/WIN32_FILE_ATTRIBUTE_DATA&)",
+        nullptr, posix_kernel32_get_file_attributes_ex);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::FindFirstFileExPrivate(System.String,"
+        "Interop/Kernel32/FINDEX_INFO_LEVELS,Interop/Kernel32/WIN32_FIND_DATA&,"
+        "Interop/Kernel32/FINDEX_SEARCH_OPS,System.IntPtr,System.Int32)",
+        nullptr, posix_kernel32_find_first_file_ex);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CreateFilePrivate(System.String,System.Int32,System.IO.FileShare,"
+        "Interop/Kernel32/SECURITY_ATTRIBUTES*,System.IO.FileMode,System.Int32,System.IntPtr)",
+        nullptr, posix_kernel32_create_file);
+    leanclr_register_pinvoke_func(
+        "Interop/NtDll::NtQueryDirectoryFile(System.IntPtr,System.IntPtr,System.IntPtr,"
+        "System.IntPtr,Interop/NtDll/IO_STATUS_BLOCK&,System.IntPtr,System.UInt32,"
+        "Interop/NtDll/FILE_INFORMATION_CLASS,Interop/BOOLEAN,Interop/UNICODE_STRING*,"
+        "Interop/BOOLEAN)",
+        nullptr, posix_ntdll_no_more_files);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CloseHandle(System.IntPtr)", nullptr, posix_kernel32_noop_true);
+}
+#endif
+
 unitas_script_status_t lc_init(unitas_script_host_t* host,
                                const unitas_script_host_config_t* config,
                                unitas_error_buf_t* out_err) {
@@ -470,6 +656,9 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
         set_err(out_err, msg);
         return UNITAS_SCRIPT_ERR_INTERNAL;
     }
+#if !defined(_WIN32)
+    register_posix_bcl_shims();
+#endif
     impl->initialized = true;
     return UNITAS_SCRIPT_OK;
 }
@@ -1586,6 +1775,43 @@ unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, un
                : UNITAS_SCRIPT_ERR_INTERNAL;
 }
 
+unitas_script_status_t lc_create_object_array(unitas_script_host_t* host,
+                                              unitas_vm_class_t elem_class_h,
+                                              const unitas_vm_object_t* items, size_t count,
+                                              unitas_vm_object_t* out_array,
+                                              unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_array) {
+        set_err(out_err, "invalid arguments to leanclr create_object_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    leanclr::metadata::RtClass* elem_klass = leanclr::vm::Class::get_corlib_types().cls_object;
+    if (elem_class_h != UNITAS_VM_HANDLE_NULL) {
+        auto it = impl->classes.find(elem_class_h);
+        if (it == impl->classes.end() || !it->second) {
+            set_err(out_err, "element class handle not found");
+            return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        }
+        elem_klass = reinterpret_cast<leanclr::metadata::RtClass*>(it->second);
+    }
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        elem_klass, static_cast<int32_t>(count), "lc_create_object_array");
+    if (arr_r.is_err() || !arr_r.unwrap()) {
+        set_err(out_err, "leanclr object[] allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    auto* arr = arr_r.unwrap();
+    for (size_t i = 0; i < count; ++i) {
+        auto* p = items ? reinterpret_cast<leanclr::vm::RtObject*>(
+                              static_cast<uintptr_t>(items[i]))
+                        : nullptr;
+        leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
+            arr, static_cast<int32_t>(i), p);
+    }
+    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return UNITAS_SCRIPT_OK;
+}
+
 const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
                               UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
                               UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
@@ -1625,6 +1851,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_get_serializable_fields,
     lc_set_field_data,
     lc_set_field_list_or_array,
+    lc_create_object_array,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

@@ -47,6 +47,14 @@ struct NativeAssetObject {
     int32_t rt_graphics_format = 0;
     int32_t rt_depth_format = 0;
     int32_t rt_mip_count = 1;
+    float cam_depth = 0.0f;
+    float cam_fov = 60.0f;
+    float cam_ortho_size = 5.0f;
+    float cam_near = 0.3f;
+    float cam_far = 1000.0f;
+    int32_t cam_culling_mask = -1;
+    int32_t cam_clear_flags = 1;
+    bool cam_ortho = false;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
@@ -66,6 +74,10 @@ public:
                                                AssetDatabase* assets,
                                                unitas_vm_assembly_t core_module_assembly);
     void release_all(unitas_script_host_t* host);
+    // Fires InvokeCompletionEvent() on any pending AsyncOperation handles (e.g. InstantiateAsync).
+    void pump_async_operations(unitas_script_host_t* host);
+    // Invokes Update() on materialized MonoBehaviour instances matching type_name (empty = all).
+    void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
 
@@ -113,6 +125,11 @@ private:
     std::u16string streaming_assets_path_utf16_;
     std::u16string persistent_data_path_utf16_;
     std::u16string temp_cache_path_utf16_;
+    struct PendingAsyncOp {
+        NativeAssetObject* native = nullptr;
+        unitas_vm_gc_handle_t op_gc_handle = UNITAS_VM_HANDLE_NULL;
+    };
+    std::vector<PendingAsyncOp> pending_async_ops_;
 };
 
 } // namespace unitas

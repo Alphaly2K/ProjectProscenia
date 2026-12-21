@@ -3,9 +3,11 @@
 #include "unitas/engine/runtime.hpp"
 #include "unitas/engine/unity_object_bridge.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -223,24 +225,115 @@ int main(int argc, char** argv) {
                 if (m_sync_exec != 0) {
                     unitas_vm_class_t cls_aw = 0;
                     unitas_vm_method_t m_aw_upd = 0;
+                    unitas_vm_method_t m_aw_eof = 0;
                     if (host->vtable->find_class(host, asm_core, "UnityEngine", "Awaitable",
                                                  &cls_aw) == UNITAS_SCRIPT_OK) {
                         (void)host->vtable->find_method(host, cls_aw, "OnUpdate", 0u, &m_aw_upd);
+                        (void)host->vtable->find_method(host, cls_aw, "OnEndOfFrame", 0u,
+                                                        &m_aw_eof);
                     }
-                    for (int pump = 0; pump < 5; ++pump) {
+                    // Also invoke OnLateUpdate / OnFixedUpdate on Awaitable if present.
+                    unitas_vm_method_t m_aw_fixed = 0;
+                    if (cls_aw != 0) {
+                        (void)host->vtable->find_method(host, cls_aw, "OnFixedUpdate", 0u,
+                                                        &m_aw_fixed);
+                    }
+                    std::printf("  [LOOP] m_aw_fixed=%llu\n",
+                                static_cast<unsigned long long>(m_aw_fixed));
+                    unitas_vm_class_t cls_eng_loop = 0;
+                    unitas_vm_method_t m_inited_loop = 0;
+                    unitas_vm_method_t m_initing_loop = 0;
+                    unitas_vm_method_t m_beh = 0;
+                    if (host->vtable->find_class(host, asm_nani, "Naninovel", "Engine",
+                                                 &cls_eng_loop) == UNITAS_SCRIPT_OK) {
+                        (void)host->vtable->find_method(host, cls_eng_loop, "get_Behaviour", 0u,
+                                                        &m_beh);
+                        (void)host->vtable->find_method(host, cls_eng_loop, "get_Initialized", 0u,
+                                                        &m_inited_loop);
+                        (void)host->vtable->find_method(host, cls_eng_loop, "get_Initializing", 0u,
+                                                        &m_initing_loop);
+                    }
+                    unitas_vm_object_t eng_beh = UNITAS_VM_HANDLE_NULL;
+                    if (m_beh != 0) {
+                        unitas_value_t bv{};
+                        if (host->vtable->invoke_method(host, m_beh, UNITAS_VM_HANDLE_NULL, 0u,
+                                                        nullptr, &bv, &err) == UNITAS_SCRIPT_OK) {
+                            eng_beh = bv.as.obj;
+                            std::printf("  [LOOP] Engine.Behaviour=%llu\n",
+                                        static_cast<unsigned long long>(eng_beh));
+                        }
+                    }
+                    std::printf("  [LOOP] m_aw_upd=%llu m_aw_eof=%llu m_sync_exec=%llu\n",
+                                static_cast<unsigned long long>(m_aw_upd),
+                                static_cast<unsigned long long>(m_aw_eof),
+                                static_cast<unsigned long long>(m_sync_exec));
+                    for (int pump = 0; pump < 120; ++pump) {
+                        if (pump < 5) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
                         (void)runtime.step_frame(1.0f / 60.0f);
+                        obj_bridge.pump_async_operations(host);
+                        obj_bridge.tick_behaviour_update(host);
                         if (m_aw_upd != 0) {
-                            (void)host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL,
-                                                              0u, nullptr, nullptr, &err);
+                            err_buf[0] = '\0';
+                            const auto ur = host->vtable->invoke_method(
+                                host, m_aw_upd, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
+                            if (ur != UNITAS_SCRIPT_OK) {
+                                std::printf("  [AW_UPD] err=%d %s\n", static_cast<int>(ur),
+                                            err_buf);
+                            }
+                        }
+                        if (m_aw_eof != 0) {
+                            err_buf[0] = '\0';
+                            const auto er = host->vtable->invoke_method(
+                                host, m_aw_eof, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
+                            if (er != UNITAS_SCRIPT_OK) {
+                                std::printf("  [AW_EOF] err=%d %s\n", static_cast<int>(er),
+                                            err_buf);
+                            }
                         }
                         err_buf[0] = '\0';
                         const auto pr = host->vtable->invoke_method(
                             host, m_sync_exec, UNITAS_VM_HANDLE_NULL, 0u, nullptr, nullptr, &err);
-                        std::printf("  [SYNC] ExecuteTasks[%d] -> status=%d %s\n", pump,
-                                    static_cast<int>(pr), err_buf);
+                        int32_t inited = 0, initing = 0;
+                        if (m_inited_loop != 0) {
+                            unitas_value_t fv{};
+                            if (host->vtable->invoke_method(host, m_inited_loop,
+                                                            UNITAS_VM_HANDLE_NULL, 0u, nullptr,
+                                                            &fv, &err) == UNITAS_SCRIPT_OK) {
+                                inited = fv.as.b;
+                            }
+                        }
+                        if (m_initing_loop != 0) {
+                            unitas_value_t fv{};
+                            if (host->vtable->invoke_method(host, m_initing_loop,
+                                                            UNITAS_VM_HANDLE_NULL, 0u, nullptr,
+                                                            &fv, &err) == UNITAS_SCRIPT_OK) {
+                                initing = fv.as.b;
+                            }
+                        }
+                        std::printf(
+                            "  [SYNC] ExecuteTasks[%d] -> status=%d initialized=%d initializing=%d "
+                            "%s\n",
+                            pump, static_cast<int>(pr), inited, initing, err_buf);
                         if (pr != UNITAS_SCRIPT_OK) break;
+                        if (inited != 0) break;
                     }
                 }
+            }
+            // Also check Engine.Initialized after pumping ExecuteTasks!
+            unitas_vm_class_t cls_eng = 0;
+            unitas_vm_method_t m_inited = 0;
+            if (host->vtable->find_class(host, asm_nani, "Naninovel", "Engine", &cls_eng) ==
+                    UNITAS_SCRIPT_OK &&
+                host->vtable->find_method(host, cls_eng, "get_Initialized", 0u, &m_inited) ==
+                    UNITAS_SCRIPT_OK) {
+                unitas_value_t init_flag{};
+                err_buf[0] = '\0';
+                const auto er = host->vtable->invoke_method(host, m_inited, UNITAS_VM_HANDLE_NULL,
+                                                            0u, nullptr, &init_flag, &err);
+                std::printf("  [CHECK] Naninovel.Engine.Initialized -> status=%d value=%d %s\n",
+                            static_cast<int>(er), init_flag.as.b, err_buf);
             }
             // Also invoke Initialize(null, null, default) directly to capture un-wrapped traces.
             unitas_vm_method_t m_init3 = 0;
