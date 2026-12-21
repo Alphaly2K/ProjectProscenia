@@ -1126,6 +1126,18 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
     }
     const bool track_scaler = owner_nat && (type_label == "UnityEngine.UI.CanvasScaler");
     const bool track_fitter = owner_nat && (type_label == "UnityEngine.UI.ContentSizeFitter");
+    const bool track_layout_elem = owner_nat && (type_label == "UnityEngine.UI.LayoutElement");
+    const bool track_mask = owner_nat && (type_label == "UnityEngine.UI.Mask");
+    const bool track_rect_mask_2d = owner_nat && (type_label == "UnityEngine.UI.RectMask2D");
+    if (track_layout_elem) {
+        owner_nat->layout_elem.has_element = true;
+    }
+    if (track_mask) {
+        owner_nat->ui_has_mask = true;
+    }
+    if (track_rect_mask_2d) {
+        owner_nat->ui_has_rect_mask_2d = true;
+    }
     const bool track_layout =
         owner_nat && (type_label == "UnityEngine.UI.HorizontalLayoutGroup" ||
                       type_label == "UnityEngine.UI.VerticalLayoutGroup" ||
@@ -1246,6 +1258,28 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
             return false;
         }
 
+        // Unity Color32 has explicit overlapping layout (rgba, r, g, b, a) serialized as 4 packed
+        // bytes without per-channel 4-byte alignment.
+        if (fields.size() == 4u && fields[0].kind == UNITAS_FIELD_U8 &&
+            fields[1].kind == UNITAS_FIELD_U8 && fields[2].kind == UNITAS_FIELD_U8 &&
+            fields[3].kind == UNITAS_FIELD_U8 && fields[0].name && fields[1].name &&
+            fields[2].name && fields[3].name && std::strcmp(fields[0].name, "r") == 0 &&
+            std::strcmp(fields[1].name, "g") == 0 && std::strcmp(fields[2].name, "b") == 0 &&
+            std::strcmp(fields[3].name, "a") == 0) {
+            for (int ci = 0; ci < 4; ++ci) {
+                auto cb = r.read_u8();
+                if (!cb) {
+                    stop_reason = "eof_color32";
+                    return false;
+                }
+                const uint64_t raw_c = cb.value();
+                if (host->vtable->set_field_data(host, obj, fields[static_cast<size_t>(ci)].field_id,
+                                                 UNITAS_FIELD_U8, &raw_c, 1u) == UNITAS_SCRIPT_OK) {
+                    ++fields_set;
+                }
+            }
+            return true;
+        }
         for (const auto& f : fields) {
             if (f.kind == UNITAS_FIELD_UNSUPPORTED) {
                 stop_reason = std::string("unsupported_field:") + (f.name ? f.name : "?");
@@ -1566,13 +1600,61 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                             owner_nat->content_fit_v = static_cast<int32_t>(raw);
                         }
                     }
+                    if (track_layout_elem && depth == 0) {
+                        if (std::strcmp(f.name, "m_IgnoreLayout") == 0) {
+                            owner_nat->layout_elem.ignore_layout = (raw != 0);
+                        } else if (std::strcmp(f.name, "m_MinWidth") == 0) {
+                            owner_nat->layout_elem.min_width = read_f32();
+                        } else if (std::strcmp(f.name, "m_MinHeight") == 0) {
+                            owner_nat->layout_elem.min_height = read_f32();
+                        } else if (std::strcmp(f.name, "m_PreferredWidth") == 0) {
+                            owner_nat->layout_elem.preferred_width = read_f32();
+                        } else if (std::strcmp(f.name, "m_PreferredHeight") == 0) {
+                            owner_nat->layout_elem.preferred_height = read_f32();
+                        } else if (std::strcmp(f.name, "m_FlexibleWidth") == 0) {
+                            owner_nat->layout_elem.flexible_width = read_f32();
+                        } else if (std::strcmp(f.name, "m_FlexibleHeight") == 0) {
+                            owner_nat->layout_elem.flexible_height = read_f32();
+                        }
+                    }
+                    if (track_ui && depth == 0) {
+                        if (std::strcmp(f.name, "m_RaycastTarget") == 0) {
+                            owner_nat->ui_raycast_target = (raw != 0);
+                        } else if (!owner_nat->ui_is_raw_image) {
+                            if (std::strcmp(f.name, "m_Type") == 0) {
+                                owner_nat->ui_image_type = static_cast<int32_t>(raw);
+                            } else if (std::strcmp(f.name, "m_PreserveAspect") == 0) {
+                                owner_nat->ui_preserve_aspect = (raw != 0);
+                            } else if (std::strcmp(f.name, "m_FillAmount") == 0) {
+                                owner_nat->ui_fill_amount = std::clamp(read_f32(), 0.0f, 1.0f);
+                            }
+                        }
+                    }
+                    if (track_mask && depth == 0 && std::strcmp(f.name, "m_ShowMaskGraphic") == 0) {
+                        owner_nat->ui_show_mask_graphic = (raw != 0);
+                    }
                     if (track_text) {
                         if (depth == 0 && std::strcmp(f.name, "m_fontSize") == 0) {
                             owner_nat->ui_font_size = read_f32();
                         } else if (depth == 1 && std::strcmp(f.name, "m_FontSize") == 0) {
                             owner_nat->ui_font_size = static_cast<float>(static_cast<int32_t>(raw));
                         } else if (depth == 0 && std::strcmp(f.name, "m_textAlignment") == 0) {
-                            owner_nat->ui_text_alignment = static_cast<int32_t>(raw);
+                            const int32_t a = static_cast<int32_t>(raw);
+                            if (a != 65535 && a > 0) owner_nat->ui_text_alignment = a;
+                        } else if (depth == 0 && std::strcmp(f.name, "m_HorizontalAlignment") == 0) {
+                            const int32_t h = static_cast<int32_t>(raw);
+                            const int32_t prev_v =
+                                (owner_nat->ui_text_alignment > 0)
+                                    ? (owner_nat->ui_text_alignment & 0xFF00)
+                                    : 512;
+                            if (h > 0) owner_nat->ui_text_alignment = (prev_v ? prev_v : 512) | h;
+                        } else if (depth == 0 && std::strcmp(f.name, "m_VerticalAlignment") == 0) {
+                            const int32_t v = static_cast<int32_t>(raw);
+                            const int32_t prev_h =
+                                (owner_nat->ui_text_alignment > 0)
+                                    ? (owner_nat->ui_text_alignment & 0x00FF)
+                                    : 2;
+                            if (v > 0) owner_nat->ui_text_alignment = v | (prev_h ? prev_h : 2);
                         } else if (depth == 1 && std::strcmp(f.name, "m_Alignment") == 0) {
                             owner_nat->ui_text_alignment = static_cast<int32_t>(raw);
                         }

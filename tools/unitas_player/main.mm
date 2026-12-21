@@ -96,11 +96,25 @@ struct TextTextureEntry {
     uint32_t height = 0;
 };
 
-struct HitButton {
-    const unitas::NativeAssetObject* comp = nullptr;
+struct UiHitEntry {
+    const unitas::NativeAssetObject* btn_comp = nullptr; // nullptr = modal raycast blocker
     unitas::Rect rect;
     std::string name;
 };
+
+struct UiTextAlign {
+    CTTextAlignment horiz = kCTTextAlignmentCenter;
+    int vert = 1; // 0=Top, 1=Middle, 2=Bottom
+};
+
+unitas::Rect intersect_rect(const unitas::Rect& a, const unitas::Rect& b) noexcept {
+    const float x0 = std::max(a.x, b.x);
+    const float y0 = std::max(a.y, b.y);
+    const float x1 = std::min(a.x + a.width, b.x + b.width);
+    const float y1 = std::min(a.y + a.height, b.y + b.height);
+    if (x1 <= x0 || y1 <= y0) return unitas::Rect{x0, y0, 0.0f, 0.0f};
+    return unitas::Rect{x0, y0, x1 - x0, y1 - y0};
+}
 
 struct AppInfo {
     std::string company;
@@ -178,26 +192,65 @@ float quat_to_screen_rotation_rad(const unitas::Quat& q) noexcept {
     return -std::atan2(siny_cosp, cosy_cosp);
 }
 
-// Maps Unity/TMP text alignment enum into CoreText CTTextAlignment.
-CTTextAlignment map_text_alignment(int32_t unity_align, bool is_tmp) noexcept {
-    if (unity_align < 0) return kCTTextAlignmentCenter;
+// Maps Unity TextAnchor (0..8) or TMP TextAlignmentOptions into horizontal + vertical alignment.
+// Basis: public UnityEngine.TextAnchor and TMPro.TextAlignmentOptions documentation.
+UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
+    UiTextAlign out{};
+    if (unity_align < 0) return out;
     if (is_tmp) {
-        // TMP TextAlignmentOptions horizontal bits: 1=Left, 2=Center, 4=Right, 8=Justified.
         const int32_t h = unity_align & 0xFF;
-        if (h == 1) return kCTTextAlignmentLeft;
-        if (h == 4) return kCTTextAlignmentRight;
-        if (h == 8) return kCTTextAlignmentJustified;
-        return kCTTextAlignmentCenter;
+        if (h == 1) out.horiz = kCTTextAlignmentLeft;
+        else if (h == 4) out.horiz = kCTTextAlignmentRight;
+        else if (h == 8) out.horiz = kCTTextAlignmentJustified;
+        else out.horiz = kCTTextAlignmentCenter;
+
+        const int32_t v = unity_align & 0xFF00;
+        if (v & 0x0100) out.vert = 0;      // Top
+        else if (v & 0x0400) out.vert = 2; // Bottom
+        else out.vert = 1;                 // Middle / Baseline / Midline / Capline
+        return out;
     }
-    // UGUI TextAnchor 0..8: col = align % 3 (0=L, 1=C, 2=R).
     const int32_t col = std::clamp(unity_align % 3, 0, 2);
-    if (col == 0) return kCTTextAlignmentLeft;
-    if (col == 2) return kCTTextAlignmentRight;
-    return kCTTextAlignmentCenter;
+    if (col == 0) out.horiz = kCTTextAlignmentLeft;
+    else if (col == 2) out.horiz = kCTTextAlignmentRight;
+    else out.horiz = kCTTextAlignmentCenter;
+    out.vert = std::clamp(unity_align / 3, 0, 2);
+    return out;
+}
+
+// Measures UTF-8 text natural pixel bounds via CoreText for 2-pass layout preferred sizing.
+unitas::Vec2 measure_text_size_ct(const std::string& utf8, float px_size, float max_w) {
+    if (utf8.empty()) return unitas::Vec2{0.0f, 0.0f};
+    NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
+                                            length:utf8.size()
+                                          encoding:NSUTF8StringEncoding];
+    if (!ns || ns.length == 0) return unitas::Vec2{0.0f, 0.0f};
+    const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
+    if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), font_px, NULL);
+    if (!font) return unitas::Vec2{0.0f, 0.0f};
+    NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName: (__bridge id)font};
+    NSAttributedString* attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+    CTFramesetterRef fs_ref =
+        CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+    const CGFloat lim_w = (max_w > 16.0f) ? static_cast<CGFloat>(max_w) : 2048.0;
+    CFRange fit = CFRangeMake(0, 0);
+    const CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(
+        fs_ref, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), NULL,
+        CGSizeMake(lim_w, 4096.0), &fit);
+    const CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) +
+                           std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+    CFRelease(fs_ref);
+    CFRelease(font);
+    return unitas::Vec2{
+        static_cast<float>(std::ceil(std::max<CGFloat>(sz.width, 1.0) + 8.0)),
+        static_cast<float>(std::ceil(std::max<CGFloat>(sz.height, line_h) + 8.0)),
+    };
 }
 
 // Rasterizes UTF-8 text (Latin + CJK fallback via CoreText system UI font) to white RGBA8.
-// Callers tint the quad with the desired RGB/alpha color so animations reuse cached textures.
+// Iteratively shrinks font size when content overflows the bounding box, and reserves 4px padding
+// on each side so descenders and CJK strokes are never clipped.
 bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
                           CTTextAlignment align, std::vector<uint8_t>& out_pixels,
                           uint32_t& out_w, uint32_t& out_h) {
@@ -207,41 +260,72 @@ bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w
                                           encoding:NSUTF8StringEncoding];
     if (!ns || ns.length == 0) return false;
 
-    const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
-    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, NULL);
-    if (!font) {
-        font = CTFontCreateWithName(CFSTR("Helvetica"), font_px, NULL);
-    }
-    if (!font) return false;
+    constexpr CGFloat kPad = 4.0;
+    const CGFloat box_w = static_cast<CGFloat>(std::max<uint32_t>(16u, max_w));
+    const CGFloat box_h = static_cast<CGFloat>(std::max<uint32_t>(16u, max_h));
+    const CGFloat avail_w = std::max<CGFloat>(8.0, box_w - kPad * 2.0);
+    const CGFloat avail_h = std::max<CGFloat>(8.0, box_h - kPad * 2.0);
 
     CTTextAlignment ct_align = align;
     CTParagraphStyleSetting ps_setting{
         kCTParagraphStyleSpecifierAlignment, sizeof(ct_align), &ct_align};
     CTParagraphStyleRef pstyle = CTParagraphStyleCreate(&ps_setting, 1);
-
     const CGColorRef white = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
-    NSDictionary* attrs = @{
-        (__bridge NSString*)kCTFontAttributeName: (__bridge id)font,
-        (__bridge NSString*)kCTForegroundColorAttributeName: (__bridge id)white,
-        (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
-    };
-    NSAttributedString* attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
-    CTFramesetterRef framesetter =
-        CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
 
-    const CGFloat limit_w = static_cast<CGFloat>(std::max<uint32_t>(16u, max_w));
-    const CGFloat limit_h = static_cast<CGFloat>(std::max<uint32_t>(16u, max_h));
-    CFRange fit_range = CFRangeMake(0, 0);
-    const CGSize suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+    CGFloat cur_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+    CTFontRef font = nullptr;
+    NSAttributedString* attr_str = nil;
+    CTFramesetterRef framesetter = nullptr;
+    CGSize suggested = CGSizeZero;
+    CGFloat min_line_h = 0.0;
+
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        if (framesetter) CFRelease(framesetter);
+        if (font) CFRelease(font);
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, cur_px, NULL);
+        if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), cur_px, NULL);
+        if (!font) break;
+        NSDictionary* attrs = @{
+            (__bridge NSString*)kCTFontAttributeName: (__bridge id)font,
+            (__bridge NSString*)kCTForegroundColorAttributeName: (__bridge id)white,
+            (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
+        };
+        attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+        framesetter =
+            CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+        const CFIndex total_len = static_cast<CFIndex>(attr_str.length);
+        CFRange fit_range = CFRangeMake(0, 0);
+        suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter, CFRangeMake(0, total_len), NULL, CGSizeMake(avail_w, avail_h), &fit_range);
+        min_line_h = CTFontGetAscent(font) + CTFontGetDescent(font) +
+                     std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+        const bool fits = (fit_range.length >= total_len) &&
+                          (suggested.width <= avail_w + 0.5) &&
+                          (std::max(suggested.height, min_line_h) <= avail_h + 0.5);
+        if (fits || cur_px <= 10.5) break;
+        cur_px = std::max<CGFloat>(10.0, cur_px * 0.88);
+    }
+
+    if (!font || !framesetter) {
+        if (framesetter) CFRelease(framesetter);
+        if (font) CFRelease(font);
+        CGColorRelease(white);
+        CFRelease(pstyle);
+        return false;
+    }
+
+    // Re-measure unconstrained height slightly wider if wrapping still pushed past avail_h.
+    CFRange final_fit = CFRangeMake(0, 0);
+    const CGSize final_sz = CTFramesetterSuggestFrameSizeWithConstraints(
         framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), NULL,
-        CGSizeMake(limit_w, limit_h), &fit_range);
+        CGSizeMake(avail_w, std::max(avail_h, min_line_h)), &final_fit);
 
-    const uint32_t w = static_cast<uint32_t>(
-        std::clamp<CGFloat>(std::ceil(std::max<CGFloat>(suggested.width + 6.0, 8.0)), 8.0,
-                            static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w + 8u))));
-    const uint32_t h = static_cast<uint32_t>(
-        std::clamp<CGFloat>(std::ceil(std::max<CGFloat>(suggested.height + 6.0, font_px + 4.0)),
-                            8.0, static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h + 8u))));
+    const uint32_t w = static_cast<uint32_t>(std::clamp<CGFloat>(
+        std::ceil(std::max<CGFloat>(final_sz.width + kPad * 2.0, 12.0)), 12.0,
+        static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w))));
+    const uint32_t h = static_cast<uint32_t>(std::clamp<CGFloat>(
+        std::ceil(std::max<CGFloat>(std::max(final_sz.height, min_line_h) + kPad * 2.0, 16.0)),
+        16.0, static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h))));
 
     out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -253,9 +337,10 @@ bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w
         CGContextSetAllowsAntialiasing(ctx, true);
         CGContextSetShouldAntialias(ctx, true);
         CGContextSetShouldSmoothFonts(ctx, false);
+        const CGFloat draw_w = std::max<CGFloat>(1.0, static_cast<CGFloat>(w) - kPad * 2.0);
+        const CGFloat draw_h = std::max<CGFloat>(1.0, static_cast<CGFloat>(h) - kPad * 2.0);
         CGMutablePathRef path = CGPathCreateMutable();
-        CGPathAddRect(path, NULL, CGRectMake(2.0, 2.0, static_cast<CGFloat>(w - 4u),
-                                             static_cast<CGFloat>(h - 4u)));
+        CGPathAddRect(path, NULL, CGRectMake(kPad, kPad, draw_w, draw_h));
         CTFrameRef frame = CTFramesetterCreateFrame(
             framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), path, NULL);
         if (frame) {
@@ -749,11 +834,13 @@ int main(int argc, char** argv) {
         int64_t loading_hold_until_ms = 0;
         int frame_idx = 0;
         bool quit_requested = false;
-        std::vector<HitButton> hit_buttons;
+        std::vector<UiHitEntry> ui_hits;
+        std::unordered_map<std::string, unitas::Vec2> text_size_cache;
         uint64_t button_clicks = 0;
         size_t last_ui_quads = 0;
         size_t last_ui_texts = 0;
         size_t last_buttons = 0;
+        size_t last_nine_slices = 0;
         bool invoke_beh_done = false;
 
         while (!quit_requested && window.visible &&
@@ -792,17 +879,21 @@ int main(int argc, char** argv) {
                             if (splash_active) {
                                 splash_active = false;
                             } else {
-                                for (auto it = hit_buttons.rbegin(); it != hit_buttons.rend();
-                                     ++it) {
+                                for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
                                     const auto& rc = it->rect;
                                     if (mx >= rc.x && mx <= rc.x + rc.width &&
                                         my_top >= rc.y && my_top <= rc.y + rc.height) {
-                                        err_buf[0] = '\0';
-                                        const bool ok = obj_bridge.invoke_button_click(
-                                            host, it->comp, &err);
-                                        ++button_clicks;
-                                        std::printf("[UI] Button.onClick name=\"%s\" ok=%d %s\n",
-                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
+                                        if (it->btn_comp) {
+                                            err_buf[0] = '\0';
+                                            const bool ok = obj_bridge.invoke_button_click(
+                                                host, it->btn_comp, &err);
+                                            ++button_clicks;
+                                            std::printf("[UI] Button.onClick name=\"%s\" ok=%d %s\n",
+                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
+                                        } else {
+                                            std::printf("[UI] Click blocked by \"%s\"\n",
+                                                        it->name.c_str());
+                                        }
                                         break;
                                     }
                                 }
@@ -992,7 +1083,7 @@ int main(int argc, char** argv) {
                 metal.begin_frame(
                     unitas::FrameClearParams{{0.05f, 0.06f, 0.10f, 1.0f}, true, true});
 
-                hit_buttons.clear();
+                ui_hits.clear();
                 const float vw = static_cast<float>(cur_w);
                 const float vh = static_cast<float>(cur_h);
 
@@ -1273,9 +1364,24 @@ int main(int argc, char** argv) {
                                      });
 
                     std::vector<unitas::UiQuadItem> ui_quads;
+                    std::vector<unitas::Rect> scissor_stack;
+                    size_t ui_quad_total = 0;
                     size_t ui_text_count = 0;
+                    size_t ui_button_count = 0;
+                    size_t ui_nine_slice_count = 0;
                     const unitas::Rect root_rect{0.0f, 0.0f, vw, vh};
                     float ui_scale = vh / 1080.0f;
+
+                    auto current_scissor = [&]() -> const unitas::Rect& {
+                        return scissor_stack.empty() ? root_rect : scissor_stack.back();
+                    };
+                    auto flush_ui_quads = [&]() {
+                        if (!ui_quads.empty()) {
+                            ui_quad_total += ui_quads.size();
+                            unitas::submit_ui_quads(metal, ui_quads);
+                            ui_quads.clear();
+                        }
+                    };
 
                     auto compute_rect = [&](const unitas::NativeAssetObject* tr,
                                             const unitas::Rect& parent_rect) -> unitas::Rect {
@@ -1289,20 +1395,215 @@ int main(int argc, char** argv) {
                         return unitas::solve_rect_transform(parent_rect, ri);
                     };
 
+                    auto get_layout_elem = [](const unitas::NativeAssetObject* go)
+                        -> unitas::LayoutElementSpec {
+                        unitas::LayoutElementSpec out{};
+                        if (!go) return out;
+                        for (const auto* c : go->components) {
+                            if (c && c->enabled && c->layout_elem.has_element) {
+                                return c->layout_elem;
+                            }
+                        }
+                        return out;
+                    };
+
+                    auto measure_cached_text = [&](const std::string& raw_text, float px_size,
+                                                   float max_w) -> unitas::Vec2 {
+                        const std::string clean = strip_rich_text_tags(raw_text);
+                        if (clean.empty()) return unitas::Vec2{0.0f, 0.0f};
+                        const uint32_t bpx =
+                            static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+                        const uint32_t bmw =
+                            (max_w > 16.0f) ? ((static_cast<uint32_t>(max_w) + 31u) & ~31u) : 0u;
+                        const std::string key =
+                            std::to_string(bpx) + ":" + std::to_string(bmw) + ":" + clean;
+                        if (auto it = text_size_cache.find(key); it != text_size_cache.end()) {
+                            return it->second;
+                        }
+                        if (text_size_cache.size() > 512u) text_size_cache.clear();
+                        const unitas::Vec2 measured =
+                            measure_text_size_ct(clean, static_cast<float>(bpx),
+                                                 static_cast<float>(bmw));
+                        text_size_cache.emplace(key, measured);
+                        return measured;
+                    };
+
+                    // Pass 1: bottom-up preferred sizing (LayoutElement -> LayoutGroup -> Text ->
+                    // non-stretched RectTransform -> children max), memoized per Canvas scale.
+                    std::unordered_map<const unitas::NativeAssetObject*, unitas::Vec2> pref_memo;
+                    auto measure_preferred = [&](auto&& fn, const unitas::NativeAssetObject* go,
+                                                 const unitas::Rect& fallback_rect,
+                                                 int depth) -> unitas::Vec2 {
+                        if (!go || !go->active_self || depth > 20 || !go->transform ||
+                            go->transform->class_id != 224) {
+                            return unitas::Vec2{0.0f, 0.0f};
+                        }
+                        if (auto it = pref_memo.find(go); it != pref_memo.end()) {
+                            return it->second;
+                        }
+                        const auto* tr = go->transform;
+                        const unitas::LayoutElementSpec le = get_layout_elem(go);
+                        const unitas::LayoutGroupSpec* lg = nullptr;
+                        const unitas::NativeAssetObject* txt_comp = nullptr;
+                        for (const auto* c : go->components) {
+                            if (!c || !c->enabled) continue;
+                            if (c->layout_group.kind != unitas::LayoutGroupKind::None) {
+                                lg = &c->layout_group;
+                            }
+                            if (c->ui_has_text && !txt_comp) txt_comp = c;
+                        }
+                        const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
+                        const bool stretched_y = std::fabs(tr->anchor_max.y - tr->anchor_min.y) > 1e-4f;
+                        const unitas::Rect nat = compute_rect(tr, fallback_rect);
+
+                        float pw = 0.0f;
+                        float ph = 0.0f;
+                        if (lg) {
+                            std::vector<unitas::Vec2> c_sizes;
+                            for (const auto* ch_tr : tr->children) {
+                                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                                    ch_tr->class_id != 224) {
+                                    continue;
+                                }
+                                if (get_layout_elem(ch_tr->owner_go).ignore_layout) continue;
+                                c_sizes.push_back(fn(fn, ch_tr->owner_go, fallback_rect, depth + 1));
+                            }
+                            const float pl = lg->padding_left * ui_scale;
+                            const float pr = lg->padding_right * ui_scale;
+                            const float pt = lg->padding_top * ui_scale;
+                            const float pb = lg->padding_bottom * ui_scale;
+                            const float sp = lg->spacing * ui_scale;
+                            if (lg->kind == unitas::LayoutGroupKind::Vertical) {
+                                float max_w = 0.0f, sum_h = 0.0f;
+                                for (const auto& cs : c_sizes) {
+                                    max_w = std::max(max_w, cs.x);
+                                    sum_h += cs.y;
+                                }
+                                const float gaps = c_sizes.size() > 1u
+                                                       ? sp * static_cast<float>(c_sizes.size() - 1u)
+                                                       : 0.0f;
+                                pw = pl + pr + max_w;
+                                ph = pt + pb + sum_h + gaps;
+                            } else if (lg->kind == unitas::LayoutGroupKind::Horizontal) {
+                                float sum_w = 0.0f, max_h = 0.0f;
+                                for (const auto& cs : c_sizes) {
+                                    sum_w += cs.x;
+                                    max_h = std::max(max_h, cs.y);
+                                }
+                                const float gaps = c_sizes.size() > 1u
+                                                       ? sp * static_cast<float>(c_sizes.size() - 1u)
+                                                       : 0.0f;
+                                pw = pl + pr + sum_w + gaps;
+                                ph = pt + pb + max_h;
+                            } else if (lg->kind == unitas::LayoutGroupKind::Grid) {
+                                const float cw = std::max(1.0f, lg->cell_size.x * ui_scale);
+                                const float ch = std::max(1.0f, lg->cell_size.y * ui_scale);
+                                const float sx = lg->grid_spacing.x * ui_scale;
+                                const float sy = lg->grid_spacing.y * ui_scale;
+                                const size_t n = c_sizes.size();
+                                size_t cols = 1;
+                                if (n > 0) {
+                                    if (lg->constraint == 1 && lg->constraint_count > 0) {
+                                        cols = static_cast<size_t>(lg->constraint_count);
+                                    } else if (lg->constraint == 2 && lg->constraint_count > 0) {
+                                        const size_t rows = static_cast<size_t>(lg->constraint_count);
+                                        cols = (n + rows - 1u) / rows;
+                                    } else {
+                                        const float avail_w =
+                                            std::max(cw, fallback_rect.width - pl - pr);
+                                        cols = static_cast<size_t>(std::max(
+                                            1.0f, std::floor((avail_w + sx) / (cw + sx))));
+                                    }
+                                    const size_t rows = (n + cols - 1u) / cols;
+                                    pw = pl + pr + static_cast<float>(cols) * cw +
+                                         static_cast<float>(cols - 1u) * sx;
+                                    ph = pt + pb + static_cast<float>(rows) * ch +
+                                         static_cast<float>(rows - 1u) * sy;
+                                } else {
+                                    pw = pl + pr;
+                                    ph = pt + pb;
+                                }
+                            }
+                        } else if (txt_comp) {
+                            const std::string live = obj_bridge.read_live_ui_text(host, *txt_comp);
+                            const float live_fs =
+                                obj_bridge.read_live_ui_font_size(host, *txt_comp);
+                            const float max_tw =
+                                (!stretched_x && tr->size_delta.x > 16.0f)
+                                    ? (tr->size_delta.x * ui_scale)
+                                    : (fallback_rect.width > 32.0f ? fallback_rect.width : 0.0f);
+                            const unitas::Vec2 tsz =
+                                measure_cached_text(live, live_fs * ui_scale, max_tw);
+                            pw = (!stretched_x && tr->size_delta.x > 1.0f)
+                                     ? std::max(nat.width, tsz.x)
+                                     : tsz.x;
+                            ph = (!stretched_y && tr->size_delta.y > 1.0f)
+                                     ? std::max(nat.height, tsz.y)
+                                     : tsz.y;
+                        } else {
+                            float max_cw = 0.0f, max_ch = 0.0f;
+                            bool has_child = false;
+                            for (const auto* ch_tr : tr->children) {
+                                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                                    ch_tr->class_id != 224) {
+                                    continue;
+                                }
+                                has_child = true;
+                                const unitas::Vec2 cs =
+                                    fn(fn, ch_tr->owner_go, fallback_rect, depth + 1);
+                                max_cw = std::max(max_cw, cs.x);
+                                max_ch = std::max(max_ch, cs.y);
+                            }
+                            pw = (!stretched_x && tr->size_delta.x > 1.0f) ? nat.width
+                                 : (tr->size_delta.x > 1.0f ? tr->size_delta.x * ui_scale : 0.0f);
+                            ph = (!stretched_y && tr->size_delta.y > 1.0f) ? nat.height
+                                 : (tr->size_delta.y > 1.0f ? tr->size_delta.y * ui_scale : 0.0f);
+                            // Never leak parent fallback_rect back as preferred size for a
+                            // full-stretch leaf graphic (e.g. Button background Image / Trigger).
+                            if (pw < 1.0f && has_child) pw = max_cw;
+                            if (ph < 1.0f && has_child) ph = max_ch;
+                        }
+
+                        if (le.has_element) {
+                            if (le.preferred_width >= 0.0f) pw = le.preferred_width * ui_scale;
+                            if (le.preferred_height >= 0.0f) ph = le.preferred_height * ui_scale;
+                            if (le.min_width >= 0.0f) pw = std::max(pw, le.min_width * ui_scale);
+                            if (le.min_height >= 0.0f) ph = std::max(ph, le.min_height * ui_scale);
+                        }
+                        const unitas::Vec2 result{std::max(0.0f, pw), std::max(0.0f, ph)};
+                        pref_memo.emplace(go, result);
+                        return result;
+                    };
+
+                    const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
                     auto walk_ui = [&](auto&& fn, const unitas::NativeAssetObject* go,
                                        const unitas::Rect& parent_rect, float parent_alpha,
                                        bool parent_interactable, bool parent_blocks,
                                        const unitas::Rect* override_rect, float accum_rot,
-                                       int depth) -> void {
+                                       int depth, bool dump_tree) -> void {
                         if (!go || !go->active_self || depth > 24) return;
                         const unitas::NativeAssetObject* tr = go->transform;
                         if (!tr || tr->class_id != 224) return;
+                        // Root ScreenSpace Canvas prefabs commonly serialize localScale=(0,0,0)
+                        // because Unity drives Canvas scale from CanvasScaler at runtime.
+                        if (depth > 0 && (std::fabs(tr->local_scale.x) < 1e-4f ||
+                                          std::fabs(tr->local_scale.y) < 1e-4f)) {
+                            return;
+                        }
 
                         float eff_alpha = parent_alpha;
                         bool eff_interact = parent_interactable;
                         bool eff_blocks = parent_blocks;
+                        bool has_mask = false;
+                        bool show_mask_graphic = true;
+                        bool has_rect_mask_2d = false;
+                        bool go_has_button = false;
+                        const unitas::LayoutGroupSpec* active_layout = nullptr;
+                        int32_t fit_h = 0, fit_v = 0;
+
                         for (const auto* comp : go->components) {
-                            if (comp && comp->class_id == 225 && comp->enabled) {
+                            if (!comp || !comp->enabled) continue;
+                            if (comp->class_id == 225) {
                                 eff_alpha = unitas::combine_canvas_group_alpha(
                                     eff_alpha, comp->canvas_alpha,
                                     comp->canvas_ignore_parent_groups);
@@ -1313,132 +1614,329 @@ int main(int argc, char** argv) {
                                                  ? comp->canvas_blocks_raycasts
                                                  : (eff_blocks && comp->canvas_blocks_raycasts);
                             }
-                        }
-                        if (eff_alpha <= 0.01f) return;
-
-                        const unitas::Rect rect =
-                            override_rect ? *override_rect : compute_rect(tr, parent_rect);
-                        const float eff_rot =
-                            accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
-
-                        const unitas::LayoutGroupSpec* active_layout = nullptr;
-                        int32_t fit_h = 0, fit_v = 0;
-                        for (const auto* comp : go->components) {
-                            if (!comp || !comp->enabled) continue;
+                            if (comp->ui_has_mask) {
+                                has_mask = true;
+                                show_mask_graphic = show_mask_graphic && comp->ui_show_mask_graphic;
+                            }
+                            if (comp->ui_has_rect_mask_2d) has_rect_mask_2d = true;
                             if (comp->content_fit_h != 0) fit_h = comp->content_fit_h;
                             if (comp->content_fit_v != 0) fit_v = comp->content_fit_v;
                             if (comp->layout_group.kind != unitas::LayoutGroupKind::None) {
                                 active_layout = &comp->layout_group;
                             }
-                            if (comp->is_button && eff_interact && eff_blocks &&
-                                rect.width > 1.0f && rect.height > 1.0f) {
-                                hit_buttons.push_back(HitButton{comp, rect, go->name_utf8});
+                            if (comp->is_button) go_has_button = true;
+                        }
+                        if (eff_alpha <= 0.01f && !dump_tree) return;
+
+                        unitas::Rect rect =
+                            override_rect ? *override_rect : compute_rect(tr, parent_rect);
+                        // Apply ContentSizeFitter (or zero-sized LayoutGroup fallback) around pivot.
+                        if (active_layout || fit_h != 0 || fit_v != 0) {
+                            const unitas::Vec2 pref =
+                                measure_preferred(measure_preferred, go, parent_rect, depth);
+                            if ((fit_h != 0 || (active_layout && rect.width < 1.0f)) &&
+                                pref.x > 0.5f) {
+                                const float dw = pref.x - rect.width;
+                                rect.x -= dw * tr->pivot.x;
+                                rect.width = pref.x;
                             }
-                            if (comp->ui_has_graphic && comp->ui_color.a > 0.01f) {
-                                unitas::TextureHandle th = unitas::kNullTextureHandle;
-                                unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
-                                if (!comp->ui_is_raw_image && comp->ui_sprite &&
-                                    comp->ui_sprite->class_id == 213) {
-                                    if (const auto* te = ensure_gpu_texture(
-                                            comp->ui_sprite->sprite_tex_file_key,
-                                            comp->ui_sprite->sprite_tex_path_id, -1)) {
-                                        th = te->handle;
-                                        uv = unitas::sprite_rect_to_top_down_uv(
-                                            comp->ui_sprite->sprite_rect, te->width, te->height);
+                            if ((fit_v != 0 || (active_layout && rect.height < 1.0f)) &&
+                                pref.y > 0.5f) {
+                                const float dh = pref.y - rect.height;
+                                rect.y -= dh * (1.0f - tr->pivot.y);
+                                rect.height = pref.y;
+                            }
+                        }
+                        // Honor non-unit localScale around RectTransform.pivot (e.g. pop-in tweens).
+                        if (depth > 0 && (std::fabs(tr->local_scale.x - 1.0f) > 1e-3f ||
+                                          std::fabs(tr->local_scale.y - 1.0f) > 1e-3f)) {
+                            const float sx = std::fabs(tr->local_scale.x);
+                            const float sy = std::fabs(tr->local_scale.y);
+                            const float px = rect.x + rect.width * tr->pivot.x;
+                            const float py = rect.y + rect.height * (1.0f - tr->pivot.y);
+                            rect.width *= sx;
+                            rect.height *= sy;
+                            rect.x = px - rect.width * tr->pivot.x;
+                            rect.y = py - rect.height * (1.0f - tr->pivot.y);
+                        }
+
+                        const float eff_rot =
+                            accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
+
+                        if (dump_tree && depth <= 9) {
+                            std::string indent(static_cast<size_t>(depth * 2), ' ');
+                            std::string info;
+                            const auto le = get_layout_elem(go);
+                            if (le.has_element) {
+                                info += " [LE ign=" + std::to_string(le.ignore_layout ? 1 : 0) +
+                                        " p=" + std::to_string(static_cast<int>(le.preferred_width)) +
+                                        "x" + std::to_string(static_cast<int>(le.preferred_height)) +
+                                        " f=" + std::to_string(le.flexible_width) + "," +
+                                        std::to_string(le.flexible_height) + "]";
+                            }
+                            if (fit_h || fit_v) {
+                                info += " [CSF " + std::to_string(fit_h) + "," +
+                                        std::to_string(fit_v) + "]";
+                            }
+                            if (has_mask) {
+                                info += " [Mask show=" + std::to_string(show_mask_graphic ? 1 : 0) +
+                                        "]";
+                            }
+                            if (has_rect_mask_2d) info += " [RM2D]";
+                            for (const auto* c : go->components) {
+                                if (!c) continue;
+                                if (c->class_id == 223) info += " [Canvas]";
+                                if (c->class_id == 225) {
+                                    info += " [CG a=" + std::to_string(c->canvas_alpha) +
+                                            " t=" + (c->canvas_alpha_touched ? "1" : "0") + "]";
+                                }
+                                if (c->ui_has_graphic) {
+                                    info += " [Img t=" + std::to_string(c->ui_image_type) +
+                                            " pa=" + (c->ui_preserve_aspect ? "1" : "0") +
+                                            " rt=" + (c->ui_raycast_target ? "1" : "0") +
+                                            " a=" + std::to_string(c->ui_color.a) + "]";
+                                }
+                                if (c->layout_group.kind != unitas::LayoutGroupKind::None) {
+                                    info += " [LG k=" +
+                                            std::to_string(
+                                                static_cast<int>(c->layout_group.kind)) +
+                                            " cw=" + (c->layout_group.control_width ? "1" : "0") +
+                                            " ch=" + (c->layout_group.control_height ? "1" : "0") +
+                                            " ew=" +
+                                            (c->layout_group.force_expand_width ? "1" : "0") +
+                                            " eh=" +
+                                            (c->layout_group.force_expand_height ? "1" : "0") + "]";
+                                }
+                                if (c->is_button) info += " [Btn]";
+                                if (c->ui_has_text) {
+                                    info += " [Txt=\"" + c->ui_text + "\"]";
+                                }
+                            }
+                            std::printf("[GO-DUMP] %s\"%s\" r=(%.0f,%.0f,%.0f,%.0f) "
+                                        "sd=(%.0f,%.0f)%s\n",
+                                        indent.c_str(), go->name_utf8.c_str(), rect.x, rect.y,
+                                        rect.width, rect.height, tr->size_delta.x, tr->size_delta.y,
+                                        info.c_str());
+                        }
+
+                        const bool push_scissor = (has_mask || has_rect_mask_2d) && !dump_tree;
+                        if (push_scissor) {
+                            const unitas::Rect clipped = intersect_rect(current_scissor(), rect);
+                            if (clipped.width < 1.0f || clipped.height < 1.0f) return;
+                            flush_ui_quads();
+                            scissor_stack.push_back(clipped);
+                            metal.set_scissor_rect(&clipped);
+                        }
+
+                        if (!dump_tree) {
+                            const unitas::Rect hit_rect = intersect_rect(current_scissor(), rect);
+                            // Push non-button Graphic blockers before the GO's Button so a Button
+                            // never blocks itself while opaque modal panels block clicks behind.
+                            if (!go_has_button && eff_blocks && hit_rect.width > 1.0f &&
+                                hit_rect.height > 1.0f) {
+                                for (const auto* comp : go->components) {
+                                    if (!comp || !comp->enabled || !comp->ui_has_graphic ||
+                                        !comp->ui_raycast_target) {
+                                        continue;
                                     }
-                                } else if (comp->ui_is_raw_image && comp->ui_texture &&
-                                           comp->ui_texture->class_id == 28) {
-                                    if (const auto* te = ensure_gpu_texture(
-                                            comp->ui_texture->file_key, comp->ui_texture->path_id,
-                                            -1)) {
-                                        th = te->handle;
-                                        uv = comp->ui_uv_rect;
+                                    if (has_mask && !show_mask_graphic) continue;
+                                    if (comp->ui_color.a * eff_alpha > 0.05f) {
+                                        ui_hits.push_back(
+                                            UiHitEntry{nullptr, hit_rect, go->name_utf8});
+                                        break;
                                     }
                                 }
-                                if (th != unitas::kNullTextureHandle) {
-                                    if (diag_ui && frame_idx == 25) {
-                                        std::string chain;
-                                        const auto* p = go;
-                                        for (int d = 0; p && d < 8; ++d) {
-                                            if (!chain.empty()) chain += " <- ";
-                                            chain += p->name_utf8;
-                                            p = (p->transform && p->transform->parent)
-                                                    ? p->transform->parent->owner_go
-                                                    : nullptr;
-                                        }
-                                        std::printf("[UI-DRAW] go=\"%s\" rect=(%.0f,%.0f,%.0f,%.0f) "
-                                                    "alpha=%.2f rot=%.2f chain=\"%s\"\n",
-                                                    go->name_utf8.c_str(), rect.x, rect.y,
-                                                    rect.width, rect.height,
-                                                    eff_alpha * comp->ui_color.a, eff_rot,
-                                                    chain.c_str());
-                                    }
-                                    ui_quads.push_back(unitas::UiQuadItem{
-                                        th, rect, uv, comp->ui_color, eff_alpha, eff_rot});
-                                }
                             }
-                            if (comp->ui_has_text && comp->ui_text_color.a > 0.01f &&
-                                rect.width >= 8.0f && rect.height >= 8.0f) {
-                                const std::string live = obj_bridge.read_live_ui_text(host, *comp);
-                                if (!live.empty()) {
-                                    const bool is_tmp =
-                                        (comp->script_full_name.find("TMP") != std::string::npos ||
-                                         comp->script_full_name.find("TMPro") != std::string::npos ||
-                                         comp->script_full_name.find("TextMeshPro") !=
-                                             std::string::npos);
-                                    const float live_fs =
-                                        obj_bridge.read_live_ui_font_size(host, *comp);
-                                    const int32_t live_al =
-                                        obj_bridge.read_live_ui_alignment(host, *comp);
-                                    const float px = std::clamp(live_fs * ui_scale, 12.0f,
-                                                                std::max(16.0f, rect.height * 0.72f));
-                                    const CTTextAlignment align =
-                                        map_text_alignment(live_al, is_tmp);
-                                    if (const auto* te = get_or_create_text_tex(
-                                            live, px, static_cast<uint32_t>(rect.width),
-                                            static_cast<uint32_t>(rect.height), align)) {
-                                        const float tw = std::min(rect.width,
-                                                                  static_cast<float>(te->width));
-                                        const float th = std::min(rect.height,
-                                                                  static_cast<float>(te->height));
-                                        float tx = rect.x + (rect.width - tw) * 0.5f;
-                                        if (align == kCTTextAlignmentLeft) tx = rect.x;
-                                        else if (align == kCTTextAlignmentRight) {
-                                            tx = rect.x + rect.width - tw;
+
+                            for (const auto* comp : go->components) {
+                                if (!comp || !comp->enabled) continue;
+                                if (comp->is_button && eff_interact && eff_blocks &&
+                                    hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                                    ui_hits.push_back(UiHitEntry{comp, hit_rect, go->name_utf8});
+                                    ++ui_button_count;
+                                }
+                                if (comp->ui_has_graphic && comp->ui_color.a > 0.01f &&
+                                    !(has_mask && !show_mask_graphic)) {
+                                    unitas::TextureHandle th = unitas::kNullTextureHandle;
+                                    unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+                                    unitas::Rect draw_rect = rect;
+                                    const unitas::NativeAssetObject* sp = nullptr;
+                                    uint32_t tex_w = 0, tex_h = 0;
+                                    if (!comp->ui_is_raw_image && comp->ui_sprite &&
+                                        comp->ui_sprite->class_id == 213) {
+                                        sp = comp->ui_sprite;
+                                        if (const auto* te = ensure_gpu_texture(
+                                                sp->sprite_tex_file_key, sp->sprite_tex_path_id,
+                                                -1)) {
+                                            th = te->handle;
+                                            tex_w = te->width;
+                                            tex_h = te->height;
+                                            uv = unitas::sprite_rect_to_top_down_uv(
+                                                sp->sprite_rect, te->width, te->height);
                                         }
-                                        const float ty = rect.y + (rect.height - th) * 0.5f;
-                                        if (diag_ui && frame_idx == 35) {
-                                            std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" "
-                                                        "px=%.1f rect=(%.0f,%.0f,%.0f,%.0f) "
-                                                        "col=(%.2f,%.2f,%.2f,%.2f) a=%.2f\n",
-                                                        go->name_utf8.c_str(), live.c_str(), px,
-                                                        tx, ty, tw, th, comp->ui_text_color.r,
-                                                        comp->ui_text_color.g,
-                                                        comp->ui_text_color.b,
-                                                        comp->ui_text_color.a, eff_alpha);
+                                    } else if (comp->ui_is_raw_image && comp->ui_texture &&
+                                               comp->ui_texture->class_id == 28) {
+                                        if (const auto* te = ensure_gpu_texture(
+                                                comp->ui_texture->file_key,
+                                                comp->ui_texture->path_id, -1)) {
+                                            th = te->handle;
+                                            tex_w = te->width;
+                                            tex_h = te->height;
+                                            uv = comp->ui_uv_rect;
                                         }
-                                        ui_quads.push_back(unitas::UiQuadItem{
-                                            te->handle, unitas::Rect{tx, ty, tw, th},
-                                            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                                            comp->ui_text_color, eff_alpha, eff_rot});
-                                        ++ui_text_count;
+                                    }
+                                    if (th != unitas::kNullTextureHandle &&
+                                        draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
+                                        if (comp->ui_preserve_aspect && sp &&
+                                            sp->sprite_rect.width > 0.5f &&
+                                            sp->sprite_rect.height > 0.5f) {
+                                            const float sa =
+                                                sp->sprite_rect.width / sp->sprite_rect.height;
+                                            const float da = draw_rect.width / draw_rect.height;
+                                            if (sa > da) {
+                                                const float nh = draw_rect.width / sa;
+                                                draw_rect.y += (draw_rect.height - nh) * 0.5f;
+                                                draw_rect.height = nh;
+                                            } else {
+                                                const float nw = draw_rect.height * sa;
+                                                draw_rect.x += (draw_rect.width - nw) * 0.5f;
+                                                draw_rect.width = nw;
+                                            }
+                                        }
+                                        if (diag_ui && frame_idx == 25) {
+                                            std::printf("[UI-DRAW] go=\"%s\" "
+                                                        "rect=(%.0f,%.0f,%.0f,%.0f) "
+                                                        "type=%d alpha=%.2f\n",
+                                                        go->name_utf8.c_str(), draw_rect.x,
+                                                        draw_rect.y, draw_rect.width,
+                                                        draw_rect.height, comp->ui_image_type,
+                                                        eff_alpha * comp->ui_color.a);
+                                        }
+                                        if (!comp->ui_is_raw_image && comp->ui_image_type == 1 &&
+                                            sp) {
+                                            const size_t before = ui_quads.size();
+                                            unitas::append_nine_slice_quads(
+                                                ui_quads, th, draw_rect, sp->sprite_rect,
+                                                sp->sprite_border, tex_w, tex_h, ui_scale,
+                                                comp->ui_color, eff_alpha, eff_rot);
+                                            if (ui_quads.size() > before + 1u) {
+                                                ++ui_nine_slice_count;
+                                            }
+                                        } else {
+                                            if (!comp->ui_is_raw_image &&
+                                                comp->ui_image_type == 3 &&
+                                                comp->ui_fill_amount < 0.999f) {
+                                                const float f =
+                                                    std::clamp(comp->ui_fill_amount, 0.0f, 1.0f);
+                                                draw_rect.width *= f;
+                                                uv.width *= f;
+                                            }
+                                            ui_quads.push_back(unitas::UiQuadItem{
+                                                th, draw_rect, uv, comp->ui_color, eff_alpha,
+                                                eff_rot});
+                                        }
+                                    }
+                                }
+                                if (comp->ui_has_text && comp->ui_text_color.a > 0.01f &&
+                                    rect.width >= 8.0f && rect.height >= 8.0f) {
+                                    const std::string live =
+                                        obj_bridge.read_live_ui_text(host, *comp);
+                                    if (!live.empty()) {
+                                        const bool is_tmp =
+                                            (comp->script_full_name.find("TMP") !=
+                                                 std::string::npos ||
+                                             comp->script_full_name.find("TMPro") !=
+                                                 std::string::npos ||
+                                             comp->script_full_name.find("TextMeshPro") !=
+                                                 std::string::npos);
+                                        const float live_fs =
+                                            obj_bridge.read_live_ui_font_size(host, *comp);
+                                        const int32_t live_al =
+                                            obj_bridge.read_live_ui_alignment(host, *comp);
+                                        const float px = std::clamp(
+                                            live_fs * ui_scale, 10.0f,
+                                            std::max(14.0f, rect.height * 0.85f));
+                                        const UiTextAlign align =
+                                            map_text_alignment_full(live_al, is_tmp);
+                                        if (const auto* te = get_or_create_text_tex(
+                                                live, px, static_cast<uint32_t>(rect.width),
+                                                static_cast<uint32_t>(rect.height), align.horiz)) {
+                                            float tw = static_cast<float>(te->width);
+                                            float th = static_cast<float>(te->height);
+                                            if (tw > rect.width || th > rect.height) {
+                                                const float s = std::min(
+                                                    rect.width / std::max(1.0f, tw),
+                                                    rect.height / std::max(1.0f, th));
+                                                tw *= s;
+                                                th *= s;
+                                            }
+                                            float tx = rect.x + (rect.width - tw) * 0.5f;
+                                            if (align.horiz == kCTTextAlignmentLeft) tx = rect.x;
+                                            else if (align.horiz == kCTTextAlignmentRight) {
+                                                tx = rect.x + rect.width - tw;
+                                            }
+                                            float ty = rect.y + (rect.height - th) * 0.5f;
+                                            if (align.vert == 0) ty = rect.y;
+                                            else if (align.vert == 2) {
+                                                ty = rect.y + rect.height - th;
+                                            }
+                                            if (diag_ui && frame_idx == 35) {
+                                                std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" "
+                                                            "raw_al=%d tmp=%d px=%.1f "
+                                                            "r=(%.0f,%.0f,%.0f,%.0f) "
+                                                            "al=(%d,%d) a=%.2f\n",
+                                                            go->name_utf8.c_str(), live.c_str(),
+                                                            live_al, is_tmp ? 1 : 0, px, tx, ty, tw,
+                                                            th, static_cast<int>(align.horiz),
+                                                            align.vert, eff_alpha);
+                                            }
+                                            ui_quads.push_back(unitas::UiQuadItem{
+                                                te->handle, unitas::Rect{tx, ty, tw, th},
+                                                unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                                                comp->ui_text_color, eff_alpha, eff_rot});
+                                            ++ui_text_count;
+                                        }
                                     }
                                 }
                             }
                         }
 
                         if (active_layout) {
-                            std::vector<const unitas::NativeAssetObject*> active_children;
+                            std::vector<const unitas::NativeAssetObject*> layout_children;
+                            std::vector<const unitas::NativeAssetObject*> free_children;
                             std::vector<unitas::Vec2> child_sizes;
+                            std::vector<unitas::Vec2> child_flex;
                             for (const auto* ch_tr : tr->children) {
                                 if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
                                     ch_tr->class_id != 224) {
                                     continue;
                                 }
-                                active_children.push_back(ch_tr->owner_go);
+                                const auto le = get_layout_elem(ch_tr->owner_go);
+                                if (le.ignore_layout) {
+                                    free_children.push_back(ch_tr->owner_go);
+                                    continue;
+                                }
+                                layout_children.push_back(ch_tr->owner_go);
                                 const unitas::Rect nat_r = compute_rect(ch_tr, rect);
-                                child_sizes.push_back(unitas::Vec2{
-                                    std::max(1.0f, nat_r.width), std::max(1.0f, nat_r.height)});
+                                const unitas::Vec2 pref = measure_preferred(
+                                    measure_preferred, ch_tr->owner_go, rect, depth + 1);
+                                const float cw =
+                                    (active_layout->control_width || nat_r.width < 1.0f)
+                                        ? pref.x
+                                        : nat_r.width;
+                                const float ch =
+                                    (active_layout->control_height || nat_r.height < 1.0f)
+                                        ? pref.y
+                                        : nat_r.height;
+                                child_sizes.push_back(
+                                    unitas::Vec2{std::max(1.0f, cw), std::max(1.0f, ch)});
+                                child_flex.push_back(unitas::Vec2{
+                                    le.has_element && le.flexible_width > 0.0f ? le.flexible_width
+                                                                               : 0.0f,
+                                    le.has_element && le.flexible_height > 0.0f
+                                        ? le.flexible_height
+                                        : 0.0f,
+                                });
                             }
                             unitas::LayoutGroupSpec scaled = *active_layout;
                             scaled.padding_left *= ui_scale;
@@ -1450,53 +1948,34 @@ int main(int argc, char** argv) {
                                                    scaled.grid_spacing.y * ui_scale};
                             scaled.cell_size = {scaled.cell_size.x * ui_scale,
                                                 scaled.cell_size.y * ui_scale};
-                            // Apply ContentSizeFitter preferred size using RectTransform.pivot
-                            // (e.g. VerticalLayoutGroup with sizeDelta.y=0 and pivot.y=0 grows UP).
-                            unitas::Rect layout_rect = rect;
-                            if (scaled.kind == unitas::LayoutGroupKind::Vertical &&
-                                !child_sizes.empty()) {
-                                float pref_h = scaled.padding_top + scaled.padding_bottom +
-                                               scaled.spacing *
-                                                   static_cast<float>(child_sizes.size() - 1u);
-                                for (const auto& cs : child_sizes) pref_h += cs.y;
-                                if ((fit_v != 0 || layout_rect.height < 1.0f) &&
-                                    pref_h > layout_rect.height) {
-                                    const float dh = pref_h - layout_rect.height;
-                                    layout_rect.y -= dh * (1.0f - tr->pivot.y);
-                                    layout_rect.height = pref_h;
-                                }
-                            } else if (scaled.kind == unitas::LayoutGroupKind::Horizontal &&
-                                       !child_sizes.empty()) {
-                                float pref_w = scaled.padding_left + scaled.padding_right +
-                                               scaled.spacing *
-                                                   static_cast<float>(child_sizes.size() - 1u);
-                                for (const auto& cs : child_sizes) pref_w += cs.x;
-                                if ((fit_h != 0 || layout_rect.width < 1.0f) &&
-                                    pref_w > layout_rect.width) {
-                                    const float dw = pref_w - layout_rect.width;
-                                    layout_rect.x -= dw * tr->pivot.x;
-                                    layout_rect.width = pref_w;
-                                }
+                            const auto solved = unitas::solve_layout_group_children(
+                                rect, scaled, child_sizes, child_flex);
+                            for (const auto* fgo : free_children) {
+                                fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
+                                   eff_rot, depth + 1, dump_tree);
                             }
-                            const auto solved =
-                                unitas::solve_layout_group_children(layout_rect, scaled,
-                                                                    child_sizes);
-                            for (size_t ci = 0; ci < active_children.size(); ++ci) {
-                                fn(fn, active_children[ci], rect, eff_alpha, eff_interact,
-                                   eff_blocks, &solved[ci], eff_rot, depth + 1);
+                            for (size_t ci = 0; ci < layout_children.size(); ++ci) {
+                                fn(fn, layout_children[ci], rect, eff_alpha, eff_interact,
+                                   eff_blocks, &solved[ci], eff_rot, depth + 1, dump_tree);
                             }
                         } else {
                             for (const auto* ch_tr : tr->children) {
                                 if (ch_tr && ch_tr->owner_go) {
                                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact,
-                                       eff_blocks, nullptr, eff_rot, depth + 1);
+                                       eff_blocks, nullptr, eff_rot, depth + 1, dump_tree);
                                 }
                             }
+                        }
+
+                        if (push_scissor) {
+                            flush_ui_quads();
+                            scissor_stack.pop_back();
+                            metal.set_scissor_rect(scissor_stack.empty() ? nullptr
+                                                                         : &scissor_stack.back());
                         }
                     };
 
                     for (const auto& rc : root_canvases) {
-                        // Compute per-Canvas scale factor from CanvasScaler (ScaleWithScreenSize).
                         ui_scale = vh / 1080.0f;
                         for (const auto* c : rc.go->components) {
                             if (c && c->class_id == 114 && c->enabled &&
@@ -1510,20 +1989,21 @@ int main(int argc, char** argv) {
                                 break;
                             }
                         }
-                        // Root ScreenSpace Canvas always fills the viewport rect (matching Unity).
+                        pref_memo.clear();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
-                                rc.anc_blocks, &root_rect, 0.0f, 0);
+                                rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false);
                     }
-                    if (!ui_quads.empty()) {
-                        unitas::submit_ui_quads(metal, ui_quads);
-                    }
-                    if (ui_quads.size() != last_ui_quads || ui_text_count != last_ui_texts ||
-                        hit_buttons.size() != last_buttons) {
-                        last_ui_quads = ui_quads.size();
+                    flush_ui_quads();
+                    if (ui_quad_total != last_ui_quads || ui_text_count != last_ui_texts ||
+                        ui_button_count != last_buttons ||
+                        ui_nine_slice_count != last_nine_slices) {
+                        last_ui_quads = ui_quad_total;
                         last_ui_texts = ui_text_count;
-                        last_buttons = hit_buttons.size();
-                        std::printf("[UI] quads=%zu texts=%zu buttons=%zu canvases=%zu frame=%d\n",
-                                    last_ui_quads, last_ui_texts, last_buttons,
+                        last_buttons = ui_button_count;
+                        last_nine_slices = ui_nine_slice_count;
+                        std::printf("[UI] quads=%zu nine_slices=%zu texts=%zu buttons=%zu "
+                                    "canvases=%zu frame=%d\n",
+                                    last_ui_quads, last_nine_slices, last_ui_texts, last_buttons,
                                     root_canvases.size(), frame_idx);
                     }
                     if (diag_ui && frame_idx == 20) {
@@ -1569,7 +2049,7 @@ int main(int argc, char** argv) {
                                     "sample_text=\"%s\"\n",
                                     n_lg, n_btn, n_txt, sample_txt.c_str());
                     }
-                    if (!diag_go_name.empty() && frame_idx == 25) {
+                    if (dump_diag_go) {
                         if (const auto* target = obj_bridge.find_go_by_name(diag_go_name)) {
                             ui_scale = vh / 1080.0f;
                             for (const auto* c : target->components) {
@@ -1584,72 +2064,9 @@ int main(int argc, char** argv) {
                                     break;
                                 }
                             }
-                            auto dump_go = [&](auto&& fn, const unitas::NativeAssetObject* go,
-                                               const unitas::Rect& pr, int depth) -> void {
-                                if (!go || depth > 8 || !go->transform) return;
-                                const auto* tr = go->transform;
-                                const unitas::Rect rc =
-                                    (depth == 0) ? root_rect : compute_rect(tr, pr);
-                                std::string indent(static_cast<size_t>(depth * 2), ' ');
-                                std::string info;
-                                for (const auto* c : go->components) {
-                                    if (!c) continue;
-                                    if (c->class_id == 223) info += " [Canvas]";
-                                    if (c->class_id == 225) {
-                                        info += " [CG a=" + std::to_string(c->canvas_alpha) +
-                                                " t=" + (c->canvas_alpha_touched ? "1" : "0") +
-                                                " e=" + (c->enabled ? "1" : "0") + "]";
-                                    }
-                                    if (c->ui_has_graphic) {
-                                        info += " [Img sp=" +
-                                                std::to_string(c->ui_sprite ? 1 : 0) +
-                                                " a=" + std::to_string(c->ui_color.a) + "]";
-                                    }
-                                    if (c->class_id == 114 && c->canvas_scale_mode != 0) {
-                                        info += " [Scaler m=" +
-                                                std::to_string(c->canvas_scale_mode) + " ref=" +
-                                                std::to_string(
-                                                    static_cast<int>(c->canvas_ref_resolution.x)) +
-                                                "x" +
-                                                std::to_string(
-                                                    static_cast<int>(c->canvas_ref_resolution.y)) +
-                                                " mw=" + std::to_string(c->canvas_match_wh) + "]";
-                                    }
-                                    if (c->layout_group.kind != unitas::LayoutGroupKind::None) {
-                                        info += " [LG kind=" +
-                                                std::to_string(
-                                                    static_cast<int>(c->layout_group.kind)) +
-                                                " sp=" +
-                                                std::to_string(c->layout_group.spacing) +
-                                                " al=" +
-                                                std::to_string(c->layout_group.child_alignment) +
-                                                " cw=" +
-                                                (c->layout_group.control_width ? "1" : "0") +
-                                                " ch=" +
-                                                (c->layout_group.control_height ? "1" : "0") +
-                                                " ew=" +
-                                                (c->layout_group.force_expand_width ? "1" : "0") +
-                                                " eh=" +
-                                                (c->layout_group.force_expand_height ? "1" : "0") +
-                                                "]";
-                                    }
-                                    if (c->is_button) info += " [Btn]";
-                                    if (c->ui_has_text) {
-                                        info += " [Txt=\"" + c->ui_text + "\"]";
-                                    }
-                                }
-                                std::printf("[GO-DUMP] %s\"%s\" act=%d r=(%.0f,%.0f,%.0f,%.0f)"
-                                            " anc=(%.2f,%.2f)-(%.2f,%.2f) sd=(%.0f,%.0f)%s\n",
-                                            indent.c_str(), go->name_utf8.c_str(),
-                                            go->active_self ? 1 : 0, rc.x, rc.y, rc.width,
-                                            rc.height, tr->anchor_min.x, tr->anchor_min.y,
-                                            tr->anchor_max.x, tr->anchor_max.y, tr->size_delta.x,
-                                            tr->size_delta.y, info.c_str());
-                                for (const auto* ch : tr->children) {
-                                    if (ch && ch->owner_go) fn(fn, ch->owner_go, rc, depth + 1);
-                                }
-                            };
-                            dump_go(dump_go, target, root_rect, 0);
+                            pref_memo.clear();
+                            walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f,
+                                    0, /*dump_tree=*/true);
                         }
                     }
                 }

@@ -107,14 +107,22 @@ struct NativeAssetObject {
     bool sr_flip_x = false;
     bool sr_flip_y = false;
 
-    // Cached UGUI Image / RawImage / Text / Button / LayoutGroup fields captured on deserialize.
+    // Cached UGUI Image / RawImage / Text / Button / LayoutGroup / Mask fields captured on deserialize.
     bool ui_has_graphic = false;
     bool ui_is_raw_image = false;
+    int32_t ui_image_type = 0; // UnityEngine.UI.Image.Type: 0=Simple, 1=Sliced, 2=Tiled, 3=Filled
+    bool ui_preserve_aspect = false;
+    float ui_fill_amount = 1.0f;
+    bool ui_raycast_target = true;
+    bool ui_has_mask = false;
+    bool ui_show_mask_graphic = true;
+    bool ui_has_rect_mask_2d = false;
     Color ui_color{1.0f, 1.0f, 1.0f, 1.0f};
     Rect ui_uv_rect{0.0f, 0.0f, 1.0f, 1.0f};
     NativeAssetObject* ui_sprite = nullptr;
     NativeAssetObject* ui_texture = nullptr;
     LayoutGroupSpec layout_group{};
+    LayoutElementSpec layout_elem{};
     int32_t content_fit_h = 0; // ContentSizeFitter: 0=Unconstrained, 1=Min, 2=Preferred
     int32_t content_fit_v = 0;
     bool ui_has_text = false;

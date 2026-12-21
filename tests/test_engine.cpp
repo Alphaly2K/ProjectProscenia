@@ -414,6 +414,64 @@ void register_engine_tests() {
         UNITAS_EXPECT_NEAR(grects[2].x, 0.0f, 1e-4f);
         UNITAS_EXPECT_NEAR(grects[2].y, 35.0f, 1e-4f);
 
+        // HorizontalLayoutGroup with flexible weights distributes extra space proportionally.
+        unitas::LayoutGroupSpec hlg{};
+        hlg.kind = unitas::LayoutGroupKind::Horizontal;
+        hlg.spacing = 10.0f;
+        hlg.control_width = true;
+        hlg.control_height = true;
+        hlg.force_expand_width = false;
+        hlg.force_expand_height = true;
+        const auto hflex = unitas::solve_layout_group_children(
+            unitas::Rect{0.0f, 0.0f, 410.0f, 50.0f}, hlg,
+            {{100.0f, 20.0f}, {100.0f, 20.0f}}, {{1.0f, 0.0f}, {3.0f, 0.0f}});
+        UNITAS_EXPECT(hflex.size() == 2u);
+        UNITAS_EXPECT_NEAR(hflex[0].width, 150.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(hflex[1].x, 160.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(hflex[1].width, 250.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(hflex[0].height, 50.0f, 1e-4f);
+
+        // HorizontalLayoutGroup shrinks children proportionally on overflow.
+        const auto hshrink = unitas::solve_layout_group_children(
+            unitas::Rect{0.0f, 0.0f, 210.0f, 40.0f}, hlg,
+            {{100.0f, 20.0f}, {300.0f, 20.0f}});
+        UNITAS_EXPECT(hshrink.size() == 2u);
+        UNITAS_EXPECT_NEAR(hshrink[0].width, 50.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(hshrink[1].width, 150.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(hshrink[1].x, 60.0f, 1e-4f);
+
+        // 9-slice produces 9 sub-quads with exact corner sizing and top-down UVs.
+        std::vector<unitas::UiQuadItem> slice_quads;
+        unitas::append_nine_slice_quads(
+            slice_quads, 7u, unitas::Rect{10.0f, 20.0f, 100.0f, 60.0f},
+            unitas::Rect{0.0f, 0.0f, 16.0f, 16.0f}, unitas::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
+            16u, 16u, 2.0f, unitas::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
+        UNITAS_EXPECT(slice_quads.size() == 9u);
+        // Top-left corner: w = 4*2 = 8, h = 2*2 = 4.
+        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.x, 10.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.y, 20.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.width, 8.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.height, 4.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[0].uv.width, 0.25f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[0].uv.height, 0.125f, 1e-4f);
+        // Bottom-right corner: w = 5*2 = 10, h = 3*2 = 6.
+        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.x, 100.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.y, 74.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.width, 10.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.height, 6.0f, 1e-4f);
+
+        // Undersized dest rect clamps borders proportionally and collapses center slices.
+        std::vector<unitas::UiQuadItem> clamped_quads;
+        unitas::append_nine_slice_quads(
+            clamped_quads, 7u, unitas::Rect{0.0f, 0.0f, 9.0f, 5.0f},
+            unitas::Rect{0.0f, 0.0f, 16.0f, 16.0f}, unitas::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
+            16u, 16u, 2.0f, unitas::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
+        UNITAS_EXPECT(clamped_quads.size() == 4u);
+        UNITAS_EXPECT_NEAR(clamped_quads[0].screen_rect.width, 4.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(clamped_quads[0].screen_rect.height, 2.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(clamped_quads[3].screen_rect.width, 5.0f, 1e-4f);
+        UNITAS_EXPECT_NEAR(clamped_quads[3].screen_rect.height, 3.0f, 1e-4f);
+
         unitas::NullRenderBackend null_rb;
         UNITAS_EXPECT(null_rb.initialize(1280u, 720u).has_value());
         std::vector<unitas::UiQuadItem> items{

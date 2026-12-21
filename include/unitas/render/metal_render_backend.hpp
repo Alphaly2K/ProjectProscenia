@@ -26,6 +26,7 @@ public:
 
     void begin_frame(const FrameClearParams& clear) override;
     void draw_quad(const QuadDrawCmd& cmd) override;
+    void set_scissor_rect(const Rect* rect) override;
     void end_frame() override;
     [[nodiscard]] Result<std::vector<uint8_t>> readback_rgba8() override;
     void shutdown() override;

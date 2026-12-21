@@ -51,11 +51,32 @@ struct LayoutGroupSpec {
     int32_t constraint_count = 2;
 };
 
+struct LayoutElementSpec {
+    bool has_element = false;
+    bool ignore_layout = false;
+    float min_width = -1.0f;
+    float min_height = -1.0f;
+    float preferred_width = -1.0f;
+    float preferred_height = -1.0f;
+    float flexible_width = -1.0f;
+    float flexible_height = -1.0f;
+};
+
 // Computes child pixel rectangles (top-left origin) for Unity UGUI Horizontal/Vertical/Grid
-// layout groups. Basis: public Unity UGUI LayoutGroup positioning rules.
+// layout groups, honoring flexible weights and shrinking on overflow.
+// Basis: public Unity UGUI LayoutGroup positioning rules.
 [[nodiscard]] std::vector<Rect> solve_layout_group_children(
     const Rect& container_rect, const LayoutGroupSpec& spec,
-    const std::vector<Vec2>& child_sizes);
+    const std::vector<Vec2>& child_sizes,
+    const std::vector<Vec2>& child_flex = {});
+
+// Appends 9-slice (or single Simple) UI quads for a Unity Sprite with border=(L,B,R,T).
+// Basis: public Unity Image.Type.Sliced / Sprite.border specification.
+void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture,
+                             const Rect& dest_rect, const Rect& sprite_rect,
+                             const Vec4& sprite_border, uint32_t texture_width,
+                             uint32_t texture_height, float scale_factor,
+                             const Color& tint, float group_alpha, float rotation_rad = 0.0f);
 
 // Solves a Unity-style RectTransform against its parent pixel rectangle.
 // Output uses top-left origin suitable for RenderBackend::draw_quad (y increases downward).

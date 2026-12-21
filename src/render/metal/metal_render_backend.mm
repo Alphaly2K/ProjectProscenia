@@ -72,6 +72,9 @@ struct MetalRenderBackend::Impl {
 
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t target_width = 0;
+    uint32_t target_height = 0;
+    bool scissor_empty = false;
     TextureHandle next_tex = 1;
     std::unordered_map<TextureHandle, id<MTLTexture>> textures;
     id<MTLTexture> white_fallback = nil;
@@ -303,6 +306,9 @@ void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
             MTLClearColorMake(clear.color.r, clear.color.g, clear.color.b, clear.color.a);
 
         impl_->active_enc = [impl_->active_cmd renderCommandEncoderWithDescriptor:pass];
+        impl_->target_width = static_cast<uint32_t>(target.width);
+        impl_->target_height = static_cast<uint32_t>(target.height);
+        impl_->scissor_empty = false;
         [impl_->active_enc setRenderPipelineState:pso];
         [impl_->active_enc setFragmentSamplerState:impl_->sampler atIndex:0];
         const float vp[2]{static_cast<float>(impl_->width), static_cast<float>(impl_->height)};
@@ -310,8 +316,44 @@ void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
     }
 }
 
-void MetalRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
+void MetalRenderBackend::set_scissor_rect(const Rect* rect) {
     if (!impl_->active_enc) {
+        return;
+    }
+    const NSUInteger tw = static_cast<NSUInteger>(impl_->target_width);
+    const NSUInteger th = static_cast<NSUInteger>(impl_->target_height);
+    if (tw == 0 || th == 0) {
+        impl_->scissor_empty = true;
+        return;
+    }
+    if (!rect) {
+        impl_->scissor_empty = false;
+        [impl_->active_enc setScissorRect:MTLScissorRect{0, 0, tw, th}];
+        return;
+    }
+    const double fw = static_cast<double>(tw);
+    const double fh = static_cast<double>(th);
+    const double x0 = std::clamp(std::floor(static_cast<double>(rect->x)), 0.0, fw);
+    const double y0 = std::clamp(std::floor(static_cast<double>(rect->y)), 0.0, fh);
+    const double x1 =
+        std::clamp(std::ceil(static_cast<double>(rect->x + rect->width)), 0.0, fw);
+    const double y1 =
+        std::clamp(std::ceil(static_cast<double>(rect->y + rect->height)), 0.0, fh);
+    if (x1 <= x0 || y1 <= y0) {
+        impl_->scissor_empty = true;
+        return;
+    }
+    impl_->scissor_empty = false;
+    MTLScissorRect sr{};
+    sr.x = static_cast<NSUInteger>(x0);
+    sr.y = static_cast<NSUInteger>(y0);
+    sr.width = static_cast<NSUInteger>(x1 - x0);
+    sr.height = static_cast<NSUInteger>(y1 - y0);
+    [impl_->active_enc setScissorRect:sr];
+}
+
+void MetalRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
+    if (!impl_->active_enc || impl_->scissor_empty) {
         return;
     }
     id<MTLTexture> tex = impl_->white_fallback;

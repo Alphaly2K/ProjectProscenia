@@ -43,6 +43,8 @@ public:
 
     virtual void begin_frame(const FrameClearParams& clear) = 0;
     virtual void draw_quad(const QuadDrawCmd& cmd) = 0;
+    // Optional clip rectangle in pixels (origin top-left); nullptr resets to full framebuffer.
+    virtual void set_scissor_rect(const Rect* rect) { (void)rect; }
     virtual void end_frame() = 0;
 
     // Optional offscreen RGBA8 readback for headless GPU tests and diagnostics.

@@ -71,7 +71,8 @@ void submit_ui_quads(RenderBackend& backend, const std::vector<UiQuadItem>& item
 
 std::vector<Rect> solve_layout_group_children(const Rect& container_rect,
                                               const LayoutGroupSpec& spec,
-                                              const std::vector<Vec2>& child_sizes) {
+                                              const std::vector<Vec2>& child_sizes,
+                                              const std::vector<Vec2>& child_flex) {
     std::vector<Rect> out(child_sizes.size());
     if (child_sizes.empty() || spec.kind == LayoutGroupKind::None) return out;
 
@@ -123,7 +124,7 @@ std::vector<Rect> solve_layout_group_children(const Rect& container_rect,
     }
 
     const bool horiz = (spec.kind == LayoutGroupKind::Horizontal);
-    std::vector<float> main_sizes(n), cross_sizes(n);
+    std::vector<float> main_sizes(n), cross_sizes(n), flex_main(n, 0.0f);
     const float inner_main = horiz ? inner_w : inner_h;
     const float inner_cross = horiz ? inner_h : inner_w;
     const bool expand_main = horiz ? spec.force_expand_width : spec.force_expand_height;
@@ -133,21 +134,46 @@ std::vector<Rect> solve_layout_group_children(const Rect& container_rect,
     const float total_spacing = spec.spacing * static_cast<float>(n > 1u ? n - 1u : 0u);
 
     float sum_main = 0.0f;
+    float sum_flex = 0.0f;
     for (size_t i = 0; i < n; ++i) {
         main_sizes[i] = std::max(0.0f, horiz ? child_sizes[i].x : child_sizes[i].y);
         cross_sizes[i] = std::max(0.0f, horiz ? child_sizes[i].y : child_sizes[i].x);
-        if (ctrl_cross && expand_cross) {
-            cross_sizes[i] = inner_cross;
+        if (i < child_flex.size()) {
+            const float f = horiz ? child_flex[i].x : child_flex[i].y;
+            if (f > 0.0f) flex_main[i] = f;
+        }
+        if (ctrl_cross) {
+            if (expand_cross) {
+                cross_sizes[i] = inner_cross;
+            } else if (inner_cross > 0.0f && cross_sizes[i] > inner_cross) {
+                cross_sizes[i] = inner_cross;
+            }
         }
         sum_main += main_sizes[i];
+        sum_flex += flex_main[i];
     }
-    if (expand_main && inner_main > sum_main + total_spacing) {
-        const float extra = (inner_main - sum_main - total_spacing) / static_cast<float>(n);
-        if (ctrl_main) {
-            for (float& ms : main_sizes) ms += extra;
-            sum_main = inner_main - total_spacing;
+
+    const float avail_main = std::max(0.0f, inner_main - total_spacing);
+    if (ctrl_main && avail_main > 0.0f) {
+        if (avail_main > sum_main) {
+            const float extra = avail_main - sum_main;
+            if (sum_flex > 0.0f) {
+                for (size_t i = 0; i < n; ++i) {
+                    main_sizes[i] += extra * (flex_main[i] / sum_flex);
+                }
+                sum_main = avail_main;
+            } else if (expand_main) {
+                const float per = extra / static_cast<float>(n);
+                for (float& ms : main_sizes) ms += per;
+                sum_main = avail_main;
+            }
+        } else if (sum_main > avail_main && sum_main > 1e-4f) {
+            const float ratio = avail_main / sum_main;
+            for (float& ms : main_sizes) ms *= ratio;
+            sum_main = avail_main;
         }
     }
+
     const float total_main = sum_main + total_spacing;
     const float align_main = horiz ? ax : ay;
     const float align_cross = horiz ? ay : ax;
@@ -165,6 +191,74 @@ std::vector<Rect> solve_layout_group_children(const Rect& container_rect,
         cursor += main_sizes[i] + spec.spacing;
     }
     return out;
+}
+
+void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture,
+                             const Rect& dest_rect, const Rect& sprite_rect,
+                             const Vec4& sprite_border, uint32_t texture_width,
+                             uint32_t texture_height, float scale_factor,
+                             const Color& tint, float group_alpha, float rotation_rad) {
+    if (texture == kNullTextureHandle || dest_rect.width <= 0.0f || dest_rect.height <= 0.0f) {
+        return;
+    }
+    const Rect base_uv = sprite_rect_to_top_down_uv(sprite_rect, texture_width, texture_height);
+    // Unity Sprite.border: x=left, y=bottom, z=right, w=top (sprite pixels).
+    const float bl_src = std::max(0.0f, sprite_border.x);
+    const float bb_src = std::max(0.0f, sprite_border.y);
+    const float br_src = std::max(0.0f, sprite_border.z);
+    const float bt_src = std::max(0.0f, sprite_border.w);
+    if ((bl_src + br_src <= 0.01f && bt_src + bb_src <= 0.01f) ||
+        sprite_rect.width <= 0.0f || sprite_rect.height <= 0.0f ||
+        std::fabs(rotation_rad) > 1e-4f) {
+        out.push_back(UiQuadItem{texture, dest_rect, base_uv, tint, group_alpha, rotation_rad});
+        return;
+    }
+
+    const float sc = scale_factor > 0.01f ? scale_factor : 1.0f;
+    float dl = bl_src * sc;
+    float dr = br_src * sc;
+    float dt = bt_src * sc;
+    float db = bb_src * sc;
+    if (dl + dr > dest_rect.width && (dl + dr) > 0.0f) {
+        const float k = dest_rect.width / (dl + dr);
+        dl *= k;
+        dr *= k;
+    }
+    if (dt + db > dest_rect.height && (dt + db) > 0.0f) {
+        const float k = dest_rect.height / (dt + db);
+        dt *= k;
+        db *= k;
+    }
+
+    const float xs[4]{dest_rect.x, dest_rect.x + dl, dest_rect.x + dest_rect.width - dr,
+                      dest_rect.x + dest_rect.width};
+    const float ys[4]{dest_rect.y, dest_rect.y + dt, dest_rect.y + dest_rect.height - db,
+                      dest_rect.y + dest_rect.height};
+    const float u_l = (bl_src / sprite_rect.width) * base_uv.width;
+    const float u_r = (br_src / sprite_rect.width) * base_uv.width;
+    const float v_t = (bt_src / sprite_rect.height) * base_uv.height;
+    const float v_b = (bb_src / sprite_rect.height) * base_uv.height;
+    const float us[4]{base_uv.x, base_uv.x + u_l, base_uv.x + base_uv.width - u_r,
+                      base_uv.x + base_uv.width};
+    const float vs[4]{base_uv.y, base_uv.y + v_t, base_uv.y + base_uv.height - v_b,
+                      base_uv.y + base_uv.height};
+
+    for (int row = 0; row < 3; ++row) {
+        const float h = ys[row + 1] - ys[row];
+        if (h <= 0.01f) continue;
+        for (int col = 0; col < 3; ++col) {
+            const float w = xs[col + 1] - xs[col];
+            if (w <= 0.01f) continue;
+            out.push_back(UiQuadItem{
+                texture,
+                Rect{xs[col], ys[row], w, h},
+                Rect{us[col], vs[row], us[col + 1] - us[col], vs[row + 1] - vs[row]},
+                tint,
+                group_alpha,
+                0.0f,
+            });
+        }
+    }
 }
 
 } // namespace unitas

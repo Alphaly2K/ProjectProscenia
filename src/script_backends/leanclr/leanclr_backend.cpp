@@ -1693,6 +1693,13 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 }
             } else if (f->type_sig->ele_type == leanclr::metadata::RtElementType::SZArray &&
                        f->type_sig->data.element_type) {
+                auto ecls_r =
+                    leanclr::vm::Class::get_class_from_typesig(f->type_sig->data.element_type);
+                if (ecls_r.is_ok() && ecls_r.unwrap() &&
+                    leanclr::vm::Class::is_interface(ecls_r.unwrap())) {
+                    // Unity does not serialize interface fields without [SerializeReference].
+                    continue;
+                }
                 desc.kind = UNITAS_FIELD_ARRAY;
                 classify_type_sig(impl, f->type_sig->data.element_type, desc.elem_kind,
                                   desc.scalar_size, desc.value_class);
@@ -1700,7 +1707,17 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 const leanclr::metadata::RtTypeSig* list_elem = nullptr;
                 auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
                 if (fcls_r.is_ok() && fcls_r.unwrap() &&
+                    leanclr::vm::Class::is_interface(fcls_r.unwrap())) {
+                    // Unity does not serialize interface fields without [SerializeReference].
+                    continue;
+                }
+                if (fcls_r.is_ok() && fcls_r.unwrap() &&
                     is_list_generic_inst(fcls_r.unwrap(), &list_elem)) {
+                    auto lecls_r = leanclr::vm::Class::get_class_from_typesig(list_elem);
+                    if (lecls_r.is_ok() && lecls_r.unwrap() &&
+                        leanclr::vm::Class::is_interface(lecls_r.unwrap())) {
+                        continue;
+                    }
                     desc.kind = UNITAS_FIELD_LIST;
                     classify_type_sig(impl, list_elem, desc.elem_kind, desc.scalar_size,
                                       desc.value_class);
