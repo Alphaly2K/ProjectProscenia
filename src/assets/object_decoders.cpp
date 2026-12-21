@@ -359,6 +359,87 @@ Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload, bool big_end
     });
 }
 
+Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payload,
+                                                   const UnityVersion& version, bool big_endian) {
+    // Public Unity SpriteRenderer (class_id 212) binary layout derived from public docs
+    // and version-gated Renderer header flags:
+    //   m_GameObject(PPtr), m_Enabled(u8), Renderer flags(u8*N, aligned 4),
+    //   m_LightmapIndex(u16), m_LightmapIndexDynamic(u16), m_LightmapTilingOffset(Vec4*2),
+    //   m_Materials(vector<PPtr>), m_StaticBatchInfo(u16*2), m_StaticBatchRoot(PPtr),
+    //   m_ProbeAnchor(PPtr), m_LightProbeVolumeOverride(PPtr),
+    //   m_SortingLayerID(i32), m_SortingLayer(i16), m_SortingOrder(i16),
+    //   m_Sprite(PPtr), m_Color(Color), m_FlipX(u8), m_FlipY(u8)...
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (!go_r || !en_r) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer header");
+    }
+    // Count trailing uint8 flags in Renderer base class before 4-byte alignment.
+    size_t u8_flags = 9u; // 2018-2022: cast..rayTraceProcedural
+    if (version.major >= 6000) {
+        u8_flags = 12u; // +accelStructOverride, accelStructFlags, smallMeshCulling
+    } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
+        u8_flags = 11u;
+    } else if (version.major < 2018) {
+        u8_flags = 7u;
+    }
+    if (!r.skip(u8_flags) || !r.align(4u)) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer flags");
+    }
+    // m_LightmapIndex(2) + m_LightmapIndexDynamic(2) + 2*Vec4(32).
+    if (!r.skip(36u)) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer lightmap data");
+    }
+    auto mat_count_r = r.read_u32();
+    if (!mat_count_r || mat_count_r.value() > 1024u) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Invalid SpriteRenderer material count");
+    }
+    if (!r.skip(static_cast<size_t>(mat_count_r.value()) * 12u)) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer materials");
+    }
+    // m_StaticBatchInfo(4) + m_StaticBatchRoot(12) + m_ProbeAnchor(12) +
+    // m_LightProbeVolumeOverride(12), followed by m_SortingLayerID(4) + m_SortingLayer(2) +
+    // m_SortingOrder(2) in runtime player builds.
+    if (!r.skip(4u + 12u + 12u + 12u)) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer probe/batch data");
+    }
+    auto sort_layer_id_r = r.read_i32();
+    auto sort_layer_r = r.read_bytes(2u);
+    auto sort_order_bytes = r.read_bytes(2u);
+    auto sprite_r = read_pptr(r);
+    auto cr = r.read_f32();
+    auto cg = r.read_f32();
+    auto cb = r.read_f32();
+    auto ca = r.read_f32();
+    auto fx_r = read_bool(r);
+    auto fy_r = read_bool(r);
+    if (!sort_layer_id_r || !sort_layer_r || !sort_order_bytes || !sprite_r || !cr || !cg || !cb ||
+        !ca || !fx_r || !fy_r) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer sprite fields");
+    }
+    const auto sob = sort_order_bytes.value();
+    const uint16_t raw_order = big_endian ? static_cast<uint16_t>((sob[0] << 8u) | sob[1])
+                                          : static_cast<uint16_t>(sob[0] | (sob[1] << 8u));
+    return Result<SpriteRendererAsset>::ok(SpriteRendererAsset{
+        go_r.value(),
+        en_r.value(),
+        sort_layer_id_r.value(),
+        static_cast<int16_t>(raw_order),
+        sprite_r.value(),
+        Color{cr.value(), cg.value(), cb.value(), ca.value()},
+        fx_r.value(),
+        fy_r.value(),
+    });
+}
+
 Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
                                                  bool big_endian) {
     BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);

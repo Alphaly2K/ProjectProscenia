@@ -88,11 +88,21 @@ struct NativeAssetObject {
     Rect sprite_rect{0.0f, 0.0f, 0.0f, 0.0f};
     Vec4 sprite_border{0.0f, 0.0f, 0.0f, 0.0f};
     Vec2 sprite_pivot{0.5f, 0.5f};
+    float sprite_pixels_to_units = 100.0f;
     std::string sprite_tex_file_key;
     int64_t sprite_tex_path_id = 0;
     uint32_t sprite_tex_w = 0;
     uint32_t sprite_tex_h = 0;
     NativeAssetObject* sprite_texture = nullptr;
+
+    // Renderer / SpriteRenderer state (class_id == 212 and Renderer subclasses).
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    bool renderer_enabled = true;
+    NativeAssetObject* sr_sprite = nullptr;
+    Color sr_color{1.0f, 1.0f, 1.0f, 1.0f};
+    bool sr_flip_x = false;
+    bool sr_flip_y = false;
 
     // Cached UGUI Image / RawImage / Text / Button / LayoutGroup fields captured on deserialize.
     bool ui_has_graphic = false;
@@ -142,6 +152,8 @@ public:
     void awaken_hierarchy_immediate(unitas_script_host_t* host, NativeAssetObject* root);
     // Runs Awake -> OnEnable -> Start once on active non-template MonoBehaviours.
     void awaken_instantiated_behaviours(unitas_script_host_t* host);
+    // Steps active StartCoroutine() IEnumerators once per frame (Unity coroutine semantics).
+    void tick_coroutines(unitas_script_host_t* host);
     // Invokes Update() on materialized active non-template MonoBehaviour instances.
     void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
     // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
@@ -228,6 +240,7 @@ private:
     unitas_vm_class_t cls_audio_clip_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_sprite_renderer_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_gc_handle_t cached_rp_gc_handle_ = UNITAS_VM_HANDLE_NULL;
     bool rp_lookup_attempted_ = false;
     unitas_vm_gc_handle_t cached_rp_global_gc_handle_ = UNITAS_VM_HANDLE_NULL;
@@ -250,6 +263,13 @@ private:
         unitas_vm_gc_handle_t op_gc_handle = UNITAS_VM_HANDLE_NULL;
     };
     std::vector<PendingAsyncOp> pending_async_ops_;
+    struct ActiveCoroutine {
+        NativeAssetObject* owner = nullptr;
+        unitas_vm_gc_handle_t coroutine_gc = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_gc_handle_t enum_gc = UNITAS_VM_HANDLE_NULL;
+        bool cancelled = false;
+    };
+    std::vector<ActiveCoroutine> coroutines_;
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
     TextureBoundCallback texture_bound_cb_;

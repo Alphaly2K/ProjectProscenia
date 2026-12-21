@@ -150,6 +150,17 @@ struct SpriteAsset {
     PPtr alpha_texture;
 };
 
+struct SpriteRendererAsset {
+    PPtr game_object;
+    bool enabled = true;
+    int32_t sorting_layer_id = 0;
+    int16_t sorting_order = 0;
+    PPtr sprite;
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    bool flip_x = false;
+    bool flip_y = false;
+};
+
 struct BuildSettingsAsset {
     std::vector<std::string> scenes;
 };
@@ -174,6 +185,8 @@ struct ResourceManagerAsset {
     std::span<const uint8_t> payload, bool big_endian = false);
 [[nodiscard]] Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload,
                                                 bool big_endian = false);
+[[nodiscard]] Result<SpriteRendererAsset> decode_sprite_renderer(
+    std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
                                                                bool big_endian = false);
 [[nodiscard]] Result<ResourceManagerAsset> decode_resource_manager(

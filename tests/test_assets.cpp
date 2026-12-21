@@ -574,6 +574,57 @@ void register_asset_tests() {
         }
     });
 
+    unitas::test::register_test("assets.sprite_renderer_decode_versioned", [] {
+        auto make_sr = [&](size_t u8_flags) {
+            std::vector<uint8_t> buf;
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 55); // m_GameObject
+            buf.push_back(1u);    // m_Enabled
+            push_zeros(buf, u8_flags);
+            while ((buf.size() % 4u) != 0u) buf.push_back(0u);
+            push_zeros(buf, 36u); // lightmap indices + 2 Vec4
+            push_u32_le(buf, 1u); // 1 material
+            push_zeros(buf, 12u); // material PPtr
+            push_zeros(buf, 40u); // static batch + probe anchor + light probe override
+            push_i32_le(buf, 7);  // m_SortingLayerID
+            buf.push_back(0u);
+            buf.push_back(0u);    // m_SortingLayer
+            buf.push_back(0x05u);
+            buf.push_back(0x00u); // m_SortingOrder = 5
+            push_i32_le(buf, 2);
+            push_u64_le(buf, 99); // m_Sprite
+            push_f32_le(buf, 1.0f);
+            push_f32_le(buf, 0.5f);
+            push_f32_le(buf, 0.25f);
+            push_f32_le(buf, 0.75f); // m_Color
+            buf.push_back(1u);       // m_FlipX
+            buf.push_back(0u);       // m_FlipY
+            return buf;
+        };
+
+        auto v2022 = unitas::UnityVersion::parse("2022.3.10f1").value();
+        auto r22 = unitas::decode_sprite_renderer(make_sr(9u), v2022, false);
+        UNITAS_EXPECT(r22.has_value());
+        if (r22.has_value()) {
+            UNITAS_EXPECT(r22.value().game_object.path_id == 55);
+            UNITAS_EXPECT(r22.value().enabled);
+            UNITAS_EXPECT(r22.value().sorting_layer_id == 7);
+            UNITAS_EXPECT(r22.value().sorting_order == 5);
+            UNITAS_EXPECT(r22.value().sprite.file_id == 2 && r22.value().sprite.path_id == 99);
+            UNITAS_EXPECT_NEAR(r22.value().color.g, 0.5f, 1e-5f);
+            UNITAS_EXPECT(r22.value().flip_x && !r22.value().flip_y);
+        }
+
+        auto v6000 = unitas::UnityVersion::parse("6000.3.11f1").value();
+        auto r6 = unitas::decode_sprite_renderer(make_sr(12u), v6000, false);
+        UNITAS_EXPECT(r6.has_value());
+        if (r6.has_value()) {
+            UNITAS_EXPECT(r6.value().sorting_order == 5);
+            UNITAS_EXPECT(r6.value().sprite.path_id == 99);
+            UNITAS_EXPECT(r6.value().flip_x);
+        }
+    });
+
     unitas::test::register_test("assets.lz4_block_decompress", [] {
         // Literal "abcd" (4) + match offset=4, len=8 (token=0x44 -> lit=4, match=4+4=8) -> "abcdabcdabcd"
         std::vector<uint8_t> comp{0x44, 'a', 'b', 'c', 'd', 0x04, 0x00};

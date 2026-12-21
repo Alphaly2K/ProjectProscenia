@@ -863,6 +863,7 @@ int main(int argc, char** argv) {
                 obj_bridge.pump_async_operations(host);
                 obj_bridge.awaken_instantiated_behaviours(host);
                 obj_bridge.tick_behaviour_update(host);
+                obj_bridge.tick_coroutines(host);
                 if (m_aw_upd != 0) {
                     (void)host->vtable->invoke_method(host, m_aw_upd, UNITAS_VM_HANDLE_NULL, 0u,
                                                       nullptr, nullptr, &err);
@@ -1010,6 +1011,114 @@ int main(int argc, char** argv) {
                             unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
                             unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
                         });
+                    }
+
+                    // World-space 2D SpriteRenderer pass (class_id == 212) projected through the
+                    // highest-depth active orthographic Camera (default orthoSize=5.0).
+                    {
+                        float cam_x = 0.0f, cam_y = 0.0f, ortho_size = 5.0f;
+                        bool found_cam = false;
+                        float best_depth = -1e9f;
+                        auto world_trs = [](const unitas::NativeAssetObject* go, float& wx,
+                                            float& wy, float& wz, float& sx, float& sy,
+                                            float& rot_rad) {
+                            wx = wy = wz = rot_rad = 0.0f;
+                            sx = sy = 1.0f;
+                            const auto* tr = go ? go->transform : nullptr;
+                            int d = 0;
+                            while (tr && d++ < 32) {
+                                wx = wx * tr->local_scale.x + tr->local_position.x;
+                                wy = wy * tr->local_scale.y + tr->local_position.y;
+                                wz += tr->local_position.z;
+                                sx *= tr->local_scale.x;
+                                sy *= tr->local_scale.y;
+                                rot_rad += quat_to_screen_rotation_rad(tr->local_rotation);
+                                tr = tr->parent;
+                            }
+                        };
+                        for (const auto& up : obj_bridge.objects()) {
+                            const auto* c = up.get();
+                            if (!c || c->class_id != 20 || !c->enabled || !c->owner_go ||
+                                !c->owner_go->active_self || c->owner_go->is_prefab_template) {
+                                continue;
+                            }
+                            if (!found_cam || c->cam_depth > best_depth) {
+                                found_cam = true;
+                                best_depth = c->cam_depth;
+                                if (c->cam_ortho && c->cam_ortho_size > 0.01f) {
+                                    ortho_size = c->cam_ortho_size;
+                                }
+                                float dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
+                                world_trs(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
+                            }
+                        }
+                        struct WorldSpriteItem {
+                            const unitas::NativeAssetObject* sr = nullptr;
+                            float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+                            float sx = 1.0f, sy = 1.0f, rot = 0.0f;
+                        };
+                        std::vector<WorldSpriteItem> world_sprites;
+                        for (const auto& up : obj_bridge.objects()) {
+                            const auto* sr = up.get();
+                            if (!sr || sr->class_id != 212 || !sr->renderer_enabled ||
+                                !sr->owner_go || !sr->owner_go->active_self ||
+                                sr->owner_go->is_prefab_template || !sr->sr_sprite ||
+                                sr->sr_sprite->class_id != 213 || sr->sr_color.a <= 0.01f) {
+                                continue;
+                            }
+                            WorldSpriteItem item{};
+                            item.sr = sr;
+                            world_trs(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
+                                      item.rot);
+                            world_sprites.push_back(item);
+                        }
+                        if (!world_sprites.empty()) {
+                            std::stable_sort(world_sprites.begin(), world_sprites.end(),
+                                             [](const WorldSpriteItem& a,
+                                                const WorldSpriteItem& b) {
+                                                 if (a.sr->sorting_layer_id !=
+                                                     b.sr->sorting_layer_id) {
+                                                     return a.sr->sorting_layer_id <
+                                                            b.sr->sorting_layer_id;
+                                                 }
+                                                 if (a.sr->sorting_order != b.sr->sorting_order) {
+                                                     return a.sr->sorting_order <
+                                                            b.sr->sorting_order;
+                                                 }
+                                                 return a.wz > b.wz;
+                                             });
+                            const float px_per_unit = vh / (2.0f * ortho_size);
+                            for (const auto& ws : world_sprites) {
+                                const auto* sp = ws.sr->sr_sprite;
+                                const auto* te = ensure_gpu_texture(sp->sprite_tex_file_key,
+                                                                    sp->sprite_tex_path_id, -1);
+                                if (!te) continue;
+                                const float ppu = sp->sprite_pixels_to_units > 0.0f
+                                                      ? sp->sprite_pixels_to_units
+                                                      : 100.0f;
+                                const float sw_px =
+                                    (sp->sprite_rect.width / ppu) * std::fabs(ws.sx) * px_per_unit;
+                                const float sh_px =
+                                    (sp->sprite_rect.height / ppu) * std::fabs(ws.sy) * px_per_unit;
+                                const float cx = vw * 0.5f + (ws.wx - cam_x) * px_per_unit;
+                                const float cy = vh * 0.5f - (ws.wy - cam_y) * px_per_unit;
+                                const float qx = cx - sw_px * sp->sprite_pivot.x;
+                                const float qy = cy - sh_px * (1.0f - sp->sprite_pivot.y);
+                                unitas::Rect uv = unitas::sprite_rect_to_top_down_uv(
+                                    sp->sprite_rect, te->width, te->height);
+                                if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
+                                    uv.x += uv.width;
+                                    uv.width = -uv.width;
+                                }
+                                if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
+                                    uv.y += uv.height;
+                                    uv.height = -uv.height;
+                                }
+                                metal.draw_quad(unitas::QuadDrawCmd{
+                                    te->handle, unitas::Rect{qx, qy, sw_px, sh_px}, uv,
+                                    ws.sr->sr_color, ws.rot});
+                            }
+                        }
                     }
 
                     // Collect & sort active root Canvases by sortingOrder.
