@@ -973,6 +973,48 @@ bool UnityObjectBridge::invoke_button_click(unitas_script_host_t* host,
                                        out_err) == UNITAS_SCRIPT_OK;
 }
 
+bool UnityObjectBridge::invoke_pointer_handler(unitas_script_host_t* host,
+                                               const NativeAssetObject* comp,
+                                               unitas_error_buf_t* out_err) {
+    if (!host || !host->vtable || !comp || comp->gc_handle == UNITAS_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return false;
+    }
+    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls = UNITAS_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != UNITAS_SCRIPT_OK ||
+        obj == UNITAS_VM_HANDLE_NULL ||
+        host->vtable->get_object_class(host, obj, &cls) != UNITAS_SCRIPT_OK ||
+        cls == UNITAS_VM_HANDLE_NULL) {
+        return false;
+    }
+    unitas_vm_object_t ped = UNITAS_VM_HANDLE_NULL;
+    const auto cls_ped =
+        resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "PointerEventData");
+    if (cls_ped != UNITAS_VM_HANDLE_NULL && host->vtable->create_object) {
+        char ebuf[128] = {};
+        unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+        (void)host->vtable->create_object(host, cls_ped, &ped, &eb);
+    }
+    unitas_value_t arg{};
+    arg.kind = UNITAS_VAL_OBJECT;
+    arg.as.obj = ped;
+    bool invoked = false;
+    const char* handlers[2]{"OnPointerDown", "OnPointerClick"};
+    for (const char* hname : handlers) {
+        unitas_vm_method_t m = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, hname, 1u, &m) == UNITAS_SCRIPT_OK &&
+            m != UNITAS_VM_HANDLE_NULL) {
+            if (host->vtable->invoke_method(host, m, obj, 1u, &arg, nullptr, out_err) ==
+                UNITAS_SCRIPT_OK) {
+                invoked = true;
+            }
+        }
+    }
+    return invoked;
+}
+
 std::string UnityObjectBridge::read_live_ui_text(unitas_script_host_t* host,
                                                  const NativeAssetObject& comp) const {
     if (!host || !host->vtable || comp.gc_handle == UNITAS_VM_HANDLE_NULL ||
@@ -1282,6 +1324,21 @@ void UnityObjectBridge::deserialize_managed_fields(
         probe_m = UNITAS_VM_HANDLE_NULL;
         if (type_label == "TMPro.TMP_Dropdown" || type_label == "UnityEngine.UI.Dropdown") {
             owner_nat->is_dropdown = true;
+        }
+        if (!owner_nat->is_button && !owner_nat->is_toggle && !owner_nat->is_dropdown) {
+            unitas_vm_method_t m_pd = UNITAS_VM_HANDLE_NULL;
+            unitas_vm_method_t m_pc = UNITAS_VM_HANDLE_NULL;
+            const bool has_pd =
+                (host->vtable->find_method(host, root_cls, "OnPointerDown", 1u, &m_pd) ==
+                     UNITAS_SCRIPT_OK &&
+                 m_pd != UNITAS_VM_HANDLE_NULL);
+            const bool has_pc =
+                (host->vtable->find_method(host, root_cls, "OnPointerClick", 1u, &m_pc) ==
+                     UNITAS_SCRIPT_OK &&
+                 m_pc != UNITAS_VM_HANDLE_NULL);
+            if (has_pd || has_pc) {
+                owner_nat->is_pointer_handler = true;
+            }
         }
         probe_m = UNITAS_VM_HANDLE_NULL;
         if (host->vtable->find_method(host, root_cls, "get_text", 0u, &probe_m) ==

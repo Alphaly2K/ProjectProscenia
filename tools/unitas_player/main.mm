@@ -98,6 +98,7 @@ struct TextTextureEntry {
 
 struct UiHitEntry {
     const unitas::NativeAssetObject* btn_comp = nullptr; // nullptr = modal raycast blocker
+    bool is_pointer_only = false;
     unitas::Rect rect;
     std::string name;
 };
@@ -885,10 +886,16 @@ int main(int argc, char** argv) {
                                         my_top >= rc.y && my_top <= rc.y + rc.height) {
                                         if (it->btn_comp) {
                                             err_buf[0] = '\0';
-                                            const bool ok = obj_bridge.invoke_button_click(
-                                                host, it->btn_comp, &err);
+                                            const bool ok =
+                                                it->is_pointer_only
+                                                    ? obj_bridge.invoke_pointer_handler(
+                                                          host, it->btn_comp, &err)
+                                                    : obj_bridge.invoke_button_click(
+                                                          host, it->btn_comp, &err);
                                             ++button_clicks;
-                                            std::printf("[UI] Button.onClick name=\"%s\" ok=%d %s\n",
+                                            std::printf("[UI] %s name=\"%s\" ok=%d %s\n",
+                                                        it->is_pointer_only ? "Pointer.Click"
+                                                                            : "Button.onClick",
                                                         it->name.c_str(), ok ? 1 : 0, err_buf);
                                         } else {
                                             std::printf("[UI] Click blocked by \"%s\"\n",
@@ -1662,7 +1669,8 @@ int main(int argc, char** argv) {
                             if (comp->layout_group.kind != unitas::LayoutGroupKind::None) {
                                 active_layout = &comp->layout_group;
                             }
-                            if (comp->is_button || comp->is_toggle || comp->is_dropdown) {
+                            if (comp->is_button || comp->is_toggle || comp->is_dropdown ||
+                                comp->is_pointer_handler) {
                                 go_has_button = true;
                             }
                         }
@@ -1788,7 +1796,7 @@ int main(int argc, char** argv) {
                                         obj_bridge.read_live_ui_color(host, *comp, false, false);
                                     if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
                                         ui_hits.push_back(
-                                            UiHitEntry{nullptr, hit_rect, go->name_utf8});
+                                            UiHitEntry{nullptr, false, hit_rect, go->name_utf8});
                                         break;
                                     }
                                 }
@@ -1799,8 +1807,13 @@ int main(int argc, char** argv) {
                                 if ((comp->is_button || comp->is_toggle || comp->is_dropdown) &&
                                     eff_interact && eff_blocks && hit_rect.width > 1.0f &&
                                     hit_rect.height > 1.0f) {
-                                    ui_hits.push_back(UiHitEntry{comp, hit_rect, go->name_utf8});
+                                    ui_hits.push_back(
+                                        UiHitEntry{comp, false, hit_rect, go->name_utf8});
                                     ++ui_button_count;
+                                } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
+                                           hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                                    ui_hits.push_back(
+                                        UiHitEntry{comp, true, hit_rect, go->name_utf8});
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {

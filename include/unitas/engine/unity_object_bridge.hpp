@@ -137,6 +137,7 @@ struct NativeAssetObject {
     bool is_button = false;
     bool is_toggle = false;
     bool is_dropdown = false;
+    bool is_pointer_handler = false;
 
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
     bool is_prefab_template = false;
@@ -186,6 +187,10 @@ public:
     [[nodiscard]] bool invoke_button_click(unitas_script_host_t* host,
                                            const NativeAssetObject* btn_comp,
                                            unitas_error_buf_t* out_err);
+    // Dispatches generic EventSystem OnPointerDown/OnPointerClick(PointerEventData) to a component.
+    [[nodiscard]] bool invoke_pointer_handler(unitas_script_host_t* host,
+                                              const NativeAssetObject* comp,
+                                              unitas_error_buf_t* out_err);
     // Reads live text from UnityEngine.UI.Text or TMPro.TMP_Text (fallback: cached ui_text).
     [[nodiscard]] std::string read_live_ui_text(unitas_script_host_t* host,
                                                 const NativeAssetObject& comp) const;
