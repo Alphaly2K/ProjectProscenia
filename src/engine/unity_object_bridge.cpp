@@ -157,6 +157,157 @@ std::string read_managed_string_utf8(unitas_script_host_t* host, unitas_vm_objec
     return out;
 }
 
+struct NativeAnimCurve {
+    struct Key {
+        float time = 0.0f;
+        float value = 0.0f;
+        float in_tan = 0.0f;
+        float out_tan = 0.0f;
+        int32_t tangent_mode = 0;
+        int32_t weighted_mode = 0;
+        float in_weight = 0.0f;
+        float out_weight = 0.0f;
+    };
+    std::vector<Key> keys;
+    int32_t pre_wrap = 0;
+    int32_t post_wrap = 0;
+    int32_t rotation_order = 4;
+};
+
+static float wrap_curve_time(float t, float t0, float t1, int32_t mode) {
+    const float span = t1 - t0;
+    if (span <= 1e-6f) return t0;
+    if (mode == 2) { // WrapMode.Loop
+        float x = std::fmod(t - t0, span);
+        if (x < 0.0f) x += span;
+        return t0 + x;
+    }
+    if (mode == 4) { // WrapMode.PingPong
+        const float period = span * 2.0f;
+        float x = std::fmod(t - t0, period);
+        if (x < 0.0f) x += period;
+        return (x <= span) ? (t0 + x) : (t1 - (x - span));
+    }
+    return std::clamp(t, t0, t1);
+}
+
+static float eval_anim_curve(const NativeAnimCurve& c, float t) {
+    if (c.keys.empty()) return 0.0f;
+    if (c.keys.size() == 1u) return c.keys.front().value;
+    const float t0 = c.keys.front().time;
+    const float t1 = c.keys.back().time;
+    if (t < t0) {
+        if (c.pre_wrap == 2 || c.pre_wrap == 4) {
+            t = wrap_curve_time(t, t0, t1, c.pre_wrap);
+        } else {
+            return c.keys.front().value;
+        }
+    } else if (t > t1) {
+        if (c.post_wrap == 2 || c.post_wrap == 4) {
+            t = wrap_curve_time(t, t0, t1, c.post_wrap);
+        } else {
+            return c.keys.back().value;
+        }
+    }
+    if (t <= t0) return c.keys.front().value;
+    if (t >= t1) return c.keys.back().value;
+    auto it = std::lower_bound(
+        c.keys.begin(), c.keys.end(), t,
+        [](const NativeAnimCurve::Key& a, float x) { return a.time < x; });
+    if (it == c.keys.begin()) return it->value;
+    if (it == c.keys.end()) return c.keys.back().value;
+    const auto& k1 = *it;
+    const auto& k0 = *(it - 1);
+    const float dt = k1.time - k0.time;
+    const float u = (dt > 1e-6f) ? ((t - k0.time) / dt) : 0.0f;
+    const float u2 = u * u;
+    const float u3 = u2 * u;
+    return (2.0f * u3 - 3.0f * u2 + 1.0f) * k0.value +
+           (u3 - 2.0f * u2 + u) * (k0.out_tan * dt) +
+           (-2.0f * u3 + 3.0f * u2) * k1.value +
+           (u3 - u2) * (k1.in_tan * dt);
+}
+
+// Unity 2018.1+ binary Keyframe layout omits editor tangentMode (7 x 4B = 28B/key),
+// followed by m_PreInfinity, m_PostInfinity, and m_RotationOrder (3 x int32).
+static bool read_animation_curve_binary(BinaryReader& r, NativeAnimCurve& out,
+                                        std::string& stop_reason) {
+    auto cnt_r = r.read_u32();
+    if (!cnt_r || cnt_r.value() > 100000u ||
+        static_cast<size_t>(cnt_r.value()) * 28u + 12u > r.remaining()) {
+        stop_reason = "bad_anim_curve";
+        return false;
+    }
+    const uint32_t kcnt = cnt_r.value();
+    out.keys.clear();
+    out.keys.reserve(kcnt);
+    for (uint32_t ki = 0; ki < kcnt; ++ki) {
+        auto tm = r.read_f32();
+        auto val = r.read_f32();
+        auto in_s = r.read_f32();
+        auto out_s = r.read_f32();
+        auto wm = r.read_i32();
+        auto iw = r.read_f32();
+        auto ow = r.read_f32();
+        if (!tm || !val || !in_s || !out_s || !wm || !iw || !ow) {
+            stop_reason = "eof_anim_curve_key";
+            return false;
+        }
+        NativeAnimCurve::Key k{};
+        k.time = tm.value();
+        k.value = val.value();
+        k.in_tan = in_s.value();
+        k.out_tan = out_s.value();
+        k.tangent_mode = 0;
+        k.weighted_mode = wm.value();
+        k.in_weight = iw.value();
+        k.out_weight = ow.value();
+        out.keys.push_back(k);
+    }
+    auto pre = r.read_i32();
+    auto post = r.read_i32();
+    auto rot = r.read_i32();
+    if (!pre || !post || !rot) {
+        stop_reason = "eof_anim_curve_wrap";
+        return false;
+    }
+    out.pre_wrap = pre.value();
+    out.post_wrap = post.value();
+    out.rotation_order = rot.value();
+    return true;
+}
+
+static bool populate_managed_anim_curve(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                        NativeAnimCurve&& parsed) {
+    if (!host || !host->vtable || obj == UNITAS_VM_HANDLE_NULL) return false;
+    void* ptr = nullptr;
+    if (host->vtable->get_field_ptr &&
+        host->vtable->get_field_ptr(host, obj, "m_Ptr", &ptr) == UNITAS_SCRIPT_OK && ptr) {
+        *static_cast<NativeAnimCurve*>(ptr) = std::move(parsed);
+        return true;
+    }
+    auto* curve = new NativeAnimCurve(std::move(parsed));
+    if (host->vtable->set_field_ptr &&
+        host->vtable->set_field_ptr(host, obj, "m_Ptr", curve) == UNITAS_SCRIPT_OK) {
+        return true;
+    }
+    delete curve;
+    return false;
+}
+
+static uint32_t unity_string_to_hash(std::string_view s) {
+    // Public Unity Animator.StringToHash matches CRC-32 (IEEE 802.3 polynomial 0xEDB88320).
+    uint32_t crc = 0xFFFFFFFFu;
+    for (char ch : s) {
+        crc ^= static_cast<uint32_t>(static_cast<unsigned char>(ch));
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
 std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
@@ -517,6 +668,11 @@ void UnityObjectBridge::release_all(unitas_script_host_t* host) {
                 host->vtable->release_handle(host, op.op_gc_handle);
             }
         }
+        for (auto& plc : player_loop_callbacks_) {
+            if (plc.delegate_gc != UNITAS_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, plc.delegate_gc);
+            }
+        }
         for (auto& obj : objects_) {
             if (obj->gc_handle != UNITAS_VM_HANDLE_NULL) {
                 host->vtable->release_handle(host, obj->gc_handle);
@@ -524,6 +680,10 @@ void UnityObjectBridge::release_all(unitas_script_host_t* host) {
             }
         }
     }
+    player_loop_callbacks_.clear();
+    anim_clips_.clear();
+    anim_controllers_.clear();
+    animators_.clear();
     coroutines_.clear();
     pending_async_ops_.clear();
     pending_video_events_.clear();
@@ -1021,6 +1181,9 @@ void UnityObjectBridge::inspect_coroutine_yield(unitas_script_host_t* host, size
 }
 
 void UnityObjectBridge::tick_coroutines(unitas_script_host_t* host, float delta_seconds) {
+    if (delta_seconds > 0.0f && delta_seconds < 0.25f) {
+        last_delta_time_ = delta_seconds;
+    }
     if (!host || !host->vtable || coroutines_.empty() || !host->vtable->resolve_handle ||
         !host->vtable->get_object_class || !host->vtable->find_method ||
         !host->vtable->invoke_method) {
@@ -1209,6 +1372,199 @@ void UnityObjectBridge::notify_canvas_group_changed(unitas_script_host_t* host,
     dfs(dfs, root_go, 0);
 }
 
+const NativeAssetObject* UnityObjectBridge::find_by_instance_id(
+    int32_t instance_id) const noexcept {
+    if (instance_id == 0) return nullptr;
+    for (const auto& up : objects_) {
+        if (up && up->instance_id == instance_id) return up.get();
+    }
+    return nullptr;
+}
+
+void UnityObjectBridge::step_animators(unitas_script_host_t* host, float dt) {
+    if (!host || !host->vtable || animators_.empty() || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    struct RawAnimStateInfo {
+        int32_t m_Name = 0;
+        int32_t m_Path = 0;
+        float m_NormalizedTime = 0.0f;
+        float m_Length = 0.0f;
+        float m_Speed = 1.0f;
+        float m_SpeedMultiplier = 1.0f;
+        int32_t m_Tag = 0;
+        int32_t m_Loop = 0;
+    };
+    auto make_state_info_obj = [&](const NativeAnimState& st, float clip_len,
+                                   bool looping, float state_time) -> unitas_vm_object_t {
+        if (cls_anim_state_info_ == UNITAS_VM_HANDLE_NULL || !host->vtable->create_object ||
+            !host->vtable->set_field_data) {
+            return UNITAS_VM_HANDLE_NULL;
+        }
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        char ebuf[128] = {};
+        unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->create_object(host, cls_anim_state_info_, &obj, &eb) !=
+                UNITAS_SCRIPT_OK ||
+            obj == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_VM_HANDLE_NULL;
+        }
+        RawAnimStateInfo raw{};
+        raw.m_Name = static_cast<int32_t>(st.name_hash);
+        raw.m_Path = static_cast<int32_t>(st.full_path_hash);
+        raw.m_Length = clip_len > 0.0f ? clip_len : 1.0f;
+        raw.m_Speed = st.speed;
+        raw.m_SpeedMultiplier = 1.0f;
+        raw.m_Loop = looping ? 1 : 0;
+        raw.m_NormalizedTime = state_time / raw.m_Length;
+        size_t need = 0;
+        if (host->vtable->get_serializable_fields &&
+            host->vtable->get_serializable_fields(host, cls_anim_state_info_, nullptr, 0, &need) ==
+                UNITAS_SCRIPT_OK &&
+            need > 0) {
+            std::vector<unitas_field_desc_t> flds(need);
+            if (host->vtable->get_serializable_fields(host, cls_anim_state_info_, flds.data(), need,
+                                                      &need) == UNITAS_SCRIPT_OK) {
+                for (const auto& f : flds) {
+                    if (!f.name) continue;
+                    if (std::strcmp(f.name, "m_Name") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Name, 4);
+                    } else if (std::strcmp(f.name, "m_Path") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Path, 4);
+                    } else if (std::strcmp(f.name, "m_NormalizedTime") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind,
+                                                     &raw.m_NormalizedTime, 4);
+                    } else if (std::strcmp(f.name, "m_Length") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Length,
+                                                     4);
+                    } else if (std::strcmp(f.name, "m_Speed") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Speed,
+                                                     4);
+                    } else if (std::strcmp(f.name, "m_SpeedMultiplier") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind,
+                                                     &raw.m_SpeedMultiplier, 4);
+                    } else if (std::strcmp(f.name, "m_Tag") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Tag, 4);
+                    } else if (std::strcmp(f.name, "m_Loop") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Loop, 4);
+                    }
+                }
+            }
+        }
+        return obj;
+    };
+
+    for (auto& [anim_nat, ast] : animators_) {
+        if (!anim_nat || !anim_nat->enabled || anim_nat->is_prefab_template || !ast.controller) {
+            continue;
+        }
+        if (anim_nat->owner_go && !is_go_hierarchy_active(anim_nat->owner_go)) continue;
+        auto cit = anim_controllers_.find(ast.controller);
+        if (cit == anim_controllers_.end()) continue;
+        const auto& ctrl = cit->second;
+        if (ctrl.clips.empty()) continue;
+
+        NativeAnimState cur_st{};
+        if (ast.cur_state_index >= 0 &&
+            static_cast<size_t>(ast.cur_state_index) < ctrl.states.size()) {
+            cur_st = ctrl.states[static_cast<size_t>(ast.cur_state_index)];
+        } else {
+            cur_st.clip_index = 0;
+        }
+        float clip_len = 1.0f;
+        bool looping = true;
+        if (cur_st.clip_index >= 0 &&
+            static_cast<size_t>(cur_st.clip_index) < ctrl.clips.size()) {
+            const auto* clip_nat = ctrl.clips[static_cast<size_t>(cur_st.clip_index)];
+            if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
+                if (clit->second.stop_time > clit->second.start_time) {
+                    clip_len = clit->second.stop_time - clit->second.start_time;
+                }
+                looping = clit->second.looping;
+            }
+        }
+
+        if (!ast.initialized_smbs && !ctrl.behaviours.empty() &&
+            anim_nat->gc_handle != UNITAS_VM_HANDLE_NULL) {
+            ast.initialized_smbs = true;
+            unitas_vm_object_t anim_obj = UNITAS_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, anim_nat->gc_handle, &anim_obj) ==
+                    UNITAS_SCRIPT_OK &&
+                anim_obj != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_object_t si_obj =
+                    make_state_info_obj(cur_st, clip_len, looping, ast.state_time);
+                for (const auto* smb : ctrl.behaviours) {
+                    if (!smb || smb->gc_handle == UNITAS_VM_HANDLE_NULL) continue;
+                    unitas_vm_object_t smb_obj = UNITAS_VM_HANDLE_NULL;
+                    unitas_vm_class_t smb_cls = UNITAS_VM_HANDLE_NULL;
+                    unitas_vm_method_t m_enter = UNITAS_VM_HANDLE_NULL;
+                    if (host->vtable->resolve_handle(host, smb->gc_handle, &smb_obj) !=
+                            UNITAS_SCRIPT_OK ||
+                        !smb_obj ||
+                        host->vtable->get_object_class(host, smb_obj, &smb_cls) !=
+                            UNITAS_SCRIPT_OK ||
+                        !smb_cls) {
+                        continue;
+                    }
+                    if (host->vtable->find_method(host, smb_cls, "OnStateEnter", 3u, &m_enter) ==
+                            UNITAS_SCRIPT_OK &&
+                        m_enter != UNITAS_VM_HANDLE_NULL) {
+                        unitas_value_t args[3]{};
+                        args[0].kind = UNITAS_VAL_OBJECT;
+                        args[0].as.obj = anim_obj;
+                        args[1].kind = UNITAS_VAL_OBJECT;
+                        args[1].as.obj = si_obj;
+                        args[2].kind = UNITAS_VAL_I32;
+                        args[2].as.i32 = 0;
+                        char ebuf[512] = {};
+                        unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+                        if (host->vtable->invoke_method(host, m_enter, smb_obj, 3u, args, nullptr,
+                                                        &eb) != UNITAS_SCRIPT_OK) {
+                            log_message(LogLevel::Warning,
+                                        "SMB.OnStateEnter warning (" + smb->script_full_name +
+                                            "): " + ebuf);
+                        }
+                    }
+                }
+            }
+        }
+        ast.state_time += (dt > 0.0f ? dt : 0.0f) * (cur_st.speed > 0.0f ? cur_st.speed : 1.0f);
+    }
+}
+
+void UnityObjectBridge::invoke_player_loop_callbacks(unitas_script_host_t* host) {
+    if (!host || !host->vtable || player_loop_callbacks_.empty() ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return;
+    }
+    const size_t n = player_loop_callbacks_.size();
+    for (size_t i = 0; i < n; ++i) {
+        const auto gh = player_loop_callbacks_[i].delegate_gc;
+        if (gh == UNITAS_VM_HANDLE_NULL) continue;
+        unitas_vm_object_t del_obj = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_class_t del_cls = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_method_t m_inv = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, gh, &del_obj) != UNITAS_SCRIPT_OK || !del_obj ||
+            host->vtable->get_object_class(host, del_obj, &del_cls) != UNITAS_SCRIPT_OK ||
+            !del_cls ||
+            host->vtable->find_method(host, del_cls, "Invoke", 0u, &m_inv) != UNITAS_SCRIPT_OK ||
+            !m_inv) {
+            continue;
+        }
+        char ebuf[512] = {};
+        unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->invoke_method(host, m_inv, del_obj, 0u, nullptr, nullptr, &eb) !=
+            UNITAS_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        "PlayerLoop callback warning (" + player_loop_callbacks_[i].phase_name +
+                            "): " + ebuf);
+        }
+    }
+}
+
 void UnityObjectBridge::tick_behaviour_update(unitas_script_host_t* host,
                                               const std::string& full_name_filter) {
     if (!host || !host->vtable || !host->vtable->resolve_handle ||
@@ -1249,8 +1605,10 @@ void UnityObjectBridge::tick_behaviour_update(unitas_script_host_t* host,
             }
         }
     };
+    step_animators(host, last_delta_time_);
     invoke_named("Update");
     invoke_named("LateUpdate");
+    invoke_player_loop_callbacks(host);
 }
 
 bool UnityObjectBridge::invoke_button_click(unitas_script_host_t* host,
@@ -2286,6 +2644,19 @@ void UnityObjectBridge::deserialize_managed_fields(
                         }
                     }
                 }
+                if (f.kind == UNITAS_FIELD_SERIALIZABLE_CLASS &&
+                    cls_animation_curve_ != UNITAS_VM_HANDLE_NULL &&
+                    f.value_class == cls_animation_curve_) {
+                    NativeAnimCurve parsed{};
+                    if (!read_animation_curve_binary(r, parsed, stop_reason)) {
+                        return false;
+                    }
+                    if (!populate_managed_anim_curve(host, nested, std::move(parsed))) {
+                        stop_reason = std::string("set_anim_curve:") + (f.name ? f.name : "?");
+                        return false;
+                    }
+                    handled_rect_offset = true;
+                }
                 const size_t before_pos = r.position();
                 if (!handled_rect_offset && !read_object_fields(f.value_class, nested, depth + 1)) {
                     return false;
@@ -2405,11 +2776,25 @@ void UnityObjectBridge::deserialize_managed_fields(
                         if (f.elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
                             invoke_ctor_if_present(f.value_class, elem_obj);
                         }
-                        if (!read_object_fields(f.value_class, elem_obj, depth + 1)) {
-                            return false;
-                        }
-                        if (f.elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
-                            maybe_record_after_deserialize(f.value_class, elem_obj);
+                        if (f.elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS &&
+                            cls_animation_curve_ != UNITAS_VM_HANDLE_NULL &&
+                            f.value_class == cls_animation_curve_) {
+                            NativeAnimCurve parsed{};
+                            if (!read_animation_curve_binary(r, parsed, stop_reason)) {
+                                return false;
+                            }
+                            if (!populate_managed_anim_curve(host, elem_obj, std::move(parsed))) {
+                                stop_reason =
+                                    std::string("set_arr_anim_curve:") + (f.name ? f.name : "?");
+                                return false;
+                            }
+                        } else {
+                            if (!read_object_fields(f.value_class, elem_obj, depth + 1)) {
+                                return false;
+                            }
+                            if (f.elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
+                                maybe_record_after_deserialize(f.value_class, elem_obj);
+                            }
                         }
                         vals[i].kind = UNITAS_VAL_OBJECT;
                         vals[i].as.obj = elem_obj;
@@ -2941,7 +3326,12 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     else if (cid == 21) fallback_cls = cls_material_;
     else if (cid == 48) fallback_cls = cls_shader_;
     else if (cid == 128) fallback_cls = cls_font_;
-    else fallback_cls = cls_component_;
+    else if (cid == 95 && cls_animator_ != UNITAS_VM_HANDLE_NULL) fallback_cls = cls_animator_;
+    else if (cid == 91 && cls_runtime_anim_ctrl_ != UNITAS_VM_HANDLE_NULL) {
+        fallback_cls = cls_runtime_anim_ctrl_;
+    } else if (cid == 74 && cls_animation_clip_ != UNITAS_VM_HANDLE_NULL) {
+        fallback_cls = cls_animation_clip_;
+    } else fallback_cls = cls_component_;
 
     if (fallback_cls != UNITAS_VM_HANDLE_NULL) {
         unitas_vm_object_t vm_obj = UNITAS_VM_HANDLE_NULL;
@@ -3061,7 +3451,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     }
                 }
             } else if (cid == 20) {
-                if (auto cm_r = decode_camera(ref.payload, be); cm_r) {
+                if (auto cm_r = decode_camera(ref.payload, ref.file->file.unity_version, be);
+                    cm_r) {
                     const auto& cm = cm_r.value();
                     nat->enabled = cm.enabled;
                     nat->cam_clear_flags = static_cast<int32_t>(cm.clear_flags);
@@ -3086,7 +3477,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     }
                 }
             } else if (cid == 223) {
-                if (auto cv_r = decode_canvas(ref.payload, be); cv_r) {
+                if (auto cv_r = decode_canvas(ref.payload, ref.file->file.unity_version, be);
+                    cv_r) {
                     const auto& cv = cv_r.value();
                     nat->enabled = cv.enabled;
                     nat->canvas_render_mode = cv.render_mode;
@@ -3136,6 +3528,302 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                         }
                     }
                 }
+            } else if (cid == 74) {
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                NativeAnimClipData clip{};
+                if (auto nm = r.read_aligned_string(); nm) {
+                    nat->name_utf8 = nm.value();
+                    nat->name_utf16 = utf8_to_utf16_basic(nm.value());
+                }
+                if (auto leg = r.read_u8(); leg) clip.legacy = (leg.value() != 0);
+                (void)r.read_u8(); // m_Compressed
+                (void)r.read_u8(); // m_UseHighQualityCurve
+                (void)r.align(4u);
+                bool hdr_ok = true;
+                for (int ci = 0; ci < 7; ++ci) {
+                    auto cnt = r.read_u32();
+                    if (!cnt || cnt.value() != 0u) {
+                        hdr_ok = false;
+                        break;
+                    }
+                }
+                if (hdr_ok) {
+                    if (auto sr_r = r.read_f32(); sr_r && sr_r.value() > 0.0f) {
+                        clip.sample_rate = sr_r.value();
+                    }
+                }
+                // Parse m_Events at the exact end of AnimationClip payload.
+                const size_t total = ref.payload.size();
+                auto try_parse_events = [&](size_t start_off, std::vector<NativeAnimEvent>& out) {
+                    if (start_off + 4u > total) return false;
+                    BinaryReader er(ref.payload.subspan(start_off),
+                                    be ? ByteOrder::Big : ByteOrder::Little);
+                    auto cnt_r = er.read_u32();
+                    if (!cnt_r || cnt_r.value() > 256u) return false;
+                    std::vector<NativeAnimEvent> evs;
+                    evs.reserve(cnt_r.value());
+                    for (uint32_t ei = 0; ei < cnt_r.value(); ++ei) {
+                        NativeAnimEvent ev{};
+                        auto t = er.read_f32();
+                        auto fn = er.read_aligned_string();
+                        auto ds = er.read_aligned_string();
+                        PPtr op{};
+                        if (!t || !fn || !ds || !read_pptr_raw(er, op)) return false;
+                        auto fp = er.read_f32();
+                        auto ip = er.read_i32();
+                        auto mo = er.read_i32();
+                        if (!fp || !ip || !mo) return false;
+                        if (!std::isfinite(t.value()) || t.value() < -1.0f || t.value() > 10000.0f) {
+                            return false;
+                        }
+                        if (fn.value().empty() || fn.value().size() > 128u ||
+                            (mo.value() != 0 && mo.value() != 1)) {
+                            return false;
+                        }
+                        for (char ch : fn.value()) {
+                            const auto uch = static_cast<unsigned char>(ch);
+                            if (uch < 32u || uch > 126u) return false;
+                        }
+                        ev.time = t.value();
+                        ev.function_name = std::move(fn.value());
+                        ev.string_param = std::move(ds.value());
+                        ev.float_param = fp.value();
+                        ev.int_param = ip.value();
+                        ev.msg_options = mo.value();
+                        evs.push_back(std::move(ev));
+                    }
+                    if (er.remaining() != 0u) return false;
+                    out = std::move(evs);
+                    return true;
+                };
+                if (total >= 4u) {
+                    const size_t min_start = total > 16384u ? (total - 16384u) : 0u;
+                    for (size_t off = total - 4u; off >= min_start; off -= 4u) {
+                        std::vector<NativeAnimEvent> evs;
+                        if (try_parse_events(off, evs)) {
+                            // Verify count == 0 only when the preceding field makes sense, or
+                            // accept any non-empty validated m_Events array.
+                            if (!evs.empty() || off == total - 4u) {
+                                clip.events = std::move(evs);
+                                break;
+                            }
+                        }
+                        if (off < 4u) break;
+                    }
+                }
+                anim_clips_[nat] = std::move(clip);
+            } else if (cid == 91) {
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                if (auto nm = r.read_aligned_string(); nm) {
+                    nat->name_utf8 = nm.value();
+                    nat->name_utf16 = utf8_to_utf16_basic(nm.value());
+                }
+                NativeAnimControllerData ctrl{};
+                const auto read_u32_at = [&](size_t off, uint32_t& out_v) -> bool {
+                    if (off + 4u > ref.payload.size()) return false;
+                    BinaryReader tr(ref.payload.subspan(off, 4u),
+                                    be ? ByteOrder::Big : ByteOrder::Little);
+                    auto v = tr.read_u32();
+                    if (!v) return false;
+                    out_v = v.value();
+                    return true;
+                };
+                const auto read_pptr_at = [&](size_t off, PPtr& out_pp) -> bool {
+                    if (off + 12u > ref.payload.size()) return false;
+                    BinaryReader tr(ref.payload.subspan(off, 12u),
+                                    be ? ByteOrder::Big : ByteOrder::Little);
+                    return read_pptr_raw(tr, out_pp);
+                };
+                // Register early so self-referential lookups stay safe.
+                (void)register_asset(nat);
+                const size_t sz = ref.payload.size();
+                if (sz >= 20u) {
+                    // Unity 2018+ AnimatorController tail:
+                    // m_AnimationClips, m_StateMachineBehaviourVectorDescription (ranges, indices),
+                    // m_StateMachineBehaviours, m_MultiThreadedStateMachine (u32 0/1).
+                    const size_t end_after_mt = sz - 4u;
+                    uint32_t mt_flag = 0;
+                    if (read_u32_at(end_after_mt, mt_flag) && (mt_flag == 0u || mt_flag == 1u)) {
+                        // Validate all 4 trailing vectors jointly so upper 32-bit zero words of
+                        // 64-bit path_ids cannot be mistaken for zero-length arrays.
+                        std::vector<PPtr> smb_pptrs;
+                        std::vector<PPtr> clip_pptrs;
+                        bool tail_ok = false;
+                        for (uint32_t smb_cnt = 1u; smb_cnt <= 64u && !tail_ok; ++smb_cnt) {
+                            const size_t smb_need = 4u + static_cast<size_t>(smb_cnt) * 12u;
+                            if (smb_need > end_after_mt) break;
+                            const size_t smb_off = end_after_mt - smb_need;
+                            uint32_t stored_smb = 0;
+                            if (!read_u32_at(smb_off, stored_smb) || stored_smb != smb_cnt) {
+                                continue;
+                            }
+                            std::vector<PPtr> tmp_smb;
+                            tmp_smb.reserve(smb_cnt);
+                            bool smb_ok = true;
+                            for (uint32_t i = 0; i < smb_cnt; ++i) {
+                                PPtr pp{};
+                                if (!read_pptr_at(smb_off + 4u + i * 12u, pp)) {
+                                    smb_ok = false;
+                                    break;
+                                }
+                                if (pp.path_id == 0) {
+                                    smb_ok = false;
+                                    break;
+                                }
+                                auto rr = assets_->resolve_pptr(*ref.file, pp);
+                                if (!rr || !rr.value().object ||
+                                    rr.value().object->class_id != 114) {
+                                    smb_ok = false;
+                                    break;
+                                }
+                                tmp_smb.push_back(pp);
+                            }
+                            if (!smb_ok) continue;
+
+                            for (uint32_t idx_cnt = 1u; idx_cnt <= 4096u && !tail_ok; ++idx_cnt) {
+                                const size_t idx_need = 4u + static_cast<size_t>(idx_cnt) * 4u;
+                                if (idx_need > smb_off) break;
+                                const size_t idx_off = smb_off - idx_need;
+                                uint32_t stored_idx = 0;
+                                if (!read_u32_at(idx_off, stored_idx) || stored_idx != idx_cnt) {
+                                    continue;
+                                }
+                                bool idx_ok = true;
+                                for (uint32_t i = 0; i < idx_cnt; ++i) {
+                                    uint32_t iv = 0;
+                                    if (!read_u32_at(idx_off + 4u + i * 4u, iv) || iv >= smb_cnt) {
+                                        idx_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!idx_ok) continue;
+
+                                for (uint32_t rng_cnt = 1u; rng_cnt <= 4096u && !tail_ok; ++rng_cnt) {
+                                    const size_t rng_need = 4u + static_cast<size_t>(rng_cnt) * 16u;
+                                    if (rng_need > idx_off) break;
+                                    const size_t rng_off = idx_off - rng_need;
+                                    uint32_t stored_rng = 0;
+                                    if (!read_u32_at(rng_off, stored_rng) || stored_rng != rng_cnt) {
+                                        continue;
+                                    }
+                                    bool rng_ok = true;
+                                    for (uint32_t i = 0; i < rng_cnt; ++i) {
+                                        uint32_t s_idx = 0, s_cnt = 0;
+                                        if (!read_u32_at(rng_off + 4u + i * 16u + 8u, s_idx) ||
+                                            !read_u32_at(rng_off + 4u + i * 16u + 12u, s_cnt) ||
+                                            s_cnt == 0u ||
+                                            static_cast<uint64_t>(s_idx) + s_cnt > idx_cnt) {
+                                            rng_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!rng_ok) continue;
+
+                                    for (uint32_t clip_cnt = 1u; clip_cnt <= 4096u; ++clip_cnt) {
+                                        const size_t clip_need =
+                                            4u + static_cast<size_t>(clip_cnt) * 12u;
+                                        if (clip_need > rng_off) break;
+                                        const size_t clip_off = rng_off - clip_need;
+                                        uint32_t stored_clip = 0;
+                                        if (!read_u32_at(clip_off, stored_clip) ||
+                                            stored_clip != clip_cnt) {
+                                            continue;
+                                        }
+                                        std::vector<PPtr> tmp_clips;
+                                        tmp_clips.reserve(clip_cnt);
+                                        bool clips_ok = true;
+                                        for (uint32_t i = 0; i < clip_cnt; ++i) {
+                                            PPtr pp{};
+                                            if (!read_pptr_at(clip_off + 4u + i * 12u, pp)) {
+                                                clips_ok = false;
+                                                break;
+                                            }
+                                            if (pp.path_id != 0) {
+                                                auto rr = assets_->resolve_pptr(*ref.file, pp);
+                                                if (!rr || !rr.value().object ||
+                                                    rr.value().object->class_id != 74) {
+                                                    clips_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            tmp_clips.push_back(pp);
+                                        }
+                                        if (clips_ok) {
+                                            smb_pptrs = std::move(tmp_smb);
+                                            clip_pptrs = std::move(tmp_clips);
+                                            tail_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (tail_ok) {
+                            for (const auto& cpp : clip_pptrs) {
+                                NativeAssetObject* cnat = nullptr;
+                                if (cpp.path_id != 0) {
+                                    if (auto cr = assets_->resolve_pptr(*ref.file, cpp); cr) {
+                                        if (auto cm = materialize_object(host, cr.value(), out_err,
+                                                                         depth + 1);
+                                            cm && cm.value()) {
+                                            cnat = cm.value();
+                                        }
+                                    }
+                                }
+                                ctrl.clips.push_back(cnat);
+                            }
+                            for (const auto& spp : smb_pptrs) {
+                                if (spp.path_id == 0) continue;
+                                if (auto sr_ref = assets_->resolve_pptr(*ref.file, spp); sr_ref) {
+                                    if (auto sm = materialize_object(host, sr_ref.value(), out_err,
+                                                                     depth + 1);
+                                        sm && sm.value()) {
+                                        ctrl.behaviours.push_back(sm.value());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                anim_controllers_[nat] = std::move(ctrl);
+                return Result<NativeAssetObject*>::ok(nat);
+            } else if (cid == 95) {
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                PPtr go_pp{}, avatar_pp{}, ctrl_pp{};
+                (void)read_pptr_raw(r, go_pp);
+                if (auto en = r.read_u8(); en) nat->enabled = (en.value() != 0);
+                (void)r.align(4u);
+                (void)read_pptr_raw(r, avatar_pp);
+                (void)read_pptr_raw(r, ctrl_pp);
+                (void)register_asset(nat);
+                if (go_pp.path_id != 0) {
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pp); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                             depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                            nat->name_utf8 = go_nat.value()->name_utf8;
+                            nat->name_utf16 = go_nat.value()->name_utf16;
+                        }
+                    }
+                }
+                NativeAnimatorState ast{};
+                if (ctrl_pp.path_id != 0) {
+                    if (auto c_ref = assets_->resolve_pptr(*ref.file, ctrl_pp); c_ref) {
+                        if (auto c_nat =
+                                materialize_object(host, c_ref.value(), out_err, depth + 1);
+                            c_nat && c_nat.value()) {
+                            ast.controller = c_nat.value();
+                            if (auto cit = anim_controllers_.find(c_nat.value());
+                                cit != anim_controllers_.end()) {
+                                ast.cur_state_index = cit->second.default_state_index;
+                            }
+                        }
+                    }
+                }
+                ast.layer_weights.push_back(1.0f);
+                animators_[nat] = std::move(ast);
+                return Result<NativeAssetObject*>::ok(nat);
             }
             return register_asset(nat);
         }
@@ -3374,6 +4062,23 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Shader",
                                        &cls_shader_);
         cls_font_ = resolve_class(host, "UnityEngine.TextRenderingModule", "UnityEngine", "Font");
+        cls_animation_curve_ =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "AnimationCurve");
+        cls_player_loop_internal_ = resolve_class(host, "UnityEngine.CoreModule",
+                                                  "UnityEngine.LowLevel",
+                                                  "PlayerLoopSystemInternal");
+        cls_animator_ =
+            resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine", "Animator");
+        cls_runtime_anim_ctrl_ = resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine",
+                                               "RuntimeAnimatorController");
+        cls_animation_clip_ =
+            resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine", "AnimationClip");
+        cls_animation_event_ =
+            resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine", "AnimationEvent");
+        cls_anim_clip_info_ =
+            resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine", "AnimatorClipInfo");
+        cls_anim_state_info_ =
+            resolve_class(host, "UnityEngine.AnimationModule", "UnityEngine", "AnimatorStateInfo");
     }
 
     auto obj_offset = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
@@ -7153,21 +7858,6 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
-    struct NativeAnimCurve {
-        struct Key {
-            float time = 0.0f;
-            float value = 0.0f;
-            float in_tan = 0.0f;
-            float out_tan = 0.0f;
-            int32_t tangent_mode = 0;
-            int32_t weighted_mode = 0;
-            float in_weight = 0.0f;
-            float out_weight = 0.0f;
-        };
-        std::vector<Key> keys;
-        int32_t pre_wrap = 0;
-        int32_t post_wrap = 0;
-    };
     auto anim_curve_create = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
                                 unitas_value_t* out_res,
                                 unitas_error_buf_t*) -> unitas_script_status_t {
@@ -7328,35 +8018,51 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
+    auto anim_curve_get_pre_wrap = [](void*, unitas_script_host_t*, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t* out_res,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr)
+                                  ? static_cast<const NativeAnimCurve*>(argv[0].as.ptr)->pre_wrap
+                                  : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_curve_set_pre_wrap = [](void*, unitas_script_host_t*, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t*,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            static_cast<NativeAnimCurve*>(argv[0].as.ptr)->pre_wrap = argv[1].as.i32;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_curve_get_post_wrap = [](void*, unitas_script_host_t*, uint32_t argc,
+                                       const unitas_value_t* argv, unitas_value_t* out_res,
+                                       unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr)
+                                  ? static_cast<const NativeAnimCurve*>(argv[0].as.ptr)->post_wrap
+                                  : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_curve_set_post_wrap = [](void*, unitas_script_host_t*, uint32_t argc,
+                                       const unitas_value_t* argv, unitas_value_t*,
+                                       unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            static_cast<NativeAnimCurve*>(argv[0].as.ptr)->post_wrap = argv[1].as.i32;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto anim_curve_eval = [](void*, unitas_script_host_t*, uint32_t argc,
                               const unitas_value_t* argv, unitas_value_t* out_res,
                               unitas_error_buf_t*) -> unitas_script_status_t {
         float val = (argc >= 2) ? argv[1].as.f32 : 0.0f;
         if (argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
-            const auto* c = static_cast<const NativeAnimCurve*>(argv[0].as.ptr);
-            const float t = argv[1].as.f32;
-            if (!c->keys.empty()) {
-                if (t <= c->keys.front().time) {
-                    val = c->keys.front().value;
-                } else if (t >= c->keys.back().time) {
-                    val = c->keys.back().value;
-                } else {
-                    auto it = std::lower_bound(
-                        c->keys.begin(), c->keys.end(), t,
-                        [](const NativeAnimCurve::Key& a, float x) { return a.time < x; });
-                    const auto& k1 = *it;
-                    const auto& k0 = *(it - 1);
-                    const float dt = k1.time - k0.time;
-                    const float u = (dt > 1e-6f) ? ((t - k0.time) / dt) : 0.0f;
-                    // Cubic Hermite interpolation between neighboring keyframes.
-                    const float u2 = u * u;
-                    const float u3 = u2 * u;
-                    val = (2.0f * u3 - 3.0f * u2 + 1.0f) * k0.value +
-                          (u3 - 2.0f * u2 + u) * (k0.out_tan * dt) +
-                          (-2.0f * u3 + 3.0f * u2) * k1.value +
-                          (u3 - u2) * (k1.in_tan * dt);
-                }
-            }
+            val = eval_anim_curve(*static_cast<const NativeAnimCurve*>(argv[0].as.ptr),
+                                  argv[1].as.f32);
         }
         if (out_res) {
             out_res->kind = UNITAS_VAL_F32;
@@ -9897,6 +10603,567 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    // Generic UnityEngine.LowLevel.PlayerLoop internal callbacks (Wait: Unity 6000.x uses
+    // GetDefaultPlayerLoopInternal / GetCurrentPlayerLoopInternal / SetPlayerLoopInternal).
+    auto player_loop_get_current = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                      const unitas_value_t*, unitas_value_t* out_res,
+                                      unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (!self || !h || !h->vtable->create_object || !h->vtable->create_object_array ||
+            !h->vtable->find_method || !h->vtable->invoke_method ||
+            !h->vtable->get_serializable_fields || !h->vtable->set_field_data) {
+            return UNITAS_SCRIPT_OK;
+        }
+        if (self->cls_player_loop_internal_ == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const unitas_vm_class_t sys_type_cls =
+            self->resolve_class(h, "mscorlib", "System", "Type");
+        unitas_vm_method_t m_get_type = UNITAS_VM_HANDLE_NULL;
+        if (sys_type_cls != UNITAS_VM_HANDLE_NULL) {
+            (void)h->vtable->find_method(h, sys_type_cls, "GetType", 1u, &m_get_type);
+        }
+        auto resolve_sys_type = [&](const char* aqname) -> unitas_vm_object_t {
+            if (m_get_type == UNITAS_VM_HANDLE_NULL || !aqname) return UNITAS_VM_HANDLE_NULL;
+            unitas_value_t arg{};
+            arg.kind = UNITAS_VAL_UTF8_VIEW;
+            arg.as.utf8 = {aqname, std::strlen(aqname)};
+            unitas_value_t res{};
+            char ebuf[128] = {};
+            unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+            if (h->vtable->invoke_method(h, m_get_type, UNITAS_VM_HANDLE_NULL, 1u, &arg, &res,
+                                         &eb) == UNITAS_SCRIPT_OK &&
+                res.kind == UNITAS_VAL_OBJECT) {
+                return res.as.obj;
+            }
+            return UNITAS_VM_HANDLE_NULL;
+        };
+        // Include one dummy child under PreLateUpdate so callers indexing its subSystemList
+        // never see a null array.
+        static const char* kPhases[] = {
+            nullptr,
+            "UnityEngine.PlayerLoop.Initialization, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.EarlyUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.FixedUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.PreUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.Update, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.PreLateUpdate, UnityEngine.CoreModule",
+            nullptr,
+            "UnityEngine.PlayerLoop.PostLateUpdate, UnityEngine.CoreModule",
+        };
+        constexpr size_t kCount = sizeof(kPhases) / sizeof(kPhases[0]);
+        std::vector<unitas_vm_object_t> types(kCount, UNITAS_VM_HANDLE_NULL);
+        for (size_t i = 0; i < kCount; ++i) {
+            if (kPhases[i]) {
+                types[i] = resolve_sys_type(kPhases[i]);
+            }
+        }
+        // Allocate an unboxed PlayerLoopSystemInternal[kCount] array and populate each element
+        // in-place (lc_create_object_array with items==nullptr only allocates the SZArray).
+        unitas_vm_object_t arr = UNITAS_VM_HANDLE_NULL;
+        if (h->vtable->create_object_array(h, self->cls_player_loop_internal_, nullptr, kCount,
+                                           &arr, out_err) != UNITAS_SCRIPT_OK ||
+            arr == UNITAS_VM_HANDLE_NULL || !h->vtable->get_array_data) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const void* raw = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, arr, &raw, &len, &esz) == UNITAS_SCRIPT_OK && raw &&
+            len == kCount && esz >= 36u) {
+            auto* dst = const_cast<uint8_t*>(static_cast<const uint8_t*>(raw));
+            std::memset(dst, 0, len * esz);
+            for (size_t i = 0; i < len; ++i) {
+                uint8_t* elem = dst + i * esz;
+                void* tptr = reinterpret_cast<void*>(static_cast<uintptr_t>(types[i]));
+                std::memcpy(elem, &tptr, sizeof(void*));
+                int32_t num_sub = 0;
+                if (i == 0) num_sub = 7;
+                else if (i == 6) num_sub = 1;
+                std::memcpy(elem + 32u, &num_sub, sizeof(int32_t));
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = arr;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto player_loop_set_current = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t*,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_OBJECT ||
+            argv[0].as.obj == UNITAS_VM_HANDLE_NULL || !h->vtable->get_array_data ||
+            !h->vtable->retain_handle) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const void* raw = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, argv[0].as.obj, &raw, &len, &esz) != UNITAS_SCRIPT_OK ||
+            !raw || len == 0 || esz < sizeof(void*) * 2u) {
+            return UNITAS_SCRIPT_OK;
+        }
+        // Release old retained delegates before installing the new loop.
+        if (h->vtable->release_handle) {
+            for (auto& plc : self->player_loop_callbacks_) {
+                if (plc.delegate_gc != UNITAS_VM_HANDLE_NULL) {
+                    h->vtable->release_handle(h, plc.delegate_gc);
+                }
+            }
+        }
+        self->player_loop_callbacks_.clear();
+        // Unity PlayerLoopSystemInternal layout (64-bit):
+        // [0] Type type, [8] UpdateFunction updateDelegate, [16] IntPtr updateFunction,
+        // [24] IntPtr loopConditionFunction, [32] int numSubSystems.
+        const auto* base = static_cast<const uint8_t*>(raw);
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t* elem = base + i * esz;
+            void* del_ptr = nullptr;
+            std::memcpy(&del_ptr, elem + sizeof(void*), sizeof(void*));
+            if (!del_ptr) continue;
+            auto del_obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(del_ptr));
+            unitas_vm_gc_handle_t gh = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->retain_handle(h, del_obj, 0, &gh) == UNITAS_SCRIPT_OK &&
+                gh != UNITAS_VM_HANDLE_NULL) {
+                self->player_loop_callbacks_.push_back({gh, "loop#" + std::to_string(i)});
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto time_fixed_delta = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                               unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = 0.02f;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto anim_string_to_hash = [](void*, unitas_script_host_t*, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        int32_t hash = 0;
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+            if (span->begin && span->length > 0) {
+                std::string s;
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                for (int32_t i = 0; i < span->length; ++i) {
+                    s.push_back(u16[i] < 0x80u ? static_cast<char>(u16[i]) : '?');
+                }
+                hash = static_cast<int32_t>(unity_string_to_hash(s));
+            }
+        } else if (argc >= 1 && argv[0].kind == UNITAS_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+            hash = static_cast<int32_t>(unity_string_to_hash(
+                std::string_view(argv[0].as.utf8.data, argv[0].as.utf8.length)));
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = hash;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_controller = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
+            !h->vtable->get_gc_handle_intptr || !out_res) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* nat = self->find_native(argv[0].as.ptr);
+        auto it = nat ? self->animators_.find(nat) : self->animators_.end();
+        if (it == self->animators_.end() || !it->second.controller ||
+            it->second.controller->gc_handle == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        void* p = nullptr;
+        if (h->vtable->get_gc_handle_intptr(h, it->second.controller->gc_handle, &p) ==
+            UNITAS_SCRIPT_OK) {
+            out_res->as.ptr = p;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_behaviours = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
+            !h->vtable->resolve_handle || !h->vtable->create_object_array) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* nat = self->find_native(argv[0].as.ptr);
+        auto it = nat ? self->animators_.find(nat) : self->animators_.end();
+        if (it == self->animators_.end() || !it->second.controller) {
+            return UNITAS_SCRIPT_OK;
+        }
+        auto cit = self->anim_controllers_.find(it->second.controller);
+        if (cit == self->anim_controllers_.end()) return UNITAS_SCRIPT_OK;
+        std::vector<unitas_vm_object_t> matched;
+        for (const auto* smb : cit->second.behaviours) {
+            if (!smb || smb->gc_handle == UNITAS_VM_HANDLE_NULL) continue;
+            unitas_vm_object_t so = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, smb->gc_handle, &so) != UNITAS_SCRIPT_OK || !so) {
+                continue;
+            }
+            if (argv[1].kind == UNITAS_VAL_OBJECT && argv[1].as.obj != UNITAS_VM_HANDLE_NULL &&
+                h->vtable->is_instance_of_type) {
+                int32_t is_inst = 0;
+                if (h->vtable->is_instance_of_type(h, so, argv[1].as.obj, &is_inst) !=
+                        UNITAS_SCRIPT_OK ||
+                    is_inst == 0) {
+                    continue;
+                }
+            }
+            matched.push_back(so);
+        }
+        unitas_vm_object_t arr = UNITAS_VM_HANDLE_NULL;
+        if (argv[1].kind == UNITAS_VAL_OBJECT && argv[1].as.obj != UNITAS_VM_HANDLE_NULL &&
+            h->vtable->create_object_array_from_type) {
+            (void)h->vtable->create_object_array_from_type(h, argv[1].as.obj, matched.data(),
+                                                           matched.size(), &arr, out_err);
+        } else {
+            (void)h->vtable->create_object_array(h, UNITAS_VM_HANDLE_NULL, matched.data(),
+                                                 matched.size(), &arr, out_err);
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = arr;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_layer_count = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                   const unitas_value_t* argv, unitas_value_t* out_res,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t lc = 1;
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                    lc = std::max<int32_t>(1, static_cast<int32_t>(it->second.layer_weights.size()));
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = lc;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_layer_weight = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                    const unitas_value_t* argv, unitas_value_t* out_res,
+                                    unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        float w = 1.0f;
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                    const int32_t li = argv[1].as.i32;
+                    if (li >= 0 && static_cast<size_t>(li) < it->second.layer_weights.size()) {
+                        w = it->second.layer_weights[static_cast<size_t>(li)];
+                    } else if (li > 0) {
+                        w = 0.0f;
+                    }
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = w;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_state_info = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t*,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        struct RawStateInfo {
+            int32_t name = 0;
+            int32_t path = 0;
+            float norm_time = 0.0f;
+            float length = 1.0f;
+            float speed = 1.0f;
+            float speed_mul = 1.0f;
+            int32_t tag = 0;
+            int32_t loop = 0;
+        };
+        // Animator.GetAnimatorStateInfo_Injected(IntPtr self, int layerIndex, int index, out AnimatorStateInfo info)
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            RawStateInfo raw{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+                if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        raw.norm_time = it->second.state_time;
+                        if (it->second.controller) {
+                            if (auto cit = self->anim_controllers_.find(it->second.controller);
+                                cit != self->anim_controllers_.end() &&
+                                !cit->second.states.empty()) {
+                                const size_t si =
+                                    (it->second.cur_state_index >= 0 &&
+                                     static_cast<size_t>(it->second.cur_state_index) <
+                                         cit->second.states.size())
+                                        ? static_cast<size_t>(it->second.cur_state_index)
+                                        : 0u;
+                                raw.name = static_cast<int32_t>(cit->second.states[si].name_hash);
+                                raw.path =
+                                    static_cast<int32_t>(cit->second.states[si].full_path_hash);
+                                raw.speed = cit->second.states[si].speed;
+                            }
+                        }
+                    }
+                }
+            }
+            std::memcpy(argv[3].as.ptr, &raw, sizeof(raw));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_state_info_ret = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                      const unitas_value_t* argv, unitas_value_t*,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        // Fallback for 3-arg GetCurrentAnimatorStateInfo_Injected(self, layerIndex, out info).
+        struct RawStateInfo {
+            int32_t name = 0;
+            int32_t path = 0;
+            float norm_time = 0.0f;
+            float length = 1.0f;
+            float speed = 1.0f;
+            float speed_mul = 1.0f;
+            int32_t tag = 0;
+            int32_t loop = 0;
+        };
+        (void)h;
+        if (argc >= 3 && argv[2].kind == UNITAS_VAL_PTR && argv[2].as.ptr) {
+            RawStateInfo raw{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+                if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        raw.norm_time = it->second.state_time;
+                    }
+                }
+            }
+            std::memcpy(argv[2].as.ptr, &raw, sizeof(raw));
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_get_clip_info = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                 const unitas_value_t* argv, unitas_value_t* out_res,
+                                 unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->create_object ||
+            !h->vtable->create_object_array || self->cls_anim_clip_info_ == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const NativeAssetObject* clip_nat = nullptr;
+        if (argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                if (auto it = self->animators_.find(nat);
+                    it != self->animators_.end() && it->second.controller) {
+                    if (auto cit = self->anim_controllers_.find(it->second.controller);
+                        cit != self->anim_controllers_.end() && !cit->second.clips.empty()) {
+                        const size_t idx =
+                            (it->second.cur_state_index >= 0 &&
+                             static_cast<size_t>(it->second.cur_state_index) <
+                                 cit->second.clips.size())
+                                ? static_cast<size_t>(it->second.cur_state_index)
+                                : 0u;
+                        clip_nat = cit->second.clips[idx];
+                    }
+                }
+            }
+        }
+        std::vector<unitas_vm_object_t> items;
+        if (clip_nat) {
+            unitas_vm_object_t ci = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->create_object(h, self->cls_anim_clip_info_, &ci, out_err) ==
+                    UNITAS_SCRIPT_OK &&
+                ci != UNITAS_VM_HANDLE_NULL) {
+                size_t need = 0;
+                if (h->vtable->get_serializable_fields &&
+                    h->vtable->get_serializable_fields(h, self->cls_anim_clip_info_, nullptr, 0,
+                                                       &need) == UNITAS_SCRIPT_OK &&
+                    need > 0) {
+                    std::vector<unitas_field_desc_t> flds(need);
+                    if (h->vtable->get_serializable_fields(h, self->cls_anim_clip_info_, flds.data(),
+                                                           need, &need) == UNITAS_SCRIPT_OK) {
+                        for (const auto& f : flds) {
+                            if (!f.name) continue;
+                            if (std::strcmp(f.name, "m_ClipInstanceID") == 0) {
+                                int32_t iid = clip_nat->instance_id;
+                                (void)h->vtable->set_field_data(h, ci, f.field_id, f.kind, &iid, 4);
+                            } else if (std::strcmp(f.name, "m_Weight") == 0) {
+                                float w = 1.0f;
+                                (void)h->vtable->set_field_data(h, ci, f.field_id, f.kind, &w, 4);
+                            }
+                        }
+                    }
+                }
+                items.push_back(ci);
+            }
+        }
+        unitas_vm_object_t arr = UNITAS_VM_HANDLE_NULL;
+        (void)h->vtable->create_object_array(h, self->cls_anim_clip_info_, items.data(),
+                                             items.size(), &arr, out_err);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = arr;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_clip_info_resolve = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                     const unitas_value_t* argv, unitas_value_t* out_res,
+                                     unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->get_gc_handle_intptr || !out_res) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const int32_t iid = argv[0].as.i32;
+        if (const auto* nat = self->find_by_instance_id(iid);
+            nat && nat->gc_handle != UNITAS_VM_HANDLE_NULL) {
+            void* p = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &p) == UNITAS_SCRIPT_OK) {
+                out_res->as.ptr = p;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_clip_get_length = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                   const unitas_value_t* argv, unitas_value_t* out_res,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        float len = 0.0f;
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                if (auto it = self->anim_clips_.find(nat); it != self->anim_clips_.end()) {
+                    if (it->second.stop_time > it->second.start_time) {
+                        len = it->second.stop_time - it->second.start_time;
+                    }
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_F32;
+            out_res->as.f32 = len;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto anim_clip_get_events = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                   const unitas_value_t* argv, unitas_value_t* out_res,
+                                   unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
+            !h->vtable->create_object || !h->vtable->create_object_array ||
+            self->cls_animation_event_ == UNITAS_VM_HANDLE_NULL) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* nat = self->find_native(argv[0].as.ptr);
+        auto it = nat ? self->anim_clips_.find(nat) : self->anim_clips_.end();
+        std::vector<unitas_vm_object_t> items;
+        std::vector<unitas_vm_gc_handle_t> pins;
+        if (it != self->anim_clips_.end()) {
+            size_t need = 0;
+            (void)h->vtable->get_serializable_fields(h, self->cls_animation_event_, nullptr, 0,
+                                                     &need);
+            std::vector<unitas_field_desc_t> flds(need);
+            if (need > 0) {
+                (void)h->vtable->get_serializable_fields(h, self->cls_animation_event_, flds.data(),
+                                                         need, &need);
+            }
+            for (const auto& ev : it->second.events) {
+                unitas_vm_object_t eo = UNITAS_VM_HANDLE_NULL;
+                if (h->vtable->create_object(h, self->cls_animation_event_, &eo, out_err) !=
+                        UNITAS_SCRIPT_OK ||
+                    eo == UNITAS_VM_HANDLE_NULL) {
+                    continue;
+                }
+                if (h->vtable->retain_handle) {
+                    unitas_vm_gc_handle_t gh = UNITAS_VM_HANDLE_NULL;
+                    if (h->vtable->retain_handle(h, eo, 0, &gh) == UNITAS_SCRIPT_OK &&
+                        gh != UNITAS_VM_HANDLE_NULL) {
+                        pins.push_back(gh);
+                    }
+                }
+                for (const auto& f : flds) {
+                    if (!f.name) continue;
+                    if (std::strcmp(f.name, "m_Time") == 0) {
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &ev.time, 4);
+                    } else if (std::strcmp(f.name, "m_FunctionName") == 0) {
+                        unitas_utf8_view_t uv{ev.function_name.data(), ev.function_name.size()};
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &uv, sizeof(uv));
+                    } else if (std::strcmp(f.name, "m_Data") == 0) {
+                        unitas_utf8_view_t uv{ev.string_param.data(), ev.string_param.size()};
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &uv, sizeof(uv));
+                    } else if (std::strcmp(f.name, "m_FloatParameter") == 0) {
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &ev.float_param,
+                                                        4);
+                    } else if (std::strcmp(f.name, "m_IntParameter") == 0) {
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &ev.int_param,
+                                                        4);
+                    } else if (std::strcmp(f.name, "m_MessageOptions") == 0) {
+                        (void)h->vtable->set_field_data(h, eo, f.field_id, f.kind, &ev.msg_options,
+                                                        4);
+                    }
+                }
+                items.push_back(eo);
+            }
+        }
+        unitas_vm_object_t arr = UNITAS_VM_HANDLE_NULL;
+        (void)h->vtable->create_object_array(h, self->cls_animation_event_, items.data(),
+                                             items.size(), &arr, out_err);
+        if (h->vtable->release_handle) {
+            for (auto gh : pins) h->vtable->release_handle(h, gh);
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = arr;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto motion_is_looping = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        bool loop = true;
+        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
+            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+                if (auto it = self->anim_clips_.find(nat); it != self->anim_clips_.end()) {
+                    loop = it->second.looping;
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_BOOL;
+            out_res->as.b = loop ? 1 : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
     struct Binding {
         const char* sig;
         unitas_icall_fn fn;
@@ -10627,10 +11894,53 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.AnimationCurve::SmoothTangents", tr_noop},
         {"UnityEngine.AnimationCurve::SetKeys_Injected", anim_curve_set_keys_span},
         {"UnityEngine.AnimationCurve::SetKeysWithSpan_Injected", anim_curve_set_keys_span},
-        {"UnityEngine.AnimationCurve::set_postWrapMode_Injected", tr_noop},
-        {"UnityEngine.AnimationCurve::set_preWrapMode_Injected", tr_noop},
-        {"UnityEngine.AnimationCurve::get_postWrapMode_Injected", cam_zero_i32},
-        {"UnityEngine.AnimationCurve::get_preWrapMode_Injected", cam_zero_i32},
+        {"UnityEngine.AnimationCurve::set_postWrapMode_Injected", anim_curve_set_post_wrap},
+        {"UnityEngine.AnimationCurve::set_preWrapMode_Injected", anim_curve_set_pre_wrap},
+        {"UnityEngine.AnimationCurve::get_postWrapMode_Injected", anim_curve_get_post_wrap},
+        {"UnityEngine.AnimationCurve::get_preWrapMode_Injected", anim_curve_get_pre_wrap},
+        {"UnityEngine.Time::get_fixedDeltaTime", time_fixed_delta},
+        {"UnityEngine.LowLevel.PlayerLoop::GetCurrentPlayerLoopInternal", player_loop_get_current},
+        {"UnityEngine.LowLevel.PlayerLoop::GetDefaultPlayerLoopInternal", player_loop_get_current},
+        {"UnityEngine.LowLevel.PlayerLoop::SetPlayerLoopInternal", player_loop_set_current},
+        {"UnityEngine.Animator::StringToHash", anim_string_to_hash},
+        {"UnityEngine.Animator::StringToHash_Injected", anim_string_to_hash},
+        {"UnityEngine.Animator::get_runtimeAnimatorController", anim_get_controller},
+        {"UnityEngine.Animator::get_runtimeAnimatorController_Injected", anim_get_controller},
+        {"UnityEngine.Animator::GetBehaviours", anim_get_behaviours},
+        {"UnityEngine.Animator::GetBehaviours_Injected", anim_get_behaviours},
+        {"UnityEngine.Animator::get_layerCount", anim_get_layer_count},
+        {"UnityEngine.Animator::get_layerCount_Injected", anim_get_layer_count},
+        {"UnityEngine.Animator::GetLayerWeight", anim_get_layer_weight},
+        {"UnityEngine.Animator::GetLayerWeight_Injected", anim_get_layer_weight},
+        {"UnityEngine.Animator::GetCurrentAnimatorClipInfo", anim_get_clip_info},
+        {"UnityEngine.Animator::GetCurrentAnimatorClipInfo_Injected", anim_get_clip_info},
+        {"UnityEngine.Animator::GetNextAnimatorClipInfo", anim_get_clip_info},
+        {"UnityEngine.Animator::GetNextAnimatorClipInfo_Injected", anim_get_clip_info},
+        {"UnityEngine.Animator::GetAnimatorStateInfo", anim_get_state_info},
+        {"UnityEngine.Animator::GetAnimatorStateInfo_Injected", anim_get_state_info},
+        {"UnityEngine.Animator::GetCurrentAnimatorStateInfo", anim_get_state_info_ret},
+        {"UnityEngine.Animator::GetCurrentAnimatorStateInfo_Injected", anim_get_state_info_ret},
+        {"UnityEngine.Animator::GetNextAnimatorStateInfo", anim_get_state_info_ret},
+        {"UnityEngine.Animator::GetNextAnimatorStateInfo_Injected", anim_get_state_info_ret},
+        {"UnityEngine.Animations.AnimatorControllerPlayable::GetCurrentAnimatorClipInfoInternal",
+         anim_get_clip_info},
+        {"UnityEngine.Animations.AnimatorControllerPlayable::GetNextAnimatorClipInfoInternal",
+         anim_get_clip_info},
+        {"UnityEngine.Animations.AnimatorControllerPlayable::GetAnimatorClipInfoInternal",
+         anim_get_clip_info},
+        {"UnityEngine.Animator::HasState", rt_true},
+        {"UnityEngine.Animator::HasState_Injected", rt_true},
+        {"UnityEngine.Animator::IsInTransition", rt_false},
+        {"UnityEngine.Animator::IsInTransition_Injected", rt_false},
+        {"UnityEngine.Animator::Play", tr_noop},
+        {"UnityEngine.Animator::Play_Injected", tr_noop},
+        {"UnityEngine.Animator::CrossFadeInFixedTime", tr_noop},
+        {"UnityEngine.Animator::CrossFadeInFixedTime_Injected", tr_noop},
+        {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr", anim_clip_info_resolve},
+        {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr_Injected",
+         anim_clip_info_resolve},
+        {"UnityEngine.Motion::get_isLooping", motion_is_looping},
+        {"UnityEngine.Motion::get_isLooping_Injected", motion_is_looping},
         {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer", canvas_null_ptr},
         {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected", canvas_null_ptr},
         {"UnityEngine.Audio.AudioMixer::SetFloat", app_get_is_editor},
@@ -10798,8 +12108,12 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.AnimationClip::set_wrapMode_Injected", tr_noop},
         {"UnityEngine.AnimationClip::get_wrapMode", cam_zero_i32},
         {"UnityEngine.AnimationClip::get_wrapMode_Injected", cam_zero_i32},
-        {"UnityEngine.AnimationClip::get_length", shader_zero_f32},
-        {"UnityEngine.AnimationClip::get_length_Injected", shader_zero_f32},
+        {"UnityEngine.AnimationClip::get_length", anim_clip_get_length},
+        {"UnityEngine.AnimationClip::get_length_Injected", anim_clip_get_length},
+        {"UnityEngine.AnimationClip::GetEventsInternal", anim_clip_get_events},
+        {"UnityEngine.AnimationClip::GetEventsInternal_Injected", anim_clip_get_events},
+        {"UnityEngine.AnimationClip::get_events", anim_clip_get_events},
+        {"UnityEngine.AnimationClip::get_events_Injected", anim_clip_get_events},
         {"UnityEngine.AnimationClip::SetCurve", tr_noop},
         {"UnityEngine.AnimationClip::SetCurve_Injected", tr_noop},
         {"UnityEngine.AnimationClip::EnsureQuaternionContinuity", tr_noop},

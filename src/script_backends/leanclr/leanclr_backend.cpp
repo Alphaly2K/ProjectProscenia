@@ -1699,6 +1699,14 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
         return;
     }
 
+    if (klass->namespaze && klass->name &&
+        std::strcmp(klass->namespaze, "UnityEngine") == 0 &&
+        std::strcmp(klass->name, "AnimationCurve") == 0) {
+        out_kind = UNITAS_FIELD_SERIALIZABLE_CLASS;
+        out_class = intern_class_handle(impl, klass);
+        return;
+    }
+
     const uint32_t ser_flag = static_cast<uint32_t>(leanclr::metadata::RtTypeAttribute::Serializable);
     if ((klass->flags & ser_flag) != 0u) {
         const char* ns = klass->namespaze ? klass->namespaze : "";

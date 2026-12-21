@@ -356,6 +356,14 @@ private:
     unitas_vm_class_t cls_material_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_shader_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_font_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_animation_curve_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_animator_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_runtime_anim_ctrl_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_animation_clip_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_animation_event_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_anim_clip_info_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_anim_state_info_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_player_loop_internal_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_gc_handle_t cached_rp_gc_handle_ = UNITAS_VM_HANDLE_NULL;
     bool rp_lookup_attempted_ = false;
     unitas_vm_gc_handle_t cached_rp_global_gc_handle_ = UNITAS_VM_HANDLE_NULL;
@@ -371,6 +379,55 @@ private:
                        std::vector<std::pair<int32_t, NativeAssetObject*>>>
         material_textures_;
     std::unordered_map<const NativeAssetObject*, NativeMeshData> meshes_;
+    struct NativeAnimEvent {
+        float time = 0.0f;
+        std::string function_name;
+        std::string string_param;
+        NativeAssetObject* obj_param = nullptr;
+        float float_param = 0.0f;
+        int32_t int_param = 0;
+        int32_t msg_options = 0;
+    };
+    struct NativeAnimClipData {
+        float start_time = 0.0f;
+        float stop_time = 0.0f;
+        float sample_rate = 30.0f;
+        bool legacy = false;
+        bool looping = false;
+        std::vector<NativeAnimEvent> events;
+    };
+    struct NativeAnimState {
+        uint32_t name_hash = 0;
+        uint32_t full_path_hash = 0;
+        float speed = 1.0f;
+        int32_t clip_index = -1;
+    };
+    struct NativeAnimControllerData {
+        std::vector<NativeAssetObject*> clips;
+        std::vector<NativeAssetObject*> behaviours;
+        std::vector<NativeAnimState> states;
+        int32_t default_state_index = 0;
+        std::unordered_map<uint32_t, std::string> tos;
+    };
+    struct NativeAnimatorState {
+        NativeAssetObject* controller = nullptr;
+        int32_t cur_state_index = 0;
+        float state_time = 0.0f;
+        bool initialized_smbs = false;
+        std::vector<float> layer_weights;
+    };
+    struct PlayerLoopCallback {
+        unitas_vm_gc_handle_t delegate_gc = UNITAS_VM_HANDLE_NULL;
+        std::string phase_name;
+    };
+    std::unordered_map<const NativeAssetObject*, NativeAnimClipData> anim_clips_;
+    std::unordered_map<const NativeAssetObject*, NativeAnimControllerData> anim_controllers_;
+    std::unordered_map<const NativeAssetObject*, NativeAnimatorState> animators_;
+    std::vector<PlayerLoopCallback> player_loop_callbacks_;
+    float last_delta_time_ = 1.0f / 60.0f;
+    void step_animators(unitas_script_host_t* host, float dt);
+    void invoke_player_loop_callbacks(unitas_script_host_t* host);
+    const NativeAssetObject* find_by_instance_id(int32_t instance_id) const noexcept;
     std::unordered_map<const NativeAssetObject*, NativePropBlock> renderer_mpbs_;
     std::unordered_map<std::string, int32_t> shader_prop_ids_;
     std::vector<std::string> shader_prop_names_;
