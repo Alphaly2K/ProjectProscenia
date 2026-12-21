@@ -18,6 +18,7 @@ set(UNITAS_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build direc
 option(UNITAS_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
 set(UNITAS_HLSLCC_DIR "" CACHE PATH "Path to HLSLcc source root (optional DXBC->MSL tool)")
 set(UNITAS_HLSLCC_BUILD_DIR "" CACHE PATH "Path to prebuilt HLSLcc build directory containing libhlslcc.a")
+set(UNITAS_STB_DIR "" CACHE PATH "Path to directory containing stb_vorbis.c (optional FSB5 Vorbis smoke)")
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -57,6 +58,7 @@ add_library(unitas_assets STATIC
     src/assets/object_decoders.cpp
     src/assets/texture_decoder.cpp
     src/assets/fsb5.cpp
+    src/assets/fsb5_vorbis_ogg.cpp
     src/assets/lz4_block.cpp
     src/assets/boot_manifests.cpp
     src/assets/clr_metadata_probe.cpp
@@ -174,6 +176,15 @@ if(UNITAS_BUILD_TOOLS)
         )
         target_compile_options(unitas_shader_smoke PRIVATE -fobjc-arc)
         unitas_apply_warnings(unitas_shader_smoke)
+    endif()
+
+    if(UNITAS_STB_DIR)
+        add_library(unitas_stb_vorbis STATIC ${UNITAS_STB_DIR}/stb_vorbis.c)
+        target_compile_definitions(unitas_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
+        add_executable(unitas_audio_smoke tools/unitas_audio_smoke/main.cpp)
+        target_include_directories(unitas_audio_smoke SYSTEM PRIVATE ${UNITAS_STB_DIR})
+        target_link_libraries(unitas_audio_smoke PRIVATE unitas_assets unitas_core unitas_stb_vorbis)
+        unitas_apply_warnings(unitas_audio_smoke)
     endif()
 endif()
 

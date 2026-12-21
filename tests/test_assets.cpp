@@ -5,6 +5,7 @@
 #include "unitas/assets/boot_manifests.hpp"
 #include "unitas/assets/clr_metadata_probe.hpp"
 #include "unitas/assets/fsb5.hpp"
+#include "unitas/assets/fsb5_vorbis_ogg.hpp"
 #include "unitas/assets/lz4_block.hpp"
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
@@ -471,6 +472,27 @@ void register_asset_tests() {
             UNITAS_EXPECT(b.samples[0].has_vorbis_meta &&
                           b.samples[0].vorbis_crc32 == 0x12345678u);
         }
+    });
+
+    unitas::test::register_test("assets.fsb5_vorbis_ogg_rebuild_synthetic", [] {
+        unitas::Fsb5Sample sample{};
+        sample.channels = 2u;
+        sample.frequency = 48000u;
+        sample.samples = 1024u;
+        std::vector<uint8_t> setup{0x05, 'v', 'o', 'r', 'b', 'i', 's', 0x00, 0x01};
+        std::vector<uint8_t> payload{0x04, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x00};
+
+        auto ogg_r = unitas::rebuild_fsb5_vorbis_to_ogg(sample, payload, setup);
+        UNITAS_EXPECT(ogg_r.has_value());
+        if (ogg_r) {
+            const auto& o = ogg_r.value();
+            UNITAS_EXPECT(o.size() > 64u);
+            UNITAS_EXPECT(o[0] == 'O' && o[1] == 'g' && o[2] == 'g' && o[3] == 'S');
+            UNITAS_EXPECT(o[5] == 0x02u); // BOS flag on page 0
+        }
+        // Invalid setup packet must fail cleanly.
+        std::vector<uint8_t> bad_setup{0x01, 'b', 'a', 'd'};
+        UNITAS_EXPECT(!unitas::rebuild_fsb5_vorbis_to_ogg(sample, payload, bad_setup).has_value());
     });
 
     unitas::test::register_test("assets.ugui_and_manager_decoders_synthetic", [] {
