@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -55,6 +56,20 @@ struct NativeAssetObject {
     int32_t cam_culling_mask = -1;
     int32_t cam_clear_flags = 1;
     bool cam_ortho = false;
+    float audio_length = 0.0f;
+    int32_t audio_channels = 0;
+    int32_t audio_frequency = 0;
+    int32_t audio_samples = 0;
+    NativeAssetObject* bound_clip = nullptr;
+    bool audio_loop = false;
+    float audio_volume = 1.0f;
+    float audio_pitch = 1.0f;
+    float audio_time = 0.0f;
+    bool audio_playing = false;
+    bool audio_mute = false;
+    float canvas_alpha = 1.0f;
+    bool canvas_interactable = true;
+    bool canvas_blocks_raycasts = true;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
@@ -78,12 +93,31 @@ public:
     void pump_async_operations(unitas_script_host_t* host);
     // Invokes Update() on materialized MonoBehaviour instances matching type_name (empty = all).
     void tick_behaviour_update(unitas_script_host_t* host, const std::string& full_name_filter = {});
+    // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
+    [[nodiscard]] bool invoke_behaviour_method(unitas_script_host_t* host,
+                                               const std::string& full_name,
+                                               const std::string& method_name,
+                                               unitas_error_buf_t* out_err);
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
 
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
     [[nodiscard]] NativeAssetObject* find_native_mut(const void* cached_ptr) noexcept;
+
+    using AudioPlayCallback = std::function<void(const NativeAssetObject& source,
+                                                 const NativeAssetObject& clip,
+                                                 bool loop,
+                                                 float volume,
+                                                 bool one_shot)>;
+    using AudioStopCallback = std::function<void(const NativeAssetObject& source)>;
+    using TextureBoundCallback = std::function<void(const NativeAssetObject& material,
+                                                    int32_t name_id,
+                                                    const NativeAssetObject& texture)>;
+
+    void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
+    void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
+    void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
 
 private:
     NativeAssetObject* attach_native(unitas_script_host_t* host, unitas_vm_object_t vm_obj,
@@ -136,6 +170,9 @@ private:
         unitas_vm_gc_handle_t op_gc_handle = UNITAS_VM_HANDLE_NULL;
     };
     std::vector<PendingAsyncOp> pending_async_ops_;
+    AudioPlayCallback audio_play_cb_;
+    AudioStopCallback audio_stop_cb_;
+    TextureBoundCallback texture_bound_cb_;
 };
 
 } // namespace unitas

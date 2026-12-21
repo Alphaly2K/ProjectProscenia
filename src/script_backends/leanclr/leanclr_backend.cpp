@@ -95,29 +95,56 @@ void format_exception_err(unitas_error_buf_t* out_err, const char* prefix, Leanc
             sb.append_utf16_str(leanclr::vm::String::get_chars_ptr(e->stack_trace),
                                 static_cast<size_t>(leanclr::vm::String::get_length(e->stack_trace)));
         }
-        if (e->captured_traces) {
-            const int32_t tn = leanclr::vm::Array::get_array_length(e->captured_traces);
-            for (int32_t ti = 0; ti < tn && ti < 4; ++ti) {
-                auto* tr = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtObject*>(
-                    e->captured_traces, ti);
-                auto* arr = reinterpret_cast<leanclr::vm::RtArray*>(tr);
-                if (!arr) continue;
-                const int32_t fn = leanclr::vm::Array::get_array_length(arr);
-                for (int32_t fi = 0; fi < fn && fi < 12; ++fi) {
-                    auto* f = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtStackFrame*>(
-                        arr, fi);
-                    if (f && f->method && f->method->method && f->method->method->parent) {
-                        sb.append_cstr("\n  [cap] ");
-                        if (f->method->method->parent->namespaze &&
-                            f->method->method->parent->namespaze[0] != '\0') {
-                            sb.append_cstr(f->method->method->parent->namespaze);
-                            sb.append_char('.');
-                        }
-                        sb.append_cstr(f->method->method->parent->name);
-                        sb.append_cstr("::");
-                        sb.append_cstr(f->method->method->name);
+        if (e->trace_ips) {
+            const int32_t fn = leanclr::vm::Array::get_array_length(e->trace_ips);
+            for (int32_t fi = 0; fi < fn && fi < 16; ++fi) {
+                auto* f = leanclr::vm::Array::get_array_data_at<leanclr::vm::RtStackFrame*>(
+                    e->trace_ips, fi);
+                if (f && f->method && f->method->method && f->method->method->parent) {
+                    sb.append_cstr("\n  at ");
+                    if (f->method->method->parent->namespaze &&
+                        f->method->method->parent->namespaze[0] != '\0') {
+                        sb.append_cstr(f->method->method->parent->namespaze);
+                        sb.append_char('.');
+                    }
+                    sb.append_cstr(f->method->method->parent->name);
+                    sb.append_cstr("::");
+                    sb.append_cstr(f->method->method->name);
+                }
+            }
+        }
+        if (depth == 0) {
+            static thread_local bool in_tostring = false;
+            if (!in_tostring && e->klass) {
+                in_tostring = true;
+                LeanclrException* ex2 = nullptr;
+                const auto* m_ts = leanclr_get_class_method_by_name(
+                    reinterpret_cast<LeanclrClass*>(const_cast<leanclr::metadata::RtClass*>(e->klass)),
+                    "ToString", &ex2);
+                if (!m_ts) {
+                    ex2 = nullptr;
+                    auto* cur = e->klass->parent;
+                    for (int d = 0; cur && d < 8 && !m_ts; ++d, cur = cur->parent) {
+                        m_ts = leanclr_get_class_method_by_name(
+                            reinterpret_cast<LeanclrClass*>(const_cast<leanclr::metadata::RtClass*>(cur)),
+                            "ToString", &ex2);
+                        if (ex2) { m_ts = nullptr; ex2 = nullptr; }
                     }
                 }
+                if (m_ts && !ex2) {
+                    uint64_t arg_slot = reinterpret_cast<uintptr_t>(e);
+                    uint64_t ret_slot = 0;
+                    leanclr_invoke_with_buffer(
+                        m_ts, reinterpret_cast<const LeanclrStackObject*>(&arg_slot),
+                        reinterpret_cast<LeanclrStackObject*>(&ret_slot), &ex2);
+                    auto* s = reinterpret_cast<leanclr::vm::RtString*>(ret_slot);
+                    if (!ex2 && s) {
+                        sb.append_cstr("\n[ToString] ");
+                        sb.append_utf16_str(leanclr::vm::String::get_chars_ptr(s),
+                                            static_cast<size_t>(leanclr::vm::String::get_length(s)));
+                    }
+                }
+                in_tostring = false;
             }
         }
         if (e->trace_ips) {
@@ -887,19 +914,26 @@ unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_clas
     if (param_count == UINT32_MAX) {
         m = leanclr_get_class_method_by_name(it->second, method_name_utf8, &ex);
     } else {
-        const LeanclrMethodInfo** methods = nullptr;
-        size_t count = 0;
-        leanclr_get_class_methods(it->second, &methods, &count, &ex);
-        if (!ex && methods) {
-            for (size_t i = 0; i < count; ++i) {
-                const auto* rt_m =
-                    reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(methods[i]);
-                if (rt_m && rt_m->name && std::strcmp(rt_m->name, method_name_utf8) == 0 &&
-                    static_cast<uint32_t>(rt_m->parameter_count) == param_count) {
-                    m = methods[i];
-                    break;
+        const auto* cur = reinterpret_cast<const leanclr::metadata::RtClass*>(it->second);
+        for (int depth = 0; cur && depth < 32 && !m; ++depth) {
+            const LeanclrMethodInfo** methods = nullptr;
+            size_t count = 0;
+            ex = nullptr;
+            leanclr_get_class_methods(
+                const_cast<LeanclrClass*>(reinterpret_cast<const LeanclrClass*>(cur)), &methods,
+                &count, &ex);
+            if (!ex && methods) {
+                for (size_t i = 0; i < count; ++i) {
+                    const auto* rt_m =
+                        reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(methods[i]);
+                    if (rt_m && rt_m->name && std::strcmp(rt_m->name, method_name_utf8) == 0 &&
+                        static_cast<uint32_t>(rt_m->parameter_count) == param_count) {
+                        m = methods[i];
+                        break;
+                    }
                 }
             }
+            cur = cur->parent;
         }
     }
     if (ex || !m) {

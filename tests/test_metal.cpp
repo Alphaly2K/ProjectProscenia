@@ -55,4 +55,42 @@ void register_metal_tests() {
         metal.destroy_texture(th.value());
         metal.shutdown();
     });
+
+    unitas::test::register_test("render.metal_top_down_orientation", [] {
+        unitas::MetalRenderBackend metal;
+        auto init_r = metal.initialize(16u, 16u);
+        if (!init_r) {
+            UNITAS_EXPECT(init_r.error().code == unitas::ErrorCode::Unsupported);
+            return;
+        }
+        // Top-down 2x2 texture: row 0 (top) = red, row 1 (bottom) = green.
+        const std::vector<uint8_t> tex{
+            255, 0, 0, 255,   255, 0, 0, 255,
+            0, 255, 0, 255,   0, 255, 0, 255,
+        };
+        auto th = metal.create_texture_rgba8(2u, 2u, tex);
+        UNITAS_EXPECT(th.has_value());
+        if (!th) return;
+
+        metal.begin_frame(unitas::FrameClearParams{{0.0f, 0.0f, 0.0f, 1.0f}, true, true});
+        metal.draw_quad(unitas::QuadDrawCmd{
+            th.value(),
+            unitas::Rect{0.0f, 0.0f, 16.0f, 16.0f},
+            unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+            unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
+        });
+        metal.end_frame();
+
+        auto px_r = metal.readback_rgba8();
+        UNITAS_EXPECT(px_r.has_value());
+        if (px_r) {
+            const auto& px = px_r.value();
+            const size_t top = (1u * 16u + 8u) * 4u;
+            const size_t bot = (14u * 16u + 8u) * 4u;
+            UNITAS_EXPECT(px[top + 0] > 245 && px[top + 1] < 10 && px[top + 2] < 10);
+            UNITAS_EXPECT(px[bot + 0] < 10 && px[bot + 1] > 245 && px[bot + 2] < 10);
+        }
+        metal.destroy_texture(th.value());
+        metal.shutdown();
+    });
 }

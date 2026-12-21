@@ -134,7 +134,45 @@ unitas_script_status_t icall_time_delta(void* ud, unitas_script_host_t*, uint32_
         return UNITAS_SCRIPT_ERR_INVALID_ARG;
     }
     out_res->kind = UNITAS_VAL_F32;
+    out_res->as.f32 = ctx->delta_time_seconds * ctx->time_scale;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t icall_time_unscaled_delta(void* ud, unitas_script_host_t*, uint32_t,
+                                                 const unitas_value_t*, unitas_value_t* out_res,
+                                                 unitas_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_unscaledDeltaTime context");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = UNITAS_VAL_F32;
     out_res->as.f32 = ctx->delta_time_seconds;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t icall_time_get_scale(void* ud, unitas_script_host_t*, uint32_t,
+                                            const unitas_value_t*, unitas_value_t* out_res,
+                                            unitas_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_timeScale context");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = UNITAS_VAL_F32;
+    out_res->as.f32 = ctx->time_scale;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t icall_time_set_scale(void* ud, unitas_script_host_t*, uint32_t argc,
+                                            const unitas_value_t* argv, unitas_value_t*,
+                                            unitas_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || argc < 1 || argv[0].kind != UNITAS_VAL_F32) {
+        write_err(out_err, "invalid Time::set_timeScale args");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    ctx->time_scale = argv[0].as.f32 >= 0.0f ? argv[0].as.f32 : 0.0f;
     return UNITAS_SCRIPT_OK;
 }
 
@@ -193,7 +231,9 @@ constexpr IcallBinding kCoreBindings[] = {
     {"UnityEngine.Transform::get_position", icall_tr_get_world_pos},
     {"UnityEngine.Transform::SetParent", icall_tr_set_parent},
     {"UnityEngine.Time::get_deltaTime", icall_time_delta},
-    {"UnityEngine.Time::get_unscaledDeltaTime", icall_time_delta},
+    {"UnityEngine.Time::get_unscaledDeltaTime", icall_time_unscaled_delta},
+    {"UnityEngine.Time::get_timeScale", icall_time_get_scale},
+    {"UnityEngine.Time::set_timeScale", icall_time_set_scale},
     {"UnityEngine.Time::get_time", icall_time_now},
     {"UnityEngine.Time::get_unscaledTime", icall_time_now},
     {"UnityEngine.Time::get_realtimeSinceStartup", icall_time_now},

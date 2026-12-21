@@ -1,6 +1,7 @@
 #include "test_harness.hpp"
 
 #include "unitas/assets/asset_bundle.hpp"
+#include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/boot_manifests.hpp"
 #include "unitas/assets/clr_metadata_probe.hpp"
@@ -426,6 +427,32 @@ void register_asset_tests() {
         UNITAS_EXPECT(r_bc3.has_value());
         UNITAS_EXPECT(r_bc3.value().pixels[0] == 255 && r_bc3.value().pixels[3] == 200);
         UNITAS_EXPECT(!unitas::decode_texture_to_rgba8(bc3, 4, 4, 999).has_value());
+    });
+
+    unitas::test::register_test("assets.database_texture_flips_unity_bottom_up", [] {
+        // Synthetic 2x2 RGBA32 payload in Unity bottom-to-top order:
+        // row 0 (bottom) = green, row 1 (top) = red.
+        std::vector<uint8_t> payload{
+            0, 255, 0, 255,   0, 255, 0, 255,
+            255, 0, 0, 255,   255, 0, 0, 255,
+        };
+        unitas::LoadedSerializedFile owner{};
+        unitas::Texture2DMeta meta{};
+        meta.name = "flip_check";
+        meta.width = 2;
+        meta.height = 2;
+        meta.texture_format = 4; // RGBA32
+        meta.image_data_offset = 0;
+        meta.image_data_size = static_cast<uint32_t>(payload.size());
+
+        unitas::AssetDatabase db(".");
+        auto dec_r = db.decode_texture_rgba8(owner, meta, payload);
+        UNITAS_EXPECT(dec_r.has_value());
+        if (!dec_r) return;
+        const auto& px = dec_r.value().pixels;
+        // Top row (y=0) must now be red; bottom row (y=1) must be green.
+        UNITAS_EXPECT(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        UNITAS_EXPECT(px[8] == 0 && px[9] == 255 && px[10] == 0 && px[11] == 255);
     });
 
     unitas::test::register_test("assets.fsb5_parse_synthetic", [] {

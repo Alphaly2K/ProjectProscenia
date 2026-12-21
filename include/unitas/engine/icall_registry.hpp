@@ -13,6 +13,7 @@ struct CoreIcallContext {
     float time_seconds = 0.0f;
     float delta_time_seconds = 0.0f;
     float fixed_delta_time_seconds = 1.0f / 50.0f;
+    float time_scale = 1.0f;
     uint64_t frame_count = 0;
 };
 

@@ -13,6 +13,19 @@ namespace unitas {
 
 namespace {
 
+// Public Unity Texture2D convention stores serialized mip rows bottom-to-top
+// (row 0 = bottom edge). Convert to top-down RGBA8 so Metal/UI top-left UVs display upright.
+void flip_rgba8_rows_in_place(DecodedImageRgba8& img) noexcept {
+    if (img.width == 0u || img.height <= 1u) return;
+    const size_t row_bytes = static_cast<size_t>(img.width) * 4u;
+    if (img.pixels.size() < row_bytes * static_cast<size_t>(img.height)) return;
+    for (uint32_t y = 0; y < img.height / 2u; ++y) {
+        uint8_t* top = img.pixels.data() + static_cast<size_t>(y) * row_bytes;
+        uint8_t* bot = img.pixels.data() + static_cast<size_t>(img.height - 1u - y) * row_bytes;
+        std::swap_ranges(top, top + row_bytes, bot);
+    }
+}
+
 std::string to_lower_ascii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
@@ -274,15 +287,25 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
         if (!slice_r) {
             return Result<DecodedImageRgba8>::fail(slice_r.error().code, slice_r.error().message);
         }
-        return decode_texture_to_rgba8(slice_r.value(), static_cast<uint32_t>(meta.width),
-                                       static_cast<uint32_t>(meta.height), meta.texture_format);
+        auto dec_r = decode_texture_to_rgba8(slice_r.value(), static_cast<uint32_t>(meta.width),
+                                             static_cast<uint32_t>(meta.height),
+                                             meta.texture_format);
+        if (dec_r) {
+            flip_rgba8_rows_in_place(dec_r.value());
+        }
+        return dec_r;
     }
     if (meta.image_data_size > 0 && !object_payload.empty() &&
         meta.image_data_offset <= object_payload.size() &&
         meta.image_data_size <= object_payload.size() - meta.image_data_offset) {
         auto inline_bytes = object_payload.subspan(meta.image_data_offset, meta.image_data_size);
-        return decode_texture_to_rgba8(inline_bytes, static_cast<uint32_t>(meta.width),
-                                       static_cast<uint32_t>(meta.height), meta.texture_format);
+        auto dec_r = decode_texture_to_rgba8(inline_bytes, static_cast<uint32_t>(meta.width),
+                                             static_cast<uint32_t>(meta.height),
+                                             meta.texture_format);
+        if (dec_r) {
+            flip_rgba8_rows_in_place(dec_r.value());
+        }
+        return dec_r;
     }
     return Result<DecodedImageRgba8>::fail(
         ErrorCode::FormatError, "Texture2D has neither valid stream data nor inline payload: " +

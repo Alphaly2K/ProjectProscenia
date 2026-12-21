@@ -206,12 +206,32 @@ if(UNITAS_BUILD_TOOLS)
         target_compile_definitions(unitas_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
         add_executable(unitas_audio_smoke tools/unitas_audio_smoke/main.cpp)
         target_include_directories(unitas_audio_smoke SYSTEM PRIVATE ${UNITAS_STB_DIR})
-        target_link_libraries(unitas_audio_smoke PRIVATE unitas_assets unitas_core unitas_stb_vorbis)
+        target_link_libraries(unitas_audio_smoke PRIVATE unitas_assets unitas_stb_vorbis)
         if(APPLE AND UNITAS_ENABLE_AVAUDIO)
             target_link_libraries(unitas_audio_smoke PRIVATE unitas_audio_av)
             target_compile_definitions(unitas_audio_smoke PRIVATE UNITAS_HAS_AVAUDIO=1)
         endif()
         unitas_apply_warnings(unitas_audio_smoke)
+    endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND UNITAS_ENABLE_METAL
+       AND UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
+        add_executable(unitas_player tools/unitas_player/main.mm)
+        target_link_libraries(unitas_player PRIVATE
+            unitas_engine unitas_backend_leanclr unitas_render_metal
+            "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
+            "-framework Foundation")
+        if(UNITAS_ENABLE_AVAUDIO)
+            target_link_libraries(unitas_player PRIVATE unitas_audio_av)
+            target_compile_definitions(unitas_player PRIVATE UNITAS_HAS_AVAUDIO=1)
+        endif()
+        if(UNITAS_STB_DIR)
+            target_include_directories(unitas_player SYSTEM PRIVATE ${UNITAS_STB_DIR})
+            target_link_libraries(unitas_player PRIVATE unitas_stb_vorbis)
+            target_compile_definitions(unitas_player PRIVATE UNITAS_HAS_STB_VORBIS=1)
+        endif()
+        target_compile_options(unitas_player PRIVATE -fobjc-arc)
+        unitas_apply_warnings(unitas_player)
     endif()
 endif()
 
