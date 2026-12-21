@@ -131,6 +131,8 @@ struct NativeAssetObject {
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
     int32_t ui_text_alignment = -1; // -1 = unset (Center default for both UGUI Text & TMP)
     bool is_button = false;
+    bool is_toggle = false;
+    bool is_dropdown = false;
 
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
     bool is_prefab_template = false;

@@ -1580,7 +1580,8 @@ int main(int argc, char** argv) {
                                        const unitas::Rect& parent_rect, float parent_alpha,
                                        bool parent_interactable, bool parent_blocks,
                                        const unitas::Rect* override_rect, float accum_rot,
-                                       int depth, bool dump_tree) -> void {
+                                       int depth, bool dump_tree,
+                                       bool inside_interactive) -> void {
                         if (!go || !go->active_self || depth > 24) return;
                         const unitas::NativeAssetObject* tr = go->transform;
                         if (!tr || tr->class_id != 224) return;
@@ -1624,7 +1625,9 @@ int main(int argc, char** argv) {
                             if (comp->layout_group.kind != unitas::LayoutGroupKind::None) {
                                 active_layout = &comp->layout_group;
                             }
-                            if (comp->is_button) go_has_button = true;
+                            if (comp->is_button || comp->is_toggle || comp->is_dropdown) {
+                                go_has_button = true;
+                            }
                         }
                         if (eff_alpha <= 0.01f && !dump_tree) return;
 
@@ -1708,6 +1711,8 @@ int main(int argc, char** argv) {
                                             (c->layout_group.force_expand_height ? "1" : "0") + "]";
                                 }
                                 if (c->is_button) info += " [Btn]";
+                                if (c->is_toggle) info += " [Tgl]";
+                                if (c->is_dropdown) info += " [Drp]";
                                 if (c->ui_has_text) {
                                     info += " [Txt=\"" + c->ui_text + "\"]";
                                 }
@@ -1728,11 +1733,13 @@ int main(int argc, char** argv) {
                             metal.set_scissor_rect(&clipped);
                         }
 
+                        const bool next_inside_interactive = inside_interactive || go_has_button;
                         if (!dump_tree) {
                             const unitas::Rect hit_rect = intersect_rect(current_scissor(), rect);
-                            // Push non-button Graphic blockers before the GO's Button so a Button
-                            // never blocks itself while opaque modal panels block clicks behind.
-                            if (!go_has_button && eff_blocks && hit_rect.width > 1.0f &&
+                            // Push non-button Graphic blockers only outside interactive controls so
+                            // child Images inside Buttons/Toggles/Dropdowns bubble clicks cleanly
+                            // while opaque modal panels block clicks behind.
+                            if (!next_inside_interactive && eff_blocks && hit_rect.width > 1.0f &&
                                 hit_rect.height > 1.0f) {
                                 for (const auto* comp : go->components) {
                                     if (!comp || !comp->enabled || !comp->ui_has_graphic ||
@@ -1750,8 +1757,9 @@ int main(int argc, char** argv) {
 
                             for (const auto* comp : go->components) {
                                 if (!comp || !comp->enabled) continue;
-                                if (comp->is_button && eff_interact && eff_blocks &&
-                                    hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                                if ((comp->is_button || comp->is_toggle || comp->is_dropdown) &&
+                                    eff_interact && eff_blocks && hit_rect.width > 1.0f &&
+                                    hit_rect.height > 1.0f) {
                                     ui_hits.push_back(UiHitEntry{comp, hit_rect, go->name_utf8});
                                     ++ui_button_count;
                                 }
@@ -1952,17 +1960,19 @@ int main(int argc, char** argv) {
                                 rect, scaled, child_sizes, child_flex);
                             for (const auto* fgo : free_children) {
                                 fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
-                                   eff_rot, depth + 1, dump_tree);
+                                   eff_rot, depth + 1, dump_tree, next_inside_interactive);
                             }
                             for (size_t ci = 0; ci < layout_children.size(); ++ci) {
                                 fn(fn, layout_children[ci], rect, eff_alpha, eff_interact,
-                                   eff_blocks, &solved[ci], eff_rot, depth + 1, dump_tree);
+                                   eff_blocks, &solved[ci], eff_rot, depth + 1, dump_tree,
+                                   next_inside_interactive);
                             }
                         } else {
                             for (const auto* ch_tr : tr->children) {
                                 if (ch_tr && ch_tr->owner_go) {
                                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact,
-                                       eff_blocks, nullptr, eff_rot, depth + 1, dump_tree);
+                                       eff_blocks, nullptr, eff_rot, depth + 1, dump_tree,
+                                       next_inside_interactive);
                                 }
                             }
                         }
@@ -1991,7 +2001,7 @@ int main(int argc, char** argv) {
                         }
                         pref_memo.clear();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
-                                rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false);
+                                rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false);
                     }
                     flush_ui_quads();
                     if (ui_quad_total != last_ui_quads || ui_text_count != last_ui_texts ||
@@ -2066,7 +2076,7 @@ int main(int argc, char** argv) {
                             }
                             pref_memo.clear();
                             walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f,
-                                    0, /*dump_tree=*/true);
+                                    0, /*dump_tree=*/true, false);
                         }
                     }
                 }

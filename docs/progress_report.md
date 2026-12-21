@@ -43,16 +43,20 @@ All five core pillars of the clean-interface, no-JIT-first Unity `6000.3.11f1` W
 - `2b31f7a` — Real per-frame Coroutine pump (`StartCoroutineManaged2`/`StopCoroutine*`/`tick_coroutines`), version-gated `SpriteRenderer` (`cid=212`) + camera-projected world-space 2D pass, zero `Awake`/`OnEnable`/`Start` warnings, 31/31 tests.
 - `b59c54f` — Root `Canvas` viewport rect, ancestor `CanvasGroup` inheritance & `CanvasScaler` scaling (fixed `TimerUI` leak through child `Canvas`).
 - `273baa0` — `ContentSizeFitter` pivot-aware layout expansion, live TMP `get_fontSize`/`get_alignment`, generic `--diag-go` / `--invoke-beh`.
-- Current commit — **2-pass UGUI layout, 9-slice, `Mask`/`RectMask2D` scissor clipping, modal raycast blocking, CoreText typography & exact `TMP_Text` deserialization**:
+- `d8f0475` — **2-pass UGUI layout, 9-slice, `Mask`/`RectMask2D` scissor clipping, modal raycast blocking, CoreText typography & exact `TMP_Text` deserialization**:
   - Bottom-up `measure_preferred` (ignoring stretched leaf `Image` fallback rects) + `LayoutElement` (`ignore_layout`, `min`, `preferred`, `flexible`) + overflow shrink + `ContentSizeFitter` around pivot + `localScale` handling (root `Canvas` exempt).
   - 9-slice `append_nine_slice_quads` (`SettingsUI`/`SaveLoadUI` `5` 9-slice panels each), `Image.m_PreserveAspect` (exact `Chevron` aspect), `Image.Type.Filled` horizontal crop, `Mask` (`m_ShowMaskGraphic`) + `RectMask2D` interleaved `MTLScissorRect` stack, and modal graphic raycast click-blocking.
   - CoreText horizontal + vertical alignment (`TextAnchor 0..8` & TMP `TextAlignmentOptions`), iterative auto-shrink down to `10px`, 4px descender/CJK padding, and uniform overflow scaling.
   - **Root-cause `TMPro.TextMeshProUGUI` fix**: skipped non-`[SerializeReference]` interface fields in `lc_get_serializable_fields` (`m_TextPreprocessor` stopped deserialization at `72/496 B`) and decoded `UnityEngine.Color32` as 4 packed bytes instead of 4 aligned fields (eliminated `+12 B` drift) — **all `TMPro.TextMeshProUGUI` now deserialize `120` fields / `496/496 B` exact**, restoring authored `m_fontColor`, `m_fontSize` (`40pt`/`25pt`), and `m_textAlignment` (`514` MiddleCenter, `516` MiddleRight, `513` MiddleLeft).
+- Current commit — **Live 6m17s session fixes (`QualitySettings`, `FontEngine`, `Delegate` skip, `Toggle`/`Dropdown` + click bubbling)**:
+  - Fixed `SaveSettingsAndHide()` throwing `NotSupportedException` via `UnityEngine.QualitySettings` icalls (`GetQualityLevel`/`SetQualityLevel`/`vSyncCount`/`antiAliasing`).
+  - Added `FontEngine::LoadFontFace_*` returning `FontEngineError.Invalid_File_Format (2)` → restored **0 `Awake` warnings**.
+  - Skipped non-`[SerializeReference]` `System.Delegate` / `MulticastDelegate` fields in `lc_get_serializable_fields` → `TMPro.TMP_InputField` deserializes `117` fields / `540/540 B` exact.
+  - Added universal `Toggle` (`get_isOn`/`set_isOn`) and `Dropdown`/`TMP_Dropdown` (`Show()`) hit/click handling with ancestor click bubbling so child `Image`s don't swallow clicks (`SettingsUI` interactive controls `1 -> 5`).
 
 ## Next High-Leverage Steps
 
 1. **Test Additional Real-World Unity 2D Mono Apps**: Smoke-test against non-Naninovel Unity 2D Mono games (`level0` + `SpriteRenderer` + `Physics2D`) to validate the new world-space 2D pass and coroutine timing.
 2. **Real `TitleUI` Auto-Show Diagnosis**: Inspect why `TitleUI` remains at `alpha=0.00` after `EngineInitializationUI` fades out (`Title.nani` completes `ShowUI("TitleUI")`, likely `UIManager.GetUI` / command registration timing).
-3. **`TMPro.TMP_FontAsset::LoadFontFace` Warning & `Delegate` Skip**: Stub/support `FontEngine` face check to restore 0 `Awake` warnings (1 warning appeared once `m_fontAsset` started deserializing cleanly), and skip non-`[SerializeReference]` delegate fields (`TMP_InputField.m_OnValidateInput`).
-4. **`WaitForSeconds` Coroutine Timer & `Screen::get_resolutions` Array**: Honor `WaitForSeconds` / `WaitForSecondsRealtime` delay durations inside `tick_coroutines()` rather than stepping every frame.
-5. *(Deferred)* iOS ARM64 `LeanCLR` + `PurismCore v5` cross-compile and minimal SwiftUI/UIKit host shell.
+3. **`WaitForSeconds` Coroutine Timer & `Screen::get_resolutions` Array**: Honor `WaitForSeconds` / `WaitForSecondsRealtime` delay durations inside `tick_coroutines()` rather than stepping every frame.
+4. *(Deferred)* iOS ARM64 `LeanCLR` + `PurismCore v5` cross-compile and minimal SwiftUI/UIKit host shell.

@@ -862,6 +862,36 @@ bool UnityObjectBridge::invoke_button_click(unitas_script_host_t* host,
         return false;
     }
     unitas_vm_class_t btn_cls = UNITAS_VM_HANDLE_NULL;
+    if (btn_comp->is_toggle) {
+        unitas_vm_method_t m_get_on = UNITAS_VM_HANDLE_NULL;
+        unitas_vm_method_t m_set_on = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != UNITAS_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "get_isOn", 0u, &m_get_on) !=
+                UNITAS_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "set_isOn", 1u, &m_set_on) !=
+                UNITAS_SCRIPT_OK) {
+            return false;
+        }
+        unitas_value_t cur{};
+        if (host->vtable->invoke_method(host, m_get_on, btn_obj, 0u, nullptr, &cur, out_err) !=
+            UNITAS_SCRIPT_OK) {
+            return false;
+        }
+        unitas_value_t next{};
+        next.kind = UNITAS_VAL_BOOL;
+        next.as.b = cur.as.b ? 0u : 1u;
+        return host->vtable->invoke_method(host, m_set_on, btn_obj, 1u, &next, nullptr, out_err) ==
+               UNITAS_SCRIPT_OK;
+    }
+    if (btn_comp->is_dropdown) {
+        unitas_vm_method_t m_show = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != UNITAS_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "Show", 0u, &m_show) != UNITAS_SCRIPT_OK) {
+            return false;
+        }
+        return host->vtable->invoke_method(host, m_show, btn_obj, 0u, nullptr, nullptr, out_err) ==
+               UNITAS_SCRIPT_OK;
+    }
     unitas_vm_method_t m_get_click = UNITAS_VM_HANDLE_NULL;
     if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != UNITAS_SCRIPT_OK ||
         host->vtable->find_method(host, btn_cls, "get_onClick", 0u, &m_get_click) !=
@@ -1159,6 +1189,17 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                  UNITAS_SCRIPT_OK &&
              probe_m != UNITAS_VM_HANDLE_NULL)) {
             owner_nat->is_button = true;
+        }
+        probe_m = UNITAS_VM_HANDLE_NULL;
+        if (type_label == "UnityEngine.UI.Toggle" ||
+            (host->vtable->find_method(host, root_cls, "get_isOn", 0u, &probe_m) ==
+                 UNITAS_SCRIPT_OK &&
+             probe_m != UNITAS_VM_HANDLE_NULL)) {
+            owner_nat->is_toggle = true;
+        }
+        probe_m = UNITAS_VM_HANDLE_NULL;
+        if (type_label == "TMPro.TMP_Dropdown" || type_label == "UnityEngine.UI.Dropdown") {
+            owner_nat->is_dropdown = true;
         }
         probe_m = UNITAS_VM_HANDLE_NULL;
         if (host->vtable->find_method(host, root_cls, "get_text", 0u, &probe_m) ==
@@ -3228,6 +3269,15 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (out_res) {
             out_res->kind = UNITAS_VAL_I32;
             out_res->as.i32 = 0; // ColorSpace.Gamma (public UnityEngine.ColorSpace enum)
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto font_engine_unsupported = [](void*, unitas_script_host_t*, uint32_t,
+                                      const unitas_value_t*, unitas_value_t* out_res,
+                                      unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 2; // FontEngineError.Invalid_File_Format (no native FreeType yet)
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -6411,6 +6461,16 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Sprite::get_texture_Injected", sprite_get_texture},
         {"UnityEngine.Object::Destroy", tr_noop},
         {"UnityEngine.QualitySettings::get_activeColorSpace", quality_active_color_space},
+        {"UnityEngine.QualitySettings::GetQualityLevel", cam_zero_i32},
+        {"UnityEngine.QualitySettings::SetQualityLevel", tr_noop},
+        {"UnityEngine.QualitySettings::get_vSyncCount", cam_zero_i32},
+        {"UnityEngine.QualitySettings::set_vSyncCount", tr_noop},
+        {"UnityEngine.QualitySettings::get_antiAliasing", cam_zero_i32},
+        {"UnityEngine.QualitySettings::set_antiAliasing", tr_noop},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal",
+         font_engine_unsupported},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat",
          gfx_rt_format},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetDepthStencilFormatFromBitsLegacy_Native",

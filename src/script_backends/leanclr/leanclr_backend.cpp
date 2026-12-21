@@ -1706,10 +1706,23 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
             } else {
                 const leanclr::metadata::RtTypeSig* list_elem = nullptr;
                 auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
-                if (fcls_r.is_ok() && fcls_r.unwrap() &&
-                    leanclr::vm::Class::is_interface(fcls_r.unwrap())) {
-                    // Unity does not serialize interface fields without [SerializeReference].
-                    continue;
+                if (fcls_r.is_ok() && fcls_r.unwrap()) {
+                    auto* fcls = fcls_r.unwrap();
+                    if (leanclr::vm::Class::is_interface(fcls)) {
+                        // Unity does not serialize interface fields without [SerializeReference].
+                        continue;
+                    }
+                    // Unity does not serialize Delegate / MulticastDelegate fields.
+                    bool is_delegate = false;
+                    for (auto* p = fcls; p; p = const_cast<leanclr::metadata::RtClass*>(p->parent)) {
+                        if (p->namespaze && std::strcmp(p->namespaze, "System") == 0 && p->name &&
+                            (std::strcmp(p->name, "Delegate") == 0 ||
+                             std::strcmp(p->name, "MulticastDelegate") == 0)) {
+                            is_delegate = true;
+                            break;
+                        }
+                    }
+                    if (is_delegate) continue;
                 }
                 if (fcls_r.is_ok() && fcls_r.unwrap() &&
                     is_list_generic_inst(fcls_r.unwrap(), &list_elem)) {
