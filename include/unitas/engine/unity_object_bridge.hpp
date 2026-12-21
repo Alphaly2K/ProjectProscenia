@@ -167,6 +167,7 @@ struct NativeAssetObject {
     std::vector<NativeAssetObject*> renderer_materials;
 
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
+    int32_t execution_order = 0;
     bool is_prefab_template = false;
     bool awake_called = false;
     bool on_enable_called = false;
@@ -199,6 +200,8 @@ public:
     void awaken_hierarchy_immediate(unitas_script_host_t* host, NativeAssetObject* root);
     // Runs Awake -> OnEnable -> Start once on active non-template MonoBehaviours.
     void awaken_instantiated_behaviours(unitas_script_host_t* host);
+    // Invokes OnApplicationQuit() on active non-template MonoBehaviours at shutdown.
+    void invoke_application_quit(unitas_script_host_t* host);
     // Steps active StartCoroutine() IEnumerators once per frame (Unity coroutine semantics).
     void tick_coroutines(unitas_script_host_t* host, float delta_seconds = 1.0f / 60.0f);
     // Invokes Update() on materialized active non-template MonoBehaviour instances.

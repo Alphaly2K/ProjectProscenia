@@ -1112,13 +1112,22 @@ void UnityObjectBridge::awaken_instantiated_behaviours(unitas_script_host_t* hos
     }
     auto run_phase = [&](const char* method_name, int phase) {
         const size_t n = objects_.size();
+        std::vector<NativeAssetObject*> order;
+        order.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             auto* nat = objects_[i].get();
             if (!nat || nat->class_id != 114 || !nat->owner_go || nat->is_prefab_template ||
                 nat->gc_handle == UNITAS_VM_HANDLE_NULL) {
                 continue;
             }
-            if (!is_go_hierarchy_active(nat->owner_go)) continue;
+            order.push_back(nat);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                             return a->execution_order < b->execution_order;
+                         });
+        for (auto* nat : order) {
+            if (!nat->owner_go || !is_go_hierarchy_active(nat->owner_go)) continue;
             if (phase == 0 && nat->awake_called) continue;
             if (phase == 1 && (!nat->enabled || nat->on_enable_called)) continue;
             if (phase == 2 && (!nat->enabled || nat->start_called)) continue;
@@ -1154,6 +1163,53 @@ void UnityObjectBridge::awaken_instantiated_behaviours(unitas_script_host_t* hos
     run_phase("Awake", 0);
     run_phase("OnEnable", 1);
     run_phase("Start", 2);
+}
+
+void UnityObjectBridge::invoke_application_quit(unitas_script_host_t* host) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    const size_t n = objects_.size();
+    std::vector<NativeAssetObject*> order;
+    order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        auto* nat = objects_[i].get();
+        if (!nat || nat->class_id != 114 || nat->is_prefab_template ||
+            nat->gc_handle == UNITAS_VM_HANDLE_NULL) {
+            continue;
+        }
+        order.push_back(nat);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                         return a->execution_order < b->execution_order;
+                     });
+    for (auto* nat : order) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != UNITAS_SCRIPT_OK ||
+            obj == UNITAS_VM_HANDLE_NULL) {
+            continue;
+        }
+        unitas_vm_class_t cls = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, obj, &cls) != UNITAS_SCRIPT_OK ||
+            cls == UNITAS_VM_HANDLE_NULL) {
+            continue;
+        }
+        unitas_vm_method_t m = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, "OnApplicationQuit", 0u, &m) == UNITAS_SCRIPT_OK &&
+            m != UNITAS_VM_HANDLE_NULL) {
+            char err_buf[512] = {};
+            unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+            if (host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &err) !=
+                UNITAS_SCRIPT_OK) {
+                log_message(LogLevel::Warning,
+                            "Behaviour.OnApplicationQuit warning (" + nat->script_full_name +
+                                "): " + err_buf);
+            }
+        }
+    }
 }
 
 void UnityObjectBridge::release_coroutine_handles(unitas_script_host_t* host,
@@ -1716,13 +1772,23 @@ void UnityObjectBridge::tick_behaviour_update(unitas_script_host_t* host,
     }
     // Snapshot count so Update() adding new objects doesn't invalidate iteration.
     const size_t n = objects_.size();
+    std::vector<const NativeAssetObject*> order;
+    order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto* nat = objects_[i].get();
+        if (!nat || nat->class_id != 114 || nat->gc_handle == UNITAS_VM_HANDLE_NULL) continue;
+        if (nat->is_prefab_template) continue;
+        if (!full_name_filter.empty() && nat->script_full_name != full_name_filter) continue;
+        order.push_back(nat);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                         return a->execution_order < b->execution_order;
+                     });
     auto invoke_named = [&](const char* method_name) {
-        for (size_t i = 0; i < n; ++i) {
-            const auto* nat = objects_[i].get();
-            if (!nat || nat->class_id != 114 || nat->gc_handle == UNITAS_VM_HANDLE_NULL) continue;
-            if (nat->is_prefab_template || !nat->enabled) continue;
+        for (const auto* nat : order) {
+            if (!nat->enabled) continue;
             if (nat->owner_go && !is_go_hierarchy_active(nat->owner_go)) continue;
-            if (!full_name_filter.empty() && nat->script_full_name != full_name_filter) continue;
             unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
             if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != UNITAS_SCRIPT_OK ||
                 obj == UNITAS_VM_HANDLE_NULL) {
@@ -3632,6 +3698,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
         std::string obj_name = mb_r.value().name.empty() ? ms.name : mb_r.value().name;
         NativeAssetObject* nat = attach_native(host, vm_obj, cid, std::move(obj_name));
         nat->enabled = mb_r.value().enabled;
+        nat->execution_order = ms.execution_order;
         nat->script_full_name =
             ms.namespace_name.empty() ? ms.class_name : (ms.namespace_name + "." + ms.class_name);
         (void)register_asset(nat);

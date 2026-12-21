@@ -4091,6 +4091,8 @@ int main(int argc, char** argv) {
             }
         }
 
+        obj_bridge.invoke_application_quit(host);
+
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - t0)
                                     .count();
