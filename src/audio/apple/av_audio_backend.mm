@@ -4,13 +4,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace unitas {
 
 struct AVAudioEngineBackend::Impl {
     AVAudioEngine* engine = nil;
-    std::vector<AVAudioPlayerNode*> active_nodes;
+    std::vector<std::pair<uint64_t, AVAudioPlayerNode*>> active_nodes;
     uint64_t next_voice_id = 1;
     bool initialized = false;
 };
@@ -43,9 +44,9 @@ void AVAudioEngineBackend::update(float) {
     @autoreleasepool {
         auto& nodes = impl_->active_nodes;
         nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
-                                   [this](AVAudioPlayerNode* n) {
-                                       if (!n.playing) {
-                                           [impl_->engine detachNode:n];
+                                   [this](const std::pair<uint64_t, AVAudioPlayerNode*>& entry) {
+                                       if (!entry.second.playing) {
+                                           [impl_->engine detachNode:entry.second];
                                            return true;
                                        }
                                        return false;
@@ -119,17 +120,46 @@ Result<uint64_t> AVAudioEngineBackend::play_pcm_s16(const PcmAudioBuffer& buffer
             buffer.loop ? AVAudioPlayerNodeBufferLoops : 0;
         [node scheduleBuffer:pcm atTime:nil options:opts completionHandler:nil];
         [node play];
-        impl_->active_nodes.push_back(node);
-        return Result<uint64_t>::ok(impl_->next_voice_id++);
+        const uint64_t vid = impl_->next_voice_id++;
+        impl_->active_nodes.emplace_back(vid, node);
+        return Result<uint64_t>::ok(vid);
+    }
+}
+
+void AVAudioEngineBackend::set_voice_gain(uint64_t voice_id, float gain) {
+    if (!impl_->initialized || voice_id == 0u) return;
+    @autoreleasepool {
+        const float clamped = std::clamp(gain, 0.0f, 1.0f);
+        for (const auto& entry : impl_->active_nodes) {
+            if (entry.first == voice_id) {
+                entry.second.volume = clamped;
+                break;
+            }
+        }
+    }
+}
+
+void AVAudioEngineBackend::stop_voice(uint64_t voice_id) {
+    if (!impl_->initialized || voice_id == 0u) return;
+    @autoreleasepool {
+        auto& nodes = impl_->active_nodes;
+        for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+            if (it->first == voice_id) {
+                [it->second stop];
+                [impl_->engine detachNode:it->second];
+                nodes.erase(it);
+                break;
+            }
+        }
     }
 }
 
 void AVAudioEngineBackend::stop_all() {
     if (!impl_->initialized) return;
     @autoreleasepool {
-        for (AVAudioPlayerNode* n : impl_->active_nodes) {
-            [n stop];
-            [impl_->engine detachNode:n];
+        for (const auto& entry : impl_->active_nodes) {
+            [entry.second stop];
+            [impl_->engine detachNode:entry.second];
         }
         impl_->active_nodes.clear();
     }

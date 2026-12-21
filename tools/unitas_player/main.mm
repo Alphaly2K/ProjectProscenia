@@ -1208,7 +1208,7 @@ int main(int argc, char** argv) {
 
         uint64_t audio_play_events = 0;
         uint64_t audio_voices_started = 0;
-        int32_t last_bgm_source_id = 0;
+        std::unordered_map<int32_t, uint64_t> source_voices;
 
         obj_bridge.set_audio_play_callback(
             [&](const unitas::NativeAssetObject& src, const unitas::NativeAssetObject& clip,
@@ -1274,7 +1274,11 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (!one_shot) {
-                    last_bgm_source_id = src.instance_id;
+                    if (auto prev = source_voices.find(src.instance_id);
+                        prev != source_voices.end()) {
+                        audio.stop_voice(prev->second);
+                        source_voices.erase(prev);
+                    }
                 }
                 unitas::PcmAudioBuffer buf{};
                 buf.sample_rate = static_cast<uint32_t>(rate);
@@ -1287,6 +1291,9 @@ int main(int argc, char** argv) {
                 std::free(pcm);
                 if (vr) {
                     ++audio_voices_started;
+                    if (!one_shot && src.instance_id != 0) {
+                        source_voices[src.instance_id] = vr.value();
+                    }
                     std::printf("[AUDIO] started voice=%llu rate=%d ch=%d frames=%d loop=%d "
                                 "gain=%.2f\n",
                                 static_cast<unsigned long long>(vr.value()), rate, ch, frames,
@@ -1301,14 +1308,26 @@ int main(int argc, char** argv) {
             });
 
         obj_bridge.set_audio_stop_callback([&](const unitas::NativeAssetObject& src) {
-            if (src.instance_id != 0 && src.instance_id == last_bgm_source_id) {
+            if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
 #if defined(UNITAS_HAS_AVAUDIO)
-                if (audio_ready) audio.stop_all();
+                if (audio_ready) audio.stop_voice(it->second);
 #endif
-                last_bgm_source_id = 0;
-                std::printf("[AUDIO] stopped bgm source=%d\n", src.instance_id);
+                source_voices.erase(it);
+                std::printf("[AUDIO] stopped source=%d\n", src.instance_id);
             }
         });
+        obj_bridge.set_audio_volume_callback(
+            [&](const unitas::NativeAssetObject& src, float effective_volume) {
+#if defined(UNITAS_HAS_AVAUDIO)
+                if (!audio_ready || silent) return;
+                if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
+                    audio.set_voice_gain(it->second, std::clamp(effective_volume, 0.0f, 1.0f));
+                }
+#else
+                (void)src;
+                (void)effective_volume;
+#endif
+            });
 
         // 6. Wire generic UnityEngine.UnitySynchronizationContext, Awaitable, and Thread.Sleep.
         unitas_vm_class_t cls_sync = 0, cls_aw = 0, cls_thread = 0;
@@ -1643,11 +1662,15 @@ int main(int argc, char** argv) {
                     if (failed_textures.contains(key)) return nullptr;
                     auto sf_r = assets.load_file(fkey);
                     if (!sf_r) {
+                        std::printf("[TEX-FAIL] %s load_file: %s\n", key.c_str(),
+                                    sf_r.error().message.c_str());
                         failed_textures.insert(key);
                         return nullptr;
                     }
                     auto ref_r = assets.find_object(*sf_r.value(), pid);
                     if (!ref_r) {
+                        std::printf("[TEX-FAIL] %s find_object: %s\n", key.c_str(),
+                                    ref_r.error().message.c_str());
                         failed_textures.insert(key);
                         return nullptr;
                     }
@@ -1656,12 +1679,23 @@ int main(int argc, char** argv) {
                         sf_r.value()->file.header.big_endian);
                     if (!meta_r || meta_r.value().width < 1 || meta_r.value().height < 1 ||
                         meta_r.value().width > 4096 || meta_r.value().height > 4096) {
+                        std::printf("[TEX-FAIL] %s meta: %s\n", key.c_str(),
+                                    meta_r ? ("dim=" + std::to_string(meta_r.value().width) + "x" +
+                                              std::to_string(meta_r.value().height))
+                                                 .c_str()
+                                           : meta_r.error().message.c_str());
                         failed_textures.insert(key);
                         return nullptr;
                     }
                     auto dec_r = assets.decode_texture_rgba8(*sf_r.value(), meta_r.value(),
                                                              ref_r.value().payload);
                     if (!dec_r) {
+                        std::printf("[TEX-FAIL] %s name=\"%s\" %ux%u fmt=%s(%d): %s\n",
+                                    key.c_str(), meta_r.value().name.c_str(),
+                                    meta_r.value().width, meta_r.value().height,
+                                    unitas::texture_format_name(meta_r.value().texture_format),
+                                    meta_r.value().texture_format,
+                                    dec_r.error().message.c_str());
                         failed_textures.insert(key);
                         return nullptr;
                     }
@@ -1938,7 +1972,11 @@ int main(int argc, char** argv) {
                     // Collect & sort active root Canvases by sortingOrder.
                     struct RootCanvas {
                         const unitas::NativeAssetObject* go = nullptr;
+                        float cam_depth = 0.0f;
+                        int32_t sorting_layer_id = 0;
                         int32_t sorting_order = 0;
+                        int32_t render_mode = 0;
+                        float sort_depth = 0.0f;
                         bool is_loading = false;
                         float anc_alpha = 1.0f;
                         bool anc_interact = true;
@@ -1952,14 +1990,27 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         bool has_canvas = false;
+                        float cam_depth = 0.0f;
+                        int32_t sort_layer = 0;
                         int32_t sort_order = 0;
+                        int32_t rmode = 0;
+                        float sort_depth = 0.0f;
                         bool has_cg = false;
                         bool touched_visible = false;
                         for (const auto* c : go->components) {
                             if (!c) continue;
                             if (c->class_id == 223 && c->enabled) {
                                 has_canvas = true;
+                                sort_layer = c->canvas_sorting_layer_id;
                                 sort_order = c->canvas_sorting_order;
+                                rmode = c->canvas_render_mode;
+                                if (c->canvas_world_camera) {
+                                    cam_depth = c->canvas_world_camera->cam_depth;
+                                } else if (rmode == 0) {
+                                    cam_depth = 1.0e6f;
+                                }
+                                sort_depth = (rmode == 1) ? c->canvas_plane_distance
+                                                          : go->transform->local_position.z;
                             }
                             if (c->class_id == 225 && c->enabled) {
                                 has_cg = true;
@@ -2040,12 +2091,24 @@ int main(int argc, char** argv) {
                         }
                         if (anc_alpha <= 0.01f && !hold_loading) continue;
                         root_canvases.push_back(RootCanvas{
-                            go, sort_order, is_loading, hold_loading ? 1.0f : anc_alpha,
-                            anc_interact, anc_blocks});
+                            go, cam_depth, sort_layer, sort_order, rmode, sort_depth, is_loading,
+                            hold_loading ? 1.0f : anc_alpha, anc_interact, anc_blocks});
                     }
                     std::stable_sort(root_canvases.begin(), root_canvases.end(),
                                      [](const RootCanvas& a, const RootCanvas& b) {
-                                         return a.sorting_order < b.sorting_order;
+                                         if (std::fabs(a.cam_depth - b.cam_depth) > 1e-4f) {
+                                             return a.cam_depth < b.cam_depth;
+                                         }
+                                         if (a.sorting_layer_id != b.sorting_layer_id) {
+                                             return a.sorting_layer_id < b.sorting_layer_id;
+                                         }
+                                         if (a.sorting_order != b.sorting_order) {
+                                             return a.sorting_order < b.sorting_order;
+                                         }
+                                         if (std::fabs(a.sort_depth - b.sort_depth) > 0.01f) {
+                                             return a.sort_depth > b.sort_depth;
+                                         }
+                                         return false;
                                      });
 
                     std::vector<unitas::UiQuadItem> ui_quads;
@@ -2530,27 +2593,32 @@ int main(int argc, char** argv) {
                                     unitas::Rect draw_rect = rect;
                                     const unitas::NativeAssetObject* sp = nullptr;
                                     uint32_t tex_w = 0, tex_h = 0;
-                                    if (!comp->ui_is_raw_image && comp->ui_sprite &&
-                                        comp->ui_sprite->class_id == 213) {
-                                        sp = comp->ui_sprite;
-                                        if (const auto* te = ensure_gpu_texture(
-                                                sp->sprite_tex_file_key, sp->sprite_tex_path_id,
-                                                -1)) {
-                                            th = te->handle;
-                                            tex_w = te->width;
-                                            tex_h = te->height;
-                                            uv = unitas::sprite_rect_to_top_down_uv(
-                                                sp->sprite_rect, te->width, te->height);
+                                    if (!comp->ui_is_raw_image) {
+                                        const auto* live_sp =
+                                            obj_bridge.read_live_ui_sprite(host, *comp);
+                                        if (live_sp && live_sp->class_id == 213) {
+                                            sp = live_sp;
+                                            if (const auto* te = ensure_gpu_texture(
+                                                    sp->sprite_tex_file_key,
+                                                    sp->sprite_tex_path_id, -1)) {
+                                                th = te->handle;
+                                                tex_w = te->width;
+                                                tex_h = te->height;
+                                                uv = unitas::sprite_rect_to_top_down_uv(
+                                                    sp->sprite_rect, te->width, te->height);
+                                            }
                                         }
-                                    } else if (comp->ui_is_raw_image && comp->ui_texture &&
-                                               comp->ui_texture->class_id == 28) {
-                                        if (const auto* te = ensure_gpu_texture(
-                                                comp->ui_texture->file_key,
-                                                comp->ui_texture->path_id, -1)) {
-                                            th = te->handle;
-                                            tex_w = te->width;
-                                            tex_h = te->height;
-                                            uv = comp->ui_uv_rect;
+                                    } else {
+                                        const auto* live_tex =
+                                            obj_bridge.read_live_ui_texture(host, *comp);
+                                        if (live_tex && live_tex->class_id == 28) {
+                                            if (const auto* te = ensure_gpu_texture(
+                                                    live_tex->file_key, live_tex->path_id, -1)) {
+                                                th = te->handle;
+                                                tex_w = te->width;
+                                                tex_h = te->height;
+                                                uv = obj_bridge.read_live_ui_uv_rect(host, *comp);
+                                            }
                                         }
                                     }
                                     // Unity Image and RawImage render a solid m_Color quad (using

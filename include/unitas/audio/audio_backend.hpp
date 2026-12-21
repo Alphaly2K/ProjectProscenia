@@ -31,6 +31,11 @@ public:
         (void)buffer;
         return Result<uint64_t>::ok(0u);
     }
+    virtual void set_voice_gain(uint64_t voice_id, float gain) {
+        (void)voice_id;
+        (void)gain;
+    }
+    virtual void stop_voice(uint64_t voice_id) { (void)voice_id; }
     virtual void stop_all() {}
     [[nodiscard]] virtual uint32_t active_voice_count() const noexcept { return 0u; }
 };

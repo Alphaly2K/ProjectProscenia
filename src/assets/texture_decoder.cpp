@@ -1,4 +1,5 @@
 #include "unitas/assets/texture_decoder.hpp"
+#include "texture_decoder_ext.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -102,6 +103,11 @@ size_t expected_texture_mip0_bytes(uint32_t width, uint32_t height,
         case 5: return pixels * 4u;          // ARGB32
         case 10: return blocks_x * blocks_y * 8u;  // DXT1 / BC1
         case 12: return blocks_x * blocks_y * 16u; // DXT5 / BC3
+        case 13: return pixels * 2u;               // RGBA4444
+        case 14: return pixels * 4u;               // BGRA32
+#if defined(UNITAS_HAS_BCDEC)
+        case 25: return blocks_x * blocks_y * 16u; // BC7
+#endif
         default: return 0u;
     }
 }
@@ -112,6 +118,20 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
         return Result<DecodedImageRgba8>::fail(ErrorCode::InvalidArgument,
                                                "Texture dimensions must be non-zero");
     }
+#if defined(UNITAS_HAS_CRUNCH)
+    if (unity_texture_format == 28 || unity_texture_format == 29) { // DXT1Crunched / DXT5Crunched
+        uint32_t crn_w = 0, crn_h = 0;
+        int32_t dxt_fmt = 0;
+        std::vector<uint8_t> dxt_bytes;
+        if (!detail::transcode_crunch_mip0_ext(src, crn_w, crn_h, dxt_fmt, dxt_bytes)) {
+            return Result<DecodedImageRgba8>::fail(
+                ErrorCode::FormatError,
+                "Failed to unpack Crunch texture (format " +
+                    std::to_string(unity_texture_format) + ")");
+        }
+        return decode_texture_to_rgba8(dxt_bytes, width, height, dxt_fmt);
+    }
+#endif
     const size_t required = expected_texture_mip0_bytes(width, height, unity_texture_format);
     if (required == 0) {
         return Result<DecodedImageRgba8>::fail(
@@ -160,11 +180,35 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
         }
         return Result<DecodedImageRgba8>::ok(std::move(img));
     }
+    if (unity_texture_format == 13) { // RGBA4444 (little-endian R4G4B4A4 nibbles)
+        for (size_t i = 0; i < pixel_count; ++i) {
+            const uint16_t p = read_u16_le(src.data() + i * 2u);
+            const uint32_t r = (p >> 12u) & 0xFu;
+            const uint32_t g = (p >> 8u) & 0xFu;
+            const uint32_t b = (p >> 4u) & 0xFu;
+            const uint32_t a = p & 0xFu;
+            img.pixels[i * 4 + 0] = static_cast<uint8_t>((r << 4u) | r);
+            img.pixels[i * 4 + 1] = static_cast<uint8_t>((g << 4u) | g);
+            img.pixels[i * 4 + 2] = static_cast<uint8_t>((b << 4u) | b);
+            img.pixels[i * 4 + 3] = static_cast<uint8_t>((a << 4u) | a);
+        }
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
+    if (unity_texture_format == 14) { // BGRA32
+        for (size_t i = 0; i < pixel_count; ++i) {
+            img.pixels[i * 4 + 0] = src[i * 4 + 2];
+            img.pixels[i * 4 + 1] = src[i * 4 + 1];
+            img.pixels[i * 4 + 2] = src[i * 4 + 0];
+            img.pixels[i * 4 + 3] = src[i * 4 + 3];
+        }
+        return Result<DecodedImageRgba8>::ok(std::move(img));
+    }
 
-    // Block-compressed DXT1 (10) / DXT5 (12).
+    // Block-compressed DXT1 (10) / DXT5 (12) / BC7 (25).
     const uint32_t blocks_x = (width + 3u) / 4u;
     const uint32_t blocks_y = (height + 3u) / 4u;
-    const size_t block_stride = unity_texture_format == 12 ? 16u : 8u;
+    const size_t block_stride =
+        (unity_texture_format == 12 || unity_texture_format == 25) ? 16u : 8u;
     size_t src_off = 0;
     for (uint32_t by = 0; by < blocks_y; ++by) {
         for (uint32_t bx = 0; bx < blocks_x; ++bx) {
@@ -176,6 +220,10 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
                 for (int i = 0; i < 16; ++i) {
                     rgba[i][3] = alphas[i];
                 }
+#if defined(UNITAS_HAS_BCDEC)
+            } else if (unity_texture_format == 25) {
+                detail::decode_bc7_block_ext(src.data() + src_off, rgba);
+#endif
             } else {
                 decode_bc1_block(src.data() + src_off, rgba, true);
             }

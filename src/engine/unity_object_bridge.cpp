@@ -1527,6 +1527,76 @@ const NativeAssetObject* UnityObjectBridge::read_live_ui_font(
     return comp.ui_font_asset;
 }
 
+const NativeAssetObject* UnityObjectBridge::read_live_ui_sprite(
+    unitas_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != UNITAS_VM_HANDLE_NULL) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL) {
+            void* sp_raw = nullptr;
+            (void)host->vtable->get_field_ptr(host, obj, "m_OverrideSprite", &sp_raw);
+            if (!sp_raw) {
+                (void)host->vtable->get_field_ptr(host, obj, "m_Sprite", &sp_raw);
+            }
+            if (sp_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(sp_raw)),
+                        "m_CachedPtr", &cached) == UNITAS_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_sprite;
+}
+
+const NativeAssetObject* UnityObjectBridge::read_live_ui_texture(
+    unitas_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != UNITAS_VM_HANDLE_NULL) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL) {
+            void* tex_raw = nullptr;
+            if (host->vtable->get_field_ptr(host, obj, "m_Texture", &tex_raw) == UNITAS_SCRIPT_OK &&
+                tex_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(tex_raw)),
+                        "m_CachedPtr", &cached) == UNITAS_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_texture;
+}
+
+Rect UnityObjectBridge::read_live_ui_uv_rect(unitas_script_host_t* host,
+                                             const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_bytes &&
+        comp.gc_handle != UNITAS_VM_HANDLE_NULL) {
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL) {
+            Rect out = comp.ui_uv_rect;
+            size_t sz = 0;
+            if (host->vtable->get_field_bytes(host, obj, "m_UVRect", &out, sizeof(out), &sz) ==
+                    UNITAS_SCRIPT_OK &&
+                sz == sizeof(out)) {
+                return out;
+            }
+        }
+    }
+    return comp.ui_uv_rect;
+}
+
 bool UnityObjectBridge::invoke_behaviour_method(unitas_script_host_t* host,
                                                 const std::string& full_name,
                                                 const std::string& method_name,
@@ -2894,11 +2964,39 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->canvas_blocks_raycasts = cg.blocks_raycasts;
                     nat->canvas_ignore_parent_groups = cg.ignore_parent_groups;
                 }
+            } else if (cid == 20) {
+                if (auto cm_r = decode_camera(ref.payload, be); cm_r) {
+                    const auto& cm = cm_r.value();
+                    nat->enabled = cm.enabled;
+                    nat->cam_clear_flags = static_cast<int32_t>(cm.clear_flags);
+                    nat->cam_bg_color = cm.background_color;
+                    nat->cam_rect = cm.normalized_viewport;
+                    nat->cam_near = cm.near_clip;
+                    nat->cam_far = cm.far_clip;
+                    nat->cam_fov = cm.field_of_view;
+                    nat->cam_ortho = cm.orthographic;
+                    nat->cam_ortho_size = cm.orthographic_size;
+                    nat->cam_depth = cm.depth;
+                    nat->cam_culling_mask = static_cast<int32_t>(cm.culling_mask);
+                    if (cm.game_object.path_id != 0) {
+                        if (auto go_ref = assets_->resolve_pptr(*ref.file, cm.game_object);
+                            go_ref) {
+                            if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                                   depth + 1, clone_cache);
+                                go_nat && go_nat.value()) {
+                                nat->owner_go = go_nat.value();
+                            }
+                        }
+                    }
+                }
             } else if (cid == 223) {
                 if (auto cv_r = decode_canvas(ref.payload, be); cv_r) {
                     const auto& cv = cv_r.value();
                     nat->enabled = cv.enabled;
                     nat->canvas_render_mode = cv.render_mode;
+                    nat->canvas_plane_distance = cv.plane_distance;
+                    nat->canvas_override_sorting = cv.override_sorting;
+                    nat->canvas_sorting_layer_id = cv.sorting_layer_id;
                     nat->canvas_sorting_order = static_cast<int32_t>(cv.sorting_order);
                     if (cv.camera.path_id != 0) {
                         if (auto cam_ref = assets_->resolve_pptr(*ref.file, cv.camera); cam_ref) {
@@ -4325,6 +4423,19 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                 }
                 if (has_m("get_onClick", 0u)) {
                     comp_nat->is_button = true;
+                }
+                if (has_m("get_uvRect", 0u) && has_m("set_texture", 1u)) {
+                    comp_nat->ui_has_graphic = true;
+                    comp_nat->ui_is_raw_image = true;
+                } else if (has_m("get_sprite", 0u) && has_m("get_type", 0u)) {
+                    comp_nat->ui_has_graphic = true;
+                    comp_nat->ui_is_raw_image = false;
+                } else if (has_m("get_text", 0u) && has_m("set_text", 1u)) {
+                    comp_nat->ui_has_text = true;
+                    comp_nat->ui_is_tmp = has_m("get_fontSizeMax", 0u);
+                }
+                if (has_m("get_showMaskGraphic", 0u)) {
+                    comp_nat->ui_has_mask = true;
                 }
                 if (has_m("get_isOn", 0u)) {
                     comp_nat->is_toggle = true;
@@ -8890,6 +9001,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
             if (auto* src = self->find_native_mut(argv[0].as.ptr)) {
                 src->audio_volume = argv[1].as.f32;
+                if (self->audio_volume_cb_) {
+                    self->audio_volume_cb_(*src, src->audio_mute ? 0.0f : src->audio_volume);
+                }
             }
         }
         return UNITAS_SCRIPT_OK;
@@ -8962,6 +9076,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
             if (auto* src = self->find_native_mut(argv[0].as.ptr)) {
                 src->audio_mute = (argv[1].as.b != 0);
+                if (self->audio_volume_cb_) {
+                    self->audio_volume_cb_(*src, src->audio_mute ? 0.0f : src->audio_volume);
+                }
             }
         }
         return UNITAS_SCRIPT_OK;

@@ -21,6 +21,8 @@ public:
     void shutdown() override;
 
     [[nodiscard]] Result<uint64_t> play_pcm_s16(const PcmAudioBuffer& buffer) override;
+    void set_voice_gain(uint64_t voice_id, float gain) override;
+    void stop_voice(uint64_t voice_id) override;
     void stop_all() override;
     [[nodiscard]] uint32_t active_voice_count() const noexcept override;
 

@@ -88,6 +88,7 @@ struct NativeAssetObject {
     bool canvas_ignore_parent_groups = false;
     bool canvas_alpha_touched = false;
     int32_t canvas_render_mode = 0;
+    float canvas_plane_distance = 100.0f;
     NativeAssetObject* canvas_world_camera = nullptr;
     int32_t canvas_sorting_order = 0;
     int32_t canvas_sorting_layer_id = 0;
@@ -222,6 +223,12 @@ public:
     // Reads live Font or TMP_FontAsset attached to a Text/TMP_Text component.
     [[nodiscard]] const NativeAssetObject* read_live_ui_font(unitas_script_host_t* host,
                                                              const NativeAssetObject& comp) const;
+    [[nodiscard]] const NativeAssetObject* read_live_ui_sprite(unitas_script_host_t* host,
+                                                               const NativeAssetObject& comp) const;
+    [[nodiscard]] const NativeAssetObject* read_live_ui_texture(
+        unitas_script_host_t* host, const NativeAssetObject& comp) const;
+    [[nodiscard]] Rect read_live_ui_uv_rect(unitas_script_host_t* host,
+                                            const NativeAssetObject& comp) const;
     // Screen size reported by Screen::get_width/height and Canvas::get_renderingDisplaySize.
     void set_screen_size(int32_t width, int32_t height) noexcept {
         screen_width_ = width > 0 ? width : 1280;
@@ -270,8 +277,11 @@ public:
                                                     int32_t name_id,
                                                     const NativeAssetObject& texture)>;
 
+    using AudioVolumeCallback =
+        std::function<void(const NativeAssetObject& source, float effective_volume)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
+    void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
     void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
 
 private:
@@ -372,6 +382,7 @@ private:
     std::vector<ActiveCoroutine> coroutines_;
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
+    AudioVolumeCallback audio_volume_cb_;
     TextureBoundCallback texture_bound_cb_;
     std::unordered_map<std::string, int32_t> prefs_int_;
     std::unordered_map<std::string, float> prefs_float_;

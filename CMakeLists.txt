@@ -21,6 +21,8 @@ set(UNITAS_HLSLCC_BUILD_DIR "" CACHE PATH "Path to prebuilt HLSLcc build directo
 set(UNITAS_STB_DIR "" CACHE PATH "Path to directory containing stb_vorbis.c (optional FSB5 Vorbis smoke)")
 set(UNITAS_PURISM_DIR "" CACHE PATH "Path to PurismCore source root (optional MIT Live2D Core v5)")
 set(UNITAS_PURISM_BUILD_DIR "" CACHE PATH "Path to prebuilt PurismCore v5 build dir containing libPurismCore-v5.a")
+set(UNITAS_BCDEC_DIR "" CACHE PATH "Path to directory containing bcdec.h (optional BC7 decoder)")
+set(UNITAS_CRUNCH_DIR "" CACHE PATH "Path to Unity-Technologies/crunch root containing inc/crn_decomp.h (optional Crunch decoder)")
 
 function(unitas_apply_warnings target)
     if(MSVC)
@@ -72,6 +74,29 @@ add_library(unitas_assets STATIC
 target_include_directories(unitas_assets PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(unitas_assets PUBLIC unitas_core)
 unitas_apply_warnings(unitas_assets)
+if(UNITAS_BCDEC_DIR)
+    add_library(unitas_tex_bcdec STATIC src/assets/texture_decoder_bcdec.cpp)
+    target_include_directories(unitas_tex_bcdec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/assets)
+    target_include_directories(unitas_tex_bcdec SYSTEM PRIVATE ${UNITAS_BCDEC_DIR})
+    target_compile_definitions(unitas_tex_bcdec PRIVATE UNITAS_HAS_BCDEC=1)
+    target_compile_definitions(unitas_assets PRIVATE UNITAS_HAS_BCDEC=1)
+    target_link_libraries(unitas_assets PRIVATE unitas_tex_bcdec)
+endif()
+if(UNITAS_CRUNCH_DIR)
+    add_library(unitas_tex_crunch STATIC src/assets/texture_decoder_crunch.cpp)
+    target_include_directories(unitas_tex_crunch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/assets)
+    if(APPLE)
+        target_include_directories(unitas_tex_crunch SYSTEM PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/crunch_apple_shim)
+    endif()
+    target_include_directories(unitas_tex_crunch SYSTEM PRIVATE ${UNITAS_CRUNCH_DIR}/inc)
+    if(NOT MSVC)
+        target_compile_options(unitas_tex_crunch PRIVATE -fno-strict-aliasing)
+    endif()
+    target_compile_definitions(unitas_tex_crunch PRIVATE UNITAS_HAS_CRUNCH=1)
+    target_compile_definitions(unitas_assets PRIVATE UNITAS_HAS_CRUNCH=1)
+    target_link_libraries(unitas_assets PRIVATE unitas_tex_crunch)
+endif()
 
 # ---------------------------------------------------------------------------
 # Engine core (depends ONLY on core, assets, and pure C script ABI).
