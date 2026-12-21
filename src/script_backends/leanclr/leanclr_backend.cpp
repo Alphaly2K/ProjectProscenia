@@ -719,6 +719,18 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
     }
 }
 
+void posix_win32_noop_void(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                            const LeanclrStackObject*, LeanclrStackObject*, LeanclrException**) {}
+
+void posix_win32_return_zero_i32(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                   const LeanclrStackObject*, LeanclrStackObject* ret,
+                                   LeanclrException**) {
+    if (ret) {
+        const int32_t zero = 0;
+        leanclr_set_return_value(ret, &zero, sizeof(zero));
+    }
+}
+
 void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::CreateDirectoryPrivate(System.String,Interop/Kernel32/SECURITY_ATTRIBUTES&)",
@@ -757,6 +769,35 @@ void register_posix_bcl_shims() {
         nullptr, posix_kernel32_get_tz_info);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::GetTimeZoneInformation", nullptr, posix_kernel32_get_tz_info);
+    // Common Win32 window-state queries used by Windows Unity players (e.g. minimized check).
+    leanclr_register_pinvoke_func("PlatformApi::IsIconic(System.IntPtr)", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::IsIconic", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::FindWindow(System.String,System.String)", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::FindWindow", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::IsIconic", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::IsIconic", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::FindWindow", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::FindWindow", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::InitAspect(System.IntPtr)", nullptr,
+                                  posix_win32_noop_void);
+    leanclr_register_pinvoke_func("PlatformApi::InitAspect", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func("aokanaproc::InitAspect", nullptr, posix_win32_noop_void);
+    // Honest offline status when no native Steam client library is loaded on macOS:
+    // SteamAPI_Init / IsSteamRunning report false (not initialized).
+    leanclr_register_pinvoke_func(
+        "Steamworks.NativeMethods::SteamAPI_Init", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func(
+        "Steamworks.NativeMethods::SteamAPI_Shutdown", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func(
+        "Steamworks.NativeMethods::SteamAPI_RunCallbacks", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func(
+        "Steamworks.NativeMethods::SteamAPI_IsSteamRunning", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_Init", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_Shutdown", nullptr, posix_win32_noop_void);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_RunCallbacks", nullptr,
+                                  posix_win32_noop_void);
 }
 #endif
 
@@ -1474,6 +1515,25 @@ unitas_script_status_t lc_set_field_object(unitas_script_host_t* host, unitas_vm
     return res.is_ok() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
 }
 
+unitas_script_status_t lc_create_string(unitas_script_host_t* host, unitas_utf8_view_t utf8,
+                                       unitas_vm_object_t* out_string,
+                                       unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_string) {
+        set_err(out_err, "invalid arguments to leanclr create_string");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* s = utf8.data ? leanclr::vm::String::create_string_from_utf8chars(
+                              utf8.data, static_cast<int32_t>(utf8.length))
+                        : leanclr::vm::String::create_string_from_utf8chars("", 0);
+    if (!s) {
+        set_err(out_err, "leanclr string allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    *out_string = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(s));
+    return UNITAS_SCRIPT_OK;
+}
+
 unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
                                               const unitas_utf8_view_t* items, size_t count,
                                               unitas_vm_object_t* out_array,
@@ -1842,6 +1902,19 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 desc.kind = UNITAS_FIELD_ARRAY;
                 classify_type_sig(impl, f->type_sig->data.element_type, desc.elem_kind,
                                   desc.scalar_size, desc.value_class);
+                if (desc.elem_kind == UNITAS_FIELD_UNSUPPORTED && ecls_r.is_ok() &&
+                    ecls_r.unwrap()) {
+                    auto* ecls = ecls_r.unwrap();
+                    const uint32_t ser_flag =
+                        static_cast<uint32_t>(leanclr::metadata::RtTypeAttribute::Serializable);
+                    const char* ns = ecls->namespaze ? ecls->namespaze : "";
+                    const bool is_non_list_sys_col =
+                        std::strcmp(ns, "System.Collections.Generic") == 0 ||
+                        std::strcmp(ns, "System.Collections") == 0;
+                    if ((ecls->flags & ser_flag) == 0u || is_non_list_sys_col) {
+                        continue;
+                    }
+                }
             } else {
                 const leanclr::metadata::RtTypeSig* list_elem = nullptr;
                 auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
@@ -1873,9 +1946,37 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                     desc.kind = UNITAS_FIELD_LIST;
                     classify_type_sig(impl, list_elem, desc.elem_kind, desc.scalar_size,
                                       desc.value_class);
+                    if (desc.elem_kind == UNITAS_FIELD_UNSUPPORTED && lecls_r.is_ok() &&
+                        lecls_r.unwrap()) {
+                        auto* lecls = lecls_r.unwrap();
+                        const uint32_t ser_flag = static_cast<uint32_t>(
+                            leanclr::metadata::RtTypeAttribute::Serializable);
+                        const char* ns = lecls->namespaze ? lecls->namespaze : "";
+                        const bool is_non_list_sys_col =
+                            std::strcmp(ns, "System.Collections.Generic") == 0 ||
+                            std::strcmp(ns, "System.Collections") == 0;
+                        if ((lecls->flags & ser_flag) == 0u || is_non_list_sys_col) {
+                            continue;
+                        }
+                    }
                 } else {
                     classify_type_sig(impl, f->type_sig, desc.kind, desc.scalar_size,
                                       desc.value_class);
+                    if (desc.kind == UNITAS_FIELD_UNSUPPORTED && fcls_r.is_ok() && fcls_r.unwrap()) {
+                        auto* fcls = fcls_r.unwrap();
+                        const uint32_t ser_flag =
+                            static_cast<uint32_t>(leanclr::metadata::RtTypeAttribute::Serializable);
+                        const char* ns = fcls->namespaze ? fcls->namespaze : "";
+                        const bool is_non_list_sys_col =
+                            std::strcmp(ns, "System.Collections.Generic") == 0 ||
+                            std::strcmp(ns, "System.Collections") == 0;
+                        // Unity does not serialize non-[Serializable] classes/structs (except
+                        // UnityEngine.Object / built-in structs / AnimationCurve handled above)
+                        // nor non-List System.Collections types (Stack<T>, Queue<T>, Dictionary).
+                        if ((fcls->flags & ser_flag) == 0u || is_non_list_sys_col) {
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -2182,6 +2283,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_create_object_array_from_type,
     lc_get_field_bytes,
     lc_get_array_data,
+    lc_create_string,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

@@ -315,6 +315,62 @@ std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
+void* extract_native_ptr(unitas_script_host_t* h, const unitas_value_t& v) {
+    if (v.kind == UNITAS_VAL_PTR) return v.as.ptr;
+    if (v.kind == UNITAS_VAL_OBJECT && v.as.obj != UNITAS_VM_HANDLE_NULL && h && h->vtable &&
+        h->vtable->get_field_ptr) {
+        void* cached = nullptr;
+        (void)h->vtable->get_field_ptr(h, v.as.obj, "m_CachedPtr", &cached);
+        return cached;
+    }
+    return nullptr;
+}
+
+std::string utf16_to_utf8_basic_str(const std::u16string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        uint32_t cp = s[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < s.size() && s[i + 1] >= 0xDC00u &&
+            s[i + 1] <= 0xDFFFu) {
+            cp = 0x10000u +
+                 (((cp - 0xD800u) << 10) | (static_cast<uint32_t>(s[i + 1]) - 0xDC00u));
+            ++i;
+        }
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+unitas_script_status_t return_managed_u16_str(unitas_script_host_t* h, const std::u16string& s16,
+                                              unitas_value_t* out_res,
+                                              unitas_error_buf_t* out_err) {
+    if (!out_res) return UNITAS_SCRIPT_OK;
+    out_res->kind = UNITAS_VAL_OBJECT;
+    out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+    if (!h || !h->vtable || !h->vtable->create_string) return UNITAS_SCRIPT_OK;
+    const std::string u8 = utf16_to_utf8_basic_str(s16);
+    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+    if (h->vtable->create_string(h, {u8.data(), u8.size()}, &obj, out_err) == UNITAS_SCRIPT_OK) {
+        out_res->as.obj = obj;
+    }
+    return UNITAS_SCRIPT_OK;
+}
+
 std::u16string utf8_to_utf16_basic(std::string_view s) {
     std::u16string out;
     out.reserve(s.size());
@@ -4100,20 +4156,23 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
-    auto obj_set_name = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto obj_set_name = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t*,
                            unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || argc < 2 || argv[0].kind != UNITAS_VAL_PTR || !argv[0].as.ptr ||
-            argv[1].kind != UNITAS_VAL_PTR || !argv[1].as.ptr) {
-            return UNITAS_SCRIPT_OK;
-        }
-        auto* nat = self->find_native_mut(argv[0].as.ptr);
+        if (!self || argc < 2) return UNITAS_SCRIPT_OK;
+        auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]));
         if (!nat) return UNITAS_SCRIPT_OK;
         // Per Unity Object.name docs, setting/getting name on a Component operates on its GameObject.
         if (nat->class_id != 1 && nat->owner_go) {
             nat = nat->owner_go;
         }
+        if (argv[1].kind == UNITAS_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
+            nat->name_utf8.assign(argv[1].as.utf8.data, argv[1].as.utf8.length);
+            nat->name_utf16 = utf8_to_utf16_basic(nat->name_utf8);
+            return UNITAS_SCRIPT_OK;
+        }
+        if (argv[1].kind != UNITAS_VAL_PTR || !argv[1].as.ptr) return UNITAS_SCRIPT_OK;
         const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
         nat->name_utf16.clear();
         nat->name_utf8.clear();
@@ -4127,6 +4186,20 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto obj_get_name_str = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t* out_res,
+                               unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        std::u16string name;
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                const NativeAssetObject* src =
+                    (nat->class_id != 1 && nat->owner_go) ? nat->owner_go : nat;
+                name = src->name_utf16;
+            }
+        }
+        return return_managed_u16_str(h, name, out_res, out_err);
+    };
     auto obj_get_name = [](void* ud, unitas_script_host_t*, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t*,
                            unitas_error_buf_t*) -> unitas_script_status_t {
@@ -5085,6 +5158,34 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto app_get_data_path_str = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                    const unitas_value_t*, unitas_value_t* out_res,
+                                    unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->data_path_utf16_ : std::u16string{}, out_res,
+                                      out_err);
+    };
+    auto app_get_streaming_path_str = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                         const unitas_value_t*, unitas_value_t* out_res,
+                                         unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(
+            h, self ? self->streaming_assets_path_utf16_ : std::u16string{}, out_res, out_err);
+    };
+    auto app_get_persistent_path_str = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                          const unitas_value_t*, unitas_value_t* out_res,
+                                          unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(
+            h, self ? self->persistent_data_path_utf16_ : std::u16string{}, out_res, out_err);
+    };
+    auto app_get_temp_path_str = [](void* ud, unitas_script_host_t* h, uint32_t,
+                                    const unitas_value_t*, unitas_value_t* out_res,
+                                    unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->temp_cache_path_utf16_ : std::u16string{},
+                                      out_res, out_err);
+    };
     auto app_get_data_path = [](void* ud, unitas_script_host_t*, uint32_t argc,
                                 const unitas_value_t* argv, unitas_value_t*,
                                 unitas_error_buf_t*) -> unitas_script_status_t {
@@ -5182,16 +5283,20 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                const unitas_value_t* argv, unitas_value_t* out_res,
                                unitas_error_buf_t* out_err) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
+        const bool return_object = (argc >= 1 && argv[0].kind == UNITAS_VAL_OBJECT);
         if (out_res) {
-            out_res->kind = UNITAS_VAL_PTR;
-            out_res->as.ptr = nullptr;
+            out_res->kind = return_object ? UNITAS_VAL_OBJECT : UNITAS_VAL_PTR;
+            if (return_object) {
+                out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+            } else {
+                out_res->as.ptr = nullptr;
+            }
         }
-        if (!self || !h || argc < 2 || argv[0].kind != UNITAS_VAL_PTR ||
-            argv[1].kind != UNITAS_VAL_OBJECT || argv[1].as.obj == UNITAS_VM_HANDLE_NULL ||
-            !h->vtable->create_object_from_type) {
+        if (!self || !h || argc < 2 || argv[1].kind != UNITAS_VAL_OBJECT ||
+            argv[1].as.obj == UNITAS_VM_HANDLE_NULL || !h->vtable->create_object_from_type) {
             return UNITAS_SCRIPT_OK;
         }
-        NativeAssetObject* go_nat = self->find_native_mut(argv[0].as.ptr);
+        NativeAssetObject* go_nat = self->find_native_mut(extract_native_ptr(h, argv[0]));
         if (!go_nat) {
             return UNITAS_SCRIPT_OK;
         }
@@ -5292,12 +5397,18 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         comp_nat->owner_go = go_nat;
         go_nat->components.push_back(comp_nat);
-        if (comp_nat->gc_handle != UNITAS_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr &&
-            out_res) {
-            void* gc_ptr = nullptr;
-            if (h->vtable->get_gc_handle_intptr(h, comp_nat->gc_handle, &gc_ptr) ==
-                UNITAS_SCRIPT_OK) {
-                out_res->as.ptr = gc_ptr;
+        if (comp_nat->gc_handle != UNITAS_VM_HANDLE_NULL && out_res) {
+            if (return_object && h->vtable->resolve_handle) {
+                unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, comp_nat->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
+                    out_res->as.obj = obj;
+                }
+            } else if (!return_object && h->vtable->get_gc_handle_intptr) {
+                void* gc_ptr = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, comp_nat->gc_handle, &gc_ptr) ==
+                    UNITAS_SCRIPT_OK) {
+                    out_res->as.ptr = gc_ptr;
+                }
             }
         }
         return UNITAS_SCRIPT_OK;
@@ -5727,10 +5838,36 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &cached);
         }
         const auto* nat = self->find_native(cached);
-        const auto* tr = nat ? nat->transform : nullptr;
+        const auto* owner = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
+        const auto* tr = owner ? owner->transform : nullptr;
         if (tr && tr->gc_handle != UNITAS_VM_HANDLE_NULL && h->vtable->resolve_handle && out_res) {
             unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
             if (h->vtable->resolve_handle(h, tr->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+
+    auto comp_get_game_object = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                   const unitas_value_t* argv, unitas_value_t* out_res,
+                                   unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_OBJECT ||
+            !h->vtable->get_field_ptr || !h->vtable->resolve_handle) {
+            return UNITAS_SCRIPT_OK;
+        }
+        void* cached = nullptr;
+        (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &cached);
+        const auto* nat = self->find_native(cached);
+        const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
+        if (go && go->gc_handle != UNITAS_VM_HANDLE_NULL && out_res) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, go->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
                 out_res->as.obj = obj;
             }
         }
@@ -6254,6 +6391,29 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto tr_get_child_obj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (!self || !h || argc < 2 || !h->vtable->resolve_handle) return UNITAS_SCRIPT_OK;
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+        const int32_t idx = argv[1].as.i32;
+        if (!nat || idx < 0 || static_cast<size_t>(idx) >= nat->children.size()) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* ch = nat->children[static_cast<size_t>(idx)];
+        if (ch && ch->gc_handle != UNITAS_VM_HANDLE_NULL && out_res) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, ch->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto tr_get_child = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                            const unitas_value_t* argv, unitas_value_t* out_res,
                            unitas_error_buf_t*) -> unitas_script_status_t {
@@ -6753,6 +6913,25 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
+    auto tr_get_parent_obj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t* out_res,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (!self || !h || argc < 1) return UNITAS_SCRIPT_OK;
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+        const auto* p = nat ? nat->parent : nullptr;
+        if (p && p->gc_handle != UNITAS_VM_HANDLE_NULL && h->vtable->resolve_handle && out_res) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, p->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto tr_get_parent_inj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                 const unitas_value_t* argv, unitas_value_t* out_res,
                                 unitas_error_buf_t*) -> unitas_script_status_t {
@@ -6800,15 +6979,19 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                 unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         int32_t id = 0;
-        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
-            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+        if (self && argc >= 1) {
             std::string key;
-            if (span->begin && span->length > 0) {
-                const auto* u16 = static_cast<const char16_t*>(span->begin);
-                key.reserve(static_cast<size_t>(span->length));
-                for (int32_t i = 0; i < span->length; ++i) {
-                    const uint16_t c = static_cast<uint16_t>(u16[i]);
-                    key.push_back(c < 0x80u ? static_cast<char>(c) : '?');
+            if (argv[0].kind == UNITAS_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+                key.assign(argv[0].as.utf8.data, argv[0].as.utf8.length);
+            } else if (argv[0].kind == UNITAS_VAL_PTR && argv[0].as.ptr) {
+                const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+                if (span->begin && span->length > 0) {
+                    const auto* u16 = static_cast<const char16_t*>(span->begin);
+                    key.reserve(static_cast<size_t>(span->length));
+                    for (int32_t i = 0; i < span->length; ++i) {
+                        const uint16_t c = static_cast<uint16_t>(u16[i]);
+                        key.push_back(c < 0x80u ? static_cast<char>(c) : '?');
+                    }
                 }
             }
             id = self->intern_shader_prop_id(key);
@@ -7021,6 +7204,40 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         return UNITAS_SCRIPT_OK;
     };
 
+    auto tex2d_builtin_obj = [](void* ud, unitas_script_host_t* h, uint32_t, const unitas_value_t*,
+                                unitas_value_t* out_res,
+                                unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->create_object || !h->vtable->resolve_handle) {
+            return UNITAS_SCRIPT_OK;
+        }
+        if (self->builtin_white_tex_gc_ == UNITAS_VM_HANDLE_NULL) {
+            const auto cls_t2d =
+                self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Texture2D");
+            if (cls_t2d != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+                if (h->vtable->create_object(h, cls_t2d, &obj, out_err) == UNITAS_SCRIPT_OK &&
+                    obj != UNITAS_VM_HANDLE_NULL) {
+                    NativeAssetObject* w = self->attach_native(h, obj, 28, "UnityWhite");
+                    w->rt_width = 4;
+                    w->rt_height = 4;
+                    self->builtin_white_tex_gc_ = w->gc_handle;
+                }
+            }
+        }
+        if (self->builtin_white_tex_gc_ != UNITAS_VM_HANDLE_NULL && out_res) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, self->builtin_white_tex_gc_, &obj) ==
+                UNITAS_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto tex2d_builtin = [](void* ud, unitas_script_host_t* h, uint32_t, const unitas_value_t*,
                             unitas_value_t* out_res,
                             unitas_error_buf_t* out_err) -> unitas_script_status_t {
@@ -7293,8 +7510,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             argv[0].as.obj != UNITAS_VM_HANDLE_NULL) {
             std::string mname = "Material";
             const NativeAssetObject* src_mat = nullptr;
-            if (argc >= 2 && argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr) {
-                src_mat = self->find_native(argv[1].as.ptr);
+            if (argc >= 2) {
+                src_mat = self->find_native(extract_native_ptr(h, argv[1]));
                 if (src_mat && src_mat->class_id == 21 && !src_mat->name_utf8.empty()) {
                     mname = src_mat->name_utf8;
                 }
@@ -7593,15 +7810,13 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto rend_set_material = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto rend_set_material = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                 const unitas_value_t* argv, unitas_value_t*,
                                 unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (auto* r = self->find_native_mut(argv[0].as.ptr)) {
-                auto* mat = (argv[1].kind == UNITAS_VAL_PTR && argv[1].as.ptr)
-                                ? self->find_native_mut(argv[1].as.ptr)
-                                : nullptr;
+        if (self && argc >= 2) {
+            if (auto* r = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                auto* mat = self->find_native_mut(extract_native_ptr(h, argv[1]));
                 r->renderer_materials.clear();
                 if (mat) r->renderer_materials.push_back(mat);
             }
@@ -8707,24 +8922,26 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_set_cull = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cr_set_cull = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                           const unitas_value_t* argv, unitas_value_t*,
                           unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (auto* nat = self->find_native_mut(argv[0].as.ptr)) {
+        if (self && argc >= 2) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 nat->cr_cull = (argv[1].as.b != 0);
             }
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto cr_get_cull = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto cr_get_cull = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                           const unitas_value_t* argv, unitas_value_t* out_res,
                           unitas_error_buf_t*) -> unitas_script_status_t {
         uint8_t c = 0;
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) c = nat->cr_cull ? 1u : 0u;
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                c = nat->cr_cull ? 1u : 0u;
+            }
         }
         if (out_res) {
             out_res->kind = UNITAS_VAL_BOOL;
@@ -8816,15 +9033,14 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto beh_get_enabled = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto beh_get_enabled = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                               const unitas_value_t* argv, unitas_value_t* out_res,
                               unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
             out_res->kind = UNITAS_VAL_BOOL;
-            const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
-                                ? self->find_native(argv[0].as.ptr)
-                                : nullptr;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
             out_res->as.b = (!n || n->enabled) ? 1 : 0;
         }
         return UNITAS_SCRIPT_OK;
@@ -9121,6 +9337,26 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
+    auto canvas_get_world_camera_obj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                          const unitas_value_t* argv, unitas_value_t* out_res,
+                                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (self && h && argc >= 1 && out_res && h->vtable->resolve_handle) {
+            const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
+            const auto* cam = n ? n->canvas_world_camera : nullptr;
+            if (cam && cam->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, cam->gc_handle, &obj) == UNITAS_SCRIPT_OK) {
+                    out_res->as.obj = obj;
+                }
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto canvas_get_world_camera = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                       const unitas_value_t* argv, unitas_value_t* out_res,
                                       unitas_error_buf_t*) -> unitas_script_status_t {
@@ -9155,15 +9391,14 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
-    auto canvas_get_render_mode = [](void* ud, unitas_script_host_t*, uint32_t argc,
+    auto canvas_get_render_mode = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                      const unitas_value_t* argv, unitas_value_t* out_res,
                                      unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
             out_res->kind = UNITAS_VAL_I32;
-            const auto* n = (self && argc >= 1 && argv[0].kind == UNITAS_VAL_PTR)
-                                ? self->find_native(argv[0].as.ptr)
-                                : nullptr;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
             out_res->as.i32 = n ? n->canvas_render_mode : 0;
         }
         return UNITAS_SCRIPT_OK;
@@ -9295,8 +9530,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
             out_res->as.obj = UNITAS_VM_HANDLE_NULL;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 7 || argv[0].kind != UNITAS_VAL_PTR) return UNITAS_SCRIPT_OK;
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        if (!self || !h || argc < 7) return UNITAS_SCRIPT_OK;
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
         const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
         const unitas_vm_object_t type_obj =
             (argv[1].kind == UNITAS_VAL_OBJECT) ? argv[1].as.obj : UNITAS_VM_HANDLE_NULL;
@@ -9425,13 +9660,13 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                        const unitas_value_t* argv, unitas_value_t*,
                                        unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 3 || argv[0].kind != UNITAS_VAL_PTR ||
+        if (!self || !h || argc < 3 ||
             argv[2].kind != UNITAS_VAL_OBJECT || argv[2].as.obj == UNITAS_VM_HANDLE_NULL ||
             !h->vtable->get_object_class || !h->vtable->find_method ||
             !h->vtable->invoke_method) {
             return UNITAS_SCRIPT_OK;
         }
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
         const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
         const unitas_vm_object_t list_obj = argv[2].as.obj;
         unitas_vm_class_t list_cls = UNITAS_VM_HANDLE_NULL;
@@ -9579,10 +9814,17 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         // Public Unity FastPath convention: argv[2] points one reference-slot past the result.
         auto* result_slot = reinterpret_cast<unitas_vm_object_t*>(argv[2].as.ptr) - 1;
         *result_slot = UNITAS_VM_HANDLE_NULL;
-        if (!self || !h || argv[0].kind != UNITAS_VAL_PTR || !h->vtable->resolve_handle) {
+        if (!self || !h || !h->vtable->resolve_handle) {
             return UNITAS_SCRIPT_OK;
         }
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        void* native_ptr = nullptr;
+        if (argv[0].kind == UNITAS_VAL_PTR) {
+            native_ptr = argv[0].as.ptr;
+        } else if (argv[0].kind == UNITAS_VAL_OBJECT && argv[0].as.obj != UNITAS_VM_HANDLE_NULL &&
+                   h->vtable->get_field_ptr) {
+            (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &native_ptr);
+        }
+        const auto* nat = self->find_native(native_ptr);
         const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
         if (!go) return UNITAS_SCRIPT_OK;
         const unitas_vm_object_t req_type =
@@ -9902,6 +10144,26 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         }
         return UNITAS_SCRIPT_OK;
     };
+    auto sprite_get_texture_obj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                     const unitas_value_t* argv, unitas_value_t* out_res,
+                                     unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->resolve_handle) return UNITAS_SCRIPT_OK;
+        const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
+        if (n && n->sprite_texture && n->sprite_texture->gc_handle != UNITAS_VM_HANDLE_NULL &&
+            out_res) {
+            unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, n->sprite_texture->gc_handle, &obj) ==
+                UNITAS_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
     auto sprite_get_texture = [](void* ud, unitas_script_host_t* h, uint32_t argc,
                                  const unitas_value_t* argv, unitas_value_t* out_res,
                                  unitas_error_buf_t*) -> unitas_script_status_t {
@@ -9974,6 +10236,81 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (out_res) {
             out_res->kind = UNITAS_VAL_F64;
             out_res->as.f64 = 0.0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto dummy_handle_ptr = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                               unitas_value_t* out_res,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        static uint8_t kDummyNativeObj[16] = {};
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = kDummyNativeObj;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto null_obj = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                       unitas_value_t* out_res, unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto shader_find = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t* out_res,
+                          unitas_error_buf_t* out_err) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        if (!self || !h || self->cls_shader_ == UNITAS_VM_HANDLE_NULL ||
+            !h->vtable->create_object) {
+            return UNITAS_SCRIPT_OK;
+        }
+        std::string name = "Shader";
+        if (argc >= 1 && argv[0].kind == UNITAS_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+            name.assign(argv[0].as.utf8.data, argv[0].as.utf8.length);
+        }
+        unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+        if (h->vtable->create_object(h, self->cls_shader_, &obj, out_err) == UNITAS_SCRIPT_OK &&
+            obj != UNITAS_VM_HANDLE_NULL) {
+            (void)self->attach_native(h, obj, 48, name);
+            if (out_res) out_res->as.obj = obj;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto app_quit_noop = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                            unitas_value_t*, unitas_error_buf_t*) -> unitas_script_status_t {
+        log_message(LogLevel::Warning, "Application.Quit requested (ignored in host)");
+        return UNITAS_SCRIPT_OK;
+    };
+    auto app_get_target_fps = [](void*, unitas_script_host_t*, uint32_t, const unitas_value_t*,
+                                 unitas_value_t* out_res,
+                                 unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 60;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto display_relative_mouse_at = [](void*, unitas_script_host_t*, uint32_t argc,
+                                        const unitas_value_t* argv, unitas_value_t* out_res,
+                                        unitas_error_buf_t*) -> unitas_script_status_t {
+        if (argc >= 4 && argv[3].kind == UNITAS_VAL_PTR && argv[3].as.ptr) {
+            const float x = (argc >= 1 && argv[0].kind == UNITAS_VAL_I32)
+                                ? static_cast<float>(argv[0].as.i32)
+                                : 0.0f;
+            const float y = (argc >= 2 && argv[1].kind == UNITAS_VAL_I32)
+                                ? static_cast<float>(argv[1].as.i32)
+                                : 0.0f;
+            const float v[3]{x, y, 0.0f};
+            std::memcpy(argv[3].as.ptr, v, sizeof(v));
+        }
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_I32;
+            out_res->as.i32 = 0;
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -10135,6 +10472,32 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         if (self->texture_bound_cb_ && !tex->file_key.empty() && tex->path_id != 0) {
             NativeAssetObject dummy_mat;
             self->texture_bound_cb_(mat ? *mat : dummy_mat, name_id, *tex);
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto mat_get_texture_obj = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t* out_res,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_OBJECT;
+            out_res->as.obj = UNITAS_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2 || !h->vtable->resolve_handle) return UNITAS_SCRIPT_OK;
+        const NativeAssetObject* mat = self->find_native(extract_native_ptr(h, argv[0]));
+        const int32_t name_id = (argv[1].kind == UNITAS_VAL_I32) ? argv[1].as.i32 : 0;
+        if (!mat) return UNITAS_SCRIPT_OK;
+        auto it = self->material_textures_.find(mat);
+        if (it == self->material_textures_.end()) return UNITAS_SCRIPT_OK;
+        for (const auto& kv : it->second) {
+            if (kv.first == name_id && kv.second && kv.second->gc_handle != UNITAS_VM_HANDLE_NULL) {
+                unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, kv.second->gc_handle, &obj) == UNITAS_SCRIPT_OK &&
+                    out_res) {
+                    out_res->as.obj = obj;
+                }
+                return UNITAS_SCRIPT_OK;
+            }
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -11171,7 +11534,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
     const Binding bindings[] = {
         {"UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject", obj_offset},
         {"UnityEngine.Object::CurrentThreadIsMainThread", obj_main_thread},
+        {"UnityEngine.Object::GetName", obj_get_name_str},
         {"UnityEngine.Object::GetName_Injected", obj_get_name},
+        {"UnityEngine.Object::SetName", obj_set_name},
         {"UnityEngine.Object::SetName_Injected", obj_set_name},
         {"UnityEngine.Object::set_hideFlags_Injected", tr_noop},
         {"UnityEngine.Object::get_hideFlags_Injected", cam_zero_i32},
@@ -11193,6 +11558,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.MonoBehaviour::StopAllCoroutines_Injected", mb_stop_all_coroutines},
         {"UnityEngine.Coroutine::ReleaseCoroutine", tr_noop},
         {"UnityEngine.Coroutine::Internal_ReleaseCoroutine", tr_noop},
+        {"UnityEngine.Object::DontDestroyOnLoad", tr_noop},
         {"UnityEngine.Object::DontDestroyOnLoad_Injected", obj_dont_destroy_on_load},
         {"UnityEngine.Object::Internal_InstantiateAsyncWithParams_Injected", obj_instantiate_async},
         {"UnityEngine.AsyncOperation::get_isDone_Injected", async_op_is_done},
@@ -11246,6 +11612,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy", unsafe_memcpy},
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet", unsafe_memset},
         {"UnityEngine.GameObject::Internal_CreateGameObject", go_internal_create},
+        {"UnityEngine.GameObject::Internal_AddComponentWithType", go_add_component},
         {"UnityEngine.GameObject::Internal_AddComponentWithType_Injected", go_add_component},
         {"UnityEngine.GameObject::get_transform", go_get_transform},
         {"UnityEngine.GameObject::get_transform_Injected", go_get_transform_inj},
@@ -11261,6 +11628,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.GameObject::set_layer_Injected", go_set_layer},
         {"UnityEngine.GameObject::get_layer_Injected", go_get_layer},
         {"UnityEngine.Behaviour::set_enabled_Injected", beh_set_enabled},
+        {"UnityEngine.Behaviour::get_enabled", beh_get_enabled},
         {"UnityEngine.Behaviour::get_enabled_Injected", beh_get_enabled},
         {"UnityEngine.Behaviour::get_isActiveAndEnabled", beh_is_active_enabled},
         {"UnityEngine.Behaviour::get_isActiveAndEnabled_Injected", beh_is_active_enabled},
@@ -11276,7 +11644,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.CanvasRenderer::get_hasPopInstruction_Injected", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_absoluteDepth", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_absoluteDepth_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::set_cull", cr_set_cull},
         {"UnityEngine.CanvasRenderer::set_cull_Injected", cr_set_cull},
+        {"UnityEngine.CanvasRenderer::get_cull", cr_get_cull},
         {"UnityEngine.CanvasRenderer::get_cull_Injected", cr_get_cull},
         {"UnityEngine.CanvasRenderer::set_cullTransparentMesh", cr_set_cull_transparent_mesh},
         {"UnityEngine.CanvasRenderer::set_cullTransparentMesh_Injected",
@@ -11400,8 +11770,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Screen::get_fullScreenMode", screen_fs_mode},
         {"UnityEngine.Screen::set_fullScreenMode", tr_noop},
         {"UnityEngine.Screen::get_currentResolution_Injected", screen_cur_res},
+        {"UnityEngine.Canvas::get_worldCamera", canvas_get_world_camera_obj},
         {"UnityEngine.Canvas::get_worldCamera_Injected", canvas_get_world_camera},
         {"UnityEngine.Canvas::set_worldCamera_Injected", canvas_set_world_camera},
+        {"UnityEngine.Canvas::get_renderMode", canvas_get_render_mode},
         {"UnityEngine.Canvas::get_renderMode_Injected", canvas_get_render_mode},
         {"UnityEngine.Canvas::set_renderMode_Injected", canvas_set_render_mode},
         {"UnityEngine.Canvas::get_sortingOrder", canvas_get_sorting_order},
@@ -11428,9 +11800,13 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Canvas::set_pixelPerfect_Injected", tr_noop},
         {"UnityEngine.Canvas::get_planeDistance_Injected", canvas_one_f32},
         {"UnityEngine.Canvas::set_planeDistance_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_scaleFactor", canvas_one_f32},
         {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::set_scaleFactor", tr_noop},
         {"UnityEngine.Canvas::set_scaleFactor_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_one_f32},
         {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::set_referencePixelsPerUnit", tr_noop},
         {"UnityEngine.Canvas::set_referencePixelsPerUnit_Injected", tr_noop},
         {"UnityEngine.Canvas::get_isRootCanvas", canvas_get_is_root},
         {"UnityEngine.Canvas::get_isRootCanvas_Injected", canvas_get_is_root},
@@ -11448,20 +11824,29 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.CanvasGroup::set_blocksRaycasts_Injected", cg_set_blocks},
         {"UnityEngine.CanvasGroup::get_ignoreParentGroups_Injected", app_get_is_editor},
         {"UnityEngine.CanvasGroup::set_ignoreParentGroups_Injected", tr_noop},
+        {"UnityEngine.Component::get_transform", go_get_transform},
         {"UnityEngine.Component::get_transform_Injected", go_get_transform_inj},
+        {"UnityEngine.Component::get_gameObject", comp_get_game_object},
         {"UnityEngine.Component::get_gameObject_Injected", comp_get_game_object_inj},
+        {"UnityEngine.Component::GetComponentsForListInternal", comp_get_components_list},
         {"UnityEngine.Component::GetComponentsForListInternal_Injected", comp_get_components_list},
+        {"UnityEngine.GameObject::GetComponentsForListInternal", comp_get_components_list},
         {"UnityEngine.GameObject::GetComponentsForListInternal_Injected", comp_get_components_list},
+        {"UnityEngine.GameObject::GetComponentsInternal", go_get_components_internal},
         {"UnityEngine.GameObject::GetComponentsInternal_Injected", go_get_components_internal},
         {"UnityEngine.GameObject::GetComponent_Injected", go_get_comp_inj},
         {"UnityEngine.GameObject::GetComponentInParent_Injected", go_get_comp_parent_inj},
         {"UnityEngine.GameObject::GetComponentInChildren_Injected", go_get_comp_child_inj},
         {"UnityEngine.GameObject::TryGetComponentFastPath_Injected", go_get_comp_fast_path},
+        {"UnityEngine.GameObject::GetComponentFastPath", go_get_comp_fast_path},
         {"UnityEngine.GameObject::GetComponentFastPath_Injected", go_get_comp_fast_path},
+        {"UnityEngine.Component::GetComponentFastPath", go_get_comp_fast_path},
         {"UnityEngine.Component::GetComponentFastPath_Injected", go_get_comp_fast_path},
         {"UnityEngine.Transform::SetParent", tr_set_parent},
         {"UnityEngine.Transform::SetParent_Injected", tr_set_parent},
+        {"UnityEngine.Transform::get_parent", tr_get_parent_obj},
         {"UnityEngine.Transform::get_parent_Injected", tr_get_parent_inj},
+        {"UnityEngine.Transform::GetParent", tr_get_parent_obj},
         {"UnityEngine.Transform::GetParent_Injected", tr_get_parent_inj},
         {"UnityEngine.Transform::get_localToWorldMatrix_Injected", tr_get_local_to_world},
         {"UnityEngine.Transform::get_worldToLocalMatrix_Injected", tr_get_world_to_local},
@@ -11470,17 +11855,23 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Transform::IsChildOf", tr_is_child_of},
         {"UnityEngine.Transform::IsChildOf_Injected", tr_is_child_of},
         {"UnityEngine.Transform::set_parent_Injected", tr_set_parent},
+        {"UnityEngine.Transform::get_hasChanged", app_get_is_editor},
         {"UnityEngine.Transform::get_hasChanged_Injected", app_get_is_editor},
+        {"UnityEngine.Transform::set_hasChanged", tr_noop},
         {"UnityEngine.Transform::set_hasChanged_Injected", tr_noop},
         {"UnityEngine.Transform::get_childCount_Injected", tr_get_child_count},
+        {"UnityEngine.Transform::GetChild", tr_get_child_obj},
         {"UnityEngine.Transform::GetChild_Injected", tr_get_child},
         {"UnityEngine.Transform::DetachChildren", tr_detach_children},
         {"UnityEngine.Transform::DetachChildren_Injected", tr_detach_children},
         {"UnityEngine.Transform::FindRelativeTransformWithPath", tr_find_relative_obj},
         {"UnityEngine.Transform::FindRelativeTransformWithPath_Injected", tr_find_relative_inj},
         {"UnityEngine.Transform::GetSiblingIndex_Injected", tr_get_sibling_index},
+        {"UnityEngine.Transform::SetSiblingIndex", tr_noop},
         {"UnityEngine.Transform::SetSiblingIndex_Injected", tr_noop},
+        {"UnityEngine.Transform::SetAsFirstSibling", tr_noop},
         {"UnityEngine.Transform::SetAsFirstSibling_Injected", tr_noop},
+        {"UnityEngine.Transform::SetAsLastSibling", tr_noop},
         {"UnityEngine.Transform::SetAsLastSibling_Injected", tr_noop},
         {"UnityEngine.Transform::get_root_Injected", tr_get_root},
         {"UnityEngine.Transform::set_localPosition", tr_noop},
@@ -11518,7 +11909,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Sprite::GetTextureRect_Injected", sprite_get_rect},
         {"UnityEngine.Sprite::get_border_Injected", sprite_get_border},
         {"UnityEngine.Sprite::get_pivot_Injected", sprite_get_pivot},
+        {"UnityEngine.Sprite::get_texture", sprite_get_texture_obj},
         {"UnityEngine.Sprite::get_texture_Injected", sprite_get_texture},
+        {"UnityEngine.Object::get_hideFlags", zero_i32},
+        {"UnityEngine.Object::set_hideFlags", tr_noop},
         {"UnityEngine.Object::Destroy", obj_destroy},
         {"UnityEngine.Object::DestroyImmediate", obj_destroy},
         {"UnityEngine.QualitySettings::get_activeColorSpace", quality_active_color_space},
@@ -11649,6 +12043,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Texture::GetDataWidth_Injected", rt_get_width},
         {"UnityEngine.Texture::GetDataHeight", rt_get_height},
         {"UnityEngine.Texture::GetDataHeight_Injected", rt_get_height},
+        {"UnityEngine.Texture2D::get_whiteTexture", tex2d_builtin_obj},
         {"UnityEngine.Texture2D::get_whiteTexture_Injected", tex2d_builtin},
         {"UnityEngine.Texture2D::get_blackTexture_Injected", tex2d_builtin},
         {"UnityEngine.Texture2D::get_normalTexture_Injected", tex2d_builtin},
@@ -11674,7 +12069,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
          app_get_is_editor},
         {"UnityEngine.RenderAs2DUtil::InitializeCanRenderAs2D", tr_noop},
         {"UnityEngine.RenderAs2DUtil::DisposeCanRenderAs2D", tr_noop},
+        {"UnityEngine.Shader::Find", shader_find},
+        {"UnityEngine.Shader::TagToID", shader_name_to_id},
         {"UnityEngine.Shader::TagToID_Injected", shader_name_to_id},
+        {"UnityEngine.Shader::PropertyToID", shader_name_to_id},
         {"UnityEngine.Shader::PropertyToID_Injected", shader_name_to_id},
         {"UnityEngine.Shader::EnableKeyword_Injected", tr_noop},
         {"UnityEngine.Shader::DisableKeyword_Injected", tr_noop},
@@ -11698,8 +12096,11 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected", mpb_set_color},
         {"UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected", tr_noop},
         {"UnityEngine.MaterialPropertyBlock::SetTextureImpl_Injected", mpb_set_texture},
+        {"UnityEngine.Material::CreateWithShader", mat_create},
         {"UnityEngine.Material::CreateWithShader_Injected", mat_create},
+        {"UnityEngine.Material::CreateWithMaterial", mat_create},
         {"UnityEngine.Material::CreateWithMaterial_Injected", mat_create},
+        {"UnityEngine.Material::CreateWithString", mat_create},
         {"UnityEngine.Material::CreateWithString_Injected", mat_create},
         {"UnityEngine.Material::SetFloatImpl_Injected", mat_set_float},
         {"UnityEngine.Material::SetIntImpl_Injected", mat_set_int},
@@ -11719,6 +12120,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Material::GetVectorImpl_Injected", mat_get_color},
         {"UnityEngine.Material::GetFloatImpl_Injected", mat_get_float},
         {"UnityEngine.Material::GetIntImpl_Injected", mat_get_int},
+        {"UnityEngine.Material::GetTextureImpl", mat_get_texture_obj},
         {"UnityEngine.Material::GetTextureImpl_Injected", mat_get_texture},
         {"UnityEngine.Material::GetFirstPropertyNameIdByAttribute_Injected", mat_minus_one_i32},
         {"UnityEngine.Material::EnableKeyword_Injected", tr_noop},
@@ -11750,9 +12152,16 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Application::get_isBatchMode", app_get_is_editor},
         {"UnityEngine.Application::get_runInBackground", app_get_is_playing},
         {"UnityEngine.Application::set_runInBackground", tr_noop},
+        {"UnityEngine.Application::Quit", app_quit_noop},
+        {"UnityEngine.Application::get_targetFrameRate", app_get_target_fps},
+        {"UnityEngine.Application::set_targetFrameRate", tr_noop},
+        {"UnityEngine.Application::get_dataPath", app_get_data_path_str},
         {"UnityEngine.Application::get_dataPath_Injected", app_get_data_path},
+        {"UnityEngine.Application::get_streamingAssetsPath", app_get_streaming_path_str},
         {"UnityEngine.Application::get_streamingAssetsPath_Injected", app_get_streaming_path},
+        {"UnityEngine.Application::get_persistentDataPath", app_get_persistent_path_str},
         {"UnityEngine.Application::get_persistentDataPath_Injected", app_get_persistent_path},
+        {"UnityEngine.Application::get_temporaryCachePath", app_get_temp_path_str},
         {"UnityEngine.Application::get_temporaryCachePath_Injected", app_get_temp_path},
         {"UnityEngine.Bindings.BindingsAllocator::Free", bindings_free},
         {"UnityEngine.Audio.AudioMixer::FindMatchingGroups_Injected", mixer_find_groups},
@@ -11785,7 +12194,9 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Video.VideoPlayer::get_targetCameraAlpha_Injected", one_f32},
         {"UnityEngine.Video.VideoPlayer::set_targetMaterialRenderer_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::set_targetMaterialProperty_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::set_clip", tr_noop},
         {"UnityEngine.Video.VideoPlayer::set_clip_Injected", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::get_clip", null_obj},
         {"UnityEngine.Video.VideoPlayer::get_clip_Injected", null_ptr},
         {"UnityEngine.Video.VideoPlayer::set_url_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::set_playbackSpeed_Injected", tr_noop},
@@ -11874,6 +12285,7 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.TextAsset::get_bytes_Injected", text_get_bytes},
         {"UnityEngine.TextAsset::GetDataPtr_Injected", text_data_ptr},
         {"UnityEngine.TextAsset::GetDataSize_Injected", text_data_size},
+        {"UnityEngine.Resources::Load", resources_load},
         {"UnityEngine.ResourcesAPIInternal::Load", resources_load},
         {"UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected",
          resources_load_async_inj},
@@ -11981,6 +12393,8 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Renderer::set_sharedMaterial_Injected", rend_set_material},
         {"UnityEngine.Renderer::get_sharedMaterial_Injected", rend_get_material},
         {"UnityEngine.Renderer::SetMaterialArray_Injected", rend_set_material_array},
+        {"UnityEngine.MonoBehaviour::InvokeDelayed", tr_noop},
+        {"UnityEngine.Renderer::SetMaterial", rend_set_material},
         {"UnityEngine.Renderer::SetMaterial_Injected", rend_set_material},
         {"UnityEngine.Renderer::GetMaterial_Injected", rend_get_material},
         {"UnityEngine.Renderer::GetSharedMaterial_Injected", rend_get_material},
@@ -12120,6 +12534,13 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.AnimationClip::EnsureQuaternionContinuity_Injected", tr_noop},
         {"UnityEngine.AnimationClip::ClearCurves", tr_noop},
         {"UnityEngine.AnimationClip::ClearCurves_Injected", tr_noop},
+        {"UnityEngine.TextGenerator::Internal_Create", dummy_handle_ptr},
+        {"UnityEngine.Display::RelativeMouseAtImpl", display_relative_mouse_at},
+        {"UnityEngine.Input::GetAxis", shader_zero_f32},
+        {"UnityEngine.Input::GetAxisRaw", shader_zero_f32},
+        {"UnityEngine.Input::GetButtonDown", rt_false},
+        {"UnityEngine.Input::INTERNAL_get_mouseScrollDelta", legacy_scroll_delta},
+        {"UnityEngine.Input::INTERNAL_get_mousePosition", legacy_mouse_pos},
         {"UnityEngine.Input::get_mousePosition_Injected", legacy_mouse_pos},
         {"UnityEngine.Input::get_mouseScrollDelta_Injected", legacy_scroll_delta},
         {"UnityEngine.Input::GetMouseButton", legacy_mouse_btn},

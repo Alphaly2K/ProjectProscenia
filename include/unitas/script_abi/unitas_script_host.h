@@ -413,6 +413,13 @@ typedef struct unitas_script_host_vtable {
         size_t *out_length,
         size_t *out_elem_size
     );
+    /* Optional managed System.String allocation from a UTF-8 view (may be NULL). */
+    unitas_script_status_t (*create_string)(
+        unitas_script_host_t *host,
+        unitas_utf8_view_t utf8,
+        unitas_vm_object_t *out_string,
+        unitas_error_buf_t *out_err
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {
