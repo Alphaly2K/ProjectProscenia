@@ -1441,13 +1441,16 @@ int main(int argc, char** argv) {
                     std::unordered_map<const unitas::NativeAssetObject*, unitas::Vec2> pref_memo;
                     auto measure_preferred = [&](auto&& fn, const unitas::NativeAssetObject* go,
                                                  const unitas::Rect& fallback_rect,
-                                                 int depth) -> unitas::Vec2 {
+                                                 int depth,
+                                                 bool allow_child_fallback = true) -> unitas::Vec2 {
                         if (!go || !go->active_self || depth > 20 || !go->transform ||
                             go->transform->class_id != 224) {
                             return unitas::Vec2{0.0f, 0.0f};
                         }
-                        if (auto it = pref_memo.find(go); it != pref_memo.end()) {
-                            return it->second;
+                        if (allow_child_fallback) {
+                            if (auto it = pref_memo.find(go); it != pref_memo.end()) {
+                                return it->second;
+                            }
                         }
                         const auto* tr = go->transform;
                         const unitas::LayoutElementSpec le = get_layout_elem(go);
@@ -1548,7 +1551,7 @@ int main(int argc, char** argv) {
                             ph = (!stretched_y && tr->size_delta.y > 1.0f)
                                      ? std::max(nat.height, tsz.y)
                                      : tsz.y;
-                        } else {
+                        } else if (allow_child_fallback) {
                             float max_cw = 0.0f, max_ch = 0.0f;
                             bool has_child = false;
                             for (const auto* ch_tr : tr->children) {
@@ -1558,7 +1561,7 @@ int main(int argc, char** argv) {
                                 }
                                 has_child = true;
                                 const unitas::Vec2 cs =
-                                    fn(fn, ch_tr->owner_go, fallback_rect, depth + 1);
+                                    fn(fn, ch_tr->owner_go, fallback_rect, depth + 1, true);
                                 max_cw = std::max(max_cw, cs.x);
                                 max_ch = std::max(max_ch, cs.y);
                             }
@@ -1579,7 +1582,9 @@ int main(int argc, char** argv) {
                             if (le.min_height >= 0.0f) ph = std::max(ph, le.min_height * ui_scale);
                         }
                         const unitas::Vec2 result{std::max(0.0f, pw), std::max(0.0f, ph)};
-                        pref_memo.emplace(go, result);
+                        if (allow_child_fallback) {
+                            pref_memo.emplace(go, result);
+                        }
                         return result;
                     };
 
@@ -1680,9 +1685,12 @@ int main(int argc, char** argv) {
                         unitas::Rect rect =
                             override_rect ? *override_rect : compute_rect(tr, parent_rect);
                         // Apply ContentSizeFitter (or zero-sized LayoutGroup fallback) around pivot.
+                        // In Unity UGUI, ContentSizeFitter queries enabled ILayoutElements on the
+                        // same GameObject only (never recursing into children without a LayoutGroup).
                         if (active_layout || fit_h != 0 || fit_v != 0) {
                             const unitas::Vec2 pref =
-                                measure_preferred(measure_preferred, go, parent_rect, depth);
+                                measure_preferred(measure_preferred, go, parent_rect, depth,
+                                                  /*allow_child_fallback=*/false);
                             if ((fit_h != 0 || (active_layout && rect.width < 1.0f)) &&
                                 pref.x > 0.5f) {
                                 const float dw = pref.x - rect.width;
