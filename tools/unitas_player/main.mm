@@ -20,6 +20,10 @@
 #include "unitas/audio/av_audio_backend.hpp"
 #endif
 
+#if defined(UNITAS_HAS_OPUS)
+#include "ogg_opus_decoder.hpp"
+#endif
+
 #if defined(UNITAS_HAS_STB_VORBIS)
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
@@ -1183,6 +1187,47 @@ int main(int argc, char** argv) {
             view.metalLayer.contentsScale > 0.0 ? view.metalLayer.contentsScale : 1.0;
         const uint32_t fb_w = static_cast<uint32_t>(static_cast<CGFloat>(win_w) * scale);
         const uint32_t fb_h = static_cast<uint32_t>(static_cast<CGFloat>(win_h) * scale);
+        const NSWindowStyleMask windowed_style =
+            (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable);
+        int32_t last_applied_fs_mode = 3;
+        NSRect saved_windowed_frame = window.frame;
+        obj_bridge.set_screen_mode_callback(
+            [&](int32_t req_w, int32_t req_h, int32_t fs_mode) {
+                std::printf("[SCREEN] SetResolution %dx%d mode=%d\n", req_w, req_h, fs_mode);
+                if (max_frames > 0) {
+                    // Keep automated verification runs from seizing the display with fullscreen.
+                    return;
+                }
+                NSScreen* scr = window.screen ? window.screen : [NSScreen mainScreen];
+                if (fs_mode != 3) {
+                    if (last_applied_fs_mode == 3) {
+                        saved_windowed_frame = window.frame;
+                    }
+                    window.styleMask = NSWindowStyleMaskBorderless;
+                    window.level = (fs_mode == 0) ? NSMainMenuWindowLevel + 1 : NSNormalWindowLevel;
+                    if (scr) {
+                        [window setFrame:scr.frame display:YES];
+                    }
+                } else {
+                    window.level = NSNormalWindowLevel;
+                    window.styleMask = windowed_style;
+                    const NSSize vis = scr ? scr.visibleFrame.size : NSMakeSize(1920, 1080);
+                    const CGFloat max_pt_w = std::max<CGFloat>(320.0, vis.width);
+                    const CGFloat max_pt_h = std::max<CGFloat>(240.0, vis.height);
+                    // Preserve requested aspect ratio while clamping logical points to screen.
+                    CGFloat pt_w = static_cast<CGFloat>(req_w > 0 ? req_w : 1280);
+                    CGFloat pt_h = static_cast<CGFloat>(req_h > 0 ? req_h : 720);
+                    const CGFloat fit = std::min({1.0, max_pt_w / pt_w, max_pt_h / pt_h});
+                    pt_w = std::round(pt_w * fit);
+                    pt_h = std::round(pt_h * fit);
+                    if (last_applied_fs_mode != 3 && saved_windowed_frame.size.width > 0.0) {
+                        [window setFrame:saved_windowed_frame display:YES];
+                    }
+                    [window setContentSize:NSMakeSize(pt_w, pt_h)];
+                    [window center];
+                }
+                last_applied_fs_mode = fs_mode;
+            });
 
         unitas::MetalRenderBackend metal;
         if (auto r = metal.initialize(fb_w, fb_h); !r) {
@@ -1280,6 +1325,17 @@ int main(int argc, char** argv) {
             }
         };
         unitas_leanclr_set_image_decoder(decode_image_appkit);
+#if defined(UNITAS_HAS_OPUS)
+        const unitas_opus_decoder_ops_t opus_ops{
+            unitas::ogg_opus_load,
+            unitas::ogg_opus_info,
+            unitas::ogg_opus_read,
+            unitas::ogg_opus_seek,
+            unitas::ogg_opus_free,
+        };
+        unitas_leanclr_set_opus_decoder(&opus_ops);
+        std::printf("[AUDIO] Ogg Opus decoder enabled\n");
+#endif
         obj_bridge.set_image_decode_callback(
             [decode_image_appkit](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w,
                                   uint32_t& out_h, std::vector<uint8_t>& out_rgba) -> bool {
@@ -1345,17 +1401,85 @@ int main(int argc, char** argv) {
         uint64_t audio_play_events = 0;
         uint64_t audio_voices_started = 0;
         std::unordered_map<int32_t, uint64_t> source_voices;
+        struct ActiveAudioStream {
+            uint64_t voice_id = 0;
+            const unitas::NativeAssetObject* clip = nullptr;
+            uint32_t channels = 2;
+        };
+        std::unordered_map<int32_t, ActiveAudioStream> active_streams;
+        std::vector<float> stream_scratch;
 
         obj_bridge.set_audio_play_callback(
             [&](const unitas::NativeAssetObject& src, const unitas::NativeAssetObject& clip,
                 bool loop, float volume, bool one_shot) {
                 ++audio_play_events;
                 std::printf("[AUDIO] play clip=\"%s\" (%s#%lld) len=%.2fs %dHz %dch "
-                            "loop=%d vol=%.2f one_shot=%d\n",
+                            "loop=%d vol=%.2f one_shot=%d stream=%d\n",
                             clip.name_utf8.c_str(), clip.file_key.c_str(),
                             static_cast<long long>(clip.path_id), clip.audio_length,
                             clip.audio_frequency, clip.audio_channels, loop ? 1 : 0, volume,
-                            one_shot ? 1 : 0);
+                            one_shot ? 1 : 0, clip.audio_is_stream ? 1 : 0);
+#if defined(UNITAS_HAS_AVAUDIO)
+                if (audio_ready && clip.file_key.empty() && clip.audio_is_stream &&
+                    clip.audio_frequency > 0 && clip.audio_channels > 0) {
+                    if (!one_shot) {
+                        if (auto prev = source_voices.find(src.instance_id);
+                            prev != source_voices.end()) {
+                            audio.stop_voice(prev->second);
+                            source_voices.erase(prev);
+                        }
+                        if (auto prev_s = active_streams.find(src.instance_id);
+                            prev_s != active_streams.end()) {
+                            audio.stop_voice(prev_s->second.voice_id);
+                            active_streams.erase(prev_s);
+                        }
+                    }
+                    const float eff_gain = silent ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
+                    auto vr = audio.create_pcm_stream(static_cast<uint32_t>(clip.audio_frequency),
+                                                      static_cast<uint32_t>(clip.audio_channels),
+                                                      eff_gain);
+                    if (vr && vr.value() != 0u) {
+                        const uint64_t vid = vr.value();
+                        uint32_t prefilled = 0;
+                        float peak = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t free_f = audio.stream_free_frames(vid);
+                            if (free_f < 4096u) break;
+                            if (!obj_bridge.invoke_audio_pcm_reader(host, clip, 4096u,
+                                                                    stream_scratch) ||
+                                stream_scratch.empty()) {
+                                break;
+                            }
+                            for (float sample_f : stream_scratch) {
+                                const float a = std::fabs(sample_f);
+                                if (a > peak) peak = a;
+                            }
+                            audio.push_pcm_stream_f32(vid, stream_scratch);
+                            prefilled += static_cast<uint32_t>(
+                                stream_scratch.size() / static_cast<size_t>(clip.audio_channels));
+                        }
+                        if (prefilled > 0u) {
+                            ++audio_voices_started;
+                            if (src.instance_id != 0) {
+                                active_streams[src.instance_id] = ActiveAudioStream{
+                                    vid, &clip, static_cast<uint32_t>(clip.audio_channels)};
+                            }
+                            std::printf("[AUDIO] started stream voice=%llu %dHz %dch "
+                                        "prefilled=%u peak=%.3f gain=%.2f\n",
+                                        static_cast<unsigned long long>(vid), clip.audio_frequency,
+                                        clip.audio_channels, prefilled, peak, eff_gain);
+                        } else {
+                            audio.stop_voice(vid);
+                            std::printf("[AUDIO] stream prefill returned empty for \"%s\"\n",
+                                        clip.name_utf8.c_str());
+                        }
+                    } else if (!vr) {
+                        std::printf("[AUDIO] create_pcm_stream failed: %s\n",
+                                    vr.error().message.c_str());
+                    }
+                    return;
+                }
+#endif
 #if defined(UNITAS_HAS_AVAUDIO) && defined(UNITAS_HAS_STB_VORBIS)
                 if (!audio_ready || clip.file_key.empty() || clip.path_id == 0) return;
                 auto sf_r = assets.load_file(clip.file_key);
@@ -1451,13 +1575,24 @@ int main(int argc, char** argv) {
                 source_voices.erase(it);
                 std::printf("[AUDIO] stopped source=%d\n", src.instance_id);
             }
+            if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
+#if defined(UNITAS_HAS_AVAUDIO)
+                if (audio_ready) audio.stop_voice(it->second.voice_id);
+#endif
+                active_streams.erase(it);
+                std::printf("[AUDIO] stopped stream source=%d\n", src.instance_id);
+            }
         });
         obj_bridge.set_audio_volume_callback(
             [&](const unitas::NativeAssetObject& src, float effective_volume) {
 #if defined(UNITAS_HAS_AVAUDIO)
                 if (!audio_ready || silent) return;
+                const float g = std::clamp(effective_volume, 0.0f, 1.0f);
                 if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
-                    audio.set_voice_gain(it->second, std::clamp(effective_volume, 0.0f, 1.0f));
+                    audio.set_voice_gain(it->second, g);
+                }
+                if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
+                    audio.set_voice_gain(it->second.voice_id, g);
                 }
 #else
                 (void)src;
@@ -1943,6 +2078,12 @@ int main(int argc, char** argv) {
                         failed_textures.insert(key);
                         return nullptr;
                     }
+                    if (ref_r.value().object && ref_r.value().object->class_id != 28) {
+                        // RenderTexture (class_id=84) and other non-Texture2D refs do not carry
+                        // serialized Texture2D image metadata; skip silently without [TEX-FAIL].
+                        failed_textures.insert(key);
+                        return nullptr;
+                    }
                     auto meta_r = unitas::decode_texture2d_meta(
                         ref_r.value().payload, sf_r.value()->file.unity_version,
                         sf_r.value()->file.header.big_endian);
@@ -2017,7 +2158,23 @@ int main(int argc, char** argv) {
                 tex_queue.clear();
 
 #if defined(UNITAS_HAS_AVAUDIO)
-                if (audio_ready) audio.update(dt);
+                if (audio_ready) {
+                    for (const auto& [src_id, st] : active_streams) {
+                        (void)src_id;
+                        if (!st.clip) continue;
+                        for (int k = 0; k < 2; ++k) {
+                            const uint32_t free_f = audio.stream_free_frames(st.voice_id);
+                            if (free_f < 4096u) break;
+                            if (!obj_bridge.invoke_audio_pcm_reader(host, *st.clip, 4096u,
+                                                                    stream_scratch) ||
+                                stream_scratch.empty()) {
+                                break;
+                            }
+                            audio.push_pcm_stream_f32(st.voice_id, stream_scratch);
+                        }
+                    }
+                    audio.update(dt);
+                }
 #endif
 
                 metal.resize(cur_w, cur_h);

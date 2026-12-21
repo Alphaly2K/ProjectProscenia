@@ -420,6 +420,13 @@ typedef struct unitas_script_host_vtable {
         unitas_vm_object_t *out_string,
         unitas_error_buf_t *out_err
     );
+    /* Optional managed zero-initialized float[] allocation (may be NULL). */
+    unitas_script_status_t (*create_float_array)(
+        unitas_script_host_t *host,
+        size_t length,
+        unitas_vm_object_t *out_array,
+        unitas_error_buf_t *out_err
+    );
 } unitas_script_host_vtable_t;
 
 struct unitas_script_host {

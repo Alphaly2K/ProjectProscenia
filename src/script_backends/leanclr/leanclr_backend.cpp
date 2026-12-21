@@ -782,9 +782,18 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
 }
 
 static unitas_image_decode_fn g_host_image_decoder = nullptr;
+static unitas_opus_decoder_ops_t g_host_opus_ops{};
 
 extern "C" void unitas_leanclr_set_image_decoder(unitas_image_decode_fn fn) {
     g_host_image_decoder = fn;
+}
+
+extern "C" void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t* ops) {
+    if (ops) {
+        g_host_opus_ops = *ops;
+    } else {
+        std::memset(&g_host_opus_ops, 0, sizeof(g_host_opus_ops));
+    }
 }
 
 void posix_win32_noop_void(LeanclrMethodPointer, const LeanclrMethodInfo*,
@@ -903,6 +912,104 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("WebP::decodewebp", nullptr, webp_decode_inv);
     leanclr_register_pinvoke_func("aokanaproc::decodewebp", nullptr, webp_decode_inv);
     leanclr_register_pinvoke_func("aokanaproc.dll::decodewebp", nullptr, webp_decode_inv);
+    auto opdec_load_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject* ret,
+                             LeanclrException**) {
+        void* handle = nullptr;
+        if (g_host_opus_ops.load && args) {
+            size_t off = 0;
+            void* data = nullptr;
+            int32_t len = 0;
+            leanclr_get_argument(args, &off, &data, sizeof(data));
+            leanclr_get_argument(args, &off, &len, sizeof(len));
+            if (data && len > 0) {
+                handle = g_host_opus_ops.load(static_cast<const uint8_t*>(data), len);
+            }
+        }
+        if (ret) leanclr_set_return_value(ret, &handle, sizeof(handle));
+    };
+    auto opdec_info_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject* ret,
+                             LeanclrException**) {
+        int32_t ok = 0;
+        if (g_host_opus_ops.info && args) {
+            size_t off = 0;
+            void* handle = nullptr;
+            int32_t* out_samples = nullptr;
+            int32_t* out_freq = nullptr;
+            int32_t* out_ch = nullptr;
+            leanclr_get_argument(args, &off, &handle, sizeof(handle));
+            leanclr_get_argument(args, &off, &out_samples, sizeof(out_samples));
+            leanclr_get_argument(args, &off, &out_freq, sizeof(out_freq));
+            leanclr_get_argument(args, &off, &out_ch, sizeof(out_ch));
+            if (handle) {
+                ok = g_host_opus_ops.info(handle, out_samples, out_freq, out_ch);
+            }
+        }
+        if (ret) leanclr_set_return_value(ret, &ok, sizeof(ok));
+    };
+    auto opdec_read_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject* ret,
+                             LeanclrException**) {
+        int32_t read_frames = 0;
+        if (g_host_opus_ops.read && args) {
+            size_t off = 0;
+            void* handle = nullptr;
+            void* pcm_ptr = nullptr;
+            int32_t max_samples = 0;
+            leanclr_get_argument(args, &off, &handle, sizeof(handle));
+            leanclr_get_argument(args, &off, &pcm_ptr, sizeof(pcm_ptr));
+            leanclr_get_argument(args, &off, &max_samples, sizeof(max_samples));
+            if (handle && pcm_ptr && max_samples > 0) {
+                read_frames =
+                    g_host_opus_ops.read(handle, static_cast<float*>(pcm_ptr), max_samples);
+            }
+        }
+        if (ret) leanclr_set_return_value(ret, &read_frames, sizeof(read_frames));
+    };
+    auto opdec_seek_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject* ret,
+                             LeanclrException**) {
+        int32_t ok = 0;
+        if (g_host_opus_ops.seek && args) {
+            size_t off = 0;
+            void* handle = nullptr;
+            int32_t pos = 0;
+            leanclr_get_argument(args, &off, &handle, sizeof(handle));
+            leanclr_get_argument(args, &off, &pos, sizeof(pos));
+            if (handle) {
+                ok = g_host_opus_ops.seek(handle, pos);
+            }
+        }
+        if (ret) leanclr_set_return_value(ret, &ok, sizeof(ok));
+    };
+    auto opdec_free_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject*,
+                             LeanclrException**) {
+        if (g_host_opus_ops.free_handle && args) {
+            size_t off = 0;
+            void* handle = nullptr;
+            leanclr_get_argument(args, &off, &handle, sizeof(handle));
+            if (handle) {
+                g_host_opus_ops.free_handle(handle);
+            }
+        }
+    };
+    leanclr_register_pinvoke_func("OpusStream::opdec_load", nullptr, opdec_load_inv);
+    leanclr_register_pinvoke_func("aokanaproc::opdec_load", nullptr, opdec_load_inv);
+    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_load", nullptr, opdec_load_inv);
+    leanclr_register_pinvoke_func("OpusStream::opdec_info", nullptr, opdec_info_inv);
+    leanclr_register_pinvoke_func("aokanaproc::opdec_info", nullptr, opdec_info_inv);
+    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_info", nullptr, opdec_info_inv);
+    leanclr_register_pinvoke_func("OpusStream::opdec_read", nullptr, opdec_read_inv);
+    leanclr_register_pinvoke_func("aokanaproc::opdec_read", nullptr, opdec_read_inv);
+    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_read", nullptr, opdec_read_inv);
+    leanclr_register_pinvoke_func("OpusStream::opdec_seek", nullptr, opdec_seek_inv);
+    leanclr_register_pinvoke_func("aokanaproc::opdec_seek", nullptr, opdec_seek_inv);
+    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_seek", nullptr, opdec_seek_inv);
+    leanclr_register_pinvoke_func("OpusStream::opdec_free", nullptr, opdec_free_inv);
+    leanclr_register_pinvoke_func("aokanaproc::opdec_free", nullptr, opdec_free_inv);
+    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_free", nullptr, opdec_free_inv);
     // Optional runtime-loaded native Steamworks C library (never vendored or bypassed).
     // When UNITAS_STEAM_API_DYLIB is set (e.g. to a user's installed libsteam_api.dylib),
     // forward SteamAPI_* calls directly to Valve's real library + running Steam client.
@@ -1928,6 +2035,34 @@ unitas_script_status_t lc_create_string(unitas_script_host_t* host, unitas_utf8_
     return UNITAS_SCRIPT_OK;
 }
 
+unitas_script_status_t lc_create_float_array(unitas_script_host_t* host, size_t length,
+                                             unitas_vm_object_t* out_array,
+                                             unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_array) {
+        set_err(out_err, "invalid arguments to leanclr create_float_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* single_klass = leanclr::vm::Class::get_corlib_types().cls_single;
+    if (!single_klass) {
+        set_err(out_err, "corlib System.Single class unavailable");
+        return UNITAS_SCRIPT_ERR_INTERNAL;
+    }
+    auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
+        single_klass, static_cast<int32_t>(length), "lc_create_float_array");
+    if (arr_r.is_err() || !arr_r.unwrap()) {
+        set_err(out_err, "leanclr float[] allocation failed");
+        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    }
+    auto* arr = arr_r.unwrap();
+    if (length > 0) {
+        std::memset(leanclr::vm::Array::get_array_data_start_as<float>(arr), 0,
+                    length * sizeof(float));
+    }
+    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return UNITAS_SCRIPT_OK;
+}
+
 unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
                                               const unitas_utf8_view_t* items, size_t count,
                                               unitas_vm_object_t* out_array,
@@ -2678,6 +2813,7 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_get_field_bytes,
     lc_get_array_data,
     lc_create_string,
+    lc_create_float_array,
 };
 
 unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,

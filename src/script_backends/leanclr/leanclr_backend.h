@@ -28,6 +28,17 @@ typedef int (*unitas_image_decode_fn)(
 );
 void unitas_leanclr_set_image_decoder(unitas_image_decode_fn fn);
 
+/* Optional host-provided Opus stream decoder for native plugin compatibility shims
+ * (e.g. opdec_load / opdec_info / opdec_read / opdec_seek / opdec_free). */
+typedef struct unitas_opus_decoder_ops {
+    void *(*load)(const uint8_t *data, int32_t len);
+    int32_t (*info)(void *handle, int32_t *out_samples, int32_t *out_freq, int32_t *out_channels);
+    int32_t (*read)(void *handle, float *out_pcm, int32_t max_samples);
+    int32_t (*seek)(void *handle, int32_t sample_pos);
+    void (*free_handle)(void *handle);
+} unitas_opus_decoder_ops_t;
+void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t *ops);
+
 #ifdef __cplusplus
 }
 #endif

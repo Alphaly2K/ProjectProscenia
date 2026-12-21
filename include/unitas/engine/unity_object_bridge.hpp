@@ -76,6 +76,9 @@ struct NativeAssetObject {
     float audio_time = 0.0f;
     bool audio_playing = false;
     bool audio_mute = false;
+    bool audio_is_stream = false;
+    mutable unitas_vm_gc_handle_t audio_pcm_buf_gc = UNITAS_VM_HANDLE_NULL;
+    mutable uint32_t audio_pcm_buf_len = 0;
     bool vp_prepared = false;
     bool vp_playing = false;
     bool vp_paused = false;
@@ -202,6 +205,11 @@ public:
     void awaken_instantiated_behaviours(unitas_script_host_t* host);
     // Invokes OnApplicationQuit() on active non-template MonoBehaviours at shutdown.
     void invoke_application_quit(unitas_script_host_t* host);
+    // Pulls interleaved float32 PCM samples from an AudioClip created with PCMReaderCallback.
+    [[nodiscard]] bool invoke_audio_pcm_reader(unitas_script_host_t* host,
+                                               const NativeAssetObject& clip,
+                                               uint32_t frame_count,
+                                               std::vector<float>& out_interleaved) const;
     // Steps active StartCoroutine() IEnumerators once per frame (Unity coroutine semantics).
     void tick_coroutines(unitas_script_host_t* host, float delta_seconds = 1.0f / 60.0f);
     // Invokes Update() on materialized active non-template MonoBehaviour instances.
@@ -327,12 +335,17 @@ public:
 
     using AudioVolumeCallback =
         std::function<void(const NativeAssetObject& source, float effective_volume)>;
+    using ScreenModeCallback =
+        std::function<void(int32_t width, int32_t height, int32_t fullscreen_mode)>;
     using ImageDecodeCallback = std::function<bool(const uint8_t* raw_data, size_t raw_len,
                                                    uint32_t& out_w, uint32_t& out_h,
                                                    std::vector<uint8_t>& out_rgba)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
+    void set_screen_mode_callback(ScreenModeCallback cb) { screen_mode_cb_ = std::move(cb); }
+    void set_fullscreen_mode(int32_t mode) noexcept { fullscreen_mode_ = mode; }
+    [[nodiscard]] int32_t fullscreen_mode() const noexcept { return fullscreen_mode_; }
     void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
     void set_image_decode_callback(ImageDecodeCallback cb) { image_decode_cb_ = std::move(cb); }
 
@@ -370,6 +383,8 @@ private:
     unitas_vm_class_t cls_audio_mixer_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_audio_mixer_group_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_audio_clip_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_audio_source_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_audio_listener_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_renderer_ = UNITAS_VM_HANDLE_NULL;
@@ -502,6 +517,7 @@ private:
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
     AudioVolumeCallback audio_volume_cb_;
+    ScreenModeCallback screen_mode_cb_;
     TextureBoundCallback texture_bound_cb_;
     ImageDecodeCallback image_decode_cb_;
     std::unordered_map<std::string, int32_t> prefs_int_;
@@ -509,6 +525,7 @@ private:
     std::unordered_map<std::string, std::string> prefs_str_;
     int32_t screen_width_ = 1280;
     int32_t screen_height_ = 720;
+    int32_t fullscreen_mode_ = 3; // FullScreenMode.Windowed
     struct InputState {
         float mouse_x = 0.0f;
         float mouse_y = 0.0f;

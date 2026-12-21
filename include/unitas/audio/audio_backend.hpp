@@ -31,6 +31,23 @@ public:
         (void)buffer;
         return Result<uint64_t>::ok(0u);
     }
+    // Optional pull-based float32 interleaved PCM streaming voice (for AudioClip.Create streams).
+    [[nodiscard]] virtual Result<uint64_t> create_pcm_stream(uint32_t sample_rate,
+                                                             uint32_t channels, float gain) {
+        (void)sample_rate;
+        (void)channels;
+        (void)gain;
+        return Result<uint64_t>::ok(0u);
+    }
+    [[nodiscard]] virtual uint32_t stream_free_frames(uint64_t voice_id) const noexcept {
+        (void)voice_id;
+        return 0u;
+    }
+    virtual void push_pcm_stream_f32(uint64_t voice_id,
+                                     std::span<const float> interleaved_samples) {
+        (void)voice_id;
+        (void)interleaved_samples;
+    }
     virtual void set_voice_gain(uint64_t voice_id, float gain) {
         (void)voice_id;
         (void)gain;
