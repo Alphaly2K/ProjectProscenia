@@ -31,6 +31,16 @@ enum class BlendMode : uint8_t {
     Alpha = 0,
     Additive = 1,
     Multiply = 2,
+    Screen = 3,
+};
+
+struct Draw2DOptions {
+    BlendMode blend = BlendMode::Alpha;
+    Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
+    Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
+    bool premultiplied_texture = false;
+    TextureHandle mask_texture = kNullTextureHandle;
+    bool invert_mask = false;
 };
 
 struct Vertex2D {
@@ -53,9 +63,28 @@ public:
 
     [[nodiscard]] virtual Result<TextureHandle> create_texture_rgba8(
         uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) = 0;
+    // Optional offscreen render target usable as a texture handle (single_channel=true for masks).
+    [[nodiscard]] virtual Result<TextureHandle> create_render_target(
+        uint32_t width, uint32_t height, bool single_channel = false) {
+        (void)width;
+        (void)height;
+        (void)single_channel;
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported,
+                                           "create_render_target not supported by backend");
+    }
     virtual void destroy_texture(TextureHandle handle) = 0;
 
     virtual void begin_frame(const FrameClearParams& clear) = 0;
+    // Optional offscreen pass redirection within the active frame (restored via end_render_target).
+    [[nodiscard]] virtual bool begin_render_target(TextureHandle target,
+                                                   bool clear_color = true,
+                                                   const Color& clear = {0.0f, 0.0f, 0.0f, 0.0f}) {
+        (void)target;
+        (void)clear_color;
+        (void)clear;
+        return false;
+    }
+    virtual void end_render_target() {}
     virtual void draw_quad(const QuadDrawCmd& cmd) = 0;
     // Optional indexed 2D triangle list submission in pixel space (origin top-left).
     virtual void draw_indexed_triangles(TextureHandle texture, std::span<const Vertex2D> vertices,
@@ -65,6 +94,13 @@ public:
         (void)vertices;
         (void)indices;
         (void)blend;
+    }
+    // Extended indexed 2D triangle submission with multiply/screen color and optional mask texture.
+    virtual void draw_indexed_triangles_ex(TextureHandle texture,
+                                           std::span<const Vertex2D> vertices,
+                                           std::span<const uint32_t> indices,
+                                           const Draw2DOptions& opts) {
+        draw_indexed_triangles(texture, vertices, indices, opts.blend);
     }
     // Optional clip rectangle in pixels (origin top-left); nullptr resets to full framebuffer.
     virtual void set_scissor_rect(const Rect* rect) { (void)rect; }
