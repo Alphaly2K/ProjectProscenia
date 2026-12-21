@@ -161,6 +161,19 @@ struct SpriteRendererAsset {
     bool flip_y = false;
 };
 
+struct MaterialTexEnv {
+    std::string name;
+    PPtr texture;
+    Vec2 scale{1.0f, 1.0f};
+    Vec2 offset{0.0f, 0.0f};
+};
+
+struct MaterialAsset {
+    std::string name;
+    PPtr shader;
+    std::vector<MaterialTexEnv> tex_envs;
+};
+
 struct BuildSettingsAsset {
     std::vector<std::string> scenes;
 };
@@ -187,6 +200,9 @@ struct ResourceManagerAsset {
                                                 bool big_endian = false);
 [[nodiscard]] Result<SpriteRendererAsset> decode_sprite_renderer(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
+[[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
+                                                    const UnityVersion& version,
+                                                    bool big_endian = false);
 [[nodiscard]] Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
                                                                bool big_endian = false);
 [[nodiscard]] Result<ResourceManagerAsset> decode_resource_manager(

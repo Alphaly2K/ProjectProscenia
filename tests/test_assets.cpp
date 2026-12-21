@@ -807,4 +807,67 @@ void register_asset_tests() {
         // Calling again must be a no-op.
         UNITAS_EXPECT(unitas::synthesize_dxbc_rdef(patched).size() == patched.size());
     });
+
+    unitas::test::register_test("assets.decode_material_tex_envs", [] {
+        auto push_f32_le = [](std::vector<uint8_t>& buf, float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            push_u32_le(buf, u);
+        };
+        auto build_mat = [&](bool split_kw) {
+            std::vector<uint8_t> buf;
+            push_aligned_str(buf, "TestMat");
+            push_i32_le(buf, 0);          // m_Shader.fileID
+            push_u64_le(buf, 77u);        // m_Shader.pathID
+            if (split_kw) {
+                push_u32_le(buf, 1u);
+                push_aligned_str(buf, "UNITY_UI_CLIP_RECT");
+                push_u32_le(buf, 0u);
+            } else {
+                push_aligned_str(buf, "LEGACY_KW");
+            }
+            push_u32_le(buf, 4u);         // m_LightmapFlags
+            push_u8(buf, 0u);             // m_EnableInstancingVariants
+            push_u8(buf, 0u);             // m_DoubleSidedGI
+            push_u8(buf, 0u);             // align pad
+            push_u8(buf, 0u);
+            push_i32_le(buf, -1);         // m_CustomRenderQueue
+            push_u32_le(buf, 0u);         // stringTagMap
+            push_u32_le(buf, 0u);         // disabledShaderPasses
+            push_u32_le(buf, 1u);         // m_TexEnvs count
+            push_aligned_str(buf, "_MainTex");
+            push_i32_le(buf, 0);          // fileID
+            push_u64_le(buf, 232u);       // pathID
+            push_f32_le(buf, 2.0f);       // scale.x
+            push_f32_le(buf, 3.0f);       // scale.y
+            push_f32_le(buf, 0.25f);      // offset.x
+            push_f32_le(buf, 0.5f);       // offset.y
+            return buf;
+        };
+        auto v6 = unitas::UnityVersion::parse("6000.3.11f1");
+        auto v2020 = unitas::UnityVersion::parse("2020.3.48f1");
+        UNITAS_EXPECT(v6.has_value() && v2020.has_value());
+        auto m6 = unitas::decode_material(build_mat(true), v6.value());
+        UNITAS_EXPECT(m6.has_value());
+        if (m6) {
+            UNITAS_EXPECT(m6.value().name == "TestMat");
+            UNITAS_EXPECT(m6.value().shader.path_id == 77);
+            UNITAS_EXPECT(m6.value().tex_envs.size() == 1u);
+            if (m6.value().tex_envs.size() == 1u) {
+                const auto& te = m6.value().tex_envs[0];
+                UNITAS_EXPECT(te.name == "_MainTex");
+                UNITAS_EXPECT(te.texture.path_id == 232);
+                UNITAS_EXPECT(te.scale.x == 2.0f && te.scale.y == 3.0f);
+                UNITAS_EXPECT(te.offset.x == 0.25f && te.offset.y == 0.5f);
+            }
+        }
+        auto m20 = unitas::decode_material(build_mat(false), v2020.value());
+        UNITAS_EXPECT(m20.has_value());
+        if (m20) {
+            UNITAS_EXPECT(m20.value().tex_envs.size() == 1u);
+            if (m20.value().tex_envs.size() == 1u) {
+                UNITAS_EXPECT(m20.value().tex_envs[0].texture.path_id == 232);
+            }
+        }
+    });
 }

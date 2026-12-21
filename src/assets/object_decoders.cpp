@@ -706,6 +706,89 @@ Result<AudioClipMeta> decode_audio_clip_meta(std::span<const uint8_t> payload, b
     return Result<AudioClipMeta>::ok(std::move(out));
 }
 
+Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
+                                      const UnityVersion& version, bool big_endian) {
+    // Public Unity Material (class_id 21) serialized layout (verified black-box on Unity 6000.3):
+    //   m_Name, m_Shader(PPtr), keywords (vector<string>*2 on 2021.2+, string before),
+    //   m_LightmapFlags(u32), m_EnableInstancingVariants(bool), m_DoubleSidedGI(bool), align(4),
+    //   m_CustomRenderQueue(i32), stringTagMap(vector<pair<string,string>>),
+    //   disabledShaderPasses(vector<string>), m_SavedProperties.m_TexEnvs(vector<pair<string,TexEnv>>).
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    MaterialAsset out;
+    auto name_r = r.read_aligned_string();
+    auto shader_r = read_pptr(r);
+    if (!name_r || !shader_r) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError, "Truncated Material header");
+    }
+    out.name = std::move(name_r.value());
+    out.shader = shader_r.value();
+
+    const bool has_split_keywords =
+        (version.major > 2021) || (version.major == 2021 && version.minor >= 2);
+    if (has_split_keywords) {
+        for (int pass = 0; pass < 2; ++pass) {
+            auto kw_cnt = r.read_u32();
+            if (!kw_cnt || kw_cnt.value() > 10000u) {
+                return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                                   "Invalid Material keyword count");
+            }
+            for (uint32_t i = 0; i < kw_cnt.value(); ++i) {
+                if (!r.read_aligned_string()) {
+                    return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                                       "Truncated Material keyword");
+                }
+            }
+        }
+    } else if (!r.read_aligned_string()) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                           "Truncated Material shader keywords");
+    }
+
+    if (!r.read_u32() || !read_bool(r) || !read_bool(r) || !r.align(4u) || !r.read_i32()) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                           "Truncated Material flags/queue");
+    }
+    auto tag_cnt = r.read_u32();
+    if (!tag_cnt || tag_cnt.value() > 10000u) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError, "Invalid Material tag count");
+    }
+    for (uint32_t i = 0; i < tag_cnt.value(); ++i) {
+        if (!r.read_aligned_string() || !r.read_aligned_string()) {
+            return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated Material tag entry");
+        }
+    }
+    auto pass_cnt = r.read_u32();
+    if (!pass_cnt || pass_cnt.value() > 10000u) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                           "Invalid Material disabled pass count");
+    }
+    for (uint32_t i = 0; i < pass_cnt.value(); ++i) {
+        if (!r.read_aligned_string()) {
+            return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated Material disabled pass");
+        }
+    }
+    auto tex_cnt = r.read_u32();
+    if (!tex_cnt || tex_cnt.value() > 10000u) {
+        return Result<MaterialAsset>::fail(ErrorCode::FormatError, "Invalid Material TexEnv count");
+    }
+    out.tex_envs.reserve(tex_cnt.value());
+    for (uint32_t i = 0; i < tex_cnt.value(); ++i) {
+        auto tn = r.read_aligned_string();
+        auto pp = read_pptr(r);
+        auto sc = read_vec2(r);
+        auto of = read_vec2(r);
+        if (!tn || !pp || !sc || !of) {
+            return Result<MaterialAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated Material TexEnv entry");
+        }
+        out.tex_envs.push_back(MaterialTexEnv{std::move(tn.value()), pp.value(), sc.value(),
+                                              of.value()});
+    }
+    return Result<MaterialAsset>::ok(std::move(out));
+}
+
 const char* texture_format_name(int32_t fmt) noexcept {
     switch (fmt) {
         case 1: return "Alpha8";

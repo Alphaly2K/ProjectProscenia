@@ -79,6 +79,7 @@ struct NativeAssetObject {
     bool canvas_alpha_touched = false;
     int32_t canvas_render_mode = 0;
     int32_t canvas_sorting_order = 0;
+    int32_t canvas_sorting_layer_id = 0;
     bool canvas_override_sorting = false;
     int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize
     Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
@@ -282,6 +283,9 @@ private:
     unitas_vm_class_t cls_texture2d_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_class_t cls_sprite_renderer_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_material_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_shader_ = UNITAS_VM_HANDLE_NULL;
+    unitas_vm_class_t cls_font_ = UNITAS_VM_HANDLE_NULL;
     unitas_vm_gc_handle_t cached_rp_gc_handle_ = UNITAS_VM_HANDLE_NULL;
     bool rp_lookup_attempted_ = false;
     unitas_vm_gc_handle_t cached_rp_global_gc_handle_ = UNITAS_VM_HANDLE_NULL;
@@ -293,6 +297,12 @@ private:
     std::unordered_map<const void*, NativeAssetObject*> by_ptr_;
     std::unordered_map<std::string, NativeAssetObject*> by_resource_key_;
     std::unordered_map<std::string, NativeAssetObject*> by_asset_key_;
+    std::unordered_map<const NativeAssetObject*,
+                       std::vector<std::pair<int32_t, NativeAssetObject*>>>
+        material_textures_;
+    std::unordered_map<std::string, int32_t> shader_prop_ids_;
+    int32_t next_shader_prop_id_ = 1;
+    int32_t intern_shader_prop_id(std::string_view name);
     std::unordered_map<std::string, unitas_vm_assembly_t> assemblies_;
     std::unordered_map<std::string, unitas_vm_class_t> classes_;
     std::u16string data_path_utf16_;
