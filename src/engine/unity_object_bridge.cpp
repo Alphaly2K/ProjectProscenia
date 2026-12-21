@@ -375,6 +375,15 @@ NativeAssetObject* UnityObjectBridge::find_native_mut(const void* cached_ptr) no
     return it != by_ptr_.end() ? it->second : nullptr;
 }
 
+const NativeAssetObject* UnityObjectBridge::find_go_by_name(std::string_view name) const noexcept {
+    for (const auto& up : objects_) {
+        if (up && up->class_id == 1 && up->name_utf8 == name) {
+            return up.get();
+        }
+    }
+    return nullptr;
+}
+
 void UnityObjectBridge::release_all(unitas_script_host_t* host) {
     if (host && host->vtable && host->vtable->release_handle) {
         for (auto& op : pending_async_ops_) {
@@ -611,12 +620,19 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                                                    const ResolvedAssetRef& ref,
                                                    size_t custom_data_offset,
                                                    const std::string& type_label,
-                                                   unitas_error_buf_t* out_err) {
+                                                   unitas_error_buf_t* out_err,
+                                                   NativeAssetObject* owner_nat) {
     if (!host || !host->vtable || !host->vtable->get_object_class ||
         !host->vtable->get_serializable_fields || !host->vtable->set_field_data ||
         !host->vtable->set_field_list_or_array || !ref.file ||
         custom_data_offset >= ref.payload.size()) {
         return;
+    }
+    const bool track_ui = owner_nat && (type_label == "UnityEngine.UI.Image" ||
+                                        type_label == "UnityEngine.UI.RawImage");
+    if (track_ui) {
+        owner_nat->ui_has_graphic = true;
+        owner_nat->ui_is_raw_image = (type_label == "UnityEngine.UI.RawImage");
     }
     unitas_vm_class_t root_cls = UNITAS_VM_HANDLE_NULL;
     if (host->vtable->get_object_class(host, target_obj, &root_cls) != UNITAS_SCRIPT_OK ||
@@ -631,18 +647,20 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
     size_t fields_set = 0;
     std::string stop_reason;
 
-    auto resolve_pptr_obj = [&](const PPtr& pp) -> unitas_vm_object_t {
-        if (pp.path_id == 0) return UNITAS_VM_HANDLE_NULL;
+    auto resolve_pptr_nat = [&](const PPtr& pp) -> NativeAssetObject* {
+        if (pp.path_id == 0) return nullptr;
         auto target_ref = assets_->resolve_pptr(*ref.file, pp);
-        if (!target_ref) return UNITAS_VM_HANDLE_NULL;
+        if (!target_ref) return nullptr;
         auto mat = materialize_object(host, target_ref.value(), out_err, 1);
-        if (!mat || !mat.value() || mat.value()->gc_handle == UNITAS_VM_HANDLE_NULL ||
-            !host->vtable->resolve_handle) {
+        return (mat && mat.value()) ? mat.value() : nullptr;
+    };
+    auto resolve_pptr_obj = [&](const PPtr& pp) -> unitas_vm_object_t {
+        NativeAssetObject* mat = resolve_pptr_nat(pp);
+        if (!mat || mat->gc_handle == UNITAS_VM_HANDLE_NULL || !host->vtable->resolve_handle) {
             return UNITAS_VM_HANDLE_NULL;
         }
         unitas_vm_object_t resolved = UNITAS_VM_HANDLE_NULL;
-        if (host->vtable->resolve_handle(host, mat.value()->gc_handle, &resolved) !=
-            UNITAS_SCRIPT_OK) {
+        if (host->vtable->resolve_handle(host, mat->gc_handle, &resolved) != UNITAS_SCRIPT_OK) {
             return UNITAS_VM_HANDLE_NULL;
         }
         return resolved;
@@ -764,7 +782,16 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                     stop_reason = std::string("eof_pptr:") + (f.name ? f.name : "?");
                     return false;
                 }
-                const unitas_vm_object_t ptr_obj = resolve_pptr_obj(pp);
+                NativeAssetObject* ptr_nat = resolve_pptr_nat(pp);
+                if (track_ui && depth == 0 && f.name) {
+                    if (std::strcmp(f.name, "m_Sprite") == 0) owner_nat->ui_sprite = ptr_nat;
+                    else if (std::strcmp(f.name, "m_Texture") == 0) owner_nat->ui_texture = ptr_nat;
+                }
+                unitas_vm_object_t ptr_obj = UNITAS_VM_HANDLE_NULL;
+                if (ptr_nat && ptr_nat->gc_handle != UNITAS_VM_HANDLE_NULL &&
+                    host->vtable->resolve_handle) {
+                    (void)host->vtable->resolve_handle(host, ptr_nat->gc_handle, &ptr_obj);
+                }
                 if (host->vtable->set_field_data(host, obj, f.field_id, f.kind, &ptr_obj,
                                                  sizeof(ptr_obj)) == UNITAS_SCRIPT_OK) {
                     ++fields_set;
@@ -781,8 +808,73 @@ void UnityObjectBridge::deserialize_managed_fields(unitas_script_host_t* host,
                 if (f.kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
                     invoke_ctor_if_present(f.value_class, nested);
                 }
-                if (!read_object_fields(f.value_class, nested, depth + 1)) {
+                // Unity RectOffset serializes as 4 int32s (left, right, top, bottom) even though
+                // its managed fields are non-serialized (m_Ptr / m_SourceStyle) so sub_need == 0.
+                bool handled_rect_offset = false;
+                if (f.kind == UNITAS_FIELD_SERIALIZABLE_CLASS && host->vtable->find_method &&
+                    host->vtable->invoke_method) {
+                    size_t sub_need = 0;
+                    if (host->vtable->get_serializable_fields(host, f.value_class, nullptr, 0,
+                                                              &sub_need) == UNITAS_SCRIPT_OK &&
+                        sub_need == 0u) {
+                        const char* setters[4]{"set_left", "set_right", "set_top", "set_bottom"};
+                        unitas_vm_method_t sm[4]{};
+                        bool is_rect_offset = true;
+                        for (int si = 0; si < 4; ++si) {
+                            if (host->vtable->find_method(host, f.value_class, setters[si], 1u,
+                                                          &sm[si]) != UNITAS_SCRIPT_OK ||
+                                sm[si] == UNITAS_VM_HANDLE_NULL) {
+                                is_rect_offset = false;
+                                break;
+                            }
+                        }
+                        if (is_rect_offset) {
+                            auto l = r.read_i32();
+                            auto ri = r.read_i32();
+                            auto t = r.read_i32();
+                            auto b = r.read_i32();
+                            if (!l || !ri || !t || !b) {
+                                stop_reason =
+                                    std::string("eof_rect_offset:") + (f.name ? f.name : "?");
+                                return false;
+                            }
+                            const int32_t vals_i[4]{l.value(), ri.value(), t.value(), b.value()};
+                            for (int si = 0; si < 4; ++si) {
+                                unitas_value_t av{};
+                                av.kind = UNITAS_VAL_I32;
+                                av.as.i32 = vals_i[si];
+                                char ebuf[128] = {};
+                                unitas_error_buf_t eb{ebuf, sizeof(ebuf)};
+                                (void)host->vtable->invoke_method(host, sm[si], nested, 1u, &av,
+                                                                  nullptr, &eb);
+                            }
+                            handled_rect_offset = true;
+                        }
+                    }
+                }
+                const size_t before_pos = r.position();
+                if (!handled_rect_offset && !read_object_fields(f.value_class, nested, depth + 1)) {
                     return false;
+                }
+                if (track_ui && depth == 0 && f.name && r.position() - before_pos == 16u) {
+                    const size_t abs_off = custom_data_offset + before_pos;
+                    if (abs_off + 16u <= ref.payload.size()) {
+                        BinaryReader cr(ref.payload.subspan(abs_off, 16u),
+                                        be ? ByteOrder::Big : ByteOrder::Little);
+                        auto c0 = cr.read_f32();
+                        auto c1 = cr.read_f32();
+                        auto c2 = cr.read_f32();
+                        auto c3 = cr.read_f32();
+                        if (c0 && c1 && c2 && c3) {
+                            if (std::strcmp(f.name, "m_Color") == 0) {
+                                owner_nat->ui_color = Color{c0.value(), c1.value(), c2.value(),
+                                                            c3.value()};
+                            } else if (std::strcmp(f.name, "m_UVRect") == 0) {
+                                owner_nat->ui_uv_rect = Rect{c0.value(), c1.value(), c2.value(),
+                                                             c3.value()};
+                            }
+                        }
+                    }
                 }
                 if (host->vtable->set_field_data(host, obj, f.field_id, f.kind, &nested,
                                                  sizeof(nested)) == UNITAS_SCRIPT_OK) {
@@ -1069,6 +1161,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(unitas_script_h
 
     if ((cid == 4 || cid == 224) && cls_transform_ != UNITAS_VM_HANDLE_NULL) {
         TransformAsset tr{};
+        RectTransformAsset rtr_meta{};
+        bool has_rtr = false;
         if (cid == 4) {
             auto tr_r = decode_transform(ref.payload, be);
             if (!tr_r) {
@@ -1080,7 +1174,9 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(unitas_script_h
             if (!rtr_r) {
                 return Result<NativeAssetObject*>::fail(rtr_r.error().code, rtr_r.error().message);
             }
-            tr = std::move(rtr_r.value().transform);
+            rtr_meta = std::move(rtr_r.value());
+            tr = rtr_meta.transform;
+            has_rtr = true;
         }
         const unitas_vm_class_t cls =
             (cid == 224 && cls_rect_transform_ != UNITAS_VM_HANDLE_NULL) ? cls_rect_transform_
@@ -1094,6 +1190,13 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(unitas_script_h
         nat->local_position = tr.local_position;
         nat->local_rotation = tr.local_rotation;
         nat->local_scale = tr.local_scale;
+        if (has_rtr) {
+            nat->anchor_min = rtr_meta.anchor_min;
+            nat->anchor_max = rtr_meta.anchor_max;
+            nat->anchored_position = rtr_meta.anchored_position;
+            nat->size_delta = rtr_meta.size_delta;
+            nat->pivot = rtr_meta.pivot;
+        }
         (void)register_asset(nat);
 
         if (tr.game_object.path_id != 0) {
@@ -1166,7 +1269,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(unitas_script_h
         (void)register_asset(nat);
         if (mb_r.value().custom_data_offset < ref.payload.size()) {
             deserialize_managed_fields(host, vm_obj, ref, mb_r.value().custom_data_offset,
-                                       nat->script_full_name, out_err);
+                                       nat->script_full_name, out_err, nat);
         }
         if (mb_r.value().game_object.path_id != 0) {
             if (auto go_ref = assets_->resolve_pptr(*ref.file, mb_r.value().game_object); go_ref) {
@@ -1222,6 +1325,53 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(unitas_script_h
                     nat->name_utf16 = utf8_to_utf16_basic(tm.name);
                     nat->rt_width = tm.width;
                     nat->rt_height = tm.height;
+                }
+            } else if (cid == 213) {
+                if (auto sp_r = decode_sprite(ref.payload, be); sp_r) {
+                    const auto& sp = sp_r.value();
+                    nat->name_utf8 = sp.name;
+                    nat->name_utf16 = utf8_to_utf16_basic(sp.name);
+                    nat->sprite_rect = sp.rect;
+                    nat->sprite_border = sp.border;
+                    nat->sprite_pivot = sp.pivot;
+                    if (sp.texture.path_id != 0) {
+                        if (auto tref = assets_->resolve_pptr(*ref.file, sp.texture);
+                            tref && tref.value().file && tref.value().object &&
+                            tref.value().object->class_id == 28) {
+                            nat->sprite_tex_file_key = tref.value().file->key;
+                            nat->sprite_tex_path_id = tref.value().object->path_id;
+                            if (auto tm_r = decode_texture2d_meta(
+                                    tref.value().payload, tref.value().file->file.unity_version,
+                                    tref.value().file->file.header.big_endian);
+                                tm_r) {
+                                nat->sprite_tex_w =
+                                    static_cast<uint32_t>(std::max(0, tm_r.value().width));
+                                nat->sprite_tex_h =
+                                    static_cast<uint32_t>(std::max(0, tm_r.value().height));
+                            }
+                            if (auto tnat = materialize_object(host, tref.value(), out_err,
+                                                               depth + 1);
+                                tnat && tnat.value()) {
+                                nat->sprite_texture = tnat.value();
+                            }
+                        }
+                    }
+                }
+            } else if (cid == 225) {
+                if (auto cg_r = decode_canvas_group(ref.payload, be); cg_r) {
+                    const auto& cg = cg_r.value();
+                    nat->enabled = cg.enabled;
+                    nat->canvas_alpha = cg.alpha;
+                    nat->canvas_interactable = cg.interactable;
+                    nat->canvas_blocks_raycasts = cg.blocks_raycasts;
+                    nat->canvas_ignore_parent_groups = cg.ignore_parent_groups;
+                }
+            } else if (cid == 223) {
+                if (auto cv_r = decode_canvas(ref.payload, be); cv_r) {
+                    const auto& cv = cv_r.value();
+                    nat->enabled = cv.enabled;
+                    nat->canvas_render_mode = cv.render_mode;
+                    nat->canvas_sorting_order = static_cast<int32_t>(cv.sorting_order);
                 }
             }
             return register_asset(nat);
@@ -3876,7 +4026,10 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                            unitas_error_buf_t*) -> unitas_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR) {
-            if (auto* n = self->find_native_mut(argv[0].as.ptr)) n->canvas_alpha = argv[1].as.f32;
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->canvas_alpha = argv[1].as.f32;
+                n->canvas_alpha_touched = true;
+            }
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -3938,6 +4091,195 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
                                 ? self->find_native(argv[0].as.ptr)
                                 : nullptr;
             out_res->as.b = (!n || n->canvas_blocks_raycasts) ? 1 : 0;
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_anchor_min = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->anchor_min : Vec2{0.5f, 0.5f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_set_anchor_min = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->anchor_min = *static_cast<const Vec2*>(argv[1].as.ptr);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_anchor_max = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->anchor_max : Vec2{0.5f, 0.5f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_set_anchor_max = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->anchor_max = *static_cast<const Vec2*>(argv[1].as.ptr);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_anchored_pos = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t*,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->anchored_position : Vec2{0.0f, 0.0f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_set_anchored_pos = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                  const unitas_value_t* argv, unitas_value_t*,
+                                  unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->anchored_position = *static_cast<const Vec2*>(argv[1].as.ptr);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_size_delta = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->size_delta : Vec2{100.0f, 100.0f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_set_size_delta = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->size_delta = *static_cast<const Vec2*>(argv[1].as.ptr);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_pivot = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->pivot : Vec2{0.5f, 0.5f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_set_pivot = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                           const unitas_value_t* argv, unitas_value_t*,
+                           unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->pivot = *static_cast<const Vec2*>(argv[1].as.ptr);
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto rt_get_rect = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                          const unitas_value_t* argv, unitas_value_t*,
+                          unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            if (n) {
+                const float w = std::max(0.0f, n->size_delta.x);
+                const float h = std::max(0.0f, n->size_delta.y);
+                *static_cast<Rect*>(argv[1].as.ptr) =
+                    Rect{-w * n->pivot.x, -h * n->pivot.y, w, h};
+            } else {
+                *static_cast<Rect*>(argv[1].as.ptr) = Rect{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sprite_get_rect = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                              const unitas_value_t* argv, unitas_value_t*,
+                              unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Rect*>(argv[1].as.ptr) = n ? n->sprite_rect : Rect{};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sprite_get_border = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                                const unitas_value_t* argv, unitas_value_t*,
+                                unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec4*>(argv[1].as.ptr) = n ? n->sprite_border : Vec4{};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sprite_get_pivot = [](void* ud, unitas_script_host_t*, uint32_t argc,
+                               const unitas_value_t* argv, unitas_value_t*,
+                               unitas_error_buf_t*) -> unitas_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == UNITAS_VAL_PTR && argv[1].kind == UNITAS_VAL_PTR &&
+            argv[1].as.ptr) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->sprite_pivot : Vec2{0.5f, 0.5f};
+        }
+        return UNITAS_SCRIPT_OK;
+    };
+    auto sprite_get_texture = [](void* ud, unitas_script_host_t* h, uint32_t argc,
+                                 const unitas_value_t* argv, unitas_value_t* out_res,
+                                 unitas_error_buf_t*) -> unitas_script_status_t {
+        if (out_res) {
+            out_res->kind = UNITAS_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || argv[0].kind != UNITAS_VAL_PTR ||
+            !h->vtable->get_gc_handle_intptr) {
+            return UNITAS_SCRIPT_OK;
+        }
+        const auto* n = self->find_native(argv[0].as.ptr);
+        if (n && n->sprite_texture && n->sprite_texture->gc_handle != UNITAS_VM_HANDLE_NULL &&
+            out_res) {
+            void* gc_ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, n->sprite_texture->gc_handle, &gc_ptr) ==
+                UNITAS_SCRIPT_OK) {
+                out_res->as.ptr = gc_ptr;
+            }
         }
         return UNITAS_SCRIPT_OK;
     };
@@ -4443,6 +4785,23 @@ Result<void> UnityObjectBridge::register_icalls(unitas_script_host_t* host,
         {"UnityEngine.Transform::get_localRotation_Injected", tr_get_quat},
         {"UnityEngine.Transform::set_localScale_Injected", tr_set_scale},
         {"UnityEngine.Transform::get_localScale_Injected", tr_get_scale},
+        {"UnityEngine.RectTransform::get_anchorMin_Injected", rt_get_anchor_min},
+        {"UnityEngine.RectTransform::set_anchorMin_Injected", rt_set_anchor_min},
+        {"UnityEngine.RectTransform::get_anchorMax_Injected", rt_get_anchor_max},
+        {"UnityEngine.RectTransform::set_anchorMax_Injected", rt_set_anchor_max},
+        {"UnityEngine.RectTransform::get_anchoredPosition_Injected", rt_get_anchored_pos},
+        {"UnityEngine.RectTransform::set_anchoredPosition_Injected", rt_set_anchored_pos},
+        {"UnityEngine.RectTransform::get_sizeDelta_Injected", rt_get_size_delta},
+        {"UnityEngine.RectTransform::set_sizeDelta_Injected", rt_set_size_delta},
+        {"UnityEngine.RectTransform::get_pivot_Injected", rt_get_pivot},
+        {"UnityEngine.RectTransform::set_pivot_Injected", rt_set_pivot},
+        {"UnityEngine.RectTransform::get_rect_Injected", rt_get_rect},
+        {"UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected", tr_noop},
+        {"UnityEngine.Sprite::get_rect_Injected", sprite_get_rect},
+        {"UnityEngine.Sprite::GetTextureRect_Injected", sprite_get_rect},
+        {"UnityEngine.Sprite::get_border_Injected", sprite_get_border},
+        {"UnityEngine.Sprite::get_pivot_Injected", sprite_get_pivot},
+        {"UnityEngine.Sprite::get_texture_Injected", sprite_get_texture},
         {"UnityEngine.Object::Destroy", tr_noop},
         {"UnityEngine.QualitySettings::get_activeColorSpace", quality_active_color_space},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat",

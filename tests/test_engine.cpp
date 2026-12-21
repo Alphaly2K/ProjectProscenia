@@ -366,6 +366,21 @@ void register_engine_tests() {
         UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, false), 0.4f, 1e-5f);
         UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, true), 0.8f, 1e-5f);
 
+        // Unity Sprite.rect is bottom-left pixel coordinates; top-down UV must invert Y.
+        const auto uv_top = unitas::sprite_rect_to_top_down_uv(
+            unitas::Rect{10.0f, 50.0f, 40.0f, 50.0f}, 100u, 100u);
+        UNITAS_EXPECT_NEAR(uv_top.x, 0.10f, 1e-5f);
+        UNITAS_EXPECT_NEAR(uv_top.y, 0.00f, 1e-5f);
+        UNITAS_EXPECT_NEAR(uv_top.width, 0.40f, 1e-5f);
+        UNITAS_EXPECT_NEAR(uv_top.height, 0.50f, 1e-5f);
+        const auto uv_bot = unitas::sprite_rect_to_top_down_uv(
+            unitas::Rect{0.0f, 0.0f, 50.0f, 25.0f}, 100u, 100u);
+        UNITAS_EXPECT_NEAR(uv_bot.y, 0.75f, 1e-5f);
+        UNITAS_EXPECT_NEAR(uv_bot.height, 0.25f, 1e-5f);
+        const auto uv_zero = unitas::sprite_rect_to_top_down_uv(
+            unitas::Rect{0.0f, 0.0f, 10.0f, 10.0f}, 0u, 0u);
+        UNITAS_EXPECT_NEAR(uv_zero.width, 1.0f, 1e-5f);
+
         unitas::NullRenderBackend null_rb;
         UNITAS_EXPECT(null_rb.initialize(1280u, 720u).has_value());
         std::vector<unitas::UiQuadItem> items{

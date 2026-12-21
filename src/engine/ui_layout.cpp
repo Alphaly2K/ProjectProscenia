@@ -27,6 +27,20 @@ Rect solve_rect_transform(const Rect& parent_rect, const UiRectInput& input) noe
     return Rect{x, y, width, height};
 }
 
+Rect sprite_rect_to_top_down_uv(const Rect& sprite_rect, uint32_t texture_width,
+                                uint32_t texture_height) noexcept {
+    if (texture_width == 0u || texture_height == 0u) {
+        return Rect{0.0f, 0.0f, 1.0f, 1.0f};
+    }
+    const float tw = static_cast<float>(texture_width);
+    const float th = static_cast<float>(texture_height);
+    const float u = sprite_rect.x / tw;
+    const float w = sprite_rect.width / tw;
+    const float v = 1.0f - (sprite_rect.y + sprite_rect.height) / th;
+    const float h = sprite_rect.height / th;
+    return Rect{u, v, w, h};
+}
+
 float combine_canvas_group_alpha(float parent_alpha, float self_alpha,
                                  bool ignore_parent_groups) noexcept {
     const float clamped_self = std::clamp(self_alpha, 0.0f, 1.0f);

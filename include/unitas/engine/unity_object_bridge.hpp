@@ -70,6 +70,35 @@ struct NativeAssetObject {
     float canvas_alpha = 1.0f;
     bool canvas_interactable = true;
     bool canvas_blocks_raycasts = true;
+    bool canvas_ignore_parent_groups = false;
+    bool canvas_alpha_touched = false;
+    int32_t canvas_render_mode = 0;
+    int32_t canvas_sorting_order = 0;
+
+    // RectTransform layout (Unity Y-up normalized anchors + pixel deltas/pivot).
+    Vec2 anchor_min{0.5f, 0.5f};
+    Vec2 anchor_max{0.5f, 0.5f};
+    Vec2 anchored_position{0.0f, 0.0f};
+    Vec2 size_delta{100.0f, 100.0f};
+    Vec2 pivot{0.5f, 0.5f};
+
+    // Sprite metadata (class_id == 213).
+    Rect sprite_rect{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec4 sprite_border{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec2 sprite_pivot{0.5f, 0.5f};
+    std::string sprite_tex_file_key;
+    int64_t sprite_tex_path_id = 0;
+    uint32_t sprite_tex_w = 0;
+    uint32_t sprite_tex_h = 0;
+    NativeAssetObject* sprite_texture = nullptr;
+
+    // Cached UGUI Image / RawImage draw fields captured during deserialization.
+    bool ui_has_graphic = false;
+    bool ui_is_raw_image = false;
+    Color ui_color{1.0f, 1.0f, 1.0f, 1.0f};
+    Rect ui_uv_rect{0.0f, 0.0f, 1.0f, 1.0f};
+    NativeAssetObject* ui_sprite = nullptr;
+    NativeAssetObject* ui_texture = nullptr;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
@@ -100,6 +129,10 @@ public:
                                                unitas_error_buf_t* out_err);
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
+    [[nodiscard]] const std::vector<std::unique_ptr<NativeAssetObject>>& objects() const noexcept {
+        return objects_;
+    }
+    [[nodiscard]] const NativeAssetObject* find_go_by_name(std::string_view name) const noexcept;
 
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
@@ -130,7 +163,8 @@ private:
                                                   unitas_error_buf_t* out_err, int depth = 0);
     void deserialize_managed_fields(unitas_script_host_t* host, unitas_vm_object_t target_obj,
                                     const ResolvedAssetRef& ref, size_t custom_data_offset,
-                                    const std::string& type_label, unitas_error_buf_t* out_err);
+                                    const std::string& type_label, unitas_error_buf_t* out_err,
+                                    NativeAssetObject* owner_nat = nullptr);
 
     AssetDatabase* assets_ = nullptr;
     unitas_vm_assembly_t core_module_ = UNITAS_VM_HANDLE_NULL;

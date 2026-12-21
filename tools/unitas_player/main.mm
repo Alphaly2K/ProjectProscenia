@@ -10,6 +10,7 @@
 #include "unitas/assets/object_decoders.hpp"
 #include "unitas/assets/player_probe.hpp"
 #include "unitas/engine/runtime.hpp"
+#include "unitas/engine/ui_layout.hpp"
 #include "unitas/engine/unity_object_bridge.hpp"
 #include "unitas/render/metal_render_backend.hpp"
 
@@ -127,6 +128,7 @@ int main(int argc, char** argv) {
         const std::string bcl_dir = argv[2];
         int max_frames = 0; // 0 = run until window closes
         int trigger_new_game_frame = -1;
+        std::string play_script_name;
         bool enable_auto_play = false;
         bool enable_skip = false;
         bool silent = false;
@@ -140,6 +142,8 @@ int main(int argc, char** argv) {
                 max_frames = parse_int_flag(arg, "--frames=", 0);
             } else if (arg.starts_with("--trigger-new-game-frame=")) {
                 trigger_new_game_frame = parse_int_flag(arg, "--trigger-new-game-frame=", -1);
+            } else if (arg.starts_with("--play-script=")) {
+                play_script_name = parse_str_flag(arg, "--play-script=");
             } else if (arg == "--auto-play") {
                 enable_auto_play = true;
             } else if (arg == "--skip") {
@@ -540,6 +544,278 @@ int main(int argc, char** argv) {
                         tr == UNITAS_SCRIPT_OK ? 1 : 0, err_buf);
         };
 
+        auto log_script_status = [&](int frame) {
+            unitas_vm_class_t cls_type = 0, cls_sp = 0;
+            unitas_vm_method_t m_get_type = 0, m_get_svc = 0;
+            if (host->vtable->find_class(host, asm_mscorlib, "System", "Type", &cls_type) !=
+                    UNITAS_SCRIPT_OK ||
+                host->vtable->find_method(host, cls_type, "GetType", 1u, &m_get_type) !=
+                    UNITAS_SCRIPT_OK ||
+                cls_eng == 0 ||
+                host->vtable->find_method(host, cls_eng, "GetService", 1u, &m_get_svc) !=
+                    UNITAS_SCRIPT_OK ||
+                asm_nani == 0 ||
+                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptPlayer", &cls_sp) !=
+                    UNITAS_SCRIPT_OK) {
+                return;
+            }
+            const char* tname = "Naninovel.IScriptPlayer, Elringus.Naninovel.Runtime";
+            unitas_value_t targ{};
+            targ.kind = UNITAS_VAL_UTF8_VIEW;
+            targ.as.utf8 = {tname, std::strlen(tname)};
+            unitas_value_t tres{}, sres{};
+            if (host->vtable->invoke_method(host, m_get_type, UNITAS_VM_HANDLE_NULL, 1u, &targ,
+                                            &tres, &err) != UNITAS_SCRIPT_OK ||
+                tres.as.obj == UNITAS_VM_HANDLE_NULL ||
+                host->vtable->invoke_method(host, m_get_svc, UNITAS_VM_HANDLE_NULL, 1u, &tres,
+                                            &sres, &err) != UNITAS_SCRIPT_OK ||
+                sres.as.obj == UNITAS_VM_HANDLE_NULL) {
+                return;
+            }
+            auto get_b = [&](const char* mn) -> int {
+                unitas_vm_method_t m = 0;
+                if (host->vtable->find_method(host, cls_sp, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
+                    return -1;
+                }
+                unitas_value_t rv{};
+                if (host->vtable->invoke_method(host, m, sres.as.obj, 0u, nullptr, &rv, &err) !=
+                    UNITAS_SCRIPT_OK) {
+                    return -1;
+                }
+                return rv.as.b ? 1 : 0;
+            };
+            auto get_i = [&](const char* mn) -> int {
+                unitas_vm_method_t m = 0;
+                if (host->vtable->find_method(host, cls_sp, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
+                    return -1;
+                }
+                unitas_value_t rv{};
+                if (host->vtable->invoke_method(host, m, sres.as.obj, 0u, nullptr, &rv, &err) !=
+                    UNITAS_SCRIPT_OK) {
+                    return -1;
+                }
+                return rv.as.i32;
+            };
+            auto get_obj_str = [&](unitas_vm_class_t cls, unitas_vm_object_t obj,
+                                   const char* mn) -> std::string {
+                unitas_vm_method_t m = 0;
+                if (host->vtable->find_method(host, cls, mn, 0u, &m) != UNITAS_SCRIPT_OK) {
+                    return "?";
+                }
+                unitas_value_t rv{};
+                if (host->vtable->invoke_method(host, m, obj, 0u, nullptr, &rv, &err) !=
+                        UNITAS_SCRIPT_OK ||
+                    rv.as.obj == UNITAS_VM_HANDLE_NULL) {
+                    return "null";
+                }
+                unitas_vm_class_t sc = 0;
+                if (host->vtable->get_object_class(host, rv.as.obj, &sc) != UNITAS_SCRIPT_OK) {
+                    return "obj";
+                }
+                unitas_vm_method_t m_ts = 0;
+                if (host->vtable->find_method(host, sc, "ToString", 0u, &m_ts) !=
+                    UNITAS_SCRIPT_OK) {
+                    return "obj";
+                }
+                unitas_value_t sv{};
+                if (host->vtable->invoke_method(host, m_ts, rv.as.obj, 0u, nullptr, &sv, &err) !=
+                        UNITAS_SCRIPT_OK ||
+                    sv.as.obj == UNITAS_VM_HANDLE_NULL) {
+                    return "obj";
+                }
+                unitas_vm_class_t str_c = 0;
+                unitas_vm_method_t m_len = 0, m_ch = 0;
+                if (host->vtable->get_object_class(host, sv.as.obj, &str_c) != UNITAS_SCRIPT_OK ||
+                    host->vtable->find_method(host, str_c, "get_Length", 0u, &m_len) !=
+                        UNITAS_SCRIPT_OK ||
+                    host->vtable->find_method(host, str_c, "get_Chars", 1u, &m_ch) !=
+                        UNITAS_SCRIPT_OK) {
+                    return "str";
+                }
+                unitas_value_t lv{};
+                if (host->vtable->invoke_method(host, m_len, sv.as.obj, 0u, nullptr, &lv, &err) !=
+                    UNITAS_SCRIPT_OK) {
+                    return "str";
+                }
+                std::string out;
+                const int n = std::min(lv.as.i32, 96);
+                out.reserve(static_cast<size_t>(std::max(0, n)));
+                for (int i = 0; i < n; ++i) {
+                    unitas_value_t idx{};
+                    idx.kind = UNITAS_VAL_I32;
+                    idx.as.i32 = i;
+                    unitas_value_t cv{};
+                    if (host->vtable->invoke_method(host, m_ch, sv.as.obj, 1u, &idx, &cv, &err) !=
+                        UNITAS_SCRIPT_OK) {
+                        break;
+                    }
+                    out.push_back(cv.as.i32 < 0x80 ? static_cast<char>(cv.as.i32) : '?');
+                }
+                return out;
+            };
+            std::string track_info;
+            unitas_vm_method_t m_mt = 0;
+            unitas_vm_class_t cls_tr = 0;
+            if (host->vtable->find_method(host, cls_sp, "get_MainTrack", 0u, &m_mt) ==
+                    UNITAS_SCRIPT_OK &&
+                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptTrack", &cls_tr) ==
+                    UNITAS_SCRIPT_OK) {
+                unitas_value_t tv{};
+                if (host->vtable->invoke_method(host, m_mt, sres.as.obj, 0u, nullptr, &tv, &err) ==
+                        UNITAS_SCRIPT_OK &&
+                    tv.as.obj != UNITAS_VM_HANDLE_NULL) {
+                    unitas_vm_method_t m_pi = 0;
+                    int pidx = -1;
+                    if (host->vtable->find_method(host, cls_tr, "get_PlayedIndex", 0u, &m_pi) ==
+                        UNITAS_SCRIPT_OK) {
+                        unitas_value_t piv{};
+                        if (host->vtable->invoke_method(host, m_pi, tv.as.obj, 0u, nullptr, &piv,
+                                                        &err) == UNITAS_SCRIPT_OK) {
+                            pidx = piv.as.i32;
+                        }
+                    }
+                    const std::string pcmd = get_obj_str(cls_tr, tv.as.obj, "get_PlayedCommand");
+                    std::string pscr = "?";
+                    {
+                        unitas_vm_method_t m_ps = 0;
+                        if (host->vtable->find_method(host, cls_tr, "get_PlayedScript", 0u,
+                                                      &m_ps) == UNITAS_SCRIPT_OK) {
+                            unitas_value_t sv{};
+                            if (host->vtable->invoke_method(host, m_ps, tv.as.obj, 0u, nullptr, &sv,
+                                                            &err) == UNITAS_SCRIPT_OK) {
+                                if (!sv.as.obj) {
+                                    pscr = "null";
+                                } else {
+                                    unitas_vm_class_t sc = 0;
+                                    if (host->vtable->get_object_class(host, sv.as.obj, &sc) ==
+                                        UNITAS_SCRIPT_OK) {
+                                        pscr = get_obj_str(sc, sv.as.obj, "get_Path");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    track_info = " script=\"" + pscr + "\" idx=" + std::to_string(pidx) +
+                                 " cmd=\"" + pcmd + "\"";
+                }
+            }
+            std::printf("[SCRIPT] frame=%d tracks=%d playing=%d any=%d await=%d auto=%d skip=%d "
+                        "played_cmds=%d%s\n",
+                        frame, get_i("get_TrackCount"), get_b("get_Playing"),
+                        get_b("IsAnyPlaying"), get_b("IsAnyTrackAwaitingInput"),
+                        get_b("get_AutoPlaying"), get_b("get_Skipping"),
+                        get_i("get_PlayedCommandsCount"), track_info.c_str());
+        };
+
+        auto invoke_play_script = [&](const std::string& spec) {
+            std::string sname = spec;
+            int start_idx = 0;
+            if (const auto colon = spec.find(':'); colon != std::string::npos) {
+                sname = spec.substr(0, colon);
+                start_idx = std::max(0, std::atoi(spec.substr(colon + 1).c_str()));
+            }
+            unitas_vm_class_t cls_type = 0, cls_sp = 0, cls_tr = 0;
+            unitas_vm_method_t m_gt = 0, m_gs = 0, m_mt = 0, m_load = 0;
+            if (host->vtable->find_class(host, asm_mscorlib, "System", "Type", &cls_type) !=
+                    UNITAS_SCRIPT_OK ||
+                host->vtable->find_method(host, cls_type, "GetType", 1u, &m_gt) !=
+                    UNITAS_SCRIPT_OK ||
+                cls_eng == 0 ||
+                host->vtable->find_method(host, cls_eng, "GetService", 1u, &m_gs) !=
+                    UNITAS_SCRIPT_OK ||
+                asm_nani == 0 ||
+                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptPlayer", &cls_sp) !=
+                    UNITAS_SCRIPT_OK ||
+                host->vtable->find_method(host, cls_sp, "get_MainTrack", 0u, &m_mt) !=
+                    UNITAS_SCRIPT_OK ||
+                host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptTrack", &cls_tr) !=
+                    UNITAS_SCRIPT_OK) {
+                std::printf("[SCRIPT] lookup failed\n");
+                return;
+            }
+            // Also find LoadAndPlay(string, int) on ScriptPlayerExtensions or ScriptPlayer/Track.
+            unitas_vm_class_t cls_sm = 0;
+            unitas_vm_method_t m_ldr = 0;
+            (void)host->vtable->find_class(host, asm_nani, "Naninovel", "ScriptManager", &cls_sm);
+            const char* tp_sp = "Naninovel.IScriptPlayer, Elringus.Naninovel.Runtime";
+            const char* tp_sm = "Naninovel.IScriptManager, Elringus.Naninovel.Runtime";
+            auto get_svc = [&](const char* tn) -> unitas_vm_object_t {
+                unitas_value_t ta{}, tr{}, sr{};
+                ta.kind = UNITAS_VAL_UTF8_VIEW;
+                ta.as.utf8 = {tn, std::strlen(tn)};
+                if (host->vtable->invoke_method(host, m_gt, UNITAS_VM_HANDLE_NULL, 1u, &ta, &tr,
+                                                &err) != UNITAS_SCRIPT_OK) {
+                    return UNITAS_VM_HANDLE_NULL;
+                }
+                if (host->vtable->invoke_method(host, m_gs, UNITAS_VM_HANDLE_NULL, 1u, &tr, &sr,
+                                                &err) != UNITAS_SCRIPT_OK) {
+                    return UNITAS_VM_HANDLE_NULL;
+                }
+                return sr.as.obj;
+            };
+            const unitas_vm_object_t sp_obj = get_svc(tp_sp);
+            const unitas_vm_object_t sm_obj = get_svc(tp_sm);
+            if (!sp_obj || !sm_obj) {
+                std::printf("[SCRIPT] services null sp=%llu sm=%llu\n",
+                            static_cast<unsigned long long>(sp_obj),
+                            static_cast<unsigned long long>(sm_obj));
+                return;
+            }
+            // Load via IScriptManager.ScriptLoader -> GetLoadedOrNull(sname) or Load(sname).
+            if (host->vtable->find_method(host, cls_sm, "get_ScriptLoader", 0u, &m_ldr) !=
+                UNITAS_SCRIPT_OK) {
+                return;
+            }
+            unitas_value_t ldr_v{};
+            if (host->vtable->invoke_method(host, m_ldr, sm_obj, 0u, nullptr, &ldr_v, &err) !=
+                    UNITAS_SCRIPT_OK ||
+                !ldr_v.as.obj) {
+                return;
+            }
+            unitas_vm_class_t cls_ldr = 0;
+            unitas_vm_method_t m_get_loaded = 0;
+            if (host->vtable->get_object_class(host, ldr_v.as.obj, &cls_ldr) != UNITAS_SCRIPT_OK) {
+                return;
+            }
+            (void)host->vtable->find_method(host, cls_ldr, "GetLoaded", 1u, &m_get_loaded);
+            if (!m_get_loaded) {
+                std::printf("[SCRIPT] GetLoaded missing on ScriptLoader\n");
+                return;
+            }
+            unitas_value_t sa{};
+            sa.kind = UNITAS_VAL_UTF8_VIEW;
+            sa.as.utf8 = {sname.c_str(), sname.size()};
+            unitas_value_t scr_v{};
+            err_buf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_get_loaded, ldr_v.as.obj, 1u, &sa, &scr_v,
+                                            &err) != UNITAS_SCRIPT_OK ||
+                !scr_v.as.obj) {
+                std::printf("[SCRIPT] GetLoaded('%s') null/err: %s\n", sname.c_str(), err_buf);
+                return;
+            }
+            unitas_value_t tr_v{};
+            if (host->vtable->invoke_method(host, m_mt, sp_obj, 0u, nullptr, &tr_v, &err) !=
+                    UNITAS_SCRIPT_OK ||
+                !tr_v.as.obj) {
+                return;
+            }
+            if (host->vtable->find_method(host, cls_tr, "Play", 2u, &m_load) != UNITAS_SCRIPT_OK) {
+                return;
+            }
+            unitas_value_t pargs[2]{};
+            pargs[0].kind = UNITAS_VAL_UTF8_VIEW;
+            pargs[0].as.utf8 = {sname.c_str(), sname.size()};
+            pargs[1].kind = UNITAS_VAL_I32;
+            pargs[1].as.i32 = start_idx;
+            err_buf[0] = '\0';
+            const auto pr = host->vtable->invoke_method(host, m_load, tr_v.as.obj, 2u, pargs,
+                                                        nullptr, &err);
+            std::printf("[INPUT] MainTrack.Play('%s', %d) -> status=%d %s\n", sname.c_str(),
+                        start_idx, static_cast<int>(pr), err_buf);
+        };
+        bool played_custom_script = false;
+        bool printer_awoken = false;
+        bool title_ui_awoken = false;
         int frame_idx = 0;
         int32_t nani_inited = 0;
         bool quit_requested = false;
@@ -593,14 +869,13 @@ int main(int argc, char** argv) {
                         host, "Naninovel.UI.ClickThroughPanel", "Awake", &err);
                     std::printf("[INPUT] ClickThroughPanel.Awake ok=%d %s\n", ctp_aw ? 1 : 0,
                                 err_buf);
-                    err_buf[0] = '\0';
-                    const bool tm_aw = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.TitleMenu", "Awake", &err);
-                    std::printf("[INPUT] TitleMenu.Awake ok=%d %s\n", tm_aw ? 1 : 0, err_buf);
-                    err_buf[0] = '\0';
-                    const bool tm_sh = obj_bridge.invoke_behaviour_method(
-                        host, "Naninovel.UI.TitleMenu", "Show", &err);
-                    std::printf("[INPUT] TitleMenu.Show ok=%d %s\n", tm_sh ? 1 : 0, err_buf);
+                    if (!title_ui_awoken) {
+                        err_buf[0] = '\0';
+                        const bool tm_aw = obj_bridge.invoke_behaviour_method(
+                            host, "Naninovel.UI.TitleMenu", "Awake", &err);
+                        std::printf("[INPUT] TitleMenu.Awake ok=%d %s\n", tm_aw ? 1 : 0, err_buf);
+                        title_ui_awoken = tm_aw;
+                    }
                     err_buf[0] = '\0';
                     const bool aw_ok = obj_bridge.invoke_behaviour_method(
                         host, "Naninovel.UI.TitleNewGameButton", "Awake", &err);
@@ -671,64 +946,70 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Process newly bound Texture2D assets on the main thread and upload to Metal.
-                for (const auto& req : tex_queue) {
-                    const std::string key = req.file_key + "#" + std::to_string(req.path_id);
+                // Lazy Texture2D upload helper shared by bound Materials and UGUI Sprites/RawImages.
+                auto ensure_gpu_texture = [&](const std::string& fkey, int64_t pid,
+                                              int name_id) -> const GpuTextureEntry* {
+                    if (fkey.empty() || pid == 0) return nullptr;
+                    const std::string key = fkey + "#" + std::to_string(pid);
                     if (auto it = gpu_textures.find(key); it != gpu_textures.end()) {
                         it->second.last_frame = frame_idx;
-                        if (it->second.width >= 256u && it->second.height >= 256u) {
-                            active_bg_key = key;
-                        }
-                        continue;
+                        return &it->second;
                     }
-                    if (failed_textures.contains(key)) continue;
-                    auto sf_r = assets.load_file(req.file_key);
+                    if (failed_textures.contains(key)) return nullptr;
+                    auto sf_r = assets.load_file(fkey);
                     if (!sf_r) {
                         failed_textures.insert(key);
-                        continue;
+                        return nullptr;
                     }
-                    auto ref_r = assets.find_object(*sf_r.value(), req.path_id);
+                    auto ref_r = assets.find_object(*sf_r.value(), pid);
                     if (!ref_r) {
                         failed_textures.insert(key);
-                        continue;
+                        return nullptr;
                     }
                     auto meta_r = unitas::decode_texture2d_meta(
                         ref_r.value().payload, sf_r.value()->file.unity_version,
                         sf_r.value()->file.header.big_endian);
-                    if (!meta_r || meta_r.value().width < 16 || meta_r.value().height < 16 ||
+                    if (!meta_r || meta_r.value().width < 4 || meta_r.value().height < 4 ||
                         meta_r.value().width > 4096 || meta_r.value().height > 4096) {
                         failed_textures.insert(key);
-                        continue;
+                        return nullptr;
                     }
                     auto dec_r = assets.decode_texture_rgba8(*sf_r.value(), meta_r.value(),
                                                              ref_r.value().payload);
                     if (!dec_r) {
                         failed_textures.insert(key);
-                        continue;
+                        return nullptr;
                     }
                     auto th_r = metal.create_texture_rgba8(dec_r.value().width,
                                                            dec_r.value().height,
                                                            dec_r.value().pixels);
                     if (!th_r) {
                         failed_textures.insert(key);
-                        continue;
+                        return nullptr;
                     }
                     ++tex_uploaded;
-                    gpu_textures.emplace(key, GpuTextureEntry{
-                                                  th_r.value(),
-                                                  dec_r.value().width,
-                                                  dec_r.value().height,
-                                                  meta_r.value().name,
-                                                  frame_idx,
-                                              });
-                    if (dec_r.value().width >= 256u && dec_r.value().height >= 256u) {
-                        active_bg_key = key;
-                    }
+                    auto [it, _] = gpu_textures.emplace(
+                        key, GpuTextureEntry{
+                                 th_r.value(),
+                                 dec_r.value().width,
+                                 dec_r.value().height,
+                                 meta_r.value().name,
+                                 frame_idx,
+                             });
                     std::printf("[TEX] uploaded \"%s\" (%s) %ux%u fmt=%s name_id=%d frame=%d\n",
                                 meta_r.value().name.c_str(), key.c_str(), dec_r.value().width,
                                 dec_r.value().height,
                                 unitas::texture_format_name(meta_r.value().texture_format),
-                                req.name_id, frame_idx);
+                                name_id, frame_idx);
+                    return &it->second;
+                };
+
+                // Process newly bound Texture2D assets on the main thread and upload to Metal.
+                for (const auto& req : tex_queue) {
+                    const auto* entry = ensure_gpu_texture(req.file_key, req.path_id, req.name_id);
+                    if (entry && entry->width >= 256u && entry->height >= 256u) {
+                        active_bg_key = req.file_key + "#" + std::to_string(req.path_id);
+                    }
                 }
                 tex_queue.clear();
 
@@ -767,6 +1048,123 @@ int main(int argc, char** argv) {
                         unitas::Color{1.0f, 1.0f, 1.0f, 1.0f},
                     });
                 }
+                // Composite active UGUI Canvas hierarchies (TitleUI / Dialogue / etc.) via
+                // solve_rect_transform + Unity bottom-left Sprite UV conversion.
+                std::vector<unitas::UiQuadItem> ui_quads;
+                const unitas::Rect root_rect{0.0f, 0.0f, static_cast<float>(cur_w),
+                                             static_cast<float>(cur_h)};
+                auto walk_ui = [&](auto&& fn, const unitas::NativeAssetObject* go,
+                                   const unitas::Rect& parent_rect, float parent_alpha,
+                                   int depth) -> void {
+                    if (!go || !go->active_self || depth > 24) return;
+                    const unitas::NativeAssetObject* tr = go->transform;
+                    if (!tr || tr->class_id != 224) return;
+                    float eff_alpha = parent_alpha;
+                    for (const auto* comp : go->components) {
+                        if (comp && comp->class_id == 225 && comp->enabled) {
+                            eff_alpha = unitas::combine_canvas_group_alpha(
+                                eff_alpha, comp->canvas_alpha, comp->canvas_ignore_parent_groups);
+                        }
+                    }
+                    if (eff_alpha <= 0.01f) return;
+
+                    // Scale Unity reference pixel deltas relative to 1920x1080 canvas baseline.
+                    const float ui_scale = static_cast<float>(cur_h) / 1080.0f;
+                    unitas::UiRectInput ri{};
+                    ri.anchor_min = tr->anchor_min;
+                    ri.anchor_max = tr->anchor_max;
+                    ri.anchored_position = {tr->anchored_position.x * ui_scale,
+                                            tr->anchored_position.y * ui_scale};
+                    ri.size_delta = {tr->size_delta.x * ui_scale, tr->size_delta.y * ui_scale};
+                    ri.pivot = tr->pivot;
+                    const unitas::Rect rect = unitas::solve_rect_transform(parent_rect, ri);
+
+                    for (const auto* comp : go->components) {
+                        if (!comp || !comp->enabled || !comp->ui_has_graphic) continue;
+                        if (comp->ui_color.a <= 0.01f) continue;
+                        unitas::TextureHandle th = unitas::kNullTextureHandle;
+                        unitas::Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+                        if (!comp->ui_is_raw_image && comp->ui_sprite &&
+                            comp->ui_sprite->class_id == 213) {
+                            if (const auto* te = ensure_gpu_texture(
+                                    comp->ui_sprite->sprite_tex_file_key,
+                                    comp->ui_sprite->sprite_tex_path_id, -1)) {
+                                th = te->handle;
+                                uv = unitas::sprite_rect_to_top_down_uv(
+                                    comp->ui_sprite->sprite_rect, te->width, te->height);
+                            }
+                        } else if (comp->ui_is_raw_image && comp->ui_texture &&
+                                   comp->ui_texture->class_id == 28) {
+                            if (const auto* te = ensure_gpu_texture(
+                                    comp->ui_texture->file_key, comp->ui_texture->path_id, -1)) {
+                                th = te->handle;
+                                uv = comp->ui_uv_rect;
+                            }
+                        } else {
+                            continue; // Skip untextured hit-target Images.
+                        }
+                        if (th != unitas::kNullTextureHandle) {
+                            ui_quads.push_back(unitas::UiQuadItem{th, rect, uv, comp->ui_color,
+                                                                  eff_alpha});
+                        }
+                    }
+                    for (const auto* ch_tr : tr->children) {
+                        if (ch_tr && ch_tr->owner_go) {
+                            fn(fn, ch_tr->owner_go, rect, eff_alpha, depth + 1);
+                        }
+                    }
+                };
+                for (const auto& up : obj_bridge.objects()) {
+                    const auto* go = up.get();
+                    if (!go || go->class_id != 1 || !go->active_self || !go->transform ||
+                        go->transform->class_id != 224) {
+                        continue;
+                    }
+                    bool has_canvas = false;
+                    bool touched_visible = false;
+                    bool has_cg = false;
+                    for (const auto* c : go->components) {
+                        if (!c) continue;
+                        if (c->class_id == 223 && c->enabled) has_canvas = true;
+                        if (c->class_id == 225 && c->enabled) {
+                            has_cg = true;
+                            if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
+                                touched_visible = true;
+                            }
+                        }
+                    }
+                    if (!has_canvas) continue;
+                    // Skip nested sub-canvases already rendered inside an ancestor Canvas.
+                    bool ancestor_canvas = false;
+                    for (const auto* p = go->transform->parent; p; p = p->parent) {
+                        if (!p->owner_go) continue;
+                        for (const auto* c : p->owner_go->components) {
+                            if (c && c->class_id == 223 && c->enabled) {
+                                ancestor_canvas = true;
+                                break;
+                            }
+                        }
+                        if (ancestor_canvas) break;
+                    }
+                    if (ancestor_canvas) continue;
+                    // Only render canvases explicitly activated by runtime (or LoadingUI during boot)
+                    // so un-awakened UI prefabs stored at alpha=1 in assets do not overlap.
+                    const bool allow_boot_loading =
+                        (nani_inited == 0 && go->name_utf8 == "LoadingUI");
+                    if (!allow_boot_loading && !(has_cg && touched_visible)) {
+                        continue;
+                    }
+                    walk_ui(walk_ui, go, root_rect, 1.0f, 0);
+                }
+                if (!ui_quads.empty()) {
+                    unitas::submit_ui_quads(metal, ui_quads);
+                    static size_t last_ui_count = 0;
+                    if (ui_quads.size() != last_ui_count) {
+                        last_ui_count = ui_quads.size();
+                        std::printf("[UI] submitted %zu UGUI quads at frame=%d\n",
+                                    ui_quads.size(), frame_idx);
+                    }
+                }
                 // Subtle translucent bottom status strip.
                 const float vw = static_cast<float>(cur_w);
                 const float vh = static_cast<float>(cur_h);
@@ -777,6 +1175,39 @@ int main(int argc, char** argv) {
                     unitas::Rect{0.0f, 0.0f, 1.0f, 1.0f},
                     unitas::Color{0.03f, 0.04f, 0.08f, 0.55f},
                 });
+                if (nani_inited != 0 && !title_ui_awoken && frame_idx >= 5) {
+                    err_buf[0] = '\0';
+                    if (obj_bridge.invoke_behaviour_method(host, "Naninovel.UI.TitleMenu", "Awake",
+                                                           &err)) {
+                        title_ui_awoken = true;
+                        err_buf[0] = '\0';
+                        (void)obj_bridge.invoke_behaviour_method(host, "Naninovel.UI.TitleMenu",
+                                                                 "Show", &err);
+                        std::printf("[UI] TitleMenu awakened & shown at frame=%d\n", frame_idx);
+                    }
+                }
+                if (nani_inited != 0 && !play_script_name.empty() && !played_custom_script &&
+                    frame_idx >= 18) {
+                    played_custom_script = true;
+                    invoke_play_script(play_script_name);
+                }
+                if (nani_inited != 0 && !printer_awoken && frame_idx >= 16) {
+                    err_buf[0] = '\0';
+                    if (obj_bridge.invoke_behaviour_method(
+                            host, "Naninovel.UI.RevealableTextPrinterPanel", "Awake", &err)) {
+                        printer_awoken = true;
+                        std::printf("[INPUT] RevealableTextPrinterPanel.Awake ok=1 frame=%d\n",
+                                    frame_idx);
+                    } else if (err_buf[0] != '\0') {
+                        printer_awoken = true;
+                        std::printf("[INPUT] RevealableTextPrinterPanel.Awake ok=0 %s\n", err_buf);
+                    }
+                }
+                if (nani_inited != 0 &&
+                    (frame_idx == 14 || frame_idx == 15 || frame_idx == 16 || frame_idx == 17 ||
+                     frame_idx == 20 || frame_idx == 60 || frame_idx == 120)) {
+                    log_script_status(frame_idx);
+                }
                 metal.end_frame();
                 ++frame_idx;
             }
