@@ -278,4 +278,123 @@ void register_script_abi_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    unitas::test::register_test("script_abi.reflection_fields_and_object_array_contract", [] {
+        unitas_script_host_t* host = nullptr;
+        UNITAS_EXPECT(unitas_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                      UNITAS_SCRIPT_OK);
+        unitas::Runtime runtime(host);
+        UNITAS_EXPECT(runtime.initialize(unitas::RuntimeConfig{}).has_value());
+
+        unitas_vm_assembly_t asm_h = 0;
+        UNITAS_EXPECT(host->vtable->load_assembly_bytes(host, "SyntheticAsm", nullptr, 0, &asm_h,
+                                                        nullptr) == UNITAS_SCRIPT_OK);
+        unitas_vm_class_t cls_cfg = 0;
+        UNITAS_EXPECT(unitas_mock_register_class(host, asm_h, "Demo", "Cfg", &cls_cfg) ==
+                      UNITAS_SCRIPT_OK);
+
+        uint32_t fid_name = 0, fid_flag = 0, fid_count = 0, fid_tags = 0, fid_gain = 0;
+        UNITAS_EXPECT(unitas_mock_register_field(host, cls_cfg, "name", UNITAS_FIELD_STRING,
+                                                 UNITAS_FIELD_UNSUPPORTED, 0u,
+                                                 &fid_name) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(unitas_mock_register_field(host, cls_cfg, "enabled", UNITAS_FIELD_BOOL,
+                                                 UNITAS_FIELD_UNSUPPORTED, 1u,
+                                                 &fid_flag) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(unitas_mock_register_field(host, cls_cfg, "count", UNITAS_FIELD_I32,
+                                                 UNITAS_FIELD_UNSUPPORTED, 4u,
+                                                 &fid_count) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(unitas_mock_register_field(host, cls_cfg, "gain", UNITAS_FIELD_F32,
+                                                 UNITAS_FIELD_UNSUPPORTED, 4u,
+                                                 &fid_gain) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(unitas_mock_register_field(host, cls_cfg, "tags", UNITAS_FIELD_ARRAY,
+                                                 UNITAS_FIELD_STRING, 0u,
+                                                 &fid_tags) == UNITAS_SCRIPT_OK);
+
+        unitas_vm_object_t obj = 0;
+        UNITAS_EXPECT(host->vtable->create_object(host, cls_cfg, &obj, nullptr) ==
+                      UNITAS_SCRIPT_OK);
+
+        unitas_vm_class_t queried_cls = 0;
+        UNITAS_EXPECT(host->vtable->get_object_class(host, obj, &queried_cls) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(queried_cls == cls_cfg);
+
+        int32_t is_inst = 0;
+        UNITAS_EXPECT(host->vtable->is_instance_of_type(host, obj, cls_cfg, &is_inst) ==
+                      UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(is_inst == 1);
+        UNITAS_EXPECT(host->vtable->is_instance_of_type(host, obj, cls_cfg + 99u, &is_inst) ==
+                      UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(is_inst == 0);
+
+        unitas_vm_object_t arr_items[2]{obj, obj};
+        unitas_vm_object_t arr_obj = 0;
+        UNITAS_EXPECT(host->vtable->create_object_array(host, cls_cfg, arr_items, 2u, &arr_obj,
+                                                        nullptr) == UNITAS_SCRIPT_OK);
+        size_t arr_len = 0;
+        UNITAS_EXPECT(unitas_mock_get_array_length(host, arr_obj, &arr_len) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(arr_len == 2u);
+
+        // Drive UnityObjectBridge's JsonUtility::FromJsonInternal through the pure C11 ABI.
+        unitas::AssetDatabase assets(".");
+        unitas::UnityObjectBridge bridge;
+        UNITAS_EXPECT(bridge.register_icalls(host, &assets, UNITAS_VM_HANDLE_NULL).has_value());
+
+        const char* json =
+            R"({"name":"unitas","enabled":true,"count":42,"gain":1.5,"tags":["a","b","c"]})";
+        unitas_value_t jargs[3]{};
+        jargs[0].kind = UNITAS_VAL_UTF8_VIEW;
+        jargs[0].as.utf8 = {json, std::strlen(json)};
+        jargs[1].kind = UNITAS_VAL_OBJECT;
+        jargs[1].as.obj = obj;
+        jargs[2].kind = UNITAS_VAL_OBJECT;
+        jargs[2].as.obj = UNITAS_VM_HANDLE_NULL;
+        unitas_value_t jres{};
+        UNITAS_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.JsonUtility::FromJsonInternal",
+                                                 3u, jargs, &jres, nullptr) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(jres.kind == UNITAS_VAL_OBJECT && jres.as.obj == obj);
+
+        char name_buf[32] = {};
+        size_t got = 0;
+        UNITAS_EXPECT(unitas_mock_get_field_bytes(host, obj, fid_name, name_buf, sizeof(name_buf),
+                                                  &got) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(std::string(name_buf, got) == "unitas");
+
+        uint8_t flag_val = 0;
+        UNITAS_EXPECT(unitas_mock_get_field_bytes(host, obj, fid_flag, &flag_val, sizeof(flag_val),
+                                                  &got) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(got == 1u && flag_val == 1u);
+
+        int32_t count_val = 0;
+        UNITAS_EXPECT(unitas_mock_get_field_bytes(host, obj, fid_count, &count_val,
+                                                  sizeof(count_val), &got) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(got == 4u && count_val == 42);
+
+        float gain_val = 0.0f;
+        UNITAS_EXPECT(unitas_mock_get_field_bytes(host, obj, fid_gain, &gain_val, sizeof(gain_val),
+                                                  &got) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(got == 4u);
+        UNITAS_EXPECT_NEAR(gain_val, 1.5f, 1e-5f);
+
+        size_t tag_count = 0;
+        UNITAS_EXPECT(unitas_mock_get_field_list_count(host, obj, fid_tags, &tag_count) ==
+                      UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(tag_count == 3u);
+
+        // Directly verify set_field_list_or_array for List<T> contract as well.
+        unitas_value_t list_elems[2]{};
+        list_elems[0].kind = UNITAS_VAL_I32;
+        list_elems[0].as.i32 = 7;
+        list_elems[1].kind = UNITAS_VAL_I32;
+        list_elems[1].as.i32 = 11;
+        UNITAS_EXPECT(host->vtable->set_field_list_or_array(
+                          host, obj, fid_tags, UNITAS_FIELD_LIST, UNITAS_VM_HANDLE_NULL,
+                          UNITAS_FIELD_I32, list_elems, 2u) == UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(unitas_mock_get_field_list_count(host, obj, fid_tags, &tag_count) ==
+                      UNITAS_SCRIPT_OK);
+        UNITAS_EXPECT(tag_count == 2u);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

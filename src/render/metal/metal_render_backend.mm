@@ -1,7 +1,9 @@
 #import "unitas/render/metal_render_backend.hpp"
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include <cstring>
 #include <unordered_map>
@@ -57,11 +59,15 @@ struct QuadVertex {
 struct MetalRenderBackend::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLRenderPipelineState> pipeline_rgba = nil;
+    id<MTLRenderPipelineState> pipeline_bgra = nil;
     id<MTLSamplerState> sampler = nil;
     id<MTLTexture> color_target = nil;
+    CAMetalLayer* metal_layer = nil;
+    id<CAMetalDrawable> active_drawable = nil;
     id<MTLCommandBuffer> active_cmd = nil;
     id<MTLRenderCommandEncoder> active_enc = nil;
+    uint64_t presented_drawables = 0;
 
     uint32_t width = 0;
     uint32_t height = 0;
@@ -142,11 +148,19 @@ Result<void> MetalRenderBackend::initialize(uint32_t width, uint32_t height) {
         pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
 
-        impl_->pipeline = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!impl_->pipeline) {
+        impl_->pipeline_rgba = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!impl_->pipeline_rgba) {
             const char* msg = err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
             return Result<void>::fail(ErrorCode::InternalError,
-                                      std::string("Metal PSO creation failed: ") + msg);
+                                      std::string("Metal RGBA PSO creation failed: ") + msg);
+        }
+
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        impl_->pipeline_bgra = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!impl_->pipeline_bgra) {
+            const char* msg = err ? [[err localizedDescription] UTF8String] : "unknown PSO error";
+            return Result<void>::fail(ErrorCode::InternalError,
+                                      std::string("Metal BGRA PSO creation failed: ") + msg);
         }
 
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
@@ -175,12 +189,46 @@ Result<void> MetalRenderBackend::initialize(uint32_t width, uint32_t height) {
 }
 
 void MetalRenderBackend::resize(uint32_t width, uint32_t height) {
-    if (!impl_->device || (width == impl_->width && height == impl_->height)) {
+    if (!impl_->device || width == 0 || height == 0) {
+        return;
+    }
+    if (impl_->metal_layer) {
+        impl_->width = width;
+        impl_->height = height;
+        impl_->metal_layer.drawableSize =
+            CGSizeMake(static_cast<CGFloat>(width), static_cast<CGFloat>(height));
+        return;
+    }
+    if (width == impl_->width && height == impl_->height) {
         return;
     }
     @autoreleasepool {
         (void)impl_->recreate_target(width, height);
     }
+}
+
+Result<void> MetalRenderBackend::attach_native_layer(void* ca_metal_layer) {
+    if (!impl_->device) {
+        return Result<void>::fail(ErrorCode::InvalidArgument,
+                                  "MetalRenderBackend must be initialized before attaching a layer");
+    }
+    if (!ca_metal_layer) {
+        impl_->metal_layer = nil;
+        impl_->active_drawable = nil;
+        return Result<void>::ok();
+    }
+    CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+    layer.device = impl_->device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.drawableSize =
+        CGSizeMake(static_cast<CGFloat>(impl_->width), static_cast<CGFloat>(impl_->height));
+    impl_->metal_layer = layer;
+    return Result<void>::ok();
+}
+
+uint64_t MetalRenderBackend::presented_drawables() const noexcept {
+    return impl_ ? impl_->presented_drawables : 0u;
 }
 
 Result<TextureHandle> MetalRenderBackend::create_texture_rgba8(
@@ -222,13 +270,31 @@ void MetalRenderBackend::destroy_texture(TextureHandle handle) {
 }
 
 void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
-    if (!impl_->queue || !impl_->color_target) {
+    if (!impl_->queue) {
         return;
     }
     @autoreleasepool {
+        id<MTLTexture> target = nil;
+        id<MTLRenderPipelineState> pso = impl_->pipeline_rgba;
+        impl_->active_drawable = nil;
+        if (impl_->metal_layer) {
+            id<CAMetalDrawable> drawable = [impl_->metal_layer nextDrawable];
+            if (!drawable) {
+                return;
+            }
+            impl_->active_drawable = drawable;
+            target = drawable.texture;
+            pso = impl_->pipeline_bgra;
+        } else {
+            target = impl_->color_target;
+        }
+        if (!target || !pso) {
+            impl_->active_drawable = nil;
+            return;
+        }
         impl_->active_cmd = [impl_->queue commandBuffer];
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = impl_->color_target;
+        pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].loadAction =
             clear.clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -236,7 +302,7 @@ void MetalRenderBackend::begin_frame(const FrameClearParams& clear) {
             MTLClearColorMake(clear.color.r, clear.color.g, clear.color.b, clear.color.a);
 
         impl_->active_enc = [impl_->active_cmd renderCommandEncoderWithDescriptor:pass];
-        [impl_->active_enc setRenderPipelineState:impl_->pipeline];
+        [impl_->active_enc setRenderPipelineState:pso];
         [impl_->active_enc setFragmentSamplerState:impl_->sampler atIndex:0];
         const float vp[2]{static_cast<float>(impl_->width), static_cast<float>(impl_->height)};
         [impl_->active_enc setVertexBytes:vp length:sizeof(vp) atIndex:1];
@@ -283,10 +349,15 @@ void MetalRenderBackend::end_frame() {
     }
     @autoreleasepool {
         [impl_->active_enc endEncoding];
+        if (impl_->active_drawable) {
+            [impl_->active_cmd presentDrawable:impl_->active_drawable];
+            ++impl_->presented_drawables;
+        }
         [impl_->active_cmd commit];
         [impl_->active_cmd waitUntilCompleted];
         impl_->active_enc = nil;
         impl_->active_cmd = nil;
+        impl_->active_drawable = nil;
     }
 }
 
@@ -308,11 +379,14 @@ void MetalRenderBackend::shutdown() {
     if (!impl_) return;
     impl_->active_enc = nil;
     impl_->active_cmd = nil;
+    impl_->active_drawable = nil;
+    impl_->metal_layer = nil;
     impl_->textures.clear();
     impl_->white_fallback = nil;
     impl_->color_target = nil;
     impl_->sampler = nil;
-    impl_->pipeline = nil;
+    impl_->pipeline_bgra = nil;
+    impl_->pipeline_rgba = nil;
     impl_->queue = nil;
     impl_->device = nil;
 }

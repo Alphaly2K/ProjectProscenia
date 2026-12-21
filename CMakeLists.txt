@@ -111,7 +111,7 @@ if(APPLE AND UNITAS_ENABLE_METAL)
     )
     target_include_directories(unitas_render_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(unitas_render_metal PUBLIC unitas_core
-        "-framework Metal" "-framework Foundation")
+        "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
     target_compile_options(unitas_render_metal PRIVATE -fobjc-arc)
     unitas_apply_warnings(unitas_render_metal)
 endif()
@@ -170,6 +170,15 @@ if(UNITAS_BUILD_TOOLS)
         add_executable(unitas_render_smoke tools/unitas_render_smoke/main.cpp)
         target_link_libraries(unitas_render_smoke PRIVATE unitas_render_metal unitas_assets unitas_core)
         unitas_apply_warnings(unitas_render_smoke)
+
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            add_executable(unitas_window_smoke tools/unitas_window_smoke/main.mm)
+            target_link_libraries(unitas_window_smoke PRIVATE
+                unitas_render_metal unitas_assets unitas_core
+                "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
+            target_compile_options(unitas_window_smoke PRIVATE -fobjc-arc)
+            unitas_apply_warnings(unitas_window_smoke)
+        endif()
     endif()
 
     if(UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)

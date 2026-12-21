@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -22,15 +23,29 @@ struct MethodEntry {
     void* user_data = nullptr;
 };
 
+struct FieldEntry {
+    uint32_t field_id = 0;
+    std::string name;
+    unitas_field_kind_t kind = UNITAS_FIELD_UNSUPPORTED;
+    unitas_field_kind_t elem_kind = UNITAS_FIELD_UNSUPPORTED;
+    uint32_t scalar_size = 0;
+};
+
 struct ClassEntry {
     unitas_vm_assembly_t assembly = UNITAS_VM_HANDLE_NULL;
     std::string ns;
     std::string name;
+    std::vector<FieldEntry> fields;
 };
 
 struct ObjectEntry {
     unitas_vm_class_t klass = UNITAS_VM_HANDLE_NULL;
     bool alive = true;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> field_bytes;
+    std::unordered_map<std::string, unitas_vm_object_t> ref_fields;
+    std::unordered_map<uint32_t, size_t> field_list_counts;
+    std::vector<unitas_vm_object_t> array_items;
+    bool is_array = false;
 };
 
 struct HandleEntry {
@@ -193,9 +208,183 @@ unitas_script_status_t mock_create_object(unitas_script_host_t* host, unitas_vm_
         return UNITAS_SCRIPT_ERR_INVALID_ARG;
     }
     const unitas_vm_object_t id = impl->next_id++;
-    impl->objects.emplace(id, ObjectEntry{klass, true});
+    impl->objects.emplace(id, ObjectEntry{klass, true, {}, {}, {}, {}, false});
     impl->stats.managed_heap_bytes += 64u;
     *out_object = id;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_set_field_object(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                             const char* field_name_utf8,
+                                             unitas_vm_object_t value_obj) {
+    auto* impl = get_impl(host);
+    if (!impl || !field_name_utf8) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    it->second.ref_fields[field_name_utf8] = value_obj;
+    // Mirror into field_list_counts when the assigned value is a mock array.
+    if (auto ait = impl->objects.find(value_obj); ait != impl->objects.end() && ait->second.is_array) {
+        if (auto cit = impl->classes.find(it->second.klass); cit != impl->classes.end()) {
+            for (const auto& f : cit->second.fields) {
+                if (f.name == field_name_utf8) {
+                    it->second.field_list_counts[f.field_id] = ait->second.array_items.size();
+                    break;
+                }
+            }
+        }
+    }
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_create_string_array(unitas_script_host_t* host,
+                                                const unitas_utf8_view_t* items, size_t count,
+                                                unitas_vm_object_t* out_array,
+                                                unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_array) {
+        set_err(out_err, "invalid arguments to mock_create_string_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    ObjectEntry entry{};
+    entry.alive = true;
+    entry.is_array = true;
+    entry.array_items.resize(count, UNITAS_VM_HANDLE_NULL);
+    (void)items;
+    const unitas_vm_object_t id = impl->next_id++;
+    impl->objects.emplace(id, std::move(entry));
+    *out_array = id;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_is_instance_of_type(unitas_script_host_t* host,
+                                                unitas_vm_object_t obj,
+                                                unitas_vm_object_t system_type_obj,
+                                                int32_t* out_is_instance) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_is_instance) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) {
+        *out_is_instance = 0;
+        return UNITAS_SCRIPT_OK;
+    }
+    // In mock tests, system_type_obj encodes the target unitas_vm_class_t handle directly.
+    *out_is_instance = (it->second.klass == static_cast<unitas_vm_class_t>(system_type_obj)) ? 1 : 0;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_get_object_class(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                             unitas_vm_class_t* out_class) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_class) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    *out_class = it->second.klass;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_get_serializable_fields(unitas_script_host_t* host,
+                                                    unitas_vm_class_t klass,
+                                                    unitas_field_desc_t* out_fields,
+                                                    size_t max_fields, size_t* out_count) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_count) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->classes.find(klass);
+    if (it == impl->classes.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    const auto& fs = it->second.fields;
+    *out_count = fs.size();
+    if (out_fields && max_fields > 0) {
+        const size_t n = fs.size() < max_fields ? fs.size() : max_fields;
+        for (size_t i = 0; i < n; ++i) {
+            out_fields[i].name = fs[i].name.c_str();
+            out_fields[i].field_id = fs[i].field_id;
+            out_fields[i].is_serialize_reference = 0u;
+            out_fields[i].kind = fs[i].kind;
+            out_fields[i].elem_kind = fs[i].elem_kind;
+            out_fields[i].scalar_size = fs[i].scalar_size;
+            out_fields[i].value_class = UNITAS_VM_HANDLE_NULL;
+        }
+    }
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_set_field_data(unitas_script_host_t* host, unitas_vm_object_t obj,
+                                           uint32_t field_id, unitas_field_kind_t kind,
+                                           const void* data_ptr, size_t data_size) {
+    auto* impl = get_impl(host);
+    if (!impl) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    if (kind == UNITAS_FIELD_STRING && data_ptr && data_size == sizeof(unitas_utf8_view_t)) {
+        const auto* uv = static_cast<const unitas_utf8_view_t*>(data_ptr);
+        std::vector<uint8_t> buf(uv->length);
+        if (uv->length > 0 && uv->data) {
+            std::memcpy(buf.data(), uv->data, uv->length);
+        }
+        it->second.field_bytes[field_id] = std::move(buf);
+        return UNITAS_SCRIPT_OK;
+    }
+    std::vector<uint8_t> buf(data_size);
+    if (data_size > 0 && data_ptr) {
+        std::memcpy(buf.data(), data_ptr, data_size);
+    }
+    it->second.field_bytes[field_id] = std::move(buf);
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_set_field_list_or_array(
+    unitas_script_host_t* host, unitas_vm_object_t obj, uint32_t field_id,
+    unitas_field_kind_t /*container_kind*/, unitas_vm_class_t /*elem_class*/,
+    unitas_field_kind_t /*elem_kind*/, const unitas_value_t* /*elements*/, size_t element_count) {
+    auto* impl = get_impl(host);
+    if (!impl) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    it->second.field_list_counts[field_id] = element_count;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t mock_create_object_array(unitas_script_host_t* host,
+                                                unitas_vm_class_t elem_class,
+                                                const unitas_vm_object_t* items, size_t count,
+                                                unitas_vm_object_t* out_array,
+                                                unitas_error_buf_t* out_err) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_array) {
+        set_err(out_err, "invalid arguments to mock_create_object_array");
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    ObjectEntry entry{};
+    entry.klass = elem_class;
+    entry.alive = true;
+    entry.is_array = true;
+    if (items && count > 0) {
+        entry.array_items.assign(items, items + count);
+    }
+    const unitas_vm_object_t id = impl->next_id++;
+    impl->objects.emplace(id, std::move(entry));
+    *out_array = id;
     return UNITAS_SCRIPT_OK;
 }
 
@@ -301,15 +490,15 @@ const unitas_script_host_vtable_t kMockVtable = {
     nullptr,
     nullptr,
     nullptr,
+    mock_set_field_object,
+    mock_create_string_array,
     nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
+    mock_is_instance_of_type,
+    mock_get_object_class,
+    mock_get_serializable_fields,
+    mock_set_field_data,
+    mock_set_field_list_or_array,
+    mock_create_object_array,
 };
 
 unitas_script_status_t mock_create_host(unitas_script_host_t** out_host,
@@ -356,8 +545,8 @@ unitas_script_status_t unitas_mock_register_class(unitas_script_host_t* host,
         return UNITAS_SCRIPT_ERR_INVALID_ARG;
     }
     const unitas_vm_class_t id = impl->next_id++;
-    impl->classes.emplace(id,
-                          ClassEntry{assembly, namespace_utf8 ? namespace_utf8 : "", class_name_utf8});
+    impl->classes.emplace(
+        id, ClassEntry{assembly, namespace_utf8 ? namespace_utf8 : "", class_name_utf8, {}});
     *out_class = id;
     return UNITAS_SCRIPT_OK;
 }
@@ -375,6 +564,82 @@ unitas_script_status_t unitas_mock_register_method(unitas_script_host_t* host,
     const unitas_vm_method_t id = impl->next_id++;
     impl->methods.emplace(id, MethodEntry{klass, method_name_utf8, param_count, fn, user_data});
     *out_method = id;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t unitas_mock_register_field(unitas_script_host_t* host,
+                                                  unitas_vm_class_t klass,
+                                                  const char* field_name_utf8,
+                                                  unitas_field_kind_t kind,
+                                                  unitas_field_kind_t elem_kind,
+                                                  uint32_t scalar_size, uint32_t* out_field_id) {
+    auto* impl = get_impl(host);
+    if (!impl || !field_name_utf8 || !out_field_id) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto it = impl->classes.find(klass);
+    if (it == impl->classes.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    const uint32_t fid = static_cast<uint32_t>(it->second.fields.size() + 1u);
+    it->second.fields.push_back(FieldEntry{fid, field_name_utf8, kind, elem_kind, scalar_size});
+    *out_field_id = fid;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t unitas_mock_get_field_bytes(unitas_script_host_t* host,
+                                                   unitas_vm_object_t obj, uint32_t field_id,
+                                                   void* out_buf, size_t buf_cap,
+                                                   size_t* out_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_size) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto oit = impl->objects.find(obj);
+    if (oit == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    auto fit = oit->second.field_bytes.find(field_id);
+    if (fit == oit->second.field_bytes.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    *out_size = fit->second.size();
+    if (out_buf && buf_cap >= fit->second.size() && !fit->second.empty()) {
+        std::memcpy(out_buf, fit->second.data(), fit->second.size());
+    }
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t unitas_mock_get_field_list_count(unitas_script_host_t* host,
+                                                        unitas_vm_object_t obj, uint32_t field_id,
+                                                        size_t* out_count) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_count) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto oit = impl->objects.find(obj);
+    if (oit == impl->objects.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    auto fit = oit->second.field_list_counts.find(field_id);
+    if (fit == oit->second.field_list_counts.end()) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    *out_count = fit->second;
+    return UNITAS_SCRIPT_OK;
+}
+
+unitas_script_status_t unitas_mock_get_array_length(unitas_script_host_t* host,
+                                                    unitas_vm_object_t arr_obj, size_t* out_count) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_count) {
+        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto oit = impl->objects.find(arr_obj);
+    if (oit == impl->objects.end() || !oit->second.is_array) {
+        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    }
+    *out_count = oit->second.array_items.size();
     return UNITAS_SCRIPT_OK;
 }
 

@@ -30,6 +30,11 @@ public:
     [[nodiscard]] Result<std::vector<uint8_t>> readback_rgba8() override;
     void shutdown() override;
 
+    // Optional native presentation surface (expects a CAMetalLayer* passed via __bridge void*).
+    // Pass nullptr to return to offscreen RGBA8 rendering for readback/tests.
+    [[nodiscard]] Result<void> attach_native_layer(void* ca_metal_layer);
+    [[nodiscard]] uint64_t presented_drawables() const noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
