@@ -1,11 +1,11 @@
 #include "test_harness.hpp"
 
 #include "mock_script_backend.h"
-#include "unitas/assets/asset_database.hpp"
-#include "unitas/engine/runtime.hpp"
-#include "unitas/engine/scene_loader.hpp"
-#include "unitas/engine/ui_layout.hpp"
-#include "unitas/engine/unity_object_bridge.hpp"
+#include "proscenia/assets/asset_database.hpp"
+#include "proscenia/engine/runtime.hpp"
+#include "proscenia/engine/scene_loader.hpp"
+#include "proscenia/engine/ui_layout.hpp"
+#include "proscenia/engine/unity_object_bridge.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -138,66 +138,66 @@ void write_bin(const fs::path& p, const std::vector<uint8_t>& b) {
 } // namespace
 
 void register_engine_tests() {
-    unitas::test::register_test("engine.object_store_deferred_destroy", [] {
-        unitas::ObjectStore store;
-        const auto id = store.allocate(unitas::EngineObjectKind::GameObject, "Hero");
-        UNITAS_EXPECT(store.is_alive(id));
-        UNITAS_EXPECT(store.alive_count() == 1u);
+    proscenia::test::register_test("engine.object_store_deferred_destroy", [] {
+        proscenia::ObjectStore store;
+        const auto id = store.allocate(proscenia::EngineObjectKind::GameObject, "Hero");
+        PROSCENIA_EXPECT(store.is_alive(id));
+        PROSCENIA_EXPECT(store.alive_count() == 1u);
 
         store.mark_destroy_deferred(id);
         // Remains alive until end-of-frame flush (Unity deferred Destroy semantics).
-        UNITAS_EXPECT(store.is_alive(id));
+        PROSCENIA_EXPECT(store.is_alive(id));
 
         const auto flushed = store.flush_deferred_destroys();
-        UNITAS_EXPECT(flushed.size() == 1u && flushed[0] == id);
-        UNITAS_EXPECT(!store.is_alive(id));
-        UNITAS_EXPECT(store.find(id) == nullptr);
-        UNITAS_EXPECT(store.alive_count() == 0u);
+        PROSCENIA_EXPECT(flushed.size() == 1u && flushed[0] == id);
+        PROSCENIA_EXPECT(!store.is_alive(id));
+        PROSCENIA_EXPECT(store.find(id) == nullptr);
+        PROSCENIA_EXPECT(store.alive_count() == 0u);
     });
 
-    unitas::test::register_test("engine.transform_hierarchy_and_cycles", [] {
-        unitas::SceneWorld world;
+    proscenia::test::register_test("engine.transform_hierarchy_and_cycles", [] {
+        proscenia::SceneWorld world;
         const auto root = world.create_game_object("Root");
         const auto child = world.create_game_object("Child");
         auto* root_tr = world.transform_of(root);
         auto* child_tr = world.transform_of(child);
-        UNITAS_EXPECT(root_tr && child_tr);
+        PROSCENIA_EXPECT(root_tr && child_tr);
 
-        UNITAS_EXPECT(world.set_parent(child_tr->id, root_tr->id));
+        PROSCENIA_EXPECT(world.set_parent(child_tr->id, root_tr->id));
         // Cycle must be rejected.
-        UNITAS_EXPECT(!world.set_parent(root_tr->id, child_tr->id));
+        PROSCENIA_EXPECT(!world.set_parent(root_tr->id, child_tr->id));
 
         world.set_local_position(root_tr->id, {10.0f, 2.0f, 0.0f});
         world.set_local_scale(root_tr->id, {2.0f, 2.0f, 2.0f});
         world.set_local_position(child_tr->id, {3.0f, 4.0f, 5.0f});
 
         const auto wp = world.world_position(child_tr->id);
-        UNITAS_EXPECT_NEAR(wp.x, 16.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(wp.y, 10.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(wp.z, 10.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(wp.x, 16.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(wp.y, 10.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(wp.z, 10.0f, 1e-4f);
 
         world.set_active(root, false);
-        UNITAS_EXPECT(!world.active_in_hierarchy(child));
+        PROSCENIA_EXPECT(!world.active_in_hierarchy(child));
         world.set_active(root, true);
-        UNITAS_EXPECT(world.active_in_hierarchy(child));
+        PROSCENIA_EXPECT(world.active_in_hierarchy(child));
     });
 
-    unitas::test::register_test("engine.player_loop_lifecycle_order", [] {
-        unitas_script_host_t* host = nullptr;
-        UNITAS_EXPECT(unitas_mock_backend_descriptor()->create_host(&host, nullptr) ==
-                      UNITAS_SCRIPT_OK);
+    proscenia::test::register_test("engine.player_loop_lifecycle_order", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                      PROSCENIA_SCRIPT_OK);
 
-        unitas::Runtime runtime(host);
-        unitas::RuntimeConfig cfg;
+        proscenia::Runtime runtime(host);
+        proscenia::RuntimeConfig cfg;
         cfg.forbid_jit = true;
-        UNITAS_EXPECT(runtime.initialize(cfg).has_value());
+        PROSCENIA_EXPECT(runtime.initialize(cfg).has_value());
 
-        unitas_vm_assembly_t asm_h = 0;
-        UNITAS_EXPECT(host->vtable->load_assembly_bytes(host, "Game", nullptr, 0, &asm_h,
-                                                        nullptr) == UNITAS_SCRIPT_OK);
-        unitas_vm_class_t cls = 0;
-        UNITAS_EXPECT(unitas_mock_register_class(host, asm_h, "Game", "Actor", &cls) ==
-                      UNITAS_SCRIPT_OK);
+        proscenia_vm_assembly_t asm_h = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "Game", nullptr, 0, &asm_h,
+                                                        nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_h, "Game", "Actor", &cls) ==
+                      PROSCENIA_SCRIPT_OK);
 
         std::vector<std::string> events;
         std::pair<std::vector<std::string>*, const char*> p_awake{&events, "Awake"};
@@ -211,16 +211,16 @@ void register_engine_tests() {
 
         auto reg = [&](const char* name,
                        std::pair<std::vector<std::string>*, const char*>* p,
-                       unitas_vm_method_t& out_m) {
-            return unitas_mock_register_method(
+                       proscenia_vm_method_t& out_m) {
+            return proscenia_mock_register_method(
                 host, cls, name, 0,
-                +[](unitas_script_host_t*, unitas_vm_object_t, uint32_t, const unitas_value_t*,
-                    unitas_value_t* out_res, void* ud) -> unitas_script_status_t {
+                +[](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t, const proscenia_value_t*,
+                    proscenia_value_t* out_res, void* ud) -> proscenia_script_status_t {
                     auto* pair =
                         static_cast<std::pair<std::vector<std::string>*, const char*>*>(ud);
                     pair->first->push_back(pair->second);
-                    if (out_res) out_res->kind = UNITAS_VAL_VOID;
-                    return UNITAS_SCRIPT_OK;
+                    if (out_res) out_res->kind = PROSCENIA_VAL_VOID;
+                    return PROSCENIA_SCRIPT_OK;
                 },
                 p, &out_m);
         };
@@ -228,45 +228,45 @@ void register_engine_tests() {
         const auto go = runtime.world().create_game_object("ActorGO");
         const auto comp = runtime.world().add_behaviour(go, "Game.Actor");
         auto* slot = runtime.world().find_behaviour(comp);
-        UNITAS_EXPECT(slot != nullptr);
+        PROSCENIA_EXPECT(slot != nullptr);
 
-        UNITAS_EXPECT(reg("Awake", &p_awake, slot->awake_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("OnEnable", &p_en, slot->on_enable_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("Start", &p_start, slot->start_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("FixedUpdate", &p_fix, slot->fixed_update_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("Update", &p_upd, slot->update_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("LateUpdate", &p_late, slot->late_update_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("OnDisable", &p_dis, slot->on_disable_method) == UNITAS_SCRIPT_OK);
-        UNITAS_EXPECT(reg("OnDestroy", &p_des, slot->on_destroy_method) == UNITAS_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("Awake", &p_awake, slot->awake_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("OnEnable", &p_en, slot->on_enable_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("Start", &p_start, slot->start_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("FixedUpdate", &p_fix, slot->fixed_update_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("Update", &p_upd, slot->update_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("LateUpdate", &p_late, slot->late_update_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("OnDisable", &p_dis, slot->on_disable_method) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(reg("OnDestroy", &p_des, slot->on_destroy_method) == PROSCENIA_SCRIPT_OK);
 
-        UNITAS_EXPECT(runtime.step_frame(0.02f).has_value());
-        UNITAS_EXPECT(events.size() == 6u);
+        PROSCENIA_EXPECT(runtime.step_frame(0.02f).has_value());
+        PROSCENIA_EXPECT(events.size() == 6u);
         if (events.size() == 6u) {
-            UNITAS_EXPECT(events[0] == "Awake");
-            UNITAS_EXPECT(events[1] == "OnEnable");
-            UNITAS_EXPECT(events[2] == "Start");
-            UNITAS_EXPECT(events[3] == "FixedUpdate");
-            UNITAS_EXPECT(events[4] == "Update");
-            UNITAS_EXPECT(events[5] == "LateUpdate");
+            PROSCENIA_EXPECT(events[0] == "Awake");
+            PROSCENIA_EXPECT(events[1] == "OnEnable");
+            PROSCENIA_EXPECT(events[2] == "Start");
+            PROSCENIA_EXPECT(events[3] == "FixedUpdate");
+            PROSCENIA_EXPECT(events[4] == "Update");
+            PROSCENIA_EXPECT(events[5] == "LateUpdate");
         }
 
         runtime.world().destroy_game_object_deferred(go);
-        UNITAS_EXPECT(runtime.step_frame(0.01f).has_value());
-        UNITAS_EXPECT(events.size() == 10u);
+        PROSCENIA_EXPECT(runtime.step_frame(0.01f).has_value());
+        PROSCENIA_EXPECT(events.size() == 10u);
         if (events.size() == 10u) {
-            UNITAS_EXPECT(events[6] == "Update");
-            UNITAS_EXPECT(events[7] == "LateUpdate");
-            UNITAS_EXPECT(events[8] == "OnDisable");
-            UNITAS_EXPECT(events[9] == "OnDestroy");
+            PROSCENIA_EXPECT(events[6] == "Update");
+            PROSCENIA_EXPECT(events[7] == "LateUpdate");
+            PROSCENIA_EXPECT(events[8] == "OnDisable");
+            PROSCENIA_EXPECT(events[9] == "OnDestroy");
         }
-        UNITAS_EXPECT(!runtime.world().objects().is_alive(go));
+        PROSCENIA_EXPECT(!runtime.world().objects().is_alive(go));
 
         runtime.shutdown();
         host->vtable->destroy(host);
     });
 
-    unitas::test::register_test("engine.scene_loader_resolves_external_script", [] {
-        const fs::path dir = fs::temp_directory_path() / "unitas_scene_loader_test";
+    proscenia::test::register_test("engine.scene_loader_resolves_external_script", [] {
+        const fs::path dir = fs::temp_directory_path() / "proscenia_scene_loader_test";
         std::error_code ec;
         fs::remove_all(dir, ec);
 
@@ -307,192 +307,192 @@ void register_engine_tests() {
         write_bin(dir / "level0", build_sf_v22({{1, 1, go}, {2, 4, tr}, {3, 114, mb}},
                                                {"globalgamemanagers.assets"}));
 
-        unitas::AssetDatabase db(dir.string());
-        unitas::SceneWorld world;
-        auto res = unitas::load_scene_into_world(db, "level0", world);
-        UNITAS_EXPECT(res.has_value());
+        proscenia::AssetDatabase db(dir.string());
+        proscenia::SceneWorld world;
+        auto res = proscenia::load_scene_into_world(db, "level0", world);
+        PROSCENIA_EXPECT(res.has_value());
         if (res.has_value()) {
-            UNITAS_EXPECT(res.value().game_objects == 1u);
-            UNITAS_EXPECT(res.value().transforms == 1u);
-            UNITAS_EXPECT(res.value().behaviours == 1u);
-            UNITAS_EXPECT(res.value().unresolved_scripts == 0u);
+            PROSCENIA_EXPECT(res.value().game_objects == 1u);
+            PROSCENIA_EXPECT(res.value().transforms == 1u);
+            PROSCENIA_EXPECT(res.value().behaviours == 1u);
+            PROSCENIA_EXPECT(res.value().unresolved_scripts == 0u);
             const auto gid = world.find_game_object_by_name("TitleRoot");
-            UNITAS_EXPECT(gid != unitas::kNullInstanceId);
+            PROSCENIA_EXPECT(gid != proscenia::kNullInstanceId);
             const auto* wtr = world.transform_of(gid);
-            UNITAS_EXPECT(wtr != nullptr);
+            PROSCENIA_EXPECT(wtr != nullptr);
             if (wtr) {
                 const auto wp = world.world_position(wtr->id);
-                UNITAS_EXPECT_NEAR(wp.x, 1.5f, 1e-5f);
-                UNITAS_EXPECT_NEAR(wp.y, 2.5f, 1e-5f);
-                UNITAS_EXPECT_NEAR(wp.z, -3.5f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(wp.x, 1.5f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(wp.y, 2.5f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(wp.z, -3.5f, 1e-5f);
             }
             const auto bids = world.behaviour_ids();
-            UNITAS_EXPECT(bids.size() == 1u);
+            PROSCENIA_EXPECT(bids.size() == 1u);
             if (bids.size() == 1u) {
                 const auto* slot = world.find_behaviour(bids[0]);
-                UNITAS_EXPECT(slot != nullptr &&
+                PROSCENIA_EXPECT(slot != nullptr &&
                               slot->type_name == "Game.UI.TitleController [Assembly-CSharp]");
             }
         }
         fs::remove_all(dir, ec);
     });
 
-    unitas::test::register_test("engine.ui_layout_and_null_submit", [] {
-        const unitas::Rect parent{0.0f, 0.0f, 1280.0f, 720.0f};
+    proscenia::test::register_test("engine.ui_layout_and_null_submit", [] {
+        const proscenia::Rect parent{0.0f, 0.0f, 1280.0f, 720.0f};
         // Full-stretch RectTransform with zero sizeDelta fills the entire parent.
-        unitas::UiRectInput stretch{};
+        proscenia::UiRectInput stretch{};
         stretch.anchor_min = {0.0f, 0.0f};
         stretch.anchor_max = {1.0f, 1.0f};
         stretch.size_delta = {0.0f, 0.0f};
         stretch.pivot = {0.5f, 0.5f};
-        const auto sr = unitas::solve_rect_transform(parent, stretch);
-        UNITAS_EXPECT_NEAR(sr.x, 0.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(sr.y, 0.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(sr.width, 1280.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(sr.height, 720.0f, 1e-4f);
+        const auto sr = proscenia::solve_rect_transform(parent, stretch);
+        PROSCENIA_EXPECT_NEAR(sr.x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sr.y, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sr.width, 1280.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sr.height, 720.0f, 1e-4f);
 
         // Centered 200x100 box shifted (+40, +20) in Unity Y-up space -> screen Y moves up (-20).
-        unitas::UiRectInput centered{};
+        proscenia::UiRectInput centered{};
         centered.anchor_min = {0.5f, 0.5f};
         centered.anchor_max = {0.5f, 0.5f};
         centered.anchored_position = {40.0f, 20.0f};
         centered.size_delta = {200.0f, 100.0f};
         centered.pivot = {0.5f, 0.5f};
-        const auto cr = unitas::solve_rect_transform(parent, centered);
-        UNITAS_EXPECT_NEAR(cr.x, 580.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(cr.y, 290.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(cr.width, 200.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(cr.height, 100.0f, 1e-4f);
+        const auto cr = proscenia::solve_rect_transform(parent, centered);
+        PROSCENIA_EXPECT_NEAR(cr.x, 580.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(cr.y, 290.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(cr.width, 200.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(cr.height, 100.0f, 1e-4f);
 
-        UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, false), 0.4f, 1e-5f);
-        UNITAS_EXPECT_NEAR(unitas::combine_canvas_group_alpha(0.5f, 0.8f, true), 0.8f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(proscenia::combine_canvas_group_alpha(0.5f, 0.8f, false), 0.4f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(proscenia::combine_canvas_group_alpha(0.5f, 0.8f, true), 0.8f, 1e-5f);
 
         // Unity Sprite.rect is bottom-left pixel coordinates; top-down UV must invert Y.
-        const auto uv_top = unitas::sprite_rect_to_top_down_uv(
-            unitas::Rect{10.0f, 50.0f, 40.0f, 50.0f}, 100u, 100u);
-        UNITAS_EXPECT_NEAR(uv_top.x, 0.10f, 1e-5f);
-        UNITAS_EXPECT_NEAR(uv_top.y, 0.00f, 1e-5f);
-        UNITAS_EXPECT_NEAR(uv_top.width, 0.40f, 1e-5f);
-        UNITAS_EXPECT_NEAR(uv_top.height, 0.50f, 1e-5f);
-        const auto uv_bot = unitas::sprite_rect_to_top_down_uv(
-            unitas::Rect{0.0f, 0.0f, 50.0f, 25.0f}, 100u, 100u);
-        UNITAS_EXPECT_NEAR(uv_bot.y, 0.75f, 1e-5f);
-        UNITAS_EXPECT_NEAR(uv_bot.height, 0.25f, 1e-5f);
-        const auto uv_zero = unitas::sprite_rect_to_top_down_uv(
-            unitas::Rect{0.0f, 0.0f, 10.0f, 10.0f}, 0u, 0u);
-        UNITAS_EXPECT_NEAR(uv_zero.width, 1.0f, 1e-5f);
+        const auto uv_top = proscenia::sprite_rect_to_top_down_uv(
+            proscenia::Rect{10.0f, 50.0f, 40.0f, 50.0f}, 100u, 100u);
+        PROSCENIA_EXPECT_NEAR(uv_top.x, 0.10f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(uv_top.y, 0.00f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(uv_top.width, 0.40f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(uv_top.height, 0.50f, 1e-5f);
+        const auto uv_bot = proscenia::sprite_rect_to_top_down_uv(
+            proscenia::Rect{0.0f, 0.0f, 50.0f, 25.0f}, 100u, 100u);
+        PROSCENIA_EXPECT_NEAR(uv_bot.y, 0.75f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(uv_bot.height, 0.25f, 1e-5f);
+        const auto uv_zero = proscenia::sprite_rect_to_top_down_uv(
+            proscenia::Rect{0.0f, 0.0f, 10.0f, 10.0f}, 0u, 0u);
+        PROSCENIA_EXPECT_NEAR(uv_zero.width, 1.0f, 1e-5f);
 
         // VerticalLayoutGroup stacking with padding and spacing.
-        unitas::LayoutGroupSpec vlg{};
-        vlg.kind = unitas::LayoutGroupKind::Vertical;
+        proscenia::LayoutGroupSpec vlg{};
+        vlg.kind = proscenia::LayoutGroupKind::Vertical;
         vlg.padding_left = 10.0f;
         vlg.padding_top = 20.0f;
         vlg.spacing = 8.0f;
         vlg.child_alignment = 1; // UpperCenter
         vlg.force_expand_width = false;
         vlg.force_expand_height = false;
-        const auto vrects = unitas::solve_layout_group_children(
-            unitas::Rect{100.0f, 50.0f, 220.0f, 300.0f}, vlg,
+        const auto vrects = proscenia::solve_layout_group_children(
+            proscenia::Rect{100.0f, 50.0f, 220.0f, 300.0f}, vlg,
             {{100.0f, 40.0f}, {100.0f, 40.0f}});
-        UNITAS_EXPECT(vrects.size() == 2u);
-        UNITAS_EXPECT_NEAR(vrects[0].x, 165.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(vrects[0].y, 70.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(vrects[1].y, 118.0f, 1e-4f);
+        PROSCENIA_EXPECT(vrects.size() == 2u);
+        PROSCENIA_EXPECT_NEAR(vrects[0].x, 165.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(vrects[0].y, 70.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(vrects[1].y, 118.0f, 1e-4f);
 
         // GridLayoutGroup 2 fixed columns.
-        unitas::LayoutGroupSpec glg{};
-        glg.kind = unitas::LayoutGroupKind::Grid;
+        proscenia::LayoutGroupSpec glg{};
+        glg.kind = proscenia::LayoutGroupKind::Grid;
         glg.cell_size = {50.0f, 30.0f};
         glg.grid_spacing = {10.0f, 5.0f};
         glg.constraint = 1;
         glg.constraint_count = 2;
-        const auto grects = unitas::solve_layout_group_children(
-            unitas::Rect{0.0f, 0.0f, 200.0f, 200.0f}, glg,
+        const auto grects = proscenia::solve_layout_group_children(
+            proscenia::Rect{0.0f, 0.0f, 200.0f, 200.0f}, glg,
             {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}});
-        UNITAS_EXPECT(grects.size() == 3u);
-        UNITAS_EXPECT_NEAR(grects[0].x, 0.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(grects[1].x, 60.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(grects[2].x, 0.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(grects[2].y, 35.0f, 1e-4f);
+        PROSCENIA_EXPECT(grects.size() == 3u);
+        PROSCENIA_EXPECT_NEAR(grects[0].x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(grects[1].x, 60.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(grects[2].x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(grects[2].y, 35.0f, 1e-4f);
 
         // HorizontalLayoutGroup with flexible weights distributes extra space proportionally.
-        unitas::LayoutGroupSpec hlg{};
-        hlg.kind = unitas::LayoutGroupKind::Horizontal;
+        proscenia::LayoutGroupSpec hlg{};
+        hlg.kind = proscenia::LayoutGroupKind::Horizontal;
         hlg.spacing = 10.0f;
         hlg.control_width = true;
         hlg.control_height = true;
         hlg.force_expand_width = false;
         hlg.force_expand_height = true;
-        const auto hflex = unitas::solve_layout_group_children(
-            unitas::Rect{0.0f, 0.0f, 410.0f, 50.0f}, hlg,
+        const auto hflex = proscenia::solve_layout_group_children(
+            proscenia::Rect{0.0f, 0.0f, 410.0f, 50.0f}, hlg,
             {{100.0f, 20.0f}, {100.0f, 20.0f}}, {{1.0f, 0.0f}, {3.0f, 0.0f}});
-        UNITAS_EXPECT(hflex.size() == 2u);
-        UNITAS_EXPECT_NEAR(hflex[0].width, 150.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(hflex[1].x, 160.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(hflex[1].width, 250.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(hflex[0].height, 50.0f, 1e-4f);
+        PROSCENIA_EXPECT(hflex.size() == 2u);
+        PROSCENIA_EXPECT_NEAR(hflex[0].width, 150.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(hflex[1].x, 160.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(hflex[1].width, 250.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(hflex[0].height, 50.0f, 1e-4f);
 
         // HorizontalLayoutGroup shrinks children proportionally on overflow.
-        const auto hshrink = unitas::solve_layout_group_children(
-            unitas::Rect{0.0f, 0.0f, 210.0f, 40.0f}, hlg,
+        const auto hshrink = proscenia::solve_layout_group_children(
+            proscenia::Rect{0.0f, 0.0f, 210.0f, 40.0f}, hlg,
             {{100.0f, 20.0f}, {300.0f, 20.0f}});
-        UNITAS_EXPECT(hshrink.size() == 2u);
-        UNITAS_EXPECT_NEAR(hshrink[0].width, 50.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(hshrink[1].width, 150.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(hshrink[1].x, 60.0f, 1e-4f);
+        PROSCENIA_EXPECT(hshrink.size() == 2u);
+        PROSCENIA_EXPECT_NEAR(hshrink[0].width, 50.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(hshrink[1].width, 150.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(hshrink[1].x, 60.0f, 1e-4f);
 
         // 9-slice produces 9 sub-quads with exact corner sizing and top-down UVs.
-        std::vector<unitas::UiQuadItem> slice_quads;
-        unitas::append_nine_slice_quads(
-            slice_quads, 7u, unitas::Rect{10.0f, 20.0f, 100.0f, 60.0f},
-            unitas::Rect{0.0f, 0.0f, 16.0f, 16.0f}, unitas::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
-            16u, 16u, 2.0f, unitas::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
-        UNITAS_EXPECT(slice_quads.size() == 9u);
+        std::vector<proscenia::UiQuadItem> slice_quads;
+        proscenia::append_nine_slice_quads(
+            slice_quads, 7u, proscenia::Rect{10.0f, 20.0f, 100.0f, 60.0f},
+            proscenia::Rect{0.0f, 0.0f, 16.0f, 16.0f}, proscenia::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
+            16u, 16u, 2.0f, proscenia::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
+        PROSCENIA_EXPECT(slice_quads.size() == 9u);
         // Top-left corner: w = 4*2 = 8, h = 2*2 = 4.
-        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.x, 10.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.y, 20.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.width, 8.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[0].screen_rect.height, 4.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[0].uv.width, 0.25f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[0].uv.height, 0.125f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].screen_rect.x, 10.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].screen_rect.y, 20.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].screen_rect.width, 8.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].screen_rect.height, 4.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].uv.width, 0.25f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[0].uv.height, 0.125f, 1e-4f);
         // Bottom-right corner: w = 5*2 = 10, h = 3*2 = 6.
-        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.x, 100.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.y, 74.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.width, 10.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(slice_quads[8].screen_rect.height, 6.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[8].screen_rect.x, 100.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[8].screen_rect.y, 74.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[8].screen_rect.width, 10.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(slice_quads[8].screen_rect.height, 6.0f, 1e-4f);
 
         // Undersized dest rect clamps borders proportionally and collapses center slices.
-        std::vector<unitas::UiQuadItem> clamped_quads;
-        unitas::append_nine_slice_quads(
-            clamped_quads, 7u, unitas::Rect{0.0f, 0.0f, 9.0f, 5.0f},
-            unitas::Rect{0.0f, 0.0f, 16.0f, 16.0f}, unitas::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
-            16u, 16u, 2.0f, unitas::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
-        UNITAS_EXPECT(clamped_quads.size() == 4u);
-        UNITAS_EXPECT_NEAR(clamped_quads[0].screen_rect.width, 4.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(clamped_quads[0].screen_rect.height, 2.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(clamped_quads[3].screen_rect.width, 5.0f, 1e-4f);
-        UNITAS_EXPECT_NEAR(clamped_quads[3].screen_rect.height, 3.0f, 1e-4f);
+        std::vector<proscenia::UiQuadItem> clamped_quads;
+        proscenia::append_nine_slice_quads(
+            clamped_quads, 7u, proscenia::Rect{0.0f, 0.0f, 9.0f, 5.0f},
+            proscenia::Rect{0.0f, 0.0f, 16.0f, 16.0f}, proscenia::Vec4{4.0f, 3.0f, 5.0f, 2.0f},
+            16u, 16u, 2.0f, proscenia::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 0.0f);
+        PROSCENIA_EXPECT(clamped_quads.size() == 4u);
+        PROSCENIA_EXPECT_NEAR(clamped_quads[0].screen_rect.width, 4.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(clamped_quads[0].screen_rect.height, 2.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(clamped_quads[3].screen_rect.width, 5.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(clamped_quads[3].screen_rect.height, 3.0f, 1e-4f);
 
-        unitas::NullRenderBackend null_rb;
-        UNITAS_EXPECT(null_rb.initialize(1280u, 720u).has_value());
-        std::vector<unitas::UiQuadItem> items{
+        proscenia::NullRenderBackend null_rb;
+        PROSCENIA_EXPECT(null_rb.initialize(1280u, 720u).has_value());
+        std::vector<proscenia::UiQuadItem> items{
             {1u, cr, {0, 0, 1, 1}, {1, 1, 1, 1}, 0.5f},
             {2u, sr, {0, 0, 1, 1}, {1, 1, 1, 0.0f}, 1.0f}, // skipped (zero alpha)
         };
-        unitas::submit_ui_quads(null_rb, items);
-        UNITAS_EXPECT(null_rb.quads_drawn() == 1u);
+        proscenia::submit_ui_quads(null_rb, items);
+        PROSCENIA_EXPECT(null_rb.quads_drawn() == 1u);
     });
 
-    unitas::test::register_test("engine.transform_find_relative_paths", [] {
+    proscenia::test::register_test("engine.transform_find_relative_paths", [] {
         auto make_node = [](const char16_t* name, bool active) {
-            unitas::NativeAssetObject go{};
-            unitas::NativeAssetObject tr{};
+            proscenia::NativeAssetObject go{};
+            proscenia::NativeAssetObject tr{};
             go.class_id = 1;
             go.name_utf16 = name;
             go.active_self = active;
             tr.class_id = 4;
             tr.name_utf16 = name;
-            return std::pair<unitas::NativeAssetObject, unitas::NativeAssetObject>{
+            return std::pair<proscenia::NativeAssetObject, proscenia::NativeAssetObject>{
                 std::move(go), std::move(tr)};
         };
         auto [root_go, root_tr] = make_node(u"Root", true);
@@ -509,14 +509,14 @@ void register_engine_tests() {
         hidden_tr.parent = &root_tr; root_tr.children.push_back(&hidden_tr);
         modal_tr.parent = &ui_tr; ui_tr.children.push_back(&modal_tr);
 
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_go, u"", false) == &root_tr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Modal", false) == &modal_tr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&modal_tr, u"/UI/Modal", false) == nullptr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&modal_tr, u"..", false) == &ui_tr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/./Modal/../Modal", false) == &modal_tr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", false) == &hidden_tr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", true) == nullptr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Missing", false) == nullptr);
-        UNITAS_EXPECT(unitas::UnityObjectBridge::find_relative_transform(&root_tr, u"../../Escape", false) == nullptr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_go, u"", false) == &root_tr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Modal", false) == &modal_tr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&modal_tr, u"/UI/Modal", false) == nullptr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&modal_tr, u"..", false) == &ui_tr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/./Modal/../Modal", false) == &modal_tr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", false) == &hidden_tr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", true) == nullptr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Missing", false) == nullptr);
+        PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"../../Escape", false) == nullptr);
     });
 }

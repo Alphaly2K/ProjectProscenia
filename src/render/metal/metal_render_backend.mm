@@ -1,4 +1,4 @@
-#import "unitas/render/metal_render_backend.hpp"
+#import "proscenia/render/metal_render_backend.hpp"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -908,4 +908,4 @@ void MetalRenderBackend::shutdown() {
     impl_->device = nil;
 }
 
-} // namespace unitas
+} // namespace proscenia

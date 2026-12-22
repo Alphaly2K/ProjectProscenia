@@ -7,22 +7,22 @@ Upstream: `https://github.com/focus-creative-games/leanclr` branch `mono-full` c
 ## Verified Checks
 
 1. **Strict ABI & Symbol Isolation**:
-   - `libunitas_backend_leanclr.a` links only `unitas_script_abi` + `libleanclr.a`; zero `unitas::` symbols.
-   - `libunitas_engine.a` has zero references to `leanclr`, `MTL`, `Metal`, `AVAudio`, or `objc_msgSend`.
-   - Default build (`build/`) remains zero-dependency when `UNITAS_LEANCLR_DIR` is unset.
-   - `leanclr_icall_trampoline` avoids data-to-function-pointer casts and decodes `RtTypeSig::is_by_ref()` parameters as `UNITAS_VAL_PTR` (required for Unity 6000.x `ref`/`out` `ManagedSpanWrapper` interop).
+   - `libproscenia_backend_leanclr.a` links only `proscenia_script_abi` + `libleanclr.a`; zero `proscenia::` symbols.
+   - `libproscenia_engine.a` has zero references to `leanclr`, `MTL`, `Metal`, `AVAudio`, or `objc_msgSend`.
+   - Default build (`build/`) remains zero-dependency when `PROSCENIA_LEANCLR_DIR` is unset.
+   - `leanclr_icall_trampoline` avoids data-to-function-pointer casts and decodes `RtTypeSig::is_by_ref()` parameters as `PROSCENIA_VAL_PTR` (required for Unity 6000.x `ref`/`out` `ManagedSpanWrapper` interop).
 2. **BCL Search Order Discovery**:
    - `lc_init` prioritizes `bcl_dir` before `managed_dir` so BCL icall signatures (e.g. `GCHandle::GetTargetHandle` `Int32` vs Unity 6.3 `IntPtr`) match LeanCLR `mono-4.5`.
 3. **Real Managed Code Execution (No-JIT, `forbid_jit = true`)**:
-   - `System.Int32.Parse("12345")` → `12345` (`UNITAS_VAL_I32`).
+   - `System.Int32.Parse("12345")` → `12345` (`PROSCENIA_VAL_I32`).
    - `create_object(System.Object)` + `retain_handle` + `resolve_handle` + `release_handle` → OK.
-   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_unitas")` → `status=0`, length `14`.
+   - `Newtonsoft.Json.JsonConvert.SerializeObject("hello_proscenia")` → `status=0`, length `14`.
 4. **Live `Naninovel.RuntimeInitializer` Passes All 19 Configurations (`icall_invokes=87`)**:
    - `UnitySynchronizationContext::InitializeSynchronizationContext()` → `status=0`.
    - `Naninovel.RuntimeInitializer::OnSubsystemRegistration()` → `status=0`.
    - `Naninovel.RuntimeInitializer::OnApplicationLoaded()` → `status=0`.
    - Loaded `naninovel/typecache` (`TextAsset`, `19,642` bytes) and deserialized `Naninovel.EngineTypes` (`19,639` bytes JSON after BOM strip) via `JsonUtility::FromJsonInternal`.
-   - Cleared `UnityEngine.Object::.cctor`, `Object::Internal_CloneSingle_Injected` (`get_gc_handle_intptr` matching `UnmarshalUnityObject`), `DebugLogHandler::Internal_Log_Injected` (real C# logs routed into `unitas::log_message`), `Awaitable::WireupNextFrameAndEndOfFrameCallbacks`, `Time::get_frameCount`/`get_time`/`get_unscaledDeltaTime`/`get_realtimeSinceStartup`, and `Application::get_platform`/`get_isPlaying`/`get_isEditor`.
+   - Cleared `UnityEngine.Object::.cctor`, `Object::Internal_CloneSingle_Injected` (`get_gc_handle_intptr` matching `UnmarshalUnityObject`), `DebugLogHandler::Internal_Log_Injected` (real C# logs routed into `proscenia::log_message`), `Awaitable::WireupNextFrameAndEndOfFrameCallbacks`, `Time::get_frameCount`/`get_time`/`get_unscaledDeltaTime`/`get_realtimeSinceStartup`, and `Application::get_platform`/`get_isPlaying`/`get_isEditor`.
    - **`Naninovel.ProjectConfigurationProvider` loaded and instantiated all 19 / 19 configuration classes** (`Engine`, `Audio`, `Backgrounds`, `Camera`, `Characters`, `ChoiceHandlers`, `CustomVariables`, `Input`, `Localization`, `ManagedText`, `Movies`, `ResourceProvider`, `ScriptPlayer`, `Scripts`, `Spawn`, `State`, `TextPrinters`, `UI`, `Unlockables`).
    - `ExecuteTasks[0..4]` + `Awaitable::OnUpdate()` pumped cleanly with zero unhandled exceptions (exit code `0`).
    - Next unmaterialized asset requested by Naninovel: **`naninovel/engineinitializationui` (`class_id=1`, `GameObject` prefab)**.

@@ -4,7 +4,7 @@ This repository currently builds with **zero external third-party dependencies**
 
 ## Policy
 
-Per `CONSTRAINTS.md`, every external library, copied algorithm, or reference asset added to `unitas` MUST be listed in this file in the same change with:
+Per `CONSTRAINTS.md`, every external library, copied algorithm, or reference asset added to `proscenia` MUST be listed in this file in the same change with:
 
 - Component name and exact version / commit
 - Upstream repository URL
@@ -13,7 +13,7 @@ Per `CONSTRAINTS.md`, every external library, copied algorithm, or reference ass
 
 ## Optional External Build Inputs (Not Vendored in Repository)
 
-The default build has zero external dependencies. When explicitly configured with `-DUNITAS_LEANCLR_DIR=... -DUNITAS_LEANCLR_BUILD_DIR=...`, `unitas_backend_leanclr` links against an external checkout of **LeanCLR** (`mono-full`), whose license and bundled runtime dependency notices are recorded below:
+The default build has zero external dependencies. When explicitly configured with `-DPROSCENIA_LEANCLR_DIR=... -DPROSCENIA_LEANCLR_BUILD_DIR=...`, `proscenia_backend_leanclr` links against an external checkout of **LeanCLR** (`mono-full`), whose license and bundled runtime dependency notices are recorded below:
 
 ### LeanCLR (`mono-full`)
 

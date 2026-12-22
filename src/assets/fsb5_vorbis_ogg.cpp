@@ -1,9 +1,9 @@
-#include "unitas/assets/fsb5_vorbis_ogg.hpp"
+#include "proscenia/assets/fsb5_vorbis_ogg.hpp"
 
 #include <array>
 #include <cstring>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -90,7 +90,7 @@ std::vector<uint8_t> build_ident_packet(uint32_t channels, uint32_t sample_rate,
 }
 
 std::vector<uint8_t> build_comment_packet() {
-    static constexpr const char kVendor[] = "unitas";
+    static constexpr const char kVendor[] = "proscenia";
     constexpr uint32_t kVendorLen = 6u;
     std::vector<uint8_t> pkt;
     pkt.reserve(7u + 4u + kVendorLen + 4u + 1u);
@@ -177,4 +177,4 @@ Result<std::vector<uint8_t>> rebuild_fsb5_vorbis_to_ogg(
     return Result<std::vector<uint8_t>>::ok(std::move(ogg));
 }
 
-} // namespace unitas
+} // namespace proscenia

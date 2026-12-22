@@ -1,8 +1,8 @@
-#include "unitas/assets/fsb5.hpp"
+#include "proscenia/assets/fsb5.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -174,4 +174,4 @@ Result<Fsb5Bank> Fsb5Bank::parse(std::span<const uint8_t> bytes) {
     return Result<Fsb5Bank>::ok(std::move(bank));
 }
 
-} // namespace unitas
+} // namespace proscenia

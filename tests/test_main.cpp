@@ -6,18 +6,18 @@ int main() {
     register_asset_tests();
     register_engine_tests();
     register_script_abi_tests();
-#ifdef UNITAS_HAS_METAL
+#ifdef PROSCENIA_HAS_METAL
     register_metal_tests();
 #endif
-#ifdef UNITAS_HAS_AVAUDIO
+#ifdef PROSCENIA_HAS_AVAUDIO
     register_audio_tests();
 #endif
 
     int passed = 0;
-    for (const auto& tc : unitas::test::registry()) {
-        const int before = unitas::test::failures();
+    for (const auto& tc : proscenia::test::registry()) {
+        const int before = proscenia::test::failures();
         tc.fn();
-        if (unitas::test::failures() == before) {
+        if (proscenia::test::failures() == before) {
             std::printf("[PASS] %s\n", tc.name.c_str());
             ++passed;
         } else {
@@ -25,8 +25,8 @@ int main() {
         }
     }
 
-    const int total = static_cast<int>(unitas::test::registry().size());
+    const int total = static_cast<int>(proscenia::test::registry().size());
     std::printf("Summary: %d/%d passed, %d assertion failures\n", passed, total,
-                unitas::test::failures());
-    return unitas::test::failures() == 0 ? 0 : 1;
+                proscenia::test::failures());
+    return proscenia::test::failures() == 0 ? 0 : 1;
 }

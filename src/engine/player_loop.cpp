@@ -1,31 +1,31 @@
-#include "unitas/engine/player_loop.hpp"
+#include "proscenia/engine/player_loop.hpp"
 
-#include "unitas/core/log.hpp"
+#include "proscenia/core/log.hpp"
 
 #include <string>
 
-namespace unitas {
+namespace proscenia {
 
 PlayerLoop::PlayerLoop(SceneWorld& world, CoreIcallContext& time_ctx) noexcept
     : world_(world), time_ctx_(time_ctx) {}
 
-Result<void> PlayerLoop::invoke_lifecycle(BehaviourSlot& slot, unitas_vm_method_t method) {
+Result<void> PlayerLoop::invoke_lifecycle(BehaviourSlot& slot, proscenia_vm_method_t method) {
     if (!host_ || !host_->vtable || !host_->vtable->invoke_method ||
-        method == UNITAS_VM_HANDLE_NULL) {
+        method == PROSCENIA_VM_HANDLE_NULL) {
         return Result<void>::ok();
     }
-    unitas_vm_object_t obj = UNITAS_VM_HANDLE_NULL;
-    if (slot.vm_handle != UNITAS_VM_HANDLE_NULL && host_->vtable->resolve_handle) {
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (slot.vm_handle != PROSCENIA_VM_HANDLE_NULL && host_->vtable->resolve_handle) {
         const auto st = host_->vtable->resolve_handle(host_, slot.vm_handle, &obj);
-        if (st != UNITAS_SCRIPT_OK) {
+        if (st != PROSCENIA_SCRIPT_OK) {
             return Result<void>::fail(ErrorCode::ScriptError, "Failed to resolve behaviour handle");
         }
     }
     char err_buf[256] = {};
-    unitas_error_buf_t err{err_buf, sizeof(err_buf)};
-    unitas_value_t result{};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    proscenia_value_t result{};
     const auto st = host_->vtable->invoke_method(host_, method, obj, 0, nullptr, &result, &err);
-    if (st != UNITAS_SCRIPT_OK) {
+    if (st != PROSCENIA_SCRIPT_OK) {
         return Result<void>::fail(ErrorCode::ScriptError,
                                   err_buf[0] != '\0' ? std::string(err_buf)
                                                      : "Lifecycle invocation failed");
@@ -35,9 +35,9 @@ Result<void> PlayerLoop::invoke_lifecycle(BehaviourSlot& slot, unitas_vm_method_
 
 void PlayerLoop::release_vm_handle(BehaviourSlot& slot) {
     if (host_ && host_->vtable && host_->vtable->release_handle &&
-        slot.vm_handle != UNITAS_VM_HANDLE_NULL) {
+        slot.vm_handle != PROSCENIA_VM_HANDLE_NULL) {
         host_->vtable->release_handle(host_, slot.vm_handle);
-        slot.vm_handle = UNITAS_VM_HANDLE_NULL;
+        slot.vm_handle = PROSCENIA_VM_HANDLE_NULL;
     }
 }
 
@@ -92,7 +92,7 @@ void PlayerLoop::dispatch_fixed_updates() {
     }
 }
 
-void PlayerLoop::dispatch_method_for_active(unitas_vm_method_t BehaviourSlot::*member) {
+void PlayerLoop::dispatch_method_for_active(proscenia_vm_method_t BehaviourSlot::*member) {
     const auto ids = world_.behaviour_ids();
     for (InstanceId id : ids) {
         auto* slot = world_.find_behaviour(id);
@@ -144,4 +144,4 @@ Result<void> PlayerLoop::step_frame(float delta_seconds) {
     return Result<void>::ok();
 }
 
-} // namespace unitas
+} // namespace proscenia

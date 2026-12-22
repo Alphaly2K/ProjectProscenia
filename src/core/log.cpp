@@ -1,9 +1,9 @@
-#include "unitas/core/log.hpp"
+#include "proscenia/core/log.hpp"
 
 #include <cstdio>
 #include <mutex>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 std::mutex g_log_mutex;
@@ -36,8 +36,8 @@ void log_message(LogLevel level, std::string_view message) {
         sink(level, message);
         return;
     }
-    std::fprintf(stderr, "[unitas][%s] %.*s\n", level_tag(level), static_cast<int>(message.size()),
+    std::fprintf(stderr, "[proscenia][%s] %.*s\n", level_tag(level), static_cast<int>(message.size()),
                  message.data());
 }
 
-} // namespace unitas
+} // namespace proscenia

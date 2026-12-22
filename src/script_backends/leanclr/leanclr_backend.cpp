@@ -1,5 +1,5 @@
 #include "leanclr_backend.h"
-#if defined(UNITAS_HAS_PURISM)
+#if defined(PROSCENIA_HAS_PURISM)
 #include "purism_pinvoke_bridge.h"
 #endif
 
@@ -45,8 +45,8 @@ namespace fs = std::filesystem;
 namespace {
 
 struct RegisteredIcall {
-    unitas_script_host_t* host = nullptr;
-    unitas_icall_fn fn = nullptr;
+    proscenia_script_host_t* host = nullptr;
+    proscenia_icall_fn fn = nullptr;
     void* user_data = nullptr;
 };
 
@@ -56,25 +56,25 @@ struct LeanClrImpl {
     std::vector<std::string> search_dirs;
     std::unordered_map<std::string, std::vector<uint8_t>> memory_assemblies;
     std::unordered_map<std::string, std::unique_ptr<RegisteredIcall>> icalls;
-    std::unordered_map<unitas_vm_assembly_t, LeanclrAssembly*> assemblies;
-    std::unordered_map<unitas_vm_class_t, LeanclrClass*> classes;
-    std::unordered_map<unitas_vm_method_t, const LeanclrMethodInfo*> methods;
-    std::unordered_map<unitas_vm_object_t, void*> active_handles;
-    std::unordered_map<const leanclr::metadata::RtClass*, unitas_vm_class_t> class_handles_by_ptr;
+    std::unordered_map<proscenia_vm_assembly_t, LeanclrAssembly*> assemblies;
+    std::unordered_map<proscenia_vm_class_t, LeanclrClass*> classes;
+    std::unordered_map<proscenia_vm_method_t, const LeanclrMethodInfo*> methods;
+    std::unordered_map<proscenia_vm_object_t, void*> active_handles;
+    std::unordered_map<const leanclr::metadata::RtClass*, proscenia_vm_class_t> class_handles_by_ptr;
     std::vector<const leanclr::metadata::RtFieldInfo*> field_defs;
     std::unordered_map<const leanclr::metadata::RtFieldInfo*, uint32_t> field_ids_by_ptr;
     const leanclr::metadata::RtClass* cls_unity_object = nullptr;
     const leanclr::metadata::RtClass* cls_serialize_field = nullptr;
     const leanclr::metadata::RtClass* cls_serialize_ref = nullptr;
     bool unity_meta_resolved = false;
-    unitas_script_stats_t stats{};
+    proscenia_script_stats_t stats{};
 };
 
 // LeanCLR's file loader and public invoker callbacks carry no host user_data pointer.
 std::mutex g_loader_mutex;
 LeanClrImpl* g_active_impl = nullptr;
 
-void format_exception_err(unitas_error_buf_t* out_err, const char* prefix, LeanclrException* ex) {
+void format_exception_err(proscenia_error_buf_t* out_err, const char* prefix, LeanclrException* ex) {
     if (!out_err || !out_err->data || out_err->capacity == 0) {
         return;
     }
@@ -205,7 +205,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     auto* impl = static_cast<LeanClrImpl*>(binding->host->impl);
     if (impl) {
         ++impl->stats.icall_invokes;
-        static const bool trace_icalls = (std::getenv("UNITAS_TRACE_ICALLS") != nullptr);
+        static const bool trace_icalls = (std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr);
         if (trace_icalls && rt_m && rt_m->parent && rt_m->parent->name && rt_m->name) {
             std::fprintf(stderr, "[ICALL#%llu] %s%s%s::%s\n",
                          static_cast<unsigned long long>(impl->stats.icall_invokes),
@@ -218,7 +218,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     const bool is_static = rt_m && ((rt_m->flags & 0x0010u) != 0u);
     const uint32_t param_cnt = rt_m ? static_cast<uint32_t>(rt_m->parameter_count) : 0u;
     const uint32_t total_argc = param_cnt + (is_static ? 0u : 1u);
-    std::vector<unitas_value_t> argv(total_argc);
+    std::vector<proscenia_value_t> argv(total_argc);
     std::vector<std::string> temp_strings;
 
     size_t offset = 0;
@@ -226,8 +226,8 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     if (!is_static && args) {
         void* self_ptr = nullptr;
         leanclr_get_argument(args, &offset, &self_ptr, sizeof(self_ptr));
-        argv[out_idx].kind = UNITAS_VAL_OBJECT;
-        argv[out_idx].as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(self_ptr));
+        argv[out_idx].kind = PROSCENIA_VAL_OBJECT;
+        argv[out_idx].as.obj = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(self_ptr));
         ++out_idx;
     }
 
@@ -237,7 +237,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
         if (param_sig && param_sig->is_by_ref()) {
             void* p = nullptr;
             leanclr_get_argument(args, &offset, &p, sizeof(p));
-            dst.kind = UNITAS_VAL_PTR;
+            dst.kind = PROSCENIA_VAL_PTR;
             dst.as.ptr = p;
             continue;
         }
@@ -246,7 +246,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
             case leanclr::metadata::RtElementType::Boolean: {
                 int32_t v = 0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_BOOL;
+                dst.kind = PROSCENIA_VAL_BOOL;
                 dst.as.b = v ? 1 : 0;
                 break;
             }
@@ -255,7 +255,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
             case leanclr::metadata::RtElementType::I4: {
                 int32_t v = 0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_I32;
+                dst.kind = PROSCENIA_VAL_I32;
                 dst.as.i32 = v;
                 break;
             }
@@ -265,42 +265,42 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
             case leanclr::metadata::RtElementType::U4: {
                 uint32_t v = 0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_U32;
+                dst.kind = PROSCENIA_VAL_U32;
                 dst.as.u32 = v;
                 break;
             }
             case leanclr::metadata::RtElementType::I8: {
                 int64_t v = 0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_I64;
+                dst.kind = PROSCENIA_VAL_I64;
                 dst.as.i64 = v;
                 break;
             }
             case leanclr::metadata::RtElementType::U8: {
                 uint64_t v = 0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_U64;
+                dst.kind = PROSCENIA_VAL_U64;
                 dst.as.u64 = v;
                 break;
             }
             case leanclr::metadata::RtElementType::R4: {
                 float v = 0.0f;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_F32;
+                dst.kind = PROSCENIA_VAL_F32;
                 dst.as.f32 = v;
                 break;
             }
             case leanclr::metadata::RtElementType::R8: {
                 double v = 0.0;
                 leanclr_get_argument(args, &offset, &v, sizeof(v));
-                dst.kind = UNITAS_VAL_F64;
+                dst.kind = PROSCENIA_VAL_F64;
                 dst.as.f64 = v;
                 break;
             }
             case leanclr::metadata::RtElementType::String: {
                 void* p = nullptr;
                 leanclr_get_argument(args, &offset, &p, sizeof(p));
-                dst.kind = UNITAS_VAL_UTF8_VIEW;
+                dst.kind = PROSCENIA_VAL_UTF8_VIEW;
                 if (p) {
                     auto* s = static_cast<leanclr::vm::RtString*>(p);
                     leanclr::utils::Utf8StringBuilder sb;
@@ -319,7 +319,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
             case leanclr::metadata::RtElementType::U: {
                 void* p = nullptr;
                 leanclr_get_argument(args, &offset, &p, sizeof(p));
-                dst.kind = UNITAS_VAL_PTR;
+                dst.kind = PROSCENIA_VAL_PTR;
                 dst.as.ptr = p;
                 break;
             }
@@ -332,14 +332,14 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                         if (std::strcmp(vk->name, "Vector3") == 0) {
                             float v[3] = {};
                             leanclr_get_argument(args, &offset, v, sizeof(v));
-                            dst.kind = UNITAS_VAL_VEC3;
+                            dst.kind = PROSCENIA_VAL_VEC3;
                             dst.as.v3 = {v[0], v[1], v[2]};
                             break;
                         }
                         if (std::strcmp(vk->name, "Vector2") == 0) {
                             float v[2] = {};
                             leanclr_get_argument(args, &offset, v, sizeof(v));
-                            dst.kind = UNITAS_VAL_VEC2;
+                            dst.kind = PROSCENIA_VAL_VEC2;
                             dst.as.v2 = {v[0], v[1]};
                             break;
                         }
@@ -347,14 +347,14 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                             std::strcmp(vk->name, "Color") == 0) {
                             float v[4] = {};
                             leanclr_get_argument(args, &offset, v, sizeof(v));
-                            dst.kind = UNITAS_VAL_VEC4;
+                            dst.kind = PROSCENIA_VAL_VEC4;
                             dst.as.v4 = {v[0], v[1], v[2], v[3]};
                             break;
                         }
                         if (std::strcmp(vk->name, "Quaternion") == 0) {
                             float v[4] = {};
                             leanclr_get_argument(args, &offset, v, sizeof(v));
-                            dst.kind = UNITAS_VAL_QUAT;
+                            dst.kind = PROSCENIA_VAL_QUAT;
                             dst.as.v4 = {v[0], v[1], v[2], v[3]};
                             break;
                         }
@@ -365,14 +365,14 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                         if (sz == 4u) {
                             int32_t v = 0;
                             leanclr_get_argument(args, &offset, &v, sizeof(v));
-                            dst.kind = UNITAS_VAL_I32;
+                            dst.kind = PROSCENIA_VAL_I32;
                             dst.as.i32 = v;
                             break;
                         }
                         if (sz > 0u && sz <= 64u) {
                             uint8_t scratch[64] = {};
                             leanclr_get_argument(args, &offset, scratch, sz);
-                            dst.kind = UNITAS_VAL_PTR;
+                            dst.kind = PROSCENIA_VAL_PTR;
                             dst.as.ptr = nullptr;
                             break;
                         }
@@ -380,27 +380,27 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                 }
                 void* p = nullptr;
                 leanclr_get_argument(args, &offset, &p, sizeof(p));
-                dst.kind = UNITAS_VAL_OBJECT;
-                dst.as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                dst.kind = PROSCENIA_VAL_OBJECT;
+                dst.as.obj = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(p));
                 break;
             }
             default: {
                 void* p = nullptr;
                 leanclr_get_argument(args, &offset, &p, sizeof(p));
-                dst.kind = UNITAS_VAL_OBJECT;
-                dst.as.obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                dst.kind = PROSCENIA_VAL_OBJECT;
+                dst.as.obj = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(p));
                 break;
             }
         }
     }
 
-    unitas_value_t result{};
-    result.kind = UNITAS_VAL_VOID;
+    proscenia_value_t result{};
+    result.kind = PROSCENIA_VAL_VOID;
     char err_buf[256] = {};
-    unitas_error_buf_t err{err_buf, sizeof(err_buf)};
-    const unitas_script_status_t st =
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    const proscenia_script_status_t st =
         binding->fn(binding->user_data, binding->host, out_idx, argv.data(), &result, &err);
-    if (st != UNITAS_SCRIPT_OK) {
+    if (st != PROSCENIA_SCRIPT_OK) {
         if (exception) {
             leanclr::vm::Exception::raise_internal_runtime_error_as_exception(
                 leanclr::RtErr::NotSupported, err_buf[0] ? err_buf : "icall failed");
@@ -412,27 +412,27 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
 
     if (ret) {
         switch (result.kind) {
-            case UNITAS_VAL_VOID:
+            case PROSCENIA_VAL_VOID:
                 if (rt_m && rt_m->ret_stack_object_size > 0) {
                     std::memset(ret, 0,
                                 static_cast<size_t>(rt_m->ret_stack_object_size) *
                                     LEANCLR_STACK_OBJECT_SIZE);
                 }
                 break;
-            case UNITAS_VAL_BOOL: leanclr_set_return_value(ret, &result.as.b, sizeof(int32_t)); break;
-            case UNITAS_VAL_I32: leanclr_set_return_value(ret, &result.as.i32, sizeof(int32_t)); break;
-            case UNITAS_VAL_U32: leanclr_set_return_value(ret, &result.as.u32, sizeof(uint32_t)); break;
-            case UNITAS_VAL_I64: leanclr_set_return_value(ret, &result.as.i64, sizeof(int64_t)); break;
-            case UNITAS_VAL_U64: leanclr_set_return_value(ret, &result.as.u64, sizeof(uint64_t)); break;
-            case UNITAS_VAL_F32: leanclr_set_return_value(ret, &result.as.f32, sizeof(float)); break;
-            case UNITAS_VAL_F64: leanclr_set_return_value(ret, &result.as.f64, sizeof(double)); break;
-            case UNITAS_VAL_PTR: leanclr_set_return_value(ret, &result.as.ptr, sizeof(void*)); break;
-            case UNITAS_VAL_OBJECT: {
+            case PROSCENIA_VAL_BOOL: leanclr_set_return_value(ret, &result.as.b, sizeof(int32_t)); break;
+            case PROSCENIA_VAL_I32: leanclr_set_return_value(ret, &result.as.i32, sizeof(int32_t)); break;
+            case PROSCENIA_VAL_U32: leanclr_set_return_value(ret, &result.as.u32, sizeof(uint32_t)); break;
+            case PROSCENIA_VAL_I64: leanclr_set_return_value(ret, &result.as.i64, sizeof(int64_t)); break;
+            case PROSCENIA_VAL_U64: leanclr_set_return_value(ret, &result.as.u64, sizeof(uint64_t)); break;
+            case PROSCENIA_VAL_F32: leanclr_set_return_value(ret, &result.as.f32, sizeof(float)); break;
+            case PROSCENIA_VAL_F64: leanclr_set_return_value(ret, &result.as.f64, sizeof(double)); break;
+            case PROSCENIA_VAL_PTR: leanclr_set_return_value(ret, &result.as.ptr, sizeof(void*)); break;
+            case PROSCENIA_VAL_OBJECT: {
                 void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(result.as.obj));
                 leanclr_set_return_value(ret, &p, sizeof(void*));
                 break;
             }
-            case UNITAS_VAL_UTF8_VIEW: {
+            case PROSCENIA_VAL_UTF8_VIEW: {
                 auto* s = result.as.utf8.data
                               ? leanclr::vm::String::create_string_from_utf8chars(
                                     result.as.utf8.data,
@@ -442,22 +442,22 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                 leanclr_set_return_value(ret, &p, sizeof(void*));
                 break;
             }
-            case UNITAS_VAL_VEC2:
+            case PROSCENIA_VAL_VEC2:
                 if (!rt_m || sizeof(result.as.v2) <=
                                  static_cast<size_t>(rt_m->ret_stack_object_size) *
                                      LEANCLR_STACK_OBJECT_SIZE) {
                     leanclr_set_return_value(ret, &result.as.v2, sizeof(result.as.v2));
                 }
                 break;
-            case UNITAS_VAL_VEC3:
+            case PROSCENIA_VAL_VEC3:
                 if (!rt_m || sizeof(result.as.v3) <=
                                  static_cast<size_t>(rt_m->ret_stack_object_size) *
                                      LEANCLR_STACK_OBJECT_SIZE) {
                     leanclr_set_return_value(ret, &result.as.v3, sizeof(result.as.v3));
                 }
                 break;
-            case UNITAS_VAL_VEC4:
-            case UNITAS_VAL_QUAT:
+            case PROSCENIA_VAL_VEC4:
+            case PROSCENIA_VAL_QUAT:
                 if (!rt_m || sizeof(result.as.v4) <=
                                  static_cast<size_t>(rt_m->ret_stack_object_size) *
                                      LEANCLR_STACK_OBJECT_SIZE) {
@@ -469,14 +469,14 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     }
 }
 
-void set_err(unitas_error_buf_t* out_err, const char* msg) noexcept {
+void set_err(proscenia_error_buf_t* out_err, const char* msg) noexcept {
     if (!out_err || !out_err->data || out_err->capacity == 0) {
         return;
     }
     std::snprintf(out_err->data, out_err->capacity, "%s", msg ? msg : "leanclr backend error");
 }
 
-LeanClrImpl* get_impl(unitas_script_host_t* host) noexcept {
+LeanClrImpl* get_impl(proscenia_script_host_t* host) noexcept {
     return host ? static_cast<LeanClrImpl*>(host->impl) : nullptr;
 }
 
@@ -552,7 +552,7 @@ bool leanclr_file_loader(const char* assembly_name, const char* extension,
     return false;
 }
 
-void lc_destroy(unitas_script_host_t* host) {
+void lc_destroy(proscenia_script_host_t* host) {
     if (!host) return;
     auto* impl = get_impl(host);
     {
@@ -622,7 +622,7 @@ void posix_kernel32_get_file_attributes_ex(LeanclrMethodPointer, const LeanclrMe
                 const int32_t werr = (errno == ENOENT) ? 2 : (errno == ENOTDIR) ? 3 : 5;
                 leanclr::vm::Marshal::set_last_win32_error(werr);
             }
-            if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+            if (std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
                 std::fprintf(stderr, "[K32] GetFileAttributesEx('%s') -> ok=%d errno=%d\n",
                              path.c_str(), ok, ok ? 0 : errno);
             }
@@ -693,7 +693,7 @@ void posix_kernel32_create_file(LeanclrMethodPointer, const LeanclrMethodInfo*,
         if ((flags & 0x02000000) != 0) {
             handle = 1;
         }
-        if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+        if (std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
             std::fprintf(stderr, "[K32] CreateFilePrivate(flags=0x%x mode=%d) -> %lld\n", flags,
                          mode, static_cast<long long>(handle));
         }
@@ -724,7 +724,7 @@ void posix_kernel32_get_tz_info(LeanclrMethodPointer, const LeanclrMethodInfo*,
 void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
                                const LeanclrStackObject*, LeanclrStackObject* ret,
                                LeanclrException**) {
-    if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+    if (std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
         std::fprintf(stderr, "[NTDLL] NtQueryDirectoryFile -> STATUS_NO_MORE_FILES\n");
     }
     if (ret) {
@@ -769,7 +769,7 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
                     ok = 0;
                 }
             }
-            if (std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+            if (std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
                 std::fprintf(stderr, "[K32] CreateDirectory('%s') -> ok=%d ec=%d\n", path.c_str(),
                              ok, ec.value());
             }
@@ -780,15 +780,15 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
     }
 }
 
-static unitas_image_decode_fn g_host_image_decoder = nullptr;
-static unitas_opus_decoder_ops_t g_host_opus_ops{};
-static unitas_steamworks_provider_t g_steam_provider{};
+static proscenia_image_decode_fn g_host_image_decoder = nullptr;
+static proscenia_opus_decoder_ops_t g_host_opus_ops{};
+static proscenia_steamworks_provider_t g_steam_provider{};
 
-extern "C" void unitas_leanclr_set_image_decoder(unitas_image_decode_fn fn) {
+extern "C" void proscenia_leanclr_set_image_decoder(proscenia_image_decode_fn fn) {
     g_host_image_decoder = fn;
 }
 
-extern "C" void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t* ops) {
+extern "C" void proscenia_leanclr_set_opus_decoder(const proscenia_opus_decoder_ops_t* ops) {
     if (ops) {
         g_host_opus_ops = *ops;
     } else {
@@ -796,10 +796,10 @@ extern "C" void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t*
     }
 }
 
-extern "C" void unitas_leanclr_set_steamworks_provider(
-    const unitas_steamworks_provider_t* provider) {
-    if (provider && provider->abi_version == UNITAS_STEAMWORKS_PROVIDER_ABI_VERSION &&
-        provider->struct_size >= sizeof(unitas_steamworks_provider_t)) {
+extern "C" void proscenia_leanclr_set_steamworks_provider(
+    const proscenia_steamworks_provider_t* provider) {
+    if (provider && provider->abi_version == PROSCENIA_STEAMWORKS_PROVIDER_ABI_VERSION &&
+        provider->struct_size >= sizeof(proscenia_steamworks_provider_t)) {
         g_steam_provider = *provider;
     } else {
         std::memset(&g_steam_provider, 0, sizeof(g_steam_provider));
@@ -1255,18 +1255,18 @@ void register_steamworks_pinvokes() {
     leanclr_register_pinvoke_func("steam_api::SteamAPI_RunCallbacks", nullptr, steam_run_cb_inv);
 }
 
-unitas_script_status_t lc_init(unitas_script_host_t* host,
-                               const unitas_script_host_config_t* config,
-                               unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_init(proscenia_script_host_t* host,
+                               const proscenia_script_host_config_t* config,
+                               proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !config) {
         set_err(out_err, "invalid arguments to leanclr init");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
-    if (config->abi_version != UNITAS_SCRIPT_ABI_VERSION ||
-        config->struct_size < sizeof(unitas_script_host_config_t)) {
+    if (config->abi_version != PROSCENIA_SCRIPT_ABI_VERSION ||
+        config->struct_size < sizeof(proscenia_script_host_config_t)) {
         set_err(out_err, "ABI mismatch in leanclr init");
-        return UNITAS_SCRIPT_ERR_ABI_MISMATCH;
+        return PROSCENIA_SCRIPT_ERR_ABI_MISMATCH;
     }
 
     impl->search_dirs.clear();
@@ -1288,7 +1288,7 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
     host_cb.load_assembly = leanclr_file_loader;
     host_cb.log = [](leanclr::host::LogLevel lvl, const char* msg) {
         if (!msg) return;
-        if (lvl >= leanclr::host::LogLevel::Warning || std::getenv("UNITAS_TRACE_ICALLS") != nullptr) {
+        if (lvl >= leanclr::host::LogLevel::Warning || std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
             std::fprintf(stderr, "[LeanCLR] %s", msg);
             const size_t n = std::strlen(msg);
             if (n == 0 || msg[n - 1] != '\n') std::fputc('\n', stderr);
@@ -1300,23 +1300,23 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
         char msg[128];
         std::snprintf(msg, sizeof(msg), "leanclr_initialize_runtime failed with code %d", rc);
         set_err(out_err, msg);
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
 #if !defined(_WIN32)
     register_posix_bcl_shims();
 #endif
     register_steamworks_pinvokes();
-#if defined(UNITAS_HAS_PURISM)
-    unitas_leanclr_register_purism_pinvokes();
+#if defined(PROSCENIA_HAS_PURISM)
+    proscenia_leanclr_register_purism_pinvokes();
 #endif
     impl->initialized = true;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_shutdown(unitas_script_host_t* host) {
+proscenia_script_status_t lc_shutdown(proscenia_script_host_t* host) {
     auto* impl = get_impl(host);
     if (!impl) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     for (auto& [id, gc_h] : impl->active_handles) {
         if (gc_h) {
@@ -1340,14 +1340,14 @@ unitas_script_status_t lc_shutdown(unitas_script_host_t* host) {
         leanclr_shutdown_runtime();
         impl->initialized = false;
     }
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_register_icall(unitas_script_host_t* host, const char* signature_utf8,
-                                         unitas_icall_fn fn, void* user_data) {
+proscenia_script_status_t lc_register_icall(proscenia_script_host_t* host, const char* signature_utf8,
+                                         proscenia_icall_fn fn, void* user_data) {
     auto* impl = get_impl(host);
     if (!impl || !signature_utf8 || !fn) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     {
         std::lock_guard<std::mutex> lock(g_loader_mutex);
@@ -1357,41 +1357,41 @@ unitas_script_status_t lc_register_icall(unitas_script_host_t* host, const char*
             it->second->host = host;
             it->second->fn = fn;
             it->second->user_data = user_data;
-            return UNITAS_SCRIPT_OK;
+            return PROSCENIA_SCRIPT_OK;
         }
         auto entry = std::make_unique<RegisteredIcall>(RegisteredIcall{host, fn, user_data});
         impl->icalls.emplace(signature_utf8, std::move(entry));
     }
     leanclr_register_internal_call_func(signature_utf8, nullptr, leanclr_icall_trampoline);
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_invoke_icall(unitas_script_host_t* host, const char* signature_utf8,
-                                       uint32_t argc, const unitas_value_t* argv,
-                                       unitas_value_t* out_result, unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_invoke_icall(proscenia_script_host_t* host, const char* signature_utf8,
+                                       uint32_t argc, const proscenia_value_t* argv,
+                                       proscenia_value_t* out_result, proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !signature_utf8) {
         set_err(out_err, "invalid arguments to leanclr invoke_icall");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->icalls.find(signature_utf8);
     if (it == impl->icalls.end()) {
         set_err(out_err, "icall not registered");
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     ++impl->stats.icall_invokes;
     return it->second->fn(it->second->user_data, host, argc, argv, out_result, out_err);
 }
 
-unitas_script_status_t lc_load_assembly_bytes(unitas_script_host_t* host,
+proscenia_script_status_t lc_load_assembly_bytes(proscenia_script_host_t* host,
                                               const char* assembly_name_utf8,
                                               const uint8_t* bytes, size_t size,
-                                              unitas_vm_assembly_t* out_assembly,
-                                              unitas_error_buf_t* out_err) {
+                                              proscenia_vm_assembly_t* out_assembly,
+                                              proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !assembly_name_utf8 || !out_assembly) {
         set_err(out_err, "invalid arguments to leanclr load_assembly_bytes");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     const std::string asm_name = strip_dll_ext(assembly_name_utf8);
     if (bytes && size > 0) {
@@ -1406,21 +1406,21 @@ unitas_script_status_t lc_load_assembly_bytes(unitas_script_host_t* host,
         std::snprintf(prefix, sizeof(prefix), "leanclr_load_assembly failed for %s",
                       asm_name.c_str());
         format_exception_err(out_err, prefix, ex);
-        return UNITAS_SCRIPT_ERR_IO;
+        return PROSCENIA_SCRIPT_ERR_IO;
     }
-    const unitas_vm_assembly_t handle = impl->next_handle_id++;
+    const proscenia_vm_assembly_t handle = impl->next_handle_id++;
     impl->assemblies.emplace(handle, ass);
     impl->stats.loaded_assemblies = impl->assemblies.size();
     *out_assembly = handle;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_load_assembly_file(unitas_script_host_t* host, const char* path_utf8,
-                                             unitas_vm_assembly_t* out_assembly,
-                                             unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_load_assembly_file(proscenia_script_host_t* host, const char* path_utf8,
+                                             proscenia_vm_assembly_t* out_assembly,
+                                             proscenia_error_buf_t* out_err) {
     if (!path_utf8 || !out_assembly) {
         set_err(out_err, "invalid arguments to leanclr load_assembly_file");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     const fs::path p(path_utf8);
     std::string asm_name = strip_dll_ext(p.filename().string());
@@ -1441,20 +1441,20 @@ unitas_script_status_t lc_load_assembly_file(unitas_script_host_t* host, const c
     return lc_load_assembly_bytes(host, asm_name.c_str(), nullptr, 0, out_assembly, out_err);
 }
 
-unitas_script_status_t lc_find_class(unitas_script_host_t* host, unitas_vm_assembly_t assembly,
+proscenia_script_status_t lc_find_class(proscenia_script_host_t* host, proscenia_vm_assembly_t assembly,
                                      const char* namespace_utf8, const char* class_name_utf8,
-                                     unitas_vm_class_t* out_class) {
+                                     proscenia_vm_class_t* out_class) {
     auto* impl = get_impl(host);
     if (!impl || !class_name_utf8 || !out_class) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->assemblies.find(assembly);
     if (it == impl->assemblies.end()) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     LeanclrModuleDef* mod = leanclr_get_module_by_assembly(it->second);
     if (!mod) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     std::string full_name =
         (namespace_utf8 && namespace_utf8[0] != '\0')
@@ -1463,31 +1463,31 @@ unitas_script_status_t lc_find_class(unitas_script_host_t* host, unitas_vm_assem
     LeanclrException* ex = nullptr;
     LeanclrClass* klass = leanclr_get_class_by_name(mod, full_name.c_str(), false, &ex);
     if (ex || !klass) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     const auto* rt_klass = reinterpret_cast<const leanclr::metadata::RtClass*>(klass);
     if (auto cit = impl->class_handles_by_ptr.find(rt_klass);
         cit != impl->class_handles_by_ptr.end()) {
         *out_class = cit->second;
-        return UNITAS_SCRIPT_OK;
+        return PROSCENIA_SCRIPT_OK;
     }
-    const unitas_vm_class_t h = impl->next_handle_id++;
+    const proscenia_vm_class_t h = impl->next_handle_id++;
     impl->classes.emplace(h, klass);
     impl->class_handles_by_ptr.emplace(rt_klass, h);
     *out_class = h;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_class_t klass_h,
+proscenia_script_status_t lc_find_method(proscenia_script_host_t* host, proscenia_vm_class_t klass_h,
                                       const char* method_name_utf8, uint32_t param_count,
-                                      unitas_vm_method_t* out_method) {
+                                      proscenia_vm_method_t* out_method) {
     auto* impl = get_impl(host);
     if (!impl || !method_name_utf8 || !out_method) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->classes.find(klass_h);
     if (it == impl->classes.end()) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     LeanclrException* ex = nullptr;
     const LeanclrMethodInfo* m = nullptr;
@@ -1517,96 +1517,96 @@ unitas_script_status_t lc_find_method(unitas_script_host_t* host, unitas_vm_clas
         }
     }
     if (ex || !m) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
-    const unitas_vm_method_t h = impl->next_handle_id++;
+    const proscenia_vm_method_t h = impl->next_handle_id++;
     impl->methods.emplace(h, m);
     *out_method = h;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_object(unitas_script_host_t* host, unitas_vm_class_t klass_h,
-                                        unitas_vm_object_t* out_object,
-                                        unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_object(proscenia_script_host_t* host, proscenia_vm_class_t klass_h,
+                                        proscenia_vm_object_t* out_object,
+                                        proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_object) {
         set_err(out_err, "invalid arguments to leanclr create_object");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->classes.find(klass_h);
     if (it == impl->classes.end()) {
         set_err(out_err, "class handle not found");
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     auto* rt_klass = reinterpret_cast<const leanclr::metadata::RtClass*>(it->second);
     auto obj_r = LEANCLR_NEWOBJ_INTERNAL(rt_klass, "lc_create_object");
     if (obj_r.is_err() || !obj_r.unwrap()) {
         set_err(out_err, "leanclr object allocation failed");
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
-    *out_object = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(obj_r.unwrap()));
-    return UNITAS_SCRIPT_OK;
+    *out_object = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(obj_r.unwrap()));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_retain_handle(unitas_script_host_t* host, unitas_vm_object_t obj,
-                                        int32_t /*is_weak*/, unitas_vm_gc_handle_t* out_handle) {
+proscenia_script_status_t lc_retain_handle(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                                        int32_t /*is_weak*/, proscenia_vm_gc_handle_t* out_handle) {
     auto* impl = get_impl(host);
-    if (!impl || !out_handle || obj == UNITAS_VM_HANDLE_NULL) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!impl || !out_handle || obj == PROSCENIA_VM_HANDLE_NULL) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     void* gc_h = leanclr_retain_object(reinterpret_cast<void*>(static_cast<uintptr_t>(obj)));
     if (!gc_h) {
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
-    const unitas_vm_gc_handle_t h = impl->next_handle_id++;
+    const proscenia_vm_gc_handle_t h = impl->next_handle_id++;
     impl->active_handles.emplace(h, gc_h);
     *out_handle = h;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_release_handle(unitas_script_host_t* host,
-                                         unitas_vm_gc_handle_t handle) {
+proscenia_script_status_t lc_release_handle(proscenia_script_host_t* host,
+                                         proscenia_vm_gc_handle_t handle) {
     auto* impl = get_impl(host);
     if (!impl) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->active_handles.find(handle);
     if (it != impl->active_handles.end()) {
         leanclr_release_handle(it->second);
         impl->active_handles.erase(it);
     }
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_resolve_handle(unitas_script_host_t* host, unitas_vm_gc_handle_t handle,
-                                         unitas_vm_object_t* out_obj) {
+proscenia_script_status_t lc_resolve_handle(proscenia_script_host_t* host, proscenia_vm_gc_handle_t handle,
+                                         proscenia_vm_object_t* out_obj) {
     auto* impl = get_impl(host);
     if (!impl || !out_obj) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->active_handles.find(handle);
     if (it == impl->active_handles.end()) {
-        *out_obj = UNITAS_VM_HANDLE_NULL;
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        *out_obj = PROSCENIA_VM_HANDLE_NULL;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     void* target = leanclr_handle_target(it->second);
-    *out_obj = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(target));
-    return UNITAS_SCRIPT_OK;
+    *out_obj = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(target));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_method_t method_h,
-                                        unitas_vm_object_t instance_or_null, uint32_t argc,
-                                        const unitas_value_t* argv, unitas_value_t* out_result,
-                                        unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_invoke_method(proscenia_script_host_t* host, proscenia_vm_method_t method_h,
+                                        proscenia_vm_object_t instance_or_null, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_result,
+                                        proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl) {
         set_err(out_err, "invalid host in leanclr invoke_method");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->methods.find(method_h);
     if (it == impl->methods.end()) {
         set_err(out_err, "method handle not found");
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     const LeanclrMethodInfo* m = it->second;
     const size_t arg_slots = leanclr_get_total_arg_stack_object_size(m);
@@ -1617,27 +1617,27 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
     auto* stack_args = reinterpret_cast<LeanclrStackObject*>(arg_buf.data());
     auto* stack_ret = reinterpret_cast<LeanclrStackObject*>(ret_buf.data());
     size_t off = 0;
-    if (instance_or_null != UNITAS_VM_HANDLE_NULL) {
+    if (instance_or_null != PROSCENIA_VM_HANDLE_NULL) {
         void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(instance_or_null));
         leanclr_push_argument(stack_args, &off, &ptr, sizeof(ptr));
     }
     for (uint32_t i = 0; i < argc; ++i) {
         const auto& v = argv[i];
         switch (v.kind) {
-            case UNITAS_VAL_BOOL: leanclr_push_argument(stack_args, &off, &v.as.b, sizeof(int32_t)); break;
-            case UNITAS_VAL_I32: leanclr_push_argument(stack_args, &off, &v.as.i32, sizeof(int32_t)); break;
-            case UNITAS_VAL_I64: leanclr_push_argument(stack_args, &off, &v.as.i64, sizeof(int64_t)); break;
-            case UNITAS_VAL_U32: leanclr_push_argument(stack_args, &off, &v.as.u32, sizeof(uint32_t)); break;
-            case UNITAS_VAL_U64: leanclr_push_argument(stack_args, &off, &v.as.u64, sizeof(uint64_t)); break;
-            case UNITAS_VAL_F32: leanclr_push_argument(stack_args, &off, &v.as.f32, sizeof(float)); break;
-            case UNITAS_VAL_F64: leanclr_push_argument(stack_args, &off, &v.as.f64, sizeof(double)); break;
-            case UNITAS_VAL_PTR: leanclr_push_argument(stack_args, &off, &v.as.ptr, sizeof(void*)); break;
-            case UNITAS_VAL_OBJECT: {
+            case PROSCENIA_VAL_BOOL: leanclr_push_argument(stack_args, &off, &v.as.b, sizeof(int32_t)); break;
+            case PROSCENIA_VAL_I32: leanclr_push_argument(stack_args, &off, &v.as.i32, sizeof(int32_t)); break;
+            case PROSCENIA_VAL_I64: leanclr_push_argument(stack_args, &off, &v.as.i64, sizeof(int64_t)); break;
+            case PROSCENIA_VAL_U32: leanclr_push_argument(stack_args, &off, &v.as.u32, sizeof(uint32_t)); break;
+            case PROSCENIA_VAL_U64: leanclr_push_argument(stack_args, &off, &v.as.u64, sizeof(uint64_t)); break;
+            case PROSCENIA_VAL_F32: leanclr_push_argument(stack_args, &off, &v.as.f32, sizeof(float)); break;
+            case PROSCENIA_VAL_F64: leanclr_push_argument(stack_args, &off, &v.as.f64, sizeof(double)); break;
+            case PROSCENIA_VAL_PTR: leanclr_push_argument(stack_args, &off, &v.as.ptr, sizeof(void*)); break;
+            case PROSCENIA_VAL_OBJECT: {
                 void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(v.as.obj));
                 leanclr_push_argument(stack_args, &off, &p, sizeof(void*));
                 break;
             }
-            case UNITAS_VAL_UTF8_VIEW: {
+            case PROSCENIA_VAL_UTF8_VIEW: {
                 auto* s = v.as.utf8.data
                               ? leanclr::vm::String::create_string_from_utf8chars(
                                     v.as.utf8.data, static_cast<int32_t>(v.as.utf8.length))
@@ -1648,7 +1648,7 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
             }
             default:
                 set_err(out_err, "unsupported argument value kind for LeanCLR invoke");
-                return UNITAS_SCRIPT_ERR_UNSUPPORTED;
+                return PROSCENIA_SCRIPT_ERR_UNSUPPORTED;
         }
     }
 
@@ -1657,10 +1657,10 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
     ++impl->stats.method_invokes;
     if (ex) {
         format_exception_err(out_err, "managed exception raised inside LeanCLR", ex);
-        return UNITAS_SCRIPT_ERR_EXCEPTION;
+        return PROSCENIA_SCRIPT_ERR_EXCEPTION;
     }
     if (out_result) {
-        out_result->kind = UNITAS_VAL_VOID;
+        out_result->kind = PROSCENIA_VAL_VOID;
         const auto* rt_m = reinterpret_cast<const leanclr::metadata::RtMethodInfo*>(m);
         if (ret_slots > 0 && rt_m && rt_m->return_type) {
             switch (rt_m->return_type->ele_type) {
@@ -1669,7 +1669,7 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
                 case leanclr::metadata::RtElementType::Boolean: {
                     int32_t b = 0;
                     leanclr_get_return_value(stack_ret, &b, sizeof(b));
-                    out_result->kind = UNITAS_VAL_BOOL;
+                    out_result->kind = PROSCENIA_VAL_BOOL;
                     out_result->as.b = b ? 1 : 0;
                     break;
                 }
@@ -1678,7 +1678,7 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
                 case leanclr::metadata::RtElementType::I4: {
                     int32_t v = 0;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_I32;
+                    out_result->kind = PROSCENIA_VAL_I32;
                     out_result->as.i32 = v;
                     break;
                 }
@@ -1688,56 +1688,56 @@ unitas_script_status_t lc_invoke_method(unitas_script_host_t* host, unitas_vm_me
                 case leanclr::metadata::RtElementType::U4: {
                     uint32_t v = 0;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_U32;
+                    out_result->kind = PROSCENIA_VAL_U32;
                     out_result->as.u32 = v;
                     break;
                 }
                 case leanclr::metadata::RtElementType::I8: {
                     int64_t v = 0;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_I64;
+                    out_result->kind = PROSCENIA_VAL_I64;
                     out_result->as.i64 = v;
                     break;
                 }
                 case leanclr::metadata::RtElementType::R4: {
                     float v = 0.0f;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_F32;
+                    out_result->kind = PROSCENIA_VAL_F32;
                     out_result->as.f32 = v;
                     break;
                 }
                 case leanclr::metadata::RtElementType::R8: {
                     double v = 0.0;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_F64;
+                    out_result->kind = PROSCENIA_VAL_F64;
                     out_result->as.f64 = v;
                     break;
                 }
                 case leanclr::metadata::RtElementType::U8: {
                     uint64_t v = 0;
                     leanclr_get_return_value(stack_ret, &v, sizeof(v));
-                    out_result->kind = UNITAS_VAL_U64;
+                    out_result->kind = PROSCENIA_VAL_U64;
                     out_result->as.u64 = v;
                     break;
                 }
                 default: {
                     void* p = nullptr;
                     leanclr_get_return_value(stack_ret, &p, sizeof(void*));
-                    out_result->kind = UNITAS_VAL_OBJECT;
+                    out_result->kind = PROSCENIA_VAL_OBJECT;
                     out_result->as.obj =
-                        static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                        static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(p));
                     break;
                 }
             }
         }
     }
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_collect_garbage(unitas_script_host_t* host, int32_t full_collection) {
+proscenia_script_status_t lc_collect_garbage(proscenia_script_host_t* host, int32_t full_collection) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     if (leanclr_gc_begin(0u)) {
         const uint32_t budget = full_collection ? 0u : 1024u;
@@ -1747,35 +1747,35 @@ unitas_script_status_t lc_collect_garbage(unitas_script_host_t* host, int32_t fu
         }
     }
     ++impl->stats.gc_collections;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_get_stats(unitas_script_host_t* host, unitas_script_stats_t* out_stats) {
+proscenia_script_status_t lc_get_stats(proscenia_script_host_t* host, proscenia_script_stats_t* out_stats) {
     auto* impl = get_impl(host);
     if (!impl || !out_stats) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     *out_stats = impl->stats;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_attach_thread(unitas_script_host_t*) {
-    return leanclr_attach_thread() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+proscenia_script_status_t lc_attach_thread(proscenia_script_host_t*) {
+    return leanclr_attach_thread() ? PROSCENIA_SCRIPT_OK : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_detach_thread(unitas_script_host_t*) {
-    return leanclr_detach_thread() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+proscenia_script_status_t lc_detach_thread(proscenia_script_host_t*) {
+    return leanclr_detach_thread() ? PROSCENIA_SCRIPT_OK : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_set_field_ptr(unitas_script_host_t* host, unitas_vm_object_t obj,
+proscenia_script_status_t lc_set_field_ptr(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                         const char* field_name_utf8, void* ptr_value) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || !field_name_utf8) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
     if (!rt_obj || !rt_obj->klass) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
@@ -1784,22 +1784,22 @@ unitas_script_status_t lc_set_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     auto res = leanclr::vm::Field::set_instance_value(field, rt_obj, &ptr_value);
-    return res.is_ok() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+    return res.is_ok() ? PROSCENIA_SCRIPT_OK : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_object_t obj,
+proscenia_script_status_t lc_get_field_ptr(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                         const char* field_name_utf8, void** out_ptr_value) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8 ||
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || !field_name_utf8 ||
         !out_ptr_value) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
     if (!rt_obj || !rt_obj->klass) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
@@ -1808,111 +1808,111 @@ unitas_script_status_t lc_get_field_ptr(unitas_script_host_t* host, unitas_vm_ob
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     void* val = nullptr;
     auto res = leanclr::vm::Field::get_instance_value(field, rt_obj, &val);
     if (!res.is_ok()) {
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     *out_ptr_value = val;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_get_array_data(unitas_script_host_t* host, unitas_vm_object_t array_obj,
+proscenia_script_status_t lc_get_array_data(proscenia_script_host_t* host, proscenia_vm_object_t array_obj,
                                          const void** out_data, size_t* out_length,
                                          size_t* out_elem_size) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || array_obj == UNITAS_VM_HANDLE_NULL || !out_data ||
+    if (!impl || !impl->initialized || array_obj == PROSCENIA_VM_HANDLE_NULL || !out_data ||
         !out_length || !out_elem_size) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* arr = reinterpret_cast<leanclr::vm::RtArray*>(static_cast<uintptr_t>(array_obj));
     if (!arr || !arr->klass || !leanclr::vm::Class::is_array_or_szarray(arr->klass)) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     const int32_t len = leanclr::vm::Array::get_array_length(arr);
     if (len < 0) {
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     *out_data = leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr);
     *out_length = static_cast<size_t>(len);
     *out_elem_size = leanclr::vm::Array::get_array_element_size(arr);
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_get_field_bytes(unitas_script_host_t* host, unitas_vm_object_t obj,
+proscenia_script_status_t lc_get_field_bytes(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                           const char* field_name_utf8, void* out_buf,
                                           size_t buf_size, size_t* out_size) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || !field_name_utf8) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
-    if (!rt_obj || !rt_obj->klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!rt_obj || !rt_obj->klass) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
         (void)leanclr::vm::Class::initialize_fields(k).is_ok();
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
-    if (!field) return UNITAS_SCRIPT_ERR_NOT_FOUND;
+    if (!field) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     auto fsz_r = leanclr::vm::Field::get_field_size(field);
-    if (fsz_r.is_err()) return UNITAS_SCRIPT_ERR_INTERNAL;
+    if (fsz_r.is_err()) return PROSCENIA_SCRIPT_ERR_INTERNAL;
     const size_t fsz = fsz_r.unwrap();
     if (out_size) *out_size = fsz;
-    if (!out_buf || buf_size < fsz) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!out_buf || buf_size < fsz) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     return leanclr::vm::Field::get_instance_value(field, rt_obj, out_buf).is_ok()
-               ? UNITAS_SCRIPT_OK
-               : UNITAS_SCRIPT_ERR_INTERNAL;
+               ? PROSCENIA_SCRIPT_OK
+               : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_create_byte_array(unitas_script_host_t* host, const uint8_t* data,
-                                            size_t length, unitas_vm_object_t* out_array,
-                                            unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_byte_array(proscenia_script_host_t* host, const uint8_t* data,
+                                            size_t length, proscenia_vm_object_t* out_array,
+                                            proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_array) {
         set_err(out_err, "invalid arguments to leanclr create_byte_array");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* byte_klass = leanclr::vm::Class::get_corlib_types().cls_byte;
     if (!byte_klass) {
         set_err(out_err, "corlib System.Byte class unavailable");
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
         byte_klass, static_cast<int32_t>(length), "lc_create_byte_array");
     if (arr_r.is_err() || !arr_r.unwrap()) {
         set_err(out_err, "leanclr byte[] allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
     if (data && length > 0) {
         std::memcpy(leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr), data, length);
     }
-    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
-    return UNITAS_SCRIPT_OK;
+    *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_object_from_type(unitas_script_host_t* host,
-                                                  unitas_vm_object_t system_type_obj,
-                                                  unitas_vm_object_t* out_object,
-                                                  unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_object_from_type(proscenia_script_host_t* host,
+                                                  proscenia_vm_object_t system_type_obj,
+                                                  proscenia_vm_object_t* out_object,
+                                                  proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || system_type_obj == UNITAS_VM_HANDLE_NULL || !out_object) {
+    if (!impl || !impl->initialized || system_type_obj == PROSCENIA_VM_HANDLE_NULL || !out_object) {
         set_err(out_err, "invalid arguments to leanclr create_object_from_type");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_type =
         reinterpret_cast<leanclr::vm::RtReflectionType*>(static_cast<uintptr_t>(system_type_obj));
     if (!rt_type || !rt_type->type_handle) {
         set_err(out_err, "System.Type handle missing type_handle");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto obj_r =
         LEANCLR_CREATE_INSTANCE_INTERNAL(rt_type->type_handle, "lc_create_object_from_type");
     if (obj_r.is_err() || !obj_r.unwrap()) {
         set_err(out_err, "leanclr create_instance failed");
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     auto* obj = obj_r.unwrap();
 
@@ -1934,27 +1934,27 @@ unitas_script_status_t lc_create_object_from_type(unitas_script_host_t* host,
                     reinterpret_cast<LeanclrStackObject*>(&ret_slot), &ex);
                 if (ex) {
                     format_exception_err(out_err, "ctor exception in create_object_from_type", ex);
-                    return UNITAS_SCRIPT_ERR_EXCEPTION;
+                    return PROSCENIA_SCRIPT_ERR_EXCEPTION;
                 }
                 break;
             }
         }
     }
 
-    *out_object = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(obj));
-    return UNITAS_SCRIPT_OK;
+    *out_object = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(obj));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_set_field_object(unitas_script_host_t* host, unitas_vm_object_t obj,
+proscenia_script_status_t lc_set_field_object(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                            const char* field_name_utf8,
-                                           unitas_vm_object_t value_obj) {
+                                           proscenia_vm_object_t value_obj) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || !field_name_utf8) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || !field_name_utf8) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
     if (!rt_obj || !rt_obj->klass) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
     for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
@@ -1963,79 +1963,79 @@ unitas_script_status_t lc_set_field_object(unitas_script_host_t* host, unitas_vm
     }
     const auto* field = leanclr::vm::Class::get_field_for_name(klass, field_name_utf8, true);
     if (!field) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     void* val_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(value_obj));
     auto res = leanclr::vm::Field::set_instance_value(field, rt_obj, &val_ptr);
-    return res.is_ok() ? UNITAS_SCRIPT_OK : UNITAS_SCRIPT_ERR_INTERNAL;
+    return res.is_ok() ? PROSCENIA_SCRIPT_OK : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_create_string(unitas_script_host_t* host, unitas_utf8_view_t utf8,
-                                       unitas_vm_object_t* out_string,
-                                       unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_string(proscenia_script_host_t* host, proscenia_utf8_view_t utf8,
+                                       proscenia_vm_object_t* out_string,
+                                       proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_string) {
         set_err(out_err, "invalid arguments to leanclr create_string");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* s = utf8.data ? leanclr::vm::String::create_string_from_utf8chars(
                               utf8.data, static_cast<int32_t>(utf8.length))
                         : leanclr::vm::String::create_string_from_utf8chars("", 0);
     if (!s) {
         set_err(out_err, "leanclr string allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
-    *out_string = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(s));
-    return UNITAS_SCRIPT_OK;
+    *out_string = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(s));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_float_array(unitas_script_host_t* host, size_t length,
-                                             unitas_vm_object_t* out_array,
-                                             unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_float_array(proscenia_script_host_t* host, size_t length,
+                                             proscenia_vm_object_t* out_array,
+                                             proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_array) {
         set_err(out_err, "invalid arguments to leanclr create_float_array");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* single_klass = leanclr::vm::Class::get_corlib_types().cls_single;
     if (!single_klass) {
         set_err(out_err, "corlib System.Single class unavailable");
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
         single_klass, static_cast<int32_t>(length), "lc_create_float_array");
     if (arr_r.is_err() || !arr_r.unwrap()) {
         set_err(out_err, "leanclr float[] allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
     if (length > 0) {
         std::memset(leanclr::vm::Array::get_array_data_start_as<float>(arr), 0,
                     length * sizeof(float));
     }
-    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
-    return UNITAS_SCRIPT_OK;
+    *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
-                                              const unitas_utf8_view_t* items, size_t count,
-                                              unitas_vm_object_t* out_array,
-                                              unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_string_array(proscenia_script_host_t* host,
+                                              const proscenia_utf8_view_t* items, size_t count,
+                                              proscenia_vm_object_t* out_array,
+                                              proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_array) {
         set_err(out_err, "invalid arguments to leanclr create_string_array");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* str_klass = leanclr::vm::Class::get_corlib_types().cls_string;
     if (!str_klass) {
         set_err(out_err, "corlib System.String class unavailable");
-        return UNITAS_SCRIPT_ERR_INTERNAL;
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
     auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
         str_klass, static_cast<int32_t>(count), "lc_create_string_array");
     if (arr_r.is_err() || !arr_r.unwrap()) {
         set_err(out_err, "leanclr string[] allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
     for (size_t i = 0; i < count; ++i) {
@@ -2046,57 +2046,57 @@ unitas_script_status_t lc_create_string_array(unitas_script_host_t* host,
         leanclr::vm::Array::set_array_data_at<leanclr::vm::RtString*>(arr, static_cast<int32_t>(i),
                                                                       s);
     }
-    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
-    return UNITAS_SCRIPT_OK;
+    *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_get_gc_handle_intptr(unitas_script_host_t* host,
-                                               unitas_vm_gc_handle_t handle, void** out_intptr) {
+proscenia_script_status_t lc_get_gc_handle_intptr(proscenia_script_host_t* host,
+                                               proscenia_vm_gc_handle_t handle, void** out_intptr) {
     auto* impl = get_impl(host);
     if (!impl || !out_intptr) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto it = impl->active_handles.find(handle);
     if (it == impl->active_handles.end() || !it->second) {
         *out_intptr = nullptr;
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     const auto id = leanclr::vm::GCHandle::get_handle_id(it->second);
     *out_intptr = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_is_instance_of_type(unitas_script_host_t* host, unitas_vm_object_t obj,
-                                              unitas_vm_object_t system_type_obj,
+proscenia_script_status_t lc_is_instance_of_type(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                                              proscenia_vm_object_t system_type_obj,
                                               int32_t* out_is_instance) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_is_instance) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     *out_is_instance = 0;
-    if (obj == UNITAS_VM_HANDLE_NULL || system_type_obj == UNITAS_VM_HANDLE_NULL) {
-        return UNITAS_SCRIPT_OK;
+    if (obj == PROSCENIA_VM_HANDLE_NULL || system_type_obj == PROSCENIA_VM_HANDLE_NULL) {
+        return PROSCENIA_SCRIPT_OK;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
     auto* rt_type =
         reinterpret_cast<leanclr::vm::RtReflectionType*>(static_cast<uintptr_t>(system_type_obj));
     if (!rt_obj || !rt_obj->klass || !rt_type || !rt_type->type_handle) {
-        return UNITAS_SCRIPT_OK;
+        return PROSCENIA_SCRIPT_OK;
     }
     auto klass_r = leanclr::vm::Class::get_class_from_typesig(rt_type->type_handle);
     if (klass_r.is_err() || !klass_r.unwrap()) {
-        return UNITAS_SCRIPT_OK;
+        return PROSCENIA_SCRIPT_OK;
     }
     *out_is_instance = leanclr::vm::Object::is_inst(rt_obj, klass_r.unwrap()) ? 1 : 0;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_vm_class_t intern_class_handle(LeanClrImpl* impl, const leanclr::metadata::RtClass* klass) {
-    if (!impl || !klass) return UNITAS_VM_HANDLE_NULL;
+proscenia_vm_class_t intern_class_handle(LeanClrImpl* impl, const leanclr::metadata::RtClass* klass) {
+    if (!impl || !klass) return PROSCENIA_VM_HANDLE_NULL;
     if (auto it = impl->class_handles_by_ptr.find(klass); it != impl->class_handles_by_ptr.end()) {
         return it->second;
     }
-    const unitas_vm_class_t h = impl->next_handle_id++;
+    const proscenia_vm_class_t h = impl->next_handle_id++;
     impl->classes.emplace(h, const_cast<LeanclrClass*>(reinterpret_cast<const LeanclrClass*>(klass)));
     impl->class_handles_by_ptr.emplace(klass, h);
     return h;
@@ -2182,28 +2182,28 @@ bool is_list_generic_inst(const leanclr::metadata::RtClass* k,
 }
 
 void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts,
-                       unitas_field_kind_t& out_kind, uint32_t& out_scalar_size,
-                       unitas_vm_class_t& out_class) {
-    out_kind = UNITAS_FIELD_UNSUPPORTED;
+                       proscenia_field_kind_t& out_kind, uint32_t& out_scalar_size,
+                       proscenia_vm_class_t& out_class) {
+    out_kind = PROSCENIA_FIELD_UNSUPPORTED;
     out_scalar_size = 0;
-    out_class = UNITAS_VM_HANDLE_NULL;
+    out_class = PROSCENIA_VM_HANDLE_NULL;
     if (!ts) return;
 
     using ET = leanclr::metadata::RtElementType;
     switch (ts->ele_type) {
-        case ET::Boolean: out_kind = UNITAS_FIELD_BOOL; out_scalar_size = 1; return;
-        case ET::I1: out_kind = UNITAS_FIELD_I8; out_scalar_size = 1; return;
-        case ET::U1: out_kind = UNITAS_FIELD_U8; out_scalar_size = 1; return;
-        case ET::I2: out_kind = UNITAS_FIELD_I16; out_scalar_size = 2; return;
-        case ET::U2: out_kind = UNITAS_FIELD_U16; out_scalar_size = 2; return;
-        case ET::Char: out_kind = UNITAS_FIELD_CHAR; out_scalar_size = 2; return;
-        case ET::I4: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; return;
-        case ET::U4: out_kind = UNITAS_FIELD_U32; out_scalar_size = 4; return;
-        case ET::I8: out_kind = UNITAS_FIELD_I64; out_scalar_size = 8; return;
-        case ET::U8: out_kind = UNITAS_FIELD_U64; out_scalar_size = 8; return;
-        case ET::R4: out_kind = UNITAS_FIELD_F32; out_scalar_size = 4; return;
-        case ET::R8: out_kind = UNITAS_FIELD_F64; out_scalar_size = 8; return;
-        case ET::String: out_kind = UNITAS_FIELD_STRING; return;
+        case ET::Boolean: out_kind = PROSCENIA_FIELD_BOOL; out_scalar_size = 1; return;
+        case ET::I1: out_kind = PROSCENIA_FIELD_I8; out_scalar_size = 1; return;
+        case ET::U1: out_kind = PROSCENIA_FIELD_U8; out_scalar_size = 1; return;
+        case ET::I2: out_kind = PROSCENIA_FIELD_I16; out_scalar_size = 2; return;
+        case ET::U2: out_kind = PROSCENIA_FIELD_U16; out_scalar_size = 2; return;
+        case ET::Char: out_kind = PROSCENIA_FIELD_CHAR; out_scalar_size = 2; return;
+        case ET::I4: out_kind = PROSCENIA_FIELD_I32; out_scalar_size = 4; return;
+        case ET::U4: out_kind = PROSCENIA_FIELD_U32; out_scalar_size = 4; return;
+        case ET::I8: out_kind = PROSCENIA_FIELD_I64; out_scalar_size = 8; return;
+        case ET::U8: out_kind = PROSCENIA_FIELD_U64; out_scalar_size = 8; return;
+        case ET::R4: out_kind = PROSCENIA_FIELD_F32; out_scalar_size = 4; return;
+        case ET::R8: out_kind = PROSCENIA_FIELD_F64; out_scalar_size = 8; return;
+        case ET::String: out_kind = PROSCENIA_FIELD_STRING; return;
         default: break;
     }
 
@@ -2215,15 +2215,15 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
     if (leanclr::vm::Class::is_enum_type(klass)) {
         const auto et = leanclr::vm::Class::get_element_type(klass->element_class);
         switch (et) {
-            case ET::I1: out_kind = UNITAS_FIELD_I8; out_scalar_size = 1; break;
-            case ET::U1: out_kind = UNITAS_FIELD_U8; out_scalar_size = 1; break;
-            case ET::I2: out_kind = UNITAS_FIELD_I16; out_scalar_size = 2; break;
-            case ET::U2: out_kind = UNITAS_FIELD_U16; out_scalar_size = 2; break;
-            case ET::I4: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; break;
-            case ET::U4: out_kind = UNITAS_FIELD_U32; out_scalar_size = 4; break;
-            case ET::I8: out_kind = UNITAS_FIELD_I64; out_scalar_size = 8; break;
-            case ET::U8: out_kind = UNITAS_FIELD_U64; out_scalar_size = 8; break;
-            default: out_kind = UNITAS_FIELD_I32; out_scalar_size = 4; break;
+            case ET::I1: out_kind = PROSCENIA_FIELD_I8; out_scalar_size = 1; break;
+            case ET::U1: out_kind = PROSCENIA_FIELD_U8; out_scalar_size = 1; break;
+            case ET::I2: out_kind = PROSCENIA_FIELD_I16; out_scalar_size = 2; break;
+            case ET::U2: out_kind = PROSCENIA_FIELD_U16; out_scalar_size = 2; break;
+            case ET::I4: out_kind = PROSCENIA_FIELD_I32; out_scalar_size = 4; break;
+            case ET::U4: out_kind = PROSCENIA_FIELD_U32; out_scalar_size = 4; break;
+            case ET::I8: out_kind = PROSCENIA_FIELD_I64; out_scalar_size = 8; break;
+            case ET::U8: out_kind = PROSCENIA_FIELD_U64; out_scalar_size = 8; break;
+            default: out_kind = PROSCENIA_FIELD_I32; out_scalar_size = 4; break;
         }
         out_class = intern_class_handle(impl, klass);
         return;
@@ -2231,13 +2231,13 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
 
     if (impl->cls_unity_object &&
         leanclr::vm::Class::is_assignable_from(klass, impl->cls_unity_object)) {
-        out_kind = UNITAS_FIELD_UNITY_OBJECT;
+        out_kind = PROSCENIA_FIELD_UNITY_OBJECT;
         out_class = intern_class_handle(impl, klass);
         return;
     }
 
     if (is_builtin_unity_struct(klass)) {
-        out_kind = UNITAS_FIELD_SERIALIZABLE_VALUE;
+        out_kind = PROSCENIA_FIELD_SERIALIZABLE_VALUE;
         out_class = intern_class_handle(impl, klass);
         return;
     }
@@ -2245,7 +2245,7 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
     if (klass->namespaze && klass->name &&
         std::strcmp(klass->namespaze, "UnityEngine") == 0 &&
         std::strcmp(klass->name, "AnimationCurve") == 0) {
-        out_kind = UNITAS_FIELD_SERIALIZABLE_CLASS;
+        out_kind = PROSCENIA_FIELD_SERIALIZABLE_CLASS;
         out_class = intern_class_handle(impl, klass);
         return;
     }
@@ -2256,36 +2256,36 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
         if (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0) {
             return;
         }
-        out_kind = leanclr::vm::Class::is_value_type(klass) ? UNITAS_FIELD_SERIALIZABLE_VALUE
-                                                            : UNITAS_FIELD_SERIALIZABLE_CLASS;
+        out_kind = leanclr::vm::Class::is_value_type(klass) ? PROSCENIA_FIELD_SERIALIZABLE_VALUE
+                                                            : PROSCENIA_FIELD_SERIALIZABLE_CLASS;
         out_class = intern_class_handle(impl, klass);
     }
 }
 
-unitas_script_status_t lc_get_object_class(unitas_script_host_t* host, unitas_vm_object_t obj,
-                                           unitas_vm_class_t* out_class) {
+proscenia_script_status_t lc_get_object_class(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                                           proscenia_vm_class_t* out_class) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || !out_class || obj == UNITAS_VM_HANDLE_NULL) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!impl || !impl->initialized || !out_class || obj == PROSCENIA_VM_HANDLE_NULL) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
-    if (!rt_obj || !rt_obj->klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!rt_obj || !rt_obj->klass) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     *out_class = intern_class_handle(impl, rt_obj->klass);
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
-                                                  unitas_vm_class_t klass_h,
-                                                  unitas_field_desc_t* out_fields,
+proscenia_script_status_t lc_get_serializable_fields(proscenia_script_host_t* host,
+                                                  proscenia_vm_class_t klass_h,
+                                                  proscenia_field_desc_t* out_fields,
                                                   size_t max_fields, size_t* out_count) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_count) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     *out_count = 0;
     auto it = impl->classes.find(klass_h);
     if (it == impl->classes.end() || !it->second) {
-        return UNITAS_SCRIPT_ERR_NOT_FOUND;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
     ensure_unity_meta_classes(impl);
 
@@ -2340,16 +2340,16 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 continue;
             }
 
-            unitas_field_desc_t desc{};
+            proscenia_field_desc_t desc{};
             desc.name = f->name;
             desc.field_id = intern_field_id(impl, f);
             desc.is_serialize_reference = has_ser_ref ? 1u : 0u;
 
             if (has_ser_ref) {
                 auto set_ser_ref_target = [&](const leanclr::metadata::RtTypeSig* ts,
-                                              unitas_field_kind_t& out_k,
-                                              unitas_vm_class_t& out_c) {
-                    out_k = UNITAS_FIELD_SERIALIZABLE_CLASS;
+                                              proscenia_field_kind_t& out_k,
+                                              proscenia_vm_class_t& out_c) {
+                    out_k = PROSCENIA_FIELD_SERIALIZABLE_CLASS;
                     if (ts) {
                         auto kr = leanclr::vm::Class::get_class_from_typesig(ts);
                         if (kr.is_ok() && kr.unwrap()) {
@@ -2359,7 +2359,7 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 };
                 if (f->type_sig->ele_type == leanclr::metadata::RtElementType::SZArray &&
                     f->type_sig->data.element_type) {
-                    desc.kind = UNITAS_FIELD_ARRAY;
+                    desc.kind = PROSCENIA_FIELD_ARRAY;
                     set_ser_ref_target(f->type_sig->data.element_type, desc.elem_kind,
                                        desc.value_class);
                 } else {
@@ -2367,7 +2367,7 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                     auto fcls_r = leanclr::vm::Class::get_class_from_typesig(f->type_sig);
                     if (fcls_r.is_ok() && fcls_r.unwrap() &&
                         is_list_generic_inst(fcls_r.unwrap(), &list_elem)) {
-                        desc.kind = UNITAS_FIELD_LIST;
+                        desc.kind = PROSCENIA_FIELD_LIST;
                         set_ser_ref_target(list_elem, desc.elem_kind, desc.value_class);
                     } else {
                         set_ser_ref_target(f->type_sig, desc.kind, desc.value_class);
@@ -2382,10 +2382,10 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                     // Unity does not serialize interface fields without [SerializeReference].
                     continue;
                 }
-                desc.kind = UNITAS_FIELD_ARRAY;
+                desc.kind = PROSCENIA_FIELD_ARRAY;
                 classify_type_sig(impl, f->type_sig->data.element_type, desc.elem_kind,
                                   desc.scalar_size, desc.value_class);
-                if (desc.elem_kind == UNITAS_FIELD_UNSUPPORTED && ecls_r.is_ok() &&
+                if (desc.elem_kind == PROSCENIA_FIELD_UNSUPPORTED && ecls_r.is_ok() &&
                     ecls_r.unwrap()) {
                     auto* ecls = ecls_r.unwrap();
                     const uint32_t ser_flag =
@@ -2426,10 +2426,10 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                         leanclr::vm::Class::is_interface(lecls_r.unwrap())) {
                         continue;
                     }
-                    desc.kind = UNITAS_FIELD_LIST;
+                    desc.kind = PROSCENIA_FIELD_LIST;
                     classify_type_sig(impl, list_elem, desc.elem_kind, desc.scalar_size,
                                       desc.value_class);
-                    if (desc.elem_kind == UNITAS_FIELD_UNSUPPORTED && lecls_r.is_ok() &&
+                    if (desc.elem_kind == PROSCENIA_FIELD_UNSUPPORTED && lecls_r.is_ok() &&
                         lecls_r.unwrap()) {
                         auto* lecls = lecls_r.unwrap();
                         const uint32_t ser_flag = static_cast<uint32_t>(
@@ -2445,7 +2445,7 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
                 } else {
                     classify_type_sig(impl, f->type_sig, desc.kind, desc.scalar_size,
                                       desc.value_class);
-                    if (desc.kind == UNITAS_FIELD_UNSUPPORTED && fcls_r.is_ok() && fcls_r.unwrap()) {
+                    if (desc.kind == PROSCENIA_FIELD_UNSUPPORTED && fcls_r.is_ok() && fcls_r.unwrap()) {
                         auto* fcls = fcls_r.unwrap();
                         const uint32_t ser_flag =
                             static_cast<uint32_t>(leanclr::metadata::RtTypeAttribute::Serializable);
@@ -2470,86 +2470,86 @@ unitas_script_status_t lc_get_serializable_fields(unitas_script_host_t* host,
         }
     }
     *out_count = written;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_set_field_data(unitas_script_host_t* host, unitas_vm_object_t obj,
-                                         uint32_t field_id, unitas_field_kind_t kind,
+proscenia_script_status_t lc_set_field_data(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                                         uint32_t field_id, proscenia_field_kind_t kind,
                                          const void* data_ptr, size_t data_size) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || field_id == 0 ||
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || field_id == 0 ||
         field_id > impl->field_defs.size()) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     const auto* field = impl->field_defs[field_id - 1u];
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
-    if (!field || !rt_obj) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!field || !rt_obj) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
 
     switch (kind) {
-        case UNITAS_FIELD_STRING: {
+        case PROSCENIA_FIELD_STRING: {
             leanclr::vm::RtString* s = nullptr;
             if (data_ptr) {
-                const auto* uv = static_cast<const unitas_utf8_view_t*>(data_ptr);
+                const auto* uv = static_cast<const proscenia_utf8_view_t*>(data_ptr);
                 s = uv->data ? leanclr::vm::String::create_string_from_utf8chars(
                                    uv->data, static_cast<int32_t>(uv->length))
                              : leanclr::vm::String::create_string_from_utf8chars("", 0);
             }
             void* p = s;
             return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
-                       ? UNITAS_SCRIPT_OK
-                       : UNITAS_SCRIPT_ERR_INTERNAL;
+                       ? PROSCENIA_SCRIPT_OK
+                       : PROSCENIA_SCRIPT_ERR_INTERNAL;
         }
-        case UNITAS_FIELD_UNITY_OBJECT:
-        case UNITAS_FIELD_SERIALIZABLE_CLASS: {
-            unitas_vm_object_t val_obj = UNITAS_VM_HANDLE_NULL;
-            if (data_ptr && data_size >= sizeof(unitas_vm_object_t)) {
+        case PROSCENIA_FIELD_UNITY_OBJECT:
+        case PROSCENIA_FIELD_SERIALIZABLE_CLASS: {
+            proscenia_vm_object_t val_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (data_ptr && data_size >= sizeof(proscenia_vm_object_t)) {
                 std::memcpy(&val_obj, data_ptr, sizeof(val_obj));
             }
             void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(val_obj));
             return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
-                       ? UNITAS_SCRIPT_OK
-                       : UNITAS_SCRIPT_ERR_INTERNAL;
+                       ? PROSCENIA_SCRIPT_OK
+                       : PROSCENIA_SCRIPT_ERR_INTERNAL;
         }
-        case UNITAS_FIELD_SERIALIZABLE_VALUE: {
-            unitas_vm_object_t boxed = UNITAS_VM_HANDLE_NULL;
-            if (data_ptr && data_size >= sizeof(unitas_vm_object_t)) {
+        case PROSCENIA_FIELD_SERIALIZABLE_VALUE: {
+            proscenia_vm_object_t boxed = PROSCENIA_VM_HANDLE_NULL;
+            if (data_ptr && data_size >= sizeof(proscenia_vm_object_t)) {
                 std::memcpy(&boxed, data_ptr, sizeof(boxed));
             }
-            if (boxed == UNITAS_VM_HANDLE_NULL) return UNITAS_SCRIPT_OK;
+            if (boxed == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
             auto fcls_r = leanclr::vm::Class::get_class_from_typesig(field->type_sig);
-            if (fcls_r.is_err() || !fcls_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+            if (fcls_r.is_err() || !fcls_r.unwrap()) return PROSCENIA_SCRIPT_ERR_INTERNAL;
             auto unbox_r = leanclr::vm::Object::unbox_ex(
                 reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(boxed)),
                 fcls_r.unwrap());
-            if (unbox_r.is_err() || !unbox_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+            if (unbox_r.is_err() || !unbox_r.unwrap()) return PROSCENIA_SCRIPT_ERR_INTERNAL;
             return leanclr::vm::Field::set_instance_value(field, rt_obj, unbox_r.unwrap()).is_ok()
-                       ? UNITAS_SCRIPT_OK
-                       : UNITAS_SCRIPT_ERR_INTERNAL;
+                       ? PROSCENIA_SCRIPT_OK
+                       : PROSCENIA_SCRIPT_ERR_INTERNAL;
         }
         default: {
-            if (!data_ptr || data_size == 0) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+            if (!data_ptr || data_size == 0) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
             return leanclr::vm::Field::set_instance_value(field, rt_obj, data_ptr).is_ok()
-                       ? UNITAS_SCRIPT_OK
-                       : UNITAS_SCRIPT_ERR_INTERNAL;
+                       ? PROSCENIA_SCRIPT_OK
+                       : PROSCENIA_SCRIPT_ERR_INTERNAL;
         }
     }
 }
 
-unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, unitas_vm_object_t obj,
+proscenia_script_status_t lc_set_field_list_or_array(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                                   uint32_t field_id,
-                                                  unitas_field_kind_t container_kind,
-                                                  unitas_vm_class_t elem_class_h,
-                                                  unitas_field_kind_t elem_kind,
-                                                  const unitas_value_t* elements,
+                                                  proscenia_field_kind_t container_kind,
+                                                  proscenia_vm_class_t elem_class_h,
+                                                  proscenia_field_kind_t elem_kind,
+                                                  const proscenia_value_t* elements,
                                                   size_t element_count) {
     auto* impl = get_impl(host);
-    if (!impl || !impl->initialized || obj == UNITAS_VM_HANDLE_NULL || field_id == 0 ||
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || field_id == 0 ||
         field_id > impl->field_defs.size()) {
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     const auto* field = impl->field_defs[field_id - 1u];
     auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
-    if (!field || !rt_obj) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!field || !rt_obj) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
 
     const auto& cor = leanclr::vm::Class::get_corlib_types();
     leanclr::metadata::RtClass* elem_klass = nullptr;
@@ -2557,27 +2557,27 @@ unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, un
         elem_klass = reinterpret_cast<leanclr::metadata::RtClass*>(it->second);
     } else {
         switch (elem_kind) {
-            case UNITAS_FIELD_BOOL: elem_klass = cor.cls_boolean; break;
-            case UNITAS_FIELD_I8: elem_klass = cor.cls_sbyte; break;
-            case UNITAS_FIELD_U8: elem_klass = cor.cls_byte; break;
-            case UNITAS_FIELD_I16: elem_klass = cor.cls_int16; break;
-            case UNITAS_FIELD_U16: elem_klass = cor.cls_uint16; break;
-            case UNITAS_FIELD_CHAR: elem_klass = cor.cls_char; break;
-            case UNITAS_FIELD_I32: elem_klass = cor.cls_int32; break;
-            case UNITAS_FIELD_U32: elem_klass = cor.cls_uint32; break;
-            case UNITAS_FIELD_I64: elem_klass = cor.cls_int64; break;
-            case UNITAS_FIELD_U64: elem_klass = cor.cls_uint64; break;
-            case UNITAS_FIELD_F32: elem_klass = cor.cls_single; break;
-            case UNITAS_FIELD_F64: elem_klass = cor.cls_double; break;
-            case UNITAS_FIELD_STRING: elem_klass = cor.cls_string; break;
+            case PROSCENIA_FIELD_BOOL: elem_klass = cor.cls_boolean; break;
+            case PROSCENIA_FIELD_I8: elem_klass = cor.cls_sbyte; break;
+            case PROSCENIA_FIELD_U8: elem_klass = cor.cls_byte; break;
+            case PROSCENIA_FIELD_I16: elem_klass = cor.cls_int16; break;
+            case PROSCENIA_FIELD_U16: elem_klass = cor.cls_uint16; break;
+            case PROSCENIA_FIELD_CHAR: elem_klass = cor.cls_char; break;
+            case PROSCENIA_FIELD_I32: elem_klass = cor.cls_int32; break;
+            case PROSCENIA_FIELD_U32: elem_klass = cor.cls_uint32; break;
+            case PROSCENIA_FIELD_I64: elem_klass = cor.cls_int64; break;
+            case PROSCENIA_FIELD_U64: elem_klass = cor.cls_uint64; break;
+            case PROSCENIA_FIELD_F32: elem_klass = cor.cls_single; break;
+            case PROSCENIA_FIELD_F64: elem_klass = cor.cls_double; break;
+            case PROSCENIA_FIELD_STRING: elem_klass = cor.cls_string; break;
             default: break;
         }
     }
-    if (!elem_klass) return UNITAS_SCRIPT_ERR_INVALID_ARG;
+    if (!elem_klass) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
 
     auto arr_r = LEANCLR_NEW_SZARRAY_FROM_ELE_KLASS_INTERNAL(
         elem_klass, static_cast<int32_t>(element_count), "lc_set_field_list_or_array");
-    if (arr_r.is_err() || !arr_r.unwrap()) return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    if (arr_r.is_err() || !arr_r.unwrap()) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     auto* arr = arr_r.unwrap();
     const size_t elem_size = leanclr::vm::Array::get_array_element_size(arr);
     auto* base = leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr);
@@ -2585,21 +2585,21 @@ unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, un
     for (size_t i = 0; i < element_count; ++i) {
         const auto& v = elements[i];
         uint8_t* dst = base + i * elem_size;
-        if (elem_kind == UNITAS_FIELD_STRING) {
-            auto* s = (v.kind == UNITAS_VAL_UTF8_VIEW && v.as.utf8.data)
+        if (elem_kind == PROSCENIA_FIELD_STRING) {
+            auto* s = (v.kind == PROSCENIA_VAL_UTF8_VIEW && v.as.utf8.data)
                           ? leanclr::vm::String::create_string_from_utf8chars(
                                 v.as.utf8.data, static_cast<int32_t>(v.as.utf8.length))
                           : leanclr::vm::String::create_string_from_utf8chars("", 0);
             void* p = s;
             std::memcpy(dst, &p, sizeof(p));
-        } else if (elem_kind == UNITAS_FIELD_UNITY_OBJECT ||
-                   elem_kind == UNITAS_FIELD_SERIALIZABLE_CLASS) {
-            void* p = (v.kind == UNITAS_VAL_OBJECT)
+        } else if (elem_kind == PROSCENIA_FIELD_UNITY_OBJECT ||
+                   elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
+            void* p = (v.kind == PROSCENIA_VAL_OBJECT)
                           ? reinterpret_cast<void*>(static_cast<uintptr_t>(v.as.obj))
                           : nullptr;
             std::memcpy(dst, &p, sizeof(p));
-        } else if (elem_kind == UNITAS_FIELD_SERIALIZABLE_VALUE) {
-            if (v.kind == UNITAS_VAL_OBJECT && v.as.obj != UNITAS_VM_HANDLE_NULL) {
+        } else if (elem_kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) {
+            if (v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL) {
                 auto unbox_r = leanclr::vm::Object::unbox_ex(
                     reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(v.as.obj)),
                     elem_klass);
@@ -2613,20 +2613,20 @@ unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, un
         }
     }
 
-    if (container_kind == UNITAS_FIELD_ARRAY) {
+    if (container_kind == PROSCENIA_FIELD_ARRAY) {
         void* p = arr;
         return leanclr::vm::Field::set_instance_value(field, rt_obj, &p).is_ok()
-                   ? UNITAS_SCRIPT_OK
-                   : UNITAS_SCRIPT_ERR_INTERNAL;
+                   ? PROSCENIA_SCRIPT_OK
+                   : PROSCENIA_SCRIPT_ERR_INTERNAL;
     }
 
     // List<T>: allocate instance and populate Mono BCL _items / _size / _version fields.
     auto list_cls_r = leanclr::vm::Class::get_class_from_typesig(field->type_sig);
-    if (list_cls_r.is_err() || !list_cls_r.unwrap()) return UNITAS_SCRIPT_ERR_INTERNAL;
+    if (list_cls_r.is_err() || !list_cls_r.unwrap()) return PROSCENIA_SCRIPT_ERR_INTERNAL;
     auto* list_cls = list_cls_r.unwrap();
     (void)leanclr::vm::Class::initialize_fields(list_cls).is_ok();
     auto list_obj_r = LEANCLR_NEWOBJ_INTERNAL(list_cls, "lc_set_field_list");
-    if (list_obj_r.is_err() || !list_obj_r.unwrap()) return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+    if (list_obj_r.is_err() || !list_obj_r.unwrap()) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     auto* list_obj = list_obj_r.unwrap();
     if (const auto* f_items = leanclr::vm::Class::get_field_for_name(list_cls, "_items", false)) {
         void* ap = arr;
@@ -2642,26 +2642,26 @@ unitas_script_status_t lc_set_field_list_or_array(unitas_script_host_t* host, un
     }
     void* lp = list_obj;
     return leanclr::vm::Field::set_instance_value(field, rt_obj, &lp).is_ok()
-               ? UNITAS_SCRIPT_OK
-               : UNITAS_SCRIPT_ERR_INTERNAL;
+               ? PROSCENIA_SCRIPT_OK
+               : PROSCENIA_SCRIPT_ERR_INTERNAL;
 }
 
-unitas_script_status_t lc_create_object_array(unitas_script_host_t* host,
-                                              unitas_vm_class_t elem_class_h,
-                                              const unitas_vm_object_t* items, size_t count,
-                                              unitas_vm_object_t* out_array,
-                                              unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_object_array(proscenia_script_host_t* host,
+                                              proscenia_vm_class_t elem_class_h,
+                                              const proscenia_vm_object_t* items, size_t count,
+                                              proscenia_vm_object_t* out_array,
+                                              proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_array) {
         set_err(out_err, "invalid arguments to leanclr create_object_array");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     leanclr::metadata::RtClass* elem_klass = leanclr::vm::Class::get_corlib_types().cls_object;
-    if (elem_class_h != UNITAS_VM_HANDLE_NULL) {
+    if (elem_class_h != PROSCENIA_VM_HANDLE_NULL) {
         auto it = impl->classes.find(elem_class_h);
         if (it == impl->classes.end() || !it->second) {
             set_err(out_err, "element class handle not found");
-            return UNITAS_SCRIPT_ERR_NOT_FOUND;
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
         }
         elem_klass = reinterpret_cast<leanclr::metadata::RtClass*>(it->second);
     }
@@ -2669,7 +2669,7 @@ unitas_script_status_t lc_create_object_array(unitas_script_host_t* host,
         elem_klass, static_cast<int32_t>(count), "lc_create_object_array");
     if (arr_r.is_err() || !arr_r.unwrap()) {
         set_err(out_err, "leanclr object[] allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
     for (size_t i = 0; i < count; ++i) {
@@ -2679,23 +2679,23 @@ unitas_script_status_t lc_create_object_array(unitas_script_host_t* host,
         leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
             arr, static_cast<int32_t>(i), p);
     }
-    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
-    return UNITAS_SCRIPT_OK;
+    *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-unitas_script_status_t lc_create_object_array_from_type(unitas_script_host_t* host,
-                                                        unitas_vm_object_t system_type_obj,
-                                                        const unitas_vm_object_t* items,
+proscenia_script_status_t lc_create_object_array_from_type(proscenia_script_host_t* host,
+                                                        proscenia_vm_object_t system_type_obj,
+                                                        const proscenia_vm_object_t* items,
                                                         size_t count,
-                                                        unitas_vm_object_t* out_array,
-                                                        unitas_error_buf_t* out_err) {
+                                                        proscenia_vm_object_t* out_array,
+                                                        proscenia_error_buf_t* out_err) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || !out_array) {
         set_err(out_err, "invalid arguments to leanclr create_object_array_from_type");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     leanclr::metadata::RtClass* elem_klass = leanclr::vm::Class::get_corlib_types().cls_object;
-    if (system_type_obj != UNITAS_VM_HANDLE_NULL) {
+    if (system_type_obj != PROSCENIA_VM_HANDLE_NULL) {
         auto* rt_type = reinterpret_cast<leanclr::vm::RtReflectionType*>(
             static_cast<uintptr_t>(system_type_obj));
         if (rt_type && rt_type->type_handle) {
@@ -2709,7 +2709,7 @@ unitas_script_status_t lc_create_object_array_from_type(unitas_script_host_t* ho
         elem_klass, static_cast<int32_t>(count), "lc_create_object_array_from_type");
     if (arr_r.is_err() || !arr_r.unwrap()) {
         set_err(out_err, "leanclr typed object[] allocation failed");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
     for (size_t i = 0; i < count; ++i) {
@@ -2719,17 +2719,17 @@ unitas_script_status_t lc_create_object_array_from_type(unitas_script_host_t* ho
         leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
             arr, static_cast<int32_t>(i), p);
     }
-    *out_array = static_cast<unitas_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
-    return UNITAS_SCRIPT_OK;
+    *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
+    return PROSCENIA_SCRIPT_OK;
 }
 
-const uint32_t kLeanClrCaps = UNITAS_SCRIPT_CAP_CIL_ASSEMBLIES | UNITAS_SCRIPT_CAP_NO_JIT |
-                              UNITAS_SCRIPT_CAP_MULTITHREAD | UNITAS_SCRIPT_CAP_REFLECTION |
-                              UNITAS_SCRIPT_CAP_PINVOKE | UNITAS_SCRIPT_CAP_GC_HANDLES;
+const uint32_t kLeanClrCaps = PROSCENIA_SCRIPT_CAP_CIL_ASSEMBLIES | PROSCENIA_SCRIPT_CAP_NO_JIT |
+                              PROSCENIA_SCRIPT_CAP_MULTITHREAD | PROSCENIA_SCRIPT_CAP_REFLECTION |
+                              PROSCENIA_SCRIPT_CAP_PINVOKE | PROSCENIA_SCRIPT_CAP_GC_HANDLES;
 
-const unitas_script_host_vtable_t kLeanClrVtable = {
-    static_cast<uint32_t>(sizeof(unitas_script_host_vtable_t)),
-    UNITAS_SCRIPT_ABI_VERSION,
+const proscenia_script_host_vtable_t kLeanClrVtable = {
+    static_cast<uint32_t>(sizeof(proscenia_script_host_vtable_t)),
+    PROSCENIA_SCRIPT_ABI_VERSION,
     "leanclr-mono-full",
     kLeanClrCaps,
     lc_destroy,
@@ -2770,27 +2770,27 @@ const unitas_script_host_vtable_t kLeanClrVtable = {
     lc_create_float_array,
 };
 
-unitas_script_status_t lc_create_host(unitas_script_host_t** out_host,
-                                      unitas_error_buf_t* out_err) {
+proscenia_script_status_t lc_create_host(proscenia_script_host_t** out_host,
+                                      proscenia_error_buf_t* out_err) {
     if (!out_host) {
         set_err(out_err, "out_host is null");
-        return UNITAS_SCRIPT_ERR_INVALID_ARG;
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* impl = new (std::nothrow) LeanClrImpl();
-    auto* host = new (std::nothrow) unitas_script_host_t{&kLeanClrVtable, impl};
+    auto* host = new (std::nothrow) proscenia_script_host_t{&kLeanClrVtable, impl};
     if (!impl || !host) {
         delete impl;
         delete host;
         set_err(out_err, "out of memory creating LeanCLR host");
-        return UNITAS_SCRIPT_ERR_OUT_OF_MEMORY;
+        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     *out_host = host;
-    return UNITAS_SCRIPT_OK;
+    return PROSCENIA_SCRIPT_OK;
 }
 
-const unitas_script_backend_descriptor_t kLeanClrDescriptor = {
-    static_cast<uint32_t>(sizeof(unitas_script_backend_descriptor_t)),
-    UNITAS_SCRIPT_ABI_VERSION,
+const proscenia_script_backend_descriptor_t kLeanClrDescriptor = {
+    static_cast<uint32_t>(sizeof(proscenia_script_backend_descriptor_t)),
+    PROSCENIA_SCRIPT_ABI_VERSION,
     "leanclr-mono-full",
     kLeanClrCaps,
     lc_create_host,
@@ -2800,7 +2800,7 @@ const unitas_script_backend_descriptor_t kLeanClrDescriptor = {
 
 extern "C" {
 
-const unitas_script_backend_descriptor_t* unitas_leanclr_backend_descriptor(void) {
+const proscenia_script_backend_descriptor_t* proscenia_leanclr_backend_descriptor(void) {
     return &kLeanClrDescriptor;
 }
 

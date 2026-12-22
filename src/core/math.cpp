@@ -1,6 +1,6 @@
-#include "unitas/core/math.hpp"
+#include "proscenia/core/math.hpp"
 
-namespace unitas {
+namespace proscenia {
 
 Mat4 Mat4::trs(const Vec3& translation, const Quat& rotation, const Vec3& scale) noexcept {
     const float xx = rotation.x * rotation.x;
@@ -58,4 +58,4 @@ Mat4 operator*(const Mat4& a, const Mat4& b) noexcept {
     return out;
 }
 
-} // namespace unitas
+} // namespace proscenia

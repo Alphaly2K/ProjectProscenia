@@ -1,10 +1,10 @@
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
 #include <cstring>
 #include <fstream>
 #include <limits>
 
-namespace unitas {
+namespace proscenia {
 
 BinaryReader::BinaryReader(std::span<const uint8_t> data, ByteOrder order) noexcept
     : data_(data), pos_(0), order_(order) {}
@@ -203,4 +203,4 @@ Result<std::vector<uint8_t>> read_file_prefix(const std::string& path_utf8, size
     return Result<std::vector<uint8_t>>::ok(std::move(buffer));
 }
 
-} // namespace unitas
+} // namespace proscenia

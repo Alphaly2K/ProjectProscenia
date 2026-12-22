@@ -1,10 +1,10 @@
-#include "unitas/assets/serialized_file.hpp"
+#include "proscenia/assets/serialized_file.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
 #include <limits>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -345,4 +345,4 @@ Result<std::span<const uint8_t>> SerializedFile::object_payload(
         file_bytes.subspan(static_cast<size_t>(start), obj.byte_size));
 }
 
-} // namespace unitas
+} // namespace proscenia

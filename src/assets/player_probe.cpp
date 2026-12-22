@@ -1,8 +1,8 @@
-#include "unitas/assets/player_probe.hpp"
+#include "proscenia/assets/player_probe.hpp"
 
-#include "unitas/assets/asset_bundle.hpp"
-#include "unitas/assets/binary_reader.hpp"
-#include "unitas/assets/serialized_file.hpp"
+#include "proscenia/assets/asset_bundle.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/serialized_file.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -10,7 +10,7 @@
 
 namespace fs = std::filesystem;
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -281,4 +281,4 @@ bool is_builtin_unity_resource_name(const std::string& name) {
     return name == "unity default resources" || name == "unity_builtin_extra";
 }
 
-} // namespace unitas
+} // namespace proscenia

@@ -1,8 +1,8 @@
-#ifndef UNITAS_LEANCLR_BACKEND_H
-#define UNITAS_LEANCLR_BACKEND_H
+#ifndef PROSCENIA_LEANCLR_BACKEND_H
+#define PROSCENIA_LEANCLR_BACKEND_H
 
-#include "unitas/platform/steamworks_provider.h"
-#include "unitas/script_abi/unitas_script_host.h"
+#include "proscenia/platform/steamworks_provider.h"
+#include "proscenia/script_abi/proscenia_script_host.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,15 +10,15 @@ extern "C" {
 
 /*
  * LeanCLR (mono-full) scripting backend adapter.
- * Links ONLY unitas_script_abi + leanclr (zero dependency on unitas_engine).
+ * Links ONLY proscenia_script_abi + leanclr (zero dependency on proscenia_engine).
  */
-const unitas_script_backend_descriptor_t *unitas_leanclr_backend_descriptor(void);
+const proscenia_script_backend_descriptor_t *proscenia_leanclr_backend_descriptor(void);
 
 /* Optional host-provided encoded image decoder (PNG/JPEG/WebP -> RGBA8) for native plugin
  * compatibility shims (e.g. decodewebp). Writes top-down rows at `out_buf + y * stride`
  * (supports negative stride for bottom-up buffers). Passing out_buf == NULL queries w/h only.
  * Returns 1 on success, 0 on failure. */
-typedef int (*unitas_image_decode_fn)(
+typedef int (*proscenia_image_decode_fn)(
     const uint8_t *raw_data,
     size_t raw_len,
     uint8_t *out_buf,
@@ -27,25 +27,25 @@ typedef int (*unitas_image_decode_fn)(
     int32_t *out_w,
     int32_t *out_h
 );
-void unitas_leanclr_set_image_decoder(unitas_image_decode_fn fn);
+void proscenia_leanclr_set_image_decoder(proscenia_image_decode_fn fn);
 
 /* Optional host-provided Opus stream decoder for native plugin compatibility shims
  * (e.g. opdec_load / opdec_info / opdec_read / opdec_seek / opdec_free). */
-typedef struct unitas_opus_decoder_ops {
+typedef struct proscenia_opus_decoder_ops {
     void *(*load)(const uint8_t *data, int32_t len);
     int32_t (*info)(void *handle, int32_t *out_samples, int32_t *out_freq, int32_t *out_channels);
     int32_t (*read)(void *handle, float *out_pcm, int32_t max_samples);
     int32_t (*seek)(void *handle, int32_t sample_pos);
     void (*free_handle)(void *handle);
-} unitas_opus_decoder_ops_t;
-void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t *ops);
+} proscenia_opus_decoder_ops_t;
+void proscenia_leanclr_set_opus_decoder(const proscenia_opus_decoder_ops_t *ops);
 
 /* Optional host-provided Steamworks backend (e.g. macOS runtime libsteam_api.dylib loader
  * or a future authenticated provider). Pass NULL to detach and report unavailable honestly. */
-void unitas_leanclr_set_steamworks_provider(const unitas_steamworks_provider_t *provider);
+void proscenia_leanclr_set_steamworks_provider(const proscenia_steamworks_provider_t *provider);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* UNITAS_LEANCLR_BACKEND_H */
+#endif /* PROSCENIA_LEANCLR_BACKEND_H */

@@ -1,12 +1,12 @@
-#include "unitas/assets/boot_manifests.hpp"
+#include "proscenia/assets/boot_manifests.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
 #include <cctype>
 #include <cstdlib>
 #include <map>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -357,4 +357,4 @@ Result<ScriptingAssembliesManifest> load_scripting_assemblies(const std::string&
         std::string_view(reinterpret_cast<const char*>(b.data()), b.size()));
 }
 
-} // namespace unitas
+} // namespace proscenia

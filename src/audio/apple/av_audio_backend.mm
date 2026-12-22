@@ -1,4 +1,4 @@
-#include "unitas/audio/av_audio_backend.hpp"
+#include "proscenia/audio/av_audio_backend.hpp"
 
 #import <AVFoundation/AVFoundation.h>
 
@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace unitas {
+namespace proscenia {
 
 struct AVAudioEngineBackend::Impl {
     struct StreamRing {
@@ -347,4 +347,4 @@ uint32_t AVAudioEngineBackend::active_voice_count() const noexcept {
     return static_cast<uint32_t>(impl_->active_nodes.size() + impl_->stream_nodes.size());
 }
 
-} // namespace unitas
+} // namespace proscenia

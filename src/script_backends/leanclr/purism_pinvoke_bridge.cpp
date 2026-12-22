@@ -209,7 +209,7 @@ void register_entry(const char* sym, LeanclrMethodInvoker invoker) {
 
 } // namespace
 
-extern "C" void unitas_leanclr_register_purism_pinvokes(void) {
+extern "C" void proscenia_leanclr_register_purism_pinvokes(void) {
     const PInvokeEntry kEntries[] = {
         {"GetVersion", inv_void_to_u32<csmGetVersion>},
         {"GetLatestMocVersion", inv_void_to_u32<csmGetLatestMocVersion>},

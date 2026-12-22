@@ -1,0 +1,153 @@
+#pragma once
+
+#include "proscenia/core/math.hpp"
+#include "proscenia/core/result.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace proscenia {
+
+using TextureHandle = uint64_t;
+constexpr TextureHandle kNullTextureHandle = 0;
+
+struct FrameClearParams {
+    Color color{0.08f, 0.08f, 0.12f, 1.0f};
+    bool clear_color = true;
+    bool clear_depth = true;
+};
+
+struct QuadDrawCmd {
+    TextureHandle texture = kNullTextureHandle;
+    Rect rect{0.0f, 0.0f, 1.0f, 1.0f}; // In pixels (origin top-left for 2D/UI).
+    Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+    Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+    float rotation_rad = 0.0f; // Clockwise rotation in radians around quad center.
+};
+
+enum class BlendMode : uint8_t {
+    Alpha = 0,
+    Additive = 1,
+    Multiply = 2,
+    Screen = 3,
+};
+
+struct Draw2DOptions {
+    BlendMode blend = BlendMode::Alpha;
+    Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
+    Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
+    bool premultiplied_texture = false;
+    TextureHandle mask_texture = kNullTextureHandle;
+    bool invert_mask = false;
+};
+
+struct Vertex2D {
+    float x = 0.0f;
+    float y = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+// Abstract rendering boundary (implementations: NullRenderBackend, MetalRenderBackend;
+// future: VulkanRenderBackend). Zero platform GPU headers allowed in engine core.
+class RenderBackend {
+public:
+    virtual ~RenderBackend() = default;
+
+    [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+    [[nodiscard]] virtual Result<void> initialize(uint32_t width, uint32_t height) = 0;
+    virtual void resize(uint32_t width, uint32_t height) = 0;
+
+    [[nodiscard]] virtual Result<TextureHandle> create_texture_rgba8(
+        uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) = 0;
+    // Optional offscreen render target usable as a texture handle (single_channel=true for masks).
+    [[nodiscard]] virtual Result<TextureHandle> create_render_target(
+        uint32_t width, uint32_t height, bool single_channel = false) {
+        (void)width;
+        (void)height;
+        (void)single_channel;
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported,
+                                           "create_render_target not supported by backend");
+    }
+    virtual void destroy_texture(TextureHandle handle) = 0;
+
+    virtual void begin_frame(const FrameClearParams& clear) = 0;
+    // Optional offscreen pass redirection within the active frame (restored via end_render_target).
+    [[nodiscard]] virtual bool begin_render_target(TextureHandle target,
+                                                   bool clear_color = true,
+                                                   const Color& clear = {0.0f, 0.0f, 0.0f, 0.0f}) {
+        (void)target;
+        (void)clear_color;
+        (void)clear;
+        return false;
+    }
+    virtual void end_render_target() {}
+    virtual void draw_quad(const QuadDrawCmd& cmd) = 0;
+    // Optional indexed 2D triangle list submission in pixel space (origin top-left).
+    virtual void draw_indexed_triangles(TextureHandle texture, std::span<const Vertex2D> vertices,
+                                        std::span<const uint32_t> indices,
+                                        BlendMode blend = BlendMode::Alpha) {
+        (void)texture;
+        (void)vertices;
+        (void)indices;
+        (void)blend;
+    }
+    // Extended indexed 2D triangle submission with multiply/screen color and optional mask texture.
+    virtual void draw_indexed_triangles_ex(TextureHandle texture,
+                                           std::span<const Vertex2D> vertices,
+                                           std::span<const uint32_t> indices,
+                                           const Draw2DOptions& opts) {
+        draw_indexed_triangles(texture, vertices, indices, opts.blend);
+    }
+    // Optional clip rectangle in pixels (origin top-left); nullptr resets to full framebuffer.
+    virtual void set_scissor_rect(const Rect* rect) { (void)rect; }
+    virtual void end_frame() = 0;
+
+    // Optional offscreen RGBA8 readback for headless GPU tests and diagnostics.
+    [[nodiscard]] virtual Result<std::vector<uint8_t>> readback_rgba8() {
+        return Result<std::vector<uint8_t>>::fail(ErrorCode::Unsupported,
+                                                  "readback_rgba8 not supported by backend");
+    }
+
+    virtual void shutdown() = 0;
+};
+
+class NullRenderBackend final : public RenderBackend {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "null"; }
+    [[nodiscard]] Result<void> initialize(uint32_t width, uint32_t height) override {
+        width_ = width;
+        height_ = height;
+        return Result<void>::ok();
+    }
+    void resize(uint32_t width, uint32_t height) override {
+        width_ = width;
+        height_ = height;
+    }
+    [[nodiscard]] Result<TextureHandle> create_texture_rgba8(
+        uint32_t, uint32_t, std::span<const uint8_t>) override {
+        return Result<TextureHandle>::ok(next_tex_++);
+    }
+    void destroy_texture(TextureHandle) override {}
+    void begin_frame(const FrameClearParams&) override {}
+    void draw_quad(const QuadDrawCmd&) override { ++quads_drawn_; }
+    void end_frame() override { ++frames_presented_; }
+    void shutdown() override {}
+
+    [[nodiscard]] uint64_t frames_presented() const noexcept { return frames_presented_; }
+    [[nodiscard]] uint64_t quads_drawn() const noexcept { return quads_drawn_; }
+    [[nodiscard]] uint32_t width() const noexcept { return width_; }
+    [[nodiscard]] uint32_t height() const noexcept { return height_; }
+
+private:
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    TextureHandle next_tex_ = 1;
+    uint64_t quads_drawn_ = 0;
+    uint64_t frames_presented_ = 0;
+};
+
+} // namespace proscenia

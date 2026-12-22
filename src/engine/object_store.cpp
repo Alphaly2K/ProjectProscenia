@@ -1,8 +1,8 @@
-#include "unitas/engine/object_store.hpp"
+#include "proscenia/engine/object_store.hpp"
 
 #include <algorithm>
 
-namespace unitas {
+namespace proscenia {
 
 InstanceId ObjectStore::allocate(EngineObjectKind kind, std::string name) {
     const InstanceId id = next_id_++;
@@ -75,4 +75,4 @@ std::vector<InstanceId> ObjectStore::flush_deferred_destroys() {
     return destroyed;
 }
 
-} // namespace unitas
+} // namespace proscenia

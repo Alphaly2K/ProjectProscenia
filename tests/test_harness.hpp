@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace unitas::test {
+namespace proscenia::test {
 
 struct TestCase {
     std::string name;
@@ -42,17 +42,17 @@ inline void check_near(float a, float b, float eps, const char* file, int line) 
     }
 }
 
-#define UNITAS_EXPECT(expr) ::unitas::test::check((expr), #expr, __FILE__, __LINE__)
-#define UNITAS_EXPECT_NEAR(a, b, eps) ::unitas::test::check_near((a), (b), (eps), __FILE__, __LINE__)
+#define PROSCENIA_EXPECT(expr) ::proscenia::test::check((expr), #expr, __FILE__, __LINE__)
+#define PROSCENIA_EXPECT_NEAR(a, b, eps) ::proscenia::test::check_near((a), (b), (eps), __FILE__, __LINE__)
 
-} // namespace unitas::test
+} // namespace proscenia::test
 
 void register_asset_tests();
 void register_engine_tests();
 void register_script_abi_tests();
-#ifdef UNITAS_HAS_METAL
+#ifdef PROSCENIA_HAS_METAL
 void register_metal_tests();
 #endif
-#ifdef UNITAS_HAS_AVAUDIO
+#ifdef PROSCENIA_HAS_AVAUDIO
 void register_audio_tests();
 #endif

@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <limits>
 
-namespace unitas::detail {
+namespace proscenia::detail {
 
 bool transcode_crunch_mip0_ext(std::span<const uint8_t> src, uint32_t& out_width,
                                uint32_t& out_height, int32_t& out_dxt_format,
@@ -56,4 +56,4 @@ bool transcode_crunch_mip0_ext(std::span<const uint8_t> src, uint32_t& out_width
     return true;
 }
 
-} // namespace unitas::detail
+} // namespace proscenia::detail

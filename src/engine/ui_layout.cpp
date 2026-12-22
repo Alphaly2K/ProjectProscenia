@@ -1,9 +1,9 @@
-#include "unitas/engine/ui_layout.hpp"
+#include "proscenia/engine/ui_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace unitas {
+namespace proscenia {
 
 Rect solve_rect_transform(const Rect& parent_rect, const UiRectInput& input) noexcept {
     // Anchor coordinates are normalized [0..1] inside the parent rectangle (Unity Y-up).
@@ -261,4 +261,4 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
     }
 }
 
-} // namespace unitas
+} // namespace proscenia

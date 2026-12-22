@@ -1,12 +1,12 @@
-#include "unitas/assets/asset_bundle.hpp"
+#include "proscenia/assets/asset_bundle.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
-#include "unitas/assets/lz4_block.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/lz4_block.hpp"
 
 #include <cstring>
 #include <fstream>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -409,4 +409,4 @@ Result<std::vector<uint8_t>> AssetBundleDirectory::extract_node_range_from_file(
         });
 }
 
-} // namespace unitas
+} // namespace proscenia

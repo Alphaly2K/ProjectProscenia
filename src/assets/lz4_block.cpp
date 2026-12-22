@@ -1,8 +1,8 @@
-#include "unitas/assets/lz4_block.hpp"
+#include "proscenia/assets/lz4_block.hpp"
 
 #include <cstring>
 
-namespace unitas {
+namespace proscenia {
 
 Result<std::vector<uint8_t>> decompress_lz4_block(std::span<const uint8_t> src,
                                                   size_t uncompressed_size) {
@@ -88,4 +88,4 @@ Result<std::vector<uint8_t>> decompress_lz4_block(std::span<const uint8_t> src,
     return Result<std::vector<uint8_t>>::ok(std::move(dst));
 }
 
-} // namespace unitas
+} // namespace proscenia

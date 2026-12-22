@@ -1,9 +1,9 @@
-#include "unitas/assets/unity_version.hpp"
+#include "proscenia/assets/unity_version.hpp"
 
 #include <cctype>
 #include <limits>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 bool parse_uint(std::string_view text, size_t& pos, uint32_t& out) noexcept {
@@ -65,4 +65,4 @@ std::string UnityVersion::line_key() const {
     return std::to_string(major) + "." + std::to_string(minor);
 }
 
-} // namespace unitas
+} // namespace proscenia

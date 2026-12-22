@@ -1,8 +1,8 @@
-#include "unitas/assets/object_decoders.hpp"
+#include "proscenia/assets/object_decoders.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -981,4 +981,4 @@ const char* audio_compression_name(int32_t fmt) noexcept {
     }
 }
 
-} // namespace unitas
+} // namespace proscenia

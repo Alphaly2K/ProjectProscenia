@@ -1,11 +1,11 @@
-#include "unitas/engine/scene_loader.hpp"
+#include "proscenia/engine/scene_loader.hpp"
 
-#include "unitas/assets/object_decoders.hpp"
+#include "proscenia/assets/object_decoders.hpp"
 
 #include <unordered_map>
 #include <vector>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -135,4 +135,4 @@ Result<SceneLoadStats> load_scene_into_world(AssetDatabase& db, const std::strin
     return Result<SceneLoadStats>::ok(std::move(stats));
 }
 
-} // namespace unitas
+} // namespace proscenia

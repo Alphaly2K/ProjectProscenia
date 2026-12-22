@@ -1,10 +1,10 @@
-#include "unitas/assets/texture_decoder.hpp"
+#include "proscenia/assets/texture_decoder.hpp"
 #include "texture_decoder_ext.hpp"
 
 #include <algorithm>
 #include <cstddef>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -105,7 +105,7 @@ size_t expected_texture_mip0_bytes(uint32_t width, uint32_t height,
         case 12: return blocks_x * blocks_y * 16u; // DXT5 / BC3
         case 13: return pixels * 2u;               // RGBA4444
         case 14: return pixels * 4u;               // BGRA32
-#if defined(UNITAS_HAS_BCDEC)
+#if defined(PROSCENIA_HAS_BCDEC)
         case 25: return blocks_x * blocks_y * 16u; // BC7
 #endif
         default: return 0u;
@@ -118,7 +118,7 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
         return Result<DecodedImageRgba8>::fail(ErrorCode::InvalidArgument,
                                                "Texture dimensions must be non-zero");
     }
-#if defined(UNITAS_HAS_CRUNCH)
+#if defined(PROSCENIA_HAS_CRUNCH)
     if (unity_texture_format == 28 || unity_texture_format == 29) { // DXT1Crunched / DXT5Crunched
         uint32_t crn_w = 0, crn_h = 0;
         int32_t dxt_fmt = 0;
@@ -220,7 +220,7 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
                 for (int i = 0; i < 16; ++i) {
                     rgba[i][3] = alphas[i];
                 }
-#if defined(UNITAS_HAS_BCDEC)
+#if defined(PROSCENIA_HAS_BCDEC)
             } else if (unity_texture_format == 25) {
                 detail::decode_bc7_block_ext(src.data() + src_off, rgba);
 #endif
@@ -249,4 +249,4 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
     return Result<DecodedImageRgba8>::ok(std::move(img));
 }
 
-} // namespace unitas
+} // namespace proscenia

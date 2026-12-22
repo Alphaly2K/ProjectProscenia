@@ -8,7 +8,7 @@ Optional translator: `Unity-Technologies/HLSLcc` commit `3ea1fcd6bd0ac445bc078de
 
 Unity standalone Windows builds (`6000.3.11f1`) strip the `RDEF` chunk from most D3D11 `DXBC` shader containers (`3,308 / 3,341` blobs had `rdef=0`). Unmodified `HLSLcc` dereferences a null `ConstantBuffer*` pointer in `toMetalDeclaration.cpp` when `RDEF` is missing.
 
-`unitas::synthesize_dxbc_rdef()` reconstructs a valid minimal `RDEF` chunk directly from `SHDR`/`SHEX` declaration opcodes (`DCL_CONSTANT_BUFFER`, `DCL_RESOURCE`, `DCL_SAMPLER`, `DCL_RESOURCE_RAW`, `DCL_RESOURCE_STRUCTURED`) with zero dependency on `HLSLcc`, prefixing synthesized sampler names with `"sampler"` to match `HLSLcc`'s Metal emitter rule.
+`proscenia::synthesize_dxbc_rdef()` reconstructs a valid minimal `RDEF` chunk directly from `SHDR`/`SHEX` declaration opcodes (`DCL_CONSTANT_BUFFER`, `DCL_RESOURCE`, `DCL_SAMPLER`, `DCL_RESOURCE_RAW`, `DCL_RESOURCE_STRUCTURED`) with zero dependency on `HLSLcc`, prefixing synthesized sampler names with `"sampler"` to match `HLSLcc`'s Metal emitter rule.
 
 ## Verified Compilation Results
 

@@ -1,7 +1,7 @@
-#include "unitas/assets/asset_database.hpp"
+#include "proscenia/assets/asset_database.hpp"
 
-#include "unitas/assets/asset_bundle.hpp"
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/asset_bundle.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,7 +10,7 @@
 
 namespace fs = std::filesystem;
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -399,4 +399,4 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
                                     meta.name);
 }
 
-} // namespace unitas
+} // namespace proscenia

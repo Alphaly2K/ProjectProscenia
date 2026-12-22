@@ -1,19 +1,19 @@
 # Script Backend PoC Checklist: LeanCLR vs Mono (FullAOT + Interpreter)
 
-Both candidates must plug strictly behind `include/unitas/script_abi/unitas_script_host.h` with `forbid_jit = 1`.
+Both candidates must plug strictly behind `include/proscenia/script_abi/proscenia_script_host.h` with `forbid_jit = 1`.
 
 ## Required Checks Before Locking Default Mono-Line Backend
 
 1. **No-JIT Enforcement**
    - Builds and runs on iOS ARM64 device without `RWX`, `MAP_JIT`, or `mprotect(PROT_EXEC)`.
-   - Returns `UNITAS_SCRIPT_ERR_JIT_FORBIDDEN` if configured otherwise when unsupported.
+   - Returns `PROSCENIA_SCRIPT_ERR_JIT_FORBIDDEN` if configured otherwise when unsupported.
 
 2. **Older Unity BCL Compatibility**
    - Loads managed assemblies from real Unity Mono builds targeting `.NET Framework 4.x`, `.NET Standard 2.0`, and `.NET Standard 2.1`.
    - Documents whether game-supplied `mscorlib.dll` / `System*.dll` must be swapped with runtime-matched BCL DLLs and verifies all required BCL internal calls resolve.
 
 3. **BCL AOT Availability (Determines Real Speed)**
-   - Verifies the open-source distribution provides a working AOT path for BCL + Unitas `UnityEngine` compatibility assemblies (not interpreter-only execution for core libraries).
+   - Verifies the open-source distribution provides a working AOT path for BCL + Proscenia `UnityEngine` compatibility assemblies (not interpreter-only execution for core libraries).
    - Measures pure numeric loop + string/JSON parsing + dictionary lookup against native C++ baseline.
 
 4. **Reflection, Generics, and Popular Game Libraries**

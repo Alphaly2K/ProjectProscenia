@@ -1,11 +1,11 @@
-#include "unitas/assets/clr_metadata_probe.hpp"
+#include "proscenia/assets/clr_metadata_probe.hpp"
 
-#include "unitas/assets/binary_reader.hpp"
+#include "proscenia/assets/binary_reader.hpp"
 
 #include <array>
 #include <cstring>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -392,4 +392,4 @@ Result<ClrMetadataReport> probe_clr_assembly_file(const std::string& path_utf8) 
     return probe_clr_assembly(bytes_r.value());
 }
 
-} // namespace unitas
+} // namespace proscenia

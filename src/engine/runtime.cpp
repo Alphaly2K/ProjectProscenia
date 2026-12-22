@@ -1,12 +1,12 @@
-#include "unitas/engine/runtime.hpp"
+#include "proscenia/engine/runtime.hpp"
 
-#include "unitas/core/log.hpp"
+#include "proscenia/core/log.hpp"
 
 #include <string>
 
-namespace unitas {
+namespace proscenia {
 
-Runtime::Runtime(unitas_script_host_t* script_host,
+Runtime::Runtime(proscenia_script_host_t* script_host,
                  std::unique_ptr<RenderBackend> render_backend,
                  std::unique_ptr<AudioBackend> audio_backend)
     : host_(script_host),
@@ -24,19 +24,19 @@ Result<void> Runtime::initialize(const RuntimeConfig& config) {
     if (!host_ || !host_->vtable) {
         return Result<void>::fail(ErrorCode::InvalidArgument, "Script host is null");
     }
-    if (host_->vtable->abi_version != UNITAS_SCRIPT_ABI_VERSION ||
-        host_->vtable->struct_size < sizeof(unitas_script_host_vtable_t)) {
+    if (host_->vtable->abi_version != PROSCENIA_SCRIPT_ABI_VERSION ||
+        host_->vtable->struct_size < sizeof(proscenia_script_host_vtable_t)) {
         return Result<void>::fail(ErrorCode::AbiMismatch,
                                   "Script host ABI version or struct_size mismatch");
     }
-    if (config.forbid_jit && (host_->vtable->capabilities & UNITAS_SCRIPT_CAP_NO_JIT) == 0u) {
+    if (config.forbid_jit && (host_->vtable->capabilities & PROSCENIA_SCRIPT_CAP_NO_JIT) == 0u) {
         return Result<void>::fail(ErrorCode::JitForbidden,
-                                  "Script backend does not advertise UNITAS_SCRIPT_CAP_NO_JIT");
+                                  "Script backend does not advertise PROSCENIA_SCRIPT_CAP_NO_JIT");
     }
 
-    unitas_script_host_config_t host_cfg{};
+    proscenia_script_host_config_t host_cfg{};
     host_cfg.struct_size = static_cast<uint32_t>(sizeof(host_cfg));
-    host_cfg.abi_version = UNITAS_SCRIPT_ABI_VERSION;
+    host_cfg.abi_version = PROSCENIA_SCRIPT_ABI_VERSION;
     host_cfg.forbid_jit = config.forbid_jit ? 1u : 0u;
     host_cfg.enable_debug_trace = config.enable_debug_trace ? 1u : 0u;
     host_cfg.managed_dir_utf8 = config.managed_dir.empty() ? nullptr : config.managed_dir.c_str();
@@ -45,14 +45,14 @@ Result<void> Runtime::initialize(const RuntimeConfig& config) {
         config.game_data_dir.empty() ? nullptr : config.game_data_dir.c_str();
 
     char err_buf[256] = {};
-    unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
     if (host_->vtable->init) {
         const auto st = host_->vtable->init(host_, &host_cfg, &err);
-        if (st == UNITAS_SCRIPT_ERR_JIT_FORBIDDEN) {
+        if (st == PROSCENIA_SCRIPT_ERR_JIT_FORBIDDEN) {
             return Result<void>::fail(ErrorCode::JitForbidden,
                                       err_buf[0] != '\0' ? std::string(err_buf) : "JIT forbidden");
         }
-        if (st != UNITAS_SCRIPT_OK) {
+        if (st != PROSCENIA_SCRIPT_OK) {
             return Result<void>::fail(
                 ErrorCode::ScriptError,
                 err_buf[0] != '\0' ? std::string(err_buf) : "Script host init failed");
@@ -81,8 +81,8 @@ Result<void> Runtime::initialize(const RuntimeConfig& config) {
 }
 
 void Runtime::register_loaded_assembly(const std::string& assembly_name,
-                                       unitas_vm_assembly_t handle) {
-    if (handle != UNITAS_VM_HANDLE_NULL) {
+                                       proscenia_vm_assembly_t handle) {
+    if (handle != PROSCENIA_VM_HANDLE_NULL) {
         loaded_assemblies_[assembly_name] = handle;
     }
 }
@@ -99,48 +99,48 @@ Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeIni
     for (const auto& entry : entries) {
         if (entry.load_type != want) continue;
 
-        unitas_vm_assembly_t asm_h = UNITAS_VM_HANDLE_NULL;
+        proscenia_vm_assembly_t asm_h = PROSCENIA_VM_HANDLE_NULL;
         if (auto it = loaded_assemblies_.find(entry.assembly_name);
             it != loaded_assemblies_.end()) {
             asm_h = it->second;
         } else if (!managed_dir_.empty() && host_->vtable->load_assembly_file) {
             const std::string dll_path = managed_dir_ + "/" + entry.assembly_name + ".dll";
             char err_buf[256] = {};
-            unitas_error_buf_t err{err_buf, sizeof(err_buf)};
+            proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
             if (host_->vtable->load_assembly_file(host_, dll_path.c_str(), &asm_h, &err) ==
-                UNITAS_SCRIPT_OK) {
+                PROSCENIA_SCRIPT_OK) {
                 loaded_assemblies_.emplace(entry.assembly_name, asm_h);
             }
         }
-        if (asm_h == UNITAS_VM_HANDLE_NULL) {
+        if (asm_h == PROSCENIA_VM_HANDLE_NULL) {
             log_message(LogLevel::Warning,
                         "RuntimeInit skipped (assembly unavailable): " + entry.assembly_name);
             continue;
         }
 
-        unitas_vm_class_t klass = UNITAS_VM_HANDLE_NULL;
+        proscenia_vm_class_t klass = PROSCENIA_VM_HANDLE_NULL;
         if (host_->vtable->find_class(host_, asm_h, entry.namespace_name.c_str(),
-                                      entry.class_name.c_str(), &klass) != UNITAS_SCRIPT_OK) {
+                                      entry.class_name.c_str(), &klass) != PROSCENIA_SCRIPT_OK) {
             log_message(LogLevel::Warning,
                         "RuntimeInit skipped (class not found): " + entry.class_name);
             continue;
         }
 
-        unitas_vm_method_t method = UNITAS_VM_HANDLE_NULL;
+        proscenia_vm_method_t method = PROSCENIA_VM_HANDLE_NULL;
         if (host_->vtable->find_method(host_, klass, entry.method_name.c_str(), 0u, &method) !=
-            UNITAS_SCRIPT_OK) {
+            PROSCENIA_SCRIPT_OK) {
             log_message(LogLevel::Warning,
                         "RuntimeInit skipped (method not found): " + entry.method_name);
             continue;
         }
 
         char err_buf[256] = {};
-        unitas_error_buf_t err{err_buf, sizeof(err_buf)};
-        unitas_value_t res{};
+        proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+        proscenia_value_t res{};
         const auto st =
-            host_->vtable->invoke_method(host_, method, UNITAS_VM_HANDLE_NULL, 0u, nullptr, &res,
+            host_->vtable->invoke_method(host_, method, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr, &res,
                                          &err);
-        if (st != UNITAS_SCRIPT_OK) {
+        if (st != PROSCENIA_SCRIPT_OK) {
             const std::string msg =
                 err_buf[0] != '\0' ? std::string(err_buf)
                                    : ("RuntimeInit invoke failed: " + entry.class_name +
@@ -182,10 +182,10 @@ void Runtime::shutdown() {
     }
     for (InstanceId id : world_.behaviour_ids()) {
         if (auto* slot = world_.find_behaviour(id)) {
-            if (slot->vm_handle != UNITAS_VM_HANDLE_NULL && host_ && host_->vtable &&
+            if (slot->vm_handle != PROSCENIA_VM_HANDLE_NULL && host_ && host_->vtable &&
                 host_->vtable->release_handle) {
                 host_->vtable->release_handle(host_, slot->vm_handle);
-                slot->vm_handle = UNITAS_VM_HANDLE_NULL;
+                slot->vm_handle = PROSCENIA_VM_HANDLE_NULL;
             }
         }
     }
@@ -202,4 +202,4 @@ void Runtime::shutdown() {
     initialized_ = false;
 }
 
-} // namespace unitas
+} // namespace proscenia

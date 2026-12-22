@@ -1,12 +1,12 @@
-#include "unitas/assets/shader_probe.hpp"
+#include "proscenia/assets/shader_probe.hpp"
 
-#include "unitas/assets/lz4_block.hpp"
+#include "proscenia/assets/lz4_block.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <map>
 
-namespace unitas {
+namespace proscenia {
 
 namespace {
 
@@ -512,7 +512,7 @@ std::vector<uint8_t> synthesize_dxbc_rdef(std::span<const uint8_t> dxbc) {
         rdef.resize(rdef.size() + type_stride, 0u);
     }
 
-    rdef_patch_u32(rdef, 24u, rdef_append_cstr(rdef, "unitas_rdef"));
+    rdef_patch_u32(rdef, 24u, rdef_append_cstr(rdef, "proscenia_rdef"));
 
     for (size_t i = 0; i < resources.size(); ++i) {
         const uint32_t name_off = rdef_append_cstr(rdef, resources[i].name);
@@ -576,4 +576,4 @@ std::vector<uint8_t> synthesize_dxbc_rdef(std::span<const uint8_t> dxbc) {
     return out;
 }
 
-} // namespace unitas
+} // namespace proscenia

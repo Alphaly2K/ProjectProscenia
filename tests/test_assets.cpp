@@ -1,19 +1,19 @@
 #include "test_harness.hpp"
 
-#include "unitas/assets/asset_bundle.hpp"
-#include "unitas/assets/asset_database.hpp"
-#include "unitas/assets/binary_reader.hpp"
-#include "unitas/assets/boot_manifests.hpp"
-#include "unitas/assets/clr_metadata_probe.hpp"
-#include "unitas/assets/fsb5.hpp"
-#include "unitas/assets/fsb5_vorbis_ogg.hpp"
-#include "unitas/assets/lz4_block.hpp"
-#include "unitas/assets/object_decoders.hpp"
-#include "unitas/assets/player_probe.hpp"
-#include "unitas/assets/serialized_file.hpp"
-#include "unitas/assets/shader_probe.hpp"
-#include "unitas/assets/texture_decoder.hpp"
-#include "unitas/assets/unity_version.hpp"
+#include "proscenia/assets/asset_bundle.hpp"
+#include "proscenia/assets/asset_database.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/boot_manifests.hpp"
+#include "proscenia/assets/clr_metadata_probe.hpp"
+#include "proscenia/assets/fsb5.hpp"
+#include "proscenia/assets/fsb5_vorbis_ogg.hpp"
+#include "proscenia/assets/lz4_block.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/assets/player_probe.hpp"
+#include "proscenia/assets/serialized_file.hpp"
+#include "proscenia/assets/shader_probe.hpp"
+#include "proscenia/assets/texture_decoder.hpp"
+#include "proscenia/assets/unity_version.hpp"
 
 #include <cstring>
 
@@ -144,69 +144,69 @@ std::vector<uint8_t> make_minimal_pe(uint16_t machine) {
 } // namespace
 
 void register_asset_tests() {
-    unitas::test::register_test("assets.unity_version_parse", [] {
-        auto v1 = unitas::UnityVersion::parse("2022.3.62f3");
-        UNITAS_EXPECT(v1.has_value());
-        UNITAS_EXPECT(v1.value().major == 2022u);
-        UNITAS_EXPECT(v1.value().minor == 3u);
-        UNITAS_EXPECT(v1.value().patch == 62u);
-        UNITAS_EXPECT(v1.value().release_type == 'f');
-        UNITAS_EXPECT(v1.value().build == 3u);
-        UNITAS_EXPECT(v1.value().line_key() == "2022.3");
+    proscenia::test::register_test("assets.unity_version_parse", [] {
+        auto v1 = proscenia::UnityVersion::parse("2022.3.62f3");
+        PROSCENIA_EXPECT(v1.has_value());
+        PROSCENIA_EXPECT(v1.value().major == 2022u);
+        PROSCENIA_EXPECT(v1.value().minor == 3u);
+        PROSCENIA_EXPECT(v1.value().patch == 62u);
+        PROSCENIA_EXPECT(v1.value().release_type == 'f');
+        PROSCENIA_EXPECT(v1.value().build == 3u);
+        PROSCENIA_EXPECT(v1.value().line_key() == "2022.3");
 
-        auto v2 = unitas::UnityVersion::parse("6000.0.85f2");
-        UNITAS_EXPECT(v2.has_value());
-        UNITAS_EXPECT(v2.value().major == 6000u);
-        UNITAS_EXPECT(v2.value().line_key() == "6000.0");
+        auto v2 = proscenia::UnityVersion::parse("6000.0.85f2");
+        PROSCENIA_EXPECT(v2.has_value());
+        PROSCENIA_EXPECT(v2.value().major == 6000u);
+        PROSCENIA_EXPECT(v2.value().line_key() == "6000.0");
 
-        UNITAS_EXPECT(!unitas::UnityVersion::parse("invalid").has_value());
-        UNITAS_EXPECT(!unitas::UnityVersion::parse("").has_value());
+        PROSCENIA_EXPECT(!proscenia::UnityVersion::parse("invalid").has_value());
+        PROSCENIA_EXPECT(!proscenia::UnityVersion::parse("").has_value());
     });
 
-    unitas::test::register_test("assets.binary_reader_bounds", [] {
+    proscenia::test::register_test("assets.binary_reader_bounds", [] {
         std::vector<uint8_t> data{0x01, 0x02, 0x03, 0x04};
-        unitas::BinaryReader r(data, unitas::ByteOrder::Little);
+        proscenia::BinaryReader r(data, proscenia::ByteOrder::Little);
         auto v = r.read_u32();
-        UNITAS_EXPECT(v.has_value() && v.value() == 0x04030201u);
-        UNITAS_EXPECT(!r.read_u8().has_value());
+        PROSCENIA_EXPECT(v.has_value() && v.value() == 0x04030201u);
+        PROSCENIA_EXPECT(!r.read_u8().has_value());
     });
 
-    unitas::test::register_test("assets.serialized_file_v22_synthetic", [] {
+    proscenia::test::register_test("assets.serialized_file_v22_synthetic", [] {
         auto raw = make_synthetic_sf_v22("2022.3.62f3");
-        auto sf_r = unitas::SerializedFile::parse(raw);
-        UNITAS_EXPECT(sf_r.has_value());
+        auto sf_r = proscenia::SerializedFile::parse(raw);
+        PROSCENIA_EXPECT(sf_r.has_value());
         if (!sf_r.has_value()) {
             return;
         }
         const auto& sf = sf_r.value();
-        UNITAS_EXPECT(sf.header.format_version == 22u);
-        UNITAS_EXPECT(sf.unity_version.line_key() == "2022.3");
-        UNITAS_EXPECT(sf.target_platform == 19);
-        UNITAS_EXPECT(sf.types.size() == 1u);
-        UNITAS_EXPECT(sf.objects.size() == 1u);
-        UNITAS_EXPECT(sf.objects[0].path_id == 101);
-        UNITAS_EXPECT(sf.objects[0].class_id == 1);
-        UNITAS_EXPECT(sf.externals.size() == 1u);
-        UNITAS_EXPECT(sf.externals[0].path_name == "sharedassets0.assets");
+        PROSCENIA_EXPECT(sf.header.format_version == 22u);
+        PROSCENIA_EXPECT(sf.unity_version.line_key() == "2022.3");
+        PROSCENIA_EXPECT(sf.target_platform == 19);
+        PROSCENIA_EXPECT(sf.types.size() == 1u);
+        PROSCENIA_EXPECT(sf.objects.size() == 1u);
+        PROSCENIA_EXPECT(sf.objects[0].path_id == 101);
+        PROSCENIA_EXPECT(sf.objects[0].class_id == 1);
+        PROSCENIA_EXPECT(sf.externals.size() == 1u);
+        PROSCENIA_EXPECT(sf.externals[0].path_name == "sharedassets0.assets");
 
         // Truncated buffer must fail cleanly.
         std::vector<uint8_t> truncated(raw.begin(), raw.begin() + 20);
-        UNITAS_EXPECT(!unitas::SerializedFile::parse(truncated).has_value());
+        PROSCENIA_EXPECT(!proscenia::SerializedFile::parse(truncated).has_value());
     });
 
-    unitas::test::register_test("assets.unityfs_header_probe", [] {
+    proscenia::test::register_test("assets.unityfs_header_probe", [] {
         auto raw = make_synthetic_unityfs("6000.0.85f2");
-        auto hdr_r = unitas::AssetBundleHeader::probe(raw);
-        UNITAS_EXPECT(hdr_r.has_value());
-        UNITAS_EXPECT(hdr_r.value().signature == "UnityFS");
-        UNITAS_EXPECT(hdr_r.value().format_version == 8u);
-        UNITAS_EXPECT(hdr_r.value().engine_version.line_key() == "6000.0");
-        UNITAS_EXPECT(hdr_r.value().info_compression == unitas::BundleCompressionKind::Lz4);
-        UNITAS_EXPECT(hdr_r.value().blocks_info_at_end);
+        auto hdr_r = proscenia::AssetBundleHeader::probe(raw);
+        PROSCENIA_EXPECT(hdr_r.has_value());
+        PROSCENIA_EXPECT(hdr_r.value().signature == "UnityFS");
+        PROSCENIA_EXPECT(hdr_r.value().format_version == 8u);
+        PROSCENIA_EXPECT(hdr_r.value().engine_version.line_key() == "6000.0");
+        PROSCENIA_EXPECT(hdr_r.value().info_compression == proscenia::BundleCompressionKind::Lz4);
+        PROSCENIA_EXPECT(hdr_r.value().blocks_info_at_end);
     });
 
-    unitas::test::register_test("assets.player_probe_variants", [] {
-        const fs::path base = fs::temp_directory_path() / "unitas_probe_test";
+    proscenia::test::register_test("assets.player_probe_variants", [] {
+        const fs::path base = fs::temp_directory_path() / "proscenia_probe_test";
         std::error_code ec;
         fs::remove_all(base, ec);
 
@@ -215,36 +215,36 @@ void register_asset_tests() {
         write_bytes(mono64 / "UnityPlayer.dll", make_minimal_pe(0x8664u));
         write_bytes(mono64 / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
         write_bytes(mono64 / "Demo_Data" / "globalgamemanagers", make_synthetic_sf_v22("2022.3.62f3"));
-        auto r1 = unitas::probe_player_directory(mono64.string());
-        UNITAS_EXPECT(r1.has_value());
-        UNITAS_EXPECT(r1.value().platform == unitas::DetectedPlatform::Windows);
-        UNITAS_EXPECT(r1.value().pointer_bits == 64u);
-        UNITAS_EXPECT(r1.value().scripting_backend == unitas::DetectedScriptingBackend::Mono);
-        UNITAS_EXPECT(r1.value().support == unitas::PlayerSupportStatus::SupportedTarget);
-        UNITAS_EXPECT(r1.value().unity_version.line_key() == "2022.3");
+        auto r1 = proscenia::probe_player_directory(mono64.string());
+        PROSCENIA_EXPECT(r1.has_value());
+        PROSCENIA_EXPECT(r1.value().platform == proscenia::DetectedPlatform::Windows);
+        PROSCENIA_EXPECT(r1.value().pointer_bits == 64u);
+        PROSCENIA_EXPECT(r1.value().scripting_backend == proscenia::DetectedScriptingBackend::Mono);
+        PROSCENIA_EXPECT(r1.value().support == proscenia::PlayerSupportStatus::SupportedTarget);
+        PROSCENIA_EXPECT(r1.value().unity_version.line_key() == "2022.3");
 
         // 2. Win64 IL2CPP
         const fs::path il2cpp64 = base / "il2cpp64";
         write_bytes(il2cpp64 / "UnityPlayer.dll", make_minimal_pe(0x8664u));
         write_bytes(il2cpp64 / "GameAssembly.dll", make_minimal_pe(0x8664u));
         write_bytes(il2cpp64 / "Demo_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat", {0});
-        auto r2 = unitas::probe_player_directory(il2cpp64.string());
-        UNITAS_EXPECT(r2.has_value());
-        UNITAS_EXPECT(r2.value().scripting_backend == unitas::DetectedScriptingBackend::Il2Cpp);
-        UNITAS_EXPECT(r2.value().support == unitas::PlayerSupportStatus::UnsupportedScriptingBackend);
+        auto r2 = proscenia::probe_player_directory(il2cpp64.string());
+        PROSCENIA_EXPECT(r2.has_value());
+        PROSCENIA_EXPECT(r2.value().scripting_backend == proscenia::DetectedScriptingBackend::Il2Cpp);
+        PROSCENIA_EXPECT(r2.value().support == proscenia::PlayerSupportStatus::UnsupportedScriptingBackend);
 
         // 3. Win32 Mono (legacy Mono/ layout)
         const fs::path mono32 = base / "mono32";
         write_bytes(mono32 / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
         fs::create_directories(mono32 / "Mono");
         write_bytes(mono32 / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
-        auto r3 = unitas::probe_player_directory(mono32.string());
-        UNITAS_EXPECT(r3.has_value());
-        UNITAS_EXPECT(r3.value().pointer_bits == 32u);
-        UNITAS_EXPECT(r3.value().scripting_backend == unitas::DetectedScriptingBackend::Mono);
-        UNITAS_EXPECT(r3.value().has_mono_dir);
-        UNITAS_EXPECT(!r3.value().has_mono_bleeding_edge);
-        UNITAS_EXPECT(r3.value().support == unitas::PlayerSupportStatus::SupportedTarget);
+        auto r3 = proscenia::probe_player_directory(mono32.string());
+        PROSCENIA_EXPECT(r3.has_value());
+        PROSCENIA_EXPECT(r3.value().pointer_bits == 32u);
+        PROSCENIA_EXPECT(r3.value().scripting_backend == proscenia::DetectedScriptingBackend::Mono);
+        PROSCENIA_EXPECT(r3.value().has_mono_dir);
+        PROSCENIA_EXPECT(!r3.value().has_mono_bleeding_edge);
+        PROSCENIA_EXPECT(r3.value().support == proscenia::PlayerSupportStatus::SupportedTarget);
 
         // 3b. Win32 IL2CPP remains unsupported.
         const fs::path il2cpp32 = base / "il2cpp32";
@@ -252,23 +252,23 @@ void register_asset_tests() {
         write_bytes(il2cpp32 / "GameAssembly.dll", make_minimal_pe(0x014Cu));
         write_bytes(il2cpp32 / "Demo_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat",
                     {0});
-        auto r3b = unitas::probe_player_directory(il2cpp32.string());
-        UNITAS_EXPECT(r3b.has_value());
-        UNITAS_EXPECT(r3b.value().pointer_bits == 32u);
-        UNITAS_EXPECT(r3b.value().support == unitas::PlayerSupportStatus::UnsupportedArchitecture);
+        auto r3b = proscenia::probe_player_directory(il2cpp32.string());
+        PROSCENIA_EXPECT(r3b.has_value());
+        PROSCENIA_EXPECT(r3b.value().pointer_bits == 32u);
+        PROSCENIA_EXPECT(r3b.value().support == proscenia::PlayerSupportStatus::UnsupportedArchitecture);
 
         // 4. Android APK layout
         const fs::path droid = base / "android";
         fs::create_directories(droid / "assets" / "bin" / "Data");
-        auto r4 = unitas::probe_player_directory(droid.string());
-        UNITAS_EXPECT(r4.has_value());
-        UNITAS_EXPECT(r4.value().platform == unitas::DetectedPlatform::Android);
-        UNITAS_EXPECT(r4.value().support == unitas::PlayerSupportStatus::UnsupportedPlatform);
+        auto r4 = proscenia::probe_player_directory(droid.string());
+        PROSCENIA_EXPECT(r4.has_value());
+        PROSCENIA_EXPECT(r4.value().platform == proscenia::DetectedPlatform::Android);
+        PROSCENIA_EXPECT(r4.value().support == proscenia::PlayerSupportStatus::UnsupportedPlatform);
 
         fs::remove_all(base, ec);
     });
 
-    unitas::test::register_test("assets.object_decoders_synthetic", [] {
+    proscenia::test::register_test("assets.object_decoders_synthetic", [] {
         // MonoScript
         std::vector<uint8_t> ms_buf;
         push_aligned_str(ms_buf, "DialogueRunner");
@@ -277,11 +277,11 @@ void register_asset_tests() {
         push_aligned_str(ms_buf, "DialogueRunner");
         push_aligned_str(ms_buf, "Game.Story");
         push_aligned_str(ms_buf, "Assembly-CSharp");
-        auto ms_r = unitas::decode_mono_script(ms_buf);
-        UNITAS_EXPECT(ms_r.has_value());
-        UNITAS_EXPECT(ms_r.value().assembly_name == "Assembly-CSharp");
-        UNITAS_EXPECT(ms_r.value().namespace_name == "Game.Story");
-        UNITAS_EXPECT(ms_r.value().execution_order == 10);
+        auto ms_r = proscenia::decode_mono_script(ms_buf);
+        PROSCENIA_EXPECT(ms_r.has_value());
+        PROSCENIA_EXPECT(ms_r.value().assembly_name == "Assembly-CSharp");
+        PROSCENIA_EXPECT(ms_r.value().namespace_name == "Game.Story");
+        PROSCENIA_EXPECT(ms_r.value().execution_order == 10);
 
         // GameObject
         std::vector<uint8_t> go_buf;
@@ -292,13 +292,13 @@ void register_asset_tests() {
         push_aligned_str(go_buf, "MainCanvas");
         push_u16_le(go_buf, 0);
         push_u8(go_buf, 1);
-        auto go_r = unitas::decode_game_object(go_buf);
-        UNITAS_EXPECT(go_r.has_value());
-        UNITAS_EXPECT(go_r.value().name == "MainCanvas");
-        UNITAS_EXPECT(go_r.value().layer == 5u);
-        UNITAS_EXPECT(go_r.value().is_active);
-        UNITAS_EXPECT(go_r.value().components.size() == 1u);
-        UNITAS_EXPECT(go_r.value().components[0].path_id == 42);
+        auto go_r = proscenia::decode_game_object(go_buf);
+        PROSCENIA_EXPECT(go_r.has_value());
+        PROSCENIA_EXPECT(go_r.value().name == "MainCanvas");
+        PROSCENIA_EXPECT(go_r.value().layer == 5u);
+        PROSCENIA_EXPECT(go_r.value().is_active);
+        PROSCENIA_EXPECT(go_r.value().components.size() == 1u);
+        PROSCENIA_EXPECT(go_r.value().components[0].path_id == 42);
 
         // Transform
         std::vector<uint8_t> tr_buf;
@@ -317,20 +317,20 @@ void register_asset_tests() {
         push_u32_le(tr_buf, 0); // children
         push_i32_le(tr_buf, 0);
         push_u64_le(tr_buf, 0); // father
-        auto tr_r = unitas::decode_transform(tr_buf);
-        UNITAS_EXPECT(tr_r.has_value());
-        UNITAS_EXPECT(tr_r.value().game_object.path_id == 7);
-        UNITAS_EXPECT_NEAR(tr_r.value().local_position.y, 2.0f, 1e-5f);
-        UNITAS_EXPECT_NEAR(tr_r.value().local_position.z, -3.0f, 1e-5f);
+        auto tr_r = proscenia::decode_transform(tr_buf);
+        PROSCENIA_EXPECT(tr_r.has_value());
+        PROSCENIA_EXPECT(tr_r.value().game_object.path_id == 7);
+        PROSCENIA_EXPECT_NEAR(tr_r.value().local_position.y, 2.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(tr_r.value().local_position.z, -3.0f, 1e-5f);
 
         // TextAsset
         std::vector<uint8_t> ta_buf;
         push_aligned_str(ta_buf, "intro.nani");
         push_aligned_str(ta_buf, "hello");
-        auto ta_r = unitas::decode_text_asset(ta_buf);
-        UNITAS_EXPECT(ta_r.has_value());
-        UNITAS_EXPECT(ta_r.value().name == "intro.nani");
-        UNITAS_EXPECT(ta_r.value().script.size() == 5u);
+        auto ta_r = proscenia::decode_text_asset(ta_buf);
+        PROSCENIA_EXPECT(ta_r.has_value());
+        PROSCENIA_EXPECT(ta_r.value().name == "intro.nani");
+        PROSCENIA_EXPECT(ta_r.value().script.size() == 5u);
 
         // AudioClip
         std::vector<uint8_t> ac_buf;
@@ -351,12 +351,12 @@ void register_asset_tests() {
         push_u64_le(ac_buf, 0);
         push_u64_le(ac_buf, 4096);
         push_i32_le(ac_buf, 1); // Vorbis
-        auto ac_r = unitas::decode_audio_clip_meta(ac_buf);
-        UNITAS_EXPECT(ac_r.has_value());
-        UNITAS_EXPECT(ac_r.value().name == "bgm_title");
-        UNITAS_EXPECT(ac_r.value().frequency == 48000);
-        UNITAS_EXPECT(ac_r.value().compression_format == 1);
-        UNITAS_EXPECT(ac_r.value().resource_source == "resources.resource");
+        auto ac_r = proscenia::decode_audio_clip_meta(ac_buf);
+        PROSCENIA_EXPECT(ac_r.has_value());
+        PROSCENIA_EXPECT(ac_r.value().name == "bgm_title");
+        PROSCENIA_EXPECT(ac_r.value().frequency == 48000);
+        PROSCENIA_EXPECT(ac_r.value().compression_format == 1);
+        PROSCENIA_EXPECT(ac_r.value().resource_source == "resources.resource");
 
         // Texture2D (Unity 6000.x layout)
         std::vector<uint8_t> tex_buf;
@@ -382,77 +382,77 @@ void register_asset_tests() {
         push_u64_le(tex_buf, 4096u);      // stream offset
         push_u32_le(tex_buf, 524288u);    // stream size
         push_aligned_str(tex_buf, "resources.assets.resS");
-        auto v6 = unitas::UnityVersion::parse("6000.3.11f1");
-        UNITAS_EXPECT(v6.has_value());
-        auto tex_r = unitas::decode_texture2d_meta(tex_buf, v6.value());
-        UNITAS_EXPECT(tex_r.has_value());
+        auto v6 = proscenia::UnityVersion::parse("6000.3.11f1");
+        PROSCENIA_EXPECT(v6.has_value());
+        auto tex_r = proscenia::decode_texture2d_meta(tex_buf, v6.value());
+        PROSCENIA_EXPECT(tex_r.has_value());
         if (tex_r.has_value()) {
-            UNITAS_EXPECT(tex_r.value().name == "Atlas");
-            UNITAS_EXPECT(tex_r.value().width == 1024 && tex_r.value().height == 512);
-            UNITAS_EXPECT(tex_r.value().texture_format == 25);
-            UNITAS_EXPECT(tex_r.value().stream_data.path == "resources.assets.resS");
-            UNITAS_EXPECT(tex_r.value().stream_data.offset == 4096u);
+            PROSCENIA_EXPECT(tex_r.value().name == "Atlas");
+            PROSCENIA_EXPECT(tex_r.value().width == 1024 && tex_r.value().height == 512);
+            PROSCENIA_EXPECT(tex_r.value().texture_format == 25);
+            PROSCENIA_EXPECT(tex_r.value().stream_data.path == "resources.assets.resS");
+            PROSCENIA_EXPECT(tex_r.value().stream_data.offset == 4096u);
         }
 
         // read_file_prefix must succeed on files larger than prefix_bytes.
-        const fs::path big_path = fs::temp_directory_path() / "unitas_prefix_test.bin";
+        const fs::path big_path = fs::temp_directory_path() / "proscenia_prefix_test.bin";
         std::vector<uint8_t> big(8192, 0xAB);
         big[0] = 'M';
         big[1] = 'Z';
         write_bytes(big_path, big);
-        auto pref_r = unitas::read_file_prefix(big_path.string(), 64u);
-        UNITAS_EXPECT(pref_r.has_value());
-        UNITAS_EXPECT(pref_r.value().size() == 64u);
-        UNITAS_EXPECT(pref_r.value()[0] == 'M' && pref_r.value()[1] == 'Z');
+        auto pref_r = proscenia::read_file_prefix(big_path.string(), 64u);
+        PROSCENIA_EXPECT(pref_r.has_value());
+        PROSCENIA_EXPECT(pref_r.value().size() == 64u);
+        PROSCENIA_EXPECT(pref_r.value()[0] == 'M' && pref_r.value()[1] == 'Z');
         std::error_code ec2;
         fs::remove(big_path, ec2);
     });
 
-    unitas::test::register_test("assets.texture_decoder_bc1_bc3", [] {
+    proscenia::test::register_test("assets.texture_decoder_bc1_bc3", [] {
         // Alpha8 (2x2)
         std::vector<uint8_t> a8{0, 64, 128, 255};
-        auto r_a8 = unitas::decode_texture_to_rgba8(a8, 2, 2, 1);
-        UNITAS_EXPECT(r_a8.has_value());
-        UNITAS_EXPECT(r_a8.value().pixels[3] == 0 && r_a8.value().pixels[15] == 255);
+        auto r_a8 = proscenia::decode_texture_to_rgba8(a8, 2, 2, 1);
+        PROSCENIA_EXPECT(r_a8.has_value());
+        PROSCENIA_EXPECT(r_a8.value().pixels[3] == 0 && r_a8.value().pixels[15] == 255);
 
         // RGB24 (1x1)
         std::vector<uint8_t> rgb{10, 20, 30};
-        auto r_rgb = unitas::decode_texture_to_rgba8(rgb, 1, 1, 3);
-        UNITAS_EXPECT(r_rgb.has_value());
-        UNITAS_EXPECT(r_rgb.value().pixels[0] == 10 && r_rgb.value().pixels[1] == 20 &&
+        auto r_rgb = proscenia::decode_texture_to_rgba8(rgb, 1, 1, 3);
+        PROSCENIA_EXPECT(r_rgb.has_value());
+        PROSCENIA_EXPECT(r_rgb.value().pixels[0] == 10 && r_rgb.value().pixels[1] == 20 &&
                       r_rgb.value().pixels[2] == 30 && r_rgb.value().pixels[3] == 255);
 
         // DXT1 4x4 block: c0=0xF800 (pure red, > c1=0x001F pure blue), all indices=0
         std::vector<uint8_t> bc1{0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00};
-        auto r_bc1 = unitas::decode_texture_to_rgba8(bc1, 4, 4, 10);
-        UNITAS_EXPECT(r_bc1.has_value());
-        UNITAS_EXPECT(r_bc1.value().pixels[0] == 255 && r_bc1.value().pixels[1] == 0 &&
+        auto r_bc1 = proscenia::decode_texture_to_rgba8(bc1, 4, 4, 10);
+        PROSCENIA_EXPECT(r_bc1.has_value());
+        PROSCENIA_EXPECT(r_bc1.value().pixels[0] == 255 && r_bc1.value().pixels[1] == 0 &&
                       r_bc1.value().pixels[2] == 0 && r_bc1.value().pixels[3] == 255);
 
         // DXT1 transparent mode (c0 <= c1): index 3 -> transparent black (0,0,0,0)
         std::vector<uint8_t> bc1_t{0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-        auto r_bc1t = unitas::decode_texture_to_rgba8(bc1_t, 4, 4, 10);
-        UNITAS_EXPECT(r_bc1t.has_value());
-        UNITAS_EXPECT(r_bc1t.value().pixels[3] == 0);
+        auto r_bc1t = proscenia::decode_texture_to_rgba8(bc1_t, 4, 4, 10);
+        PROSCENIA_EXPECT(r_bc1t.has_value());
+        PROSCENIA_EXPECT(r_bc1t.value().pixels[3] == 0);
 
         // DXT5 4x4 block: alpha a0=200, a1=100, all indices=0 -> alpha=200; color pure red
         std::vector<uint8_t> bc3{200, 100, 0, 0, 0, 0, 0, 0,
                                  0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00};
-        auto r_bc3 = unitas::decode_texture_to_rgba8(bc3, 4, 4, 12);
-        UNITAS_EXPECT(r_bc3.has_value());
-        UNITAS_EXPECT(r_bc3.value().pixels[0] == 255 && r_bc3.value().pixels[3] == 200);
-        UNITAS_EXPECT(!unitas::decode_texture_to_rgba8(bc3, 4, 4, 999).has_value());
+        auto r_bc3 = proscenia::decode_texture_to_rgba8(bc3, 4, 4, 12);
+        PROSCENIA_EXPECT(r_bc3.has_value());
+        PROSCENIA_EXPECT(r_bc3.value().pixels[0] == 255 && r_bc3.value().pixels[3] == 200);
+        PROSCENIA_EXPECT(!proscenia::decode_texture_to_rgba8(bc3, 4, 4, 999).has_value());
     });
 
-    unitas::test::register_test("assets.database_texture_flips_unity_bottom_up", [] {
+    proscenia::test::register_test("assets.database_texture_flips_unity_bottom_up", [] {
         // Synthetic 2x2 RGBA32 payload in Unity bottom-to-top order:
         // row 0 (bottom) = green, row 1 (top) = red.
         std::vector<uint8_t> payload{
             0, 255, 0, 255,   0, 255, 0, 255,
             255, 0, 0, 255,   255, 0, 0, 255,
         };
-        unitas::LoadedSerializedFile owner{};
-        unitas::Texture2DMeta meta{};
+        proscenia::LoadedSerializedFile owner{};
+        proscenia::Texture2DMeta meta{};
         meta.name = "flip_check";
         meta.width = 2;
         meta.height = 2;
@@ -460,17 +460,17 @@ void register_asset_tests() {
         meta.image_data_offset = 0;
         meta.image_data_size = static_cast<uint32_t>(payload.size());
 
-        unitas::AssetDatabase db(".");
+        proscenia::AssetDatabase db(".");
         auto dec_r = db.decode_texture_rgba8(owner, meta, payload);
-        UNITAS_EXPECT(dec_r.has_value());
+        PROSCENIA_EXPECT(dec_r.has_value());
         if (!dec_r) return;
         const auto& px = dec_r.value().pixels;
         // Top row (y=0) must now be red; bottom row (y=1) must be green.
-        UNITAS_EXPECT(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
-        UNITAS_EXPECT(px[8] == 0 && px[9] == 255 && px[10] == 0 && px[11] == 255);
+        PROSCENIA_EXPECT(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        PROSCENIA_EXPECT(px[8] == 0 && px[9] == 255 && px[10] == 0 && px[11] == 255);
     });
 
-    unitas::test::register_test("assets.fsb5_parse_synthetic", [] {
+    proscenia::test::register_test("assets.fsb5_parse_synthetic", [] {
         // Minimal FSB5 v1 bank with 1 stereo 48kHz Vorbis sample + 1 extra VORBISDATA chunk + name.
         std::vector<uint8_t> fsb;
         fsb.insert(fsb.end(), {'F', 'S', 'B', '5'});
@@ -484,7 +484,7 @@ void register_asset_tests() {
         push_u32_le(fsb, 256u); // dataSize
         push_u32_le(fsb, 15u);  // mode = Vorbis
         push_zeros(fsb, 32u);   // zero/flags + hash + dummy -> total header = 60 bytes
-        UNITAS_EXPECT(fsb.size() == 60u);
+        PROSCENIA_EXPECT(fsb.size() == 60u);
 
         // base sample u64: has_next=1 | freq_code=9 (48kHz) | ch_bit=1 (stereo) | off=0 | samples=1024
         const uint64_t meta = 1ULL | (9ULL << 1u) | (1ULL << 5u) | (0ULL << 6u) | (1024ULL << 34u);
@@ -499,45 +499,45 @@ void register_asset_tests() {
         // data section
         push_zeros(fsb, 256u);
 
-        auto bank_r = unitas::Fsb5Bank::parse(fsb);
-        UNITAS_EXPECT(bank_r.has_value());
+        auto bank_r = proscenia::Fsb5Bank::parse(fsb);
+        PROSCENIA_EXPECT(bank_r.has_value());
         if (bank_r.has_value()) {
             const auto& b = bank_r.value();
-            UNITAS_EXPECT(b.version == 1u);
-            UNITAS_EXPECT(b.mode == unitas::Fsb5Mode::Vorbis);
-            UNITAS_EXPECT(b.samples.size() == 1u);
-            UNITAS_EXPECT(b.samples[0].name == "voice_01");
-            UNITAS_EXPECT(b.samples[0].frequency == 48000u);
-            UNITAS_EXPECT(b.samples[0].channels == 2u);
-            UNITAS_EXPECT(b.samples[0].samples == 1024u);
-            UNITAS_EXPECT(b.samples[0].data_size == 256u);
-            UNITAS_EXPECT(b.samples[0].has_vorbis_meta &&
+            PROSCENIA_EXPECT(b.version == 1u);
+            PROSCENIA_EXPECT(b.mode == proscenia::Fsb5Mode::Vorbis);
+            PROSCENIA_EXPECT(b.samples.size() == 1u);
+            PROSCENIA_EXPECT(b.samples[0].name == "voice_01");
+            PROSCENIA_EXPECT(b.samples[0].frequency == 48000u);
+            PROSCENIA_EXPECT(b.samples[0].channels == 2u);
+            PROSCENIA_EXPECT(b.samples[0].samples == 1024u);
+            PROSCENIA_EXPECT(b.samples[0].data_size == 256u);
+            PROSCENIA_EXPECT(b.samples[0].has_vorbis_meta &&
                           b.samples[0].vorbis_crc32 == 0x12345678u);
         }
     });
 
-    unitas::test::register_test("assets.fsb5_vorbis_ogg_rebuild_synthetic", [] {
-        unitas::Fsb5Sample sample{};
+    proscenia::test::register_test("assets.fsb5_vorbis_ogg_rebuild_synthetic", [] {
+        proscenia::Fsb5Sample sample{};
         sample.channels = 2u;
         sample.frequency = 48000u;
         sample.samples = 1024u;
         std::vector<uint8_t> setup{0x05, 'v', 'o', 'r', 'b', 'i', 's', 0x00, 0x01};
         std::vector<uint8_t> payload{0x04, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x00};
 
-        auto ogg_r = unitas::rebuild_fsb5_vorbis_to_ogg(sample, payload, setup);
-        UNITAS_EXPECT(ogg_r.has_value());
+        auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, setup);
+        PROSCENIA_EXPECT(ogg_r.has_value());
         if (ogg_r) {
             const auto& o = ogg_r.value();
-            UNITAS_EXPECT(o.size() > 64u);
-            UNITAS_EXPECT(o[0] == 'O' && o[1] == 'g' && o[2] == 'g' && o[3] == 'S');
-            UNITAS_EXPECT(o[5] == 0x02u); // BOS flag on page 0
+            PROSCENIA_EXPECT(o.size() > 64u);
+            PROSCENIA_EXPECT(o[0] == 'O' && o[1] == 'g' && o[2] == 'g' && o[3] == 'S');
+            PROSCENIA_EXPECT(o[5] == 0x02u); // BOS flag on page 0
         }
         // Invalid setup packet must fail cleanly.
         std::vector<uint8_t> bad_setup{0x01, 'b', 'a', 'd'};
-        UNITAS_EXPECT(!unitas::rebuild_fsb5_vorbis_to_ogg(sample, payload, bad_setup).has_value());
+        PROSCENIA_EXPECT(!proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, bad_setup).has_value());
     });
 
-    unitas::test::register_test("assets.ugui_and_manager_decoders_synthetic", [] {
+    proscenia::test::register_test("assets.ugui_and_manager_decoders_synthetic", [] {
         // CanvasGroup
         std::vector<uint8_t> cg_buf;
         push_i32_le(cg_buf, 0);
@@ -549,11 +549,11 @@ void register_asset_tests() {
         push_u8(cg_buf, 0);
         push_u8(cg_buf, 1);
         push_u8(cg_buf, 0);
-        auto cg_r = unitas::decode_canvas_group(cg_buf);
-        UNITAS_EXPECT(cg_r.has_value());
+        auto cg_r = proscenia::decode_canvas_group(cg_buf);
+        PROSCENIA_EXPECT(cg_r.has_value());
         if (cg_r.has_value()) {
-            UNITAS_EXPECT_NEAR(cg_r.value().alpha, 0.5f, 1e-5f);
-            UNITAS_EXPECT(cg_r.value().interactable && !cg_r.value().blocks_raycasts &&
+            PROSCENIA_EXPECT_NEAR(cg_r.value().alpha, 0.5f, 1e-5f);
+            PROSCENIA_EXPECT(cg_r.value().interactable && !cg_r.value().blocks_raycasts &&
                           cg_r.value().ignore_parent_groups);
         }
 
@@ -566,12 +566,12 @@ void register_asset_tests() {
         push_u64_le(mb_buf, 300);
         push_aligned_str(mb_buf, "");
         push_u32_le(mb_buf, 0xDEADBEEFu); // custom payload
-        auto mb_r = unitas::decode_mono_behaviour_header(mb_buf);
-        UNITAS_EXPECT(mb_r.has_value());
+        auto mb_r = proscenia::decode_mono_behaviour_header(mb_buf);
+        PROSCENIA_EXPECT(mb_r.has_value());
         if (mb_r.has_value()) {
-            UNITAS_EXPECT(mb_r.value().game_object.path_id == 12);
-            UNITAS_EXPECT(mb_r.value().script.file_id == 1 && mb_r.value().script.path_id == 300);
-            UNITAS_EXPECT(mb_r.value().custom_data_offset == mb_buf.size() - 4u);
+            PROSCENIA_EXPECT(mb_r.value().game_object.path_id == 12);
+            PROSCENIA_EXPECT(mb_r.value().script.file_id == 1 && mb_r.value().script.path_id == 300);
+            PROSCENIA_EXPECT(mb_r.value().custom_data_offset == mb_buf.size() - 4u);
         }
 
         // ResourceManager
@@ -580,16 +580,16 @@ void register_asset_tests() {
         push_aligned_str(rm_buf, "ui/title");
         push_i32_le(rm_buf, 4);
         push_u64_le(rm_buf, 77);
-        auto rm_r = unitas::decode_resource_manager(rm_buf);
-        UNITAS_EXPECT(rm_r.has_value());
+        auto rm_r = proscenia::decode_resource_manager(rm_buf);
+        PROSCENIA_EXPECT(rm_r.has_value());
         if (rm_r.has_value()) {
-            UNITAS_EXPECT(rm_r.value().entries.size() == 1u);
-            UNITAS_EXPECT(rm_r.value().entries[0].first == "ui/title");
-            UNITAS_EXPECT(rm_r.value().entries[0].second.path_id == 77);
+            PROSCENIA_EXPECT(rm_r.value().entries.size() == 1u);
+            PROSCENIA_EXPECT(rm_r.value().entries[0].first == "ui/title");
+            PROSCENIA_EXPECT(rm_r.value().entries[0].second.path_id == 77);
         }
     });
 
-    unitas::test::register_test("assets.sprite_renderer_decode_versioned", [] {
+    proscenia::test::register_test("assets.sprite_renderer_decode_versioned", [] {
         auto make_sr = [&](size_t u8_flags) {
             std::vector<uint8_t> buf;
             push_i32_le(buf, 0);
@@ -617,44 +617,44 @@ void register_asset_tests() {
             return buf;
         };
 
-        auto v2022 = unitas::UnityVersion::parse("2022.3.10f1").value();
-        auto r22 = unitas::decode_sprite_renderer(make_sr(9u), v2022, false);
-        UNITAS_EXPECT(r22.has_value());
+        auto v2022 = proscenia::UnityVersion::parse("2022.3.10f1").value();
+        auto r22 = proscenia::decode_sprite_renderer(make_sr(9u), v2022, false);
+        PROSCENIA_EXPECT(r22.has_value());
         if (r22.has_value()) {
-            UNITAS_EXPECT(r22.value().game_object.path_id == 55);
-            UNITAS_EXPECT(r22.value().enabled);
-            UNITAS_EXPECT(r22.value().sorting_layer_id == 7);
-            UNITAS_EXPECT(r22.value().sorting_order == 5);
-            UNITAS_EXPECT(r22.value().sprite.file_id == 2 && r22.value().sprite.path_id == 99);
-            UNITAS_EXPECT_NEAR(r22.value().color.g, 0.5f, 1e-5f);
-            UNITAS_EXPECT(r22.value().flip_x && !r22.value().flip_y);
+            PROSCENIA_EXPECT(r22.value().game_object.path_id == 55);
+            PROSCENIA_EXPECT(r22.value().enabled);
+            PROSCENIA_EXPECT(r22.value().sorting_layer_id == 7);
+            PROSCENIA_EXPECT(r22.value().sorting_order == 5);
+            PROSCENIA_EXPECT(r22.value().sprite.file_id == 2 && r22.value().sprite.path_id == 99);
+            PROSCENIA_EXPECT_NEAR(r22.value().color.g, 0.5f, 1e-5f);
+            PROSCENIA_EXPECT(r22.value().flip_x && !r22.value().flip_y);
         }
 
-        auto v6000 = unitas::UnityVersion::parse("6000.3.11f1").value();
-        auto r6 = unitas::decode_sprite_renderer(make_sr(12u), v6000, false);
-        UNITAS_EXPECT(r6.has_value());
+        auto v6000 = proscenia::UnityVersion::parse("6000.3.11f1").value();
+        auto r6 = proscenia::decode_sprite_renderer(make_sr(12u), v6000, false);
+        PROSCENIA_EXPECT(r6.has_value());
         if (r6.has_value()) {
-            UNITAS_EXPECT(r6.value().sorting_order == 5);
-            UNITAS_EXPECT(r6.value().sprite.path_id == 99);
-            UNITAS_EXPECT(r6.value().flip_x);
+            PROSCENIA_EXPECT(r6.value().sorting_order == 5);
+            PROSCENIA_EXPECT(r6.value().sprite.path_id == 99);
+            PROSCENIA_EXPECT(r6.value().flip_x);
         }
     });
 
-    unitas::test::register_test("assets.lz4_block_decompress", [] {
+    proscenia::test::register_test("assets.lz4_block_decompress", [] {
         // Literal "abcd" (4) + match offset=4, len=8 (token=0x44 -> lit=4, match=4+4=8) -> "abcdabcdabcd"
         std::vector<uint8_t> comp{0x44, 'a', 'b', 'c', 'd', 0x04, 0x00};
-        auto out_r = unitas::decompress_lz4_block(comp, 12u);
-        UNITAS_EXPECT(out_r.has_value());
+        auto out_r = proscenia::decompress_lz4_block(comp, 12u);
+        PROSCENIA_EXPECT(out_r.has_value());
         if (out_r.has_value()) {
             std::string s(out_r.value().begin(), out_r.value().end());
-            UNITAS_EXPECT(s == "abcdabcdabcd");
+            PROSCENIA_EXPECT(s == "abcdabcdabcd");
         }
         // Invalid offset=0 must fail cleanly.
         std::vector<uint8_t> bad{0x40, 'a', 'b', 'c', 'd', 0x00, 0x00};
-        UNITAS_EXPECT(!unitas::decompress_lz4_block(bad, 8u).has_value());
+        PROSCENIA_EXPECT(!proscenia::decompress_lz4_block(bad, 8u).has_value());
     });
 
-    unitas::test::register_test("assets.unityfs_directory_extract", [] {
+    proscenia::test::register_test("assets.unityfs_directory_extract", [] {
         // Build uncompressed blocksInfo + 1 LZ4-compressed node ("hello_bundle").
         const std::string payload = "hello_bundle";
         std::vector<uint8_t> info;
@@ -691,43 +691,43 @@ void register_asset_tests() {
                 static_cast<uint8_t>((total >> ((7 - i) * 8)) & 0xFFu);
         }
 
-        auto dir_r = unitas::AssetBundleDirectory::parse(bundle);
-        UNITAS_EXPECT(dir_r.has_value());
+        auto dir_r = proscenia::AssetBundleDirectory::parse(bundle);
+        PROSCENIA_EXPECT(dir_r.has_value());
         if (dir_r.has_value()) {
-            UNITAS_EXPECT(dir_r.value().nodes.size() == 1u);
+            PROSCENIA_EXPECT(dir_r.value().nodes.size() == 1u);
             auto node_r = dir_r.value().extract_node(bundle, "CAB-demo");
-            UNITAS_EXPECT(node_r.has_value());
+            PROSCENIA_EXPECT(node_r.has_value());
             if (node_r.has_value()) {
                 std::string got(node_r.value().begin(), node_r.value().end());
-                UNITAS_EXPECT(got == payload);
+                PROSCENIA_EXPECT(got == payload);
             }
         }
     });
 
-    unitas::test::register_test("assets.boot_manifests_parse", [] {
+    proscenia::test::register_test("assets.boot_manifests_parse", [] {
         const std::string sa_json = R"({"names":["Assembly-CSharp.dll","DOTween.dll"],"types":[16,16]})";
-        auto sa_r = unitas::parse_scripting_assemblies(sa_json);
-        UNITAS_EXPECT(sa_r.has_value());
+        auto sa_r = proscenia::parse_scripting_assemblies(sa_json);
+        PROSCENIA_EXPECT(sa_r.has_value());
         if (sa_r) {
-            UNITAS_EXPECT(sa_r.value().names.size() == 2u);
-            UNITAS_EXPECT(sa_r.value().names[1] == "DOTween.dll");
-            UNITAS_EXPECT(sa_r.value().types.size() == 2u && sa_r.value().types[0] == 16);
+            PROSCENIA_EXPECT(sa_r.value().names.size() == 2u);
+            PROSCENIA_EXPECT(sa_r.value().names[1] == "DOTween.dll");
+            PROSCENIA_EXPECT(sa_r.value().types.size() == 2u && sa_r.value().types[0] == 16);
         }
 
         const std::string ri_json =
             R"({"root":[{"assemblyName":"Elringus.Naninovel.Runtime","nameSpace":"Naninovel","className":"RuntimeInitializer","methodName":"OnApplicationLoaded","loadTypes":0,"isUnityClass":false}]})";
-        auto ri_r = unitas::parse_runtime_initialize_on_loads(ri_json);
-        UNITAS_EXPECT(ri_r.has_value());
+        auto ri_r = proscenia::parse_runtime_initialize_on_loads(ri_json);
+        PROSCENIA_EXPECT(ri_r.has_value());
         if (ri_r) {
-            UNITAS_EXPECT(ri_r.value().size() == 1u);
-            UNITAS_EXPECT(ri_r.value()[0].class_name == "RuntimeInitializer");
-            UNITAS_EXPECT(ri_r.value()[0].method_name == "OnApplicationLoaded");
-            UNITAS_EXPECT(ri_r.value()[0].load_type == 0);
-            UNITAS_EXPECT(!ri_r.value()[0].is_unity_class);
+            PROSCENIA_EXPECT(ri_r.value().size() == 1u);
+            PROSCENIA_EXPECT(ri_r.value()[0].class_name == "RuntimeInitializer");
+            PROSCENIA_EXPECT(ri_r.value()[0].method_name == "OnApplicationLoaded");
+            PROSCENIA_EXPECT(ri_r.value()[0].load_type == 0);
+            PROSCENIA_EXPECT(!ri_r.value()[0].is_unity_class);
         }
     });
 
-    unitas::test::register_test("assets.shader_dxbc_scan_synthetic", [] {
+    proscenia::test::register_test("assets.shader_dxbc_scan_synthetic", [] {
         // Minimal DXBC container with 1 SHEX chunk encoding PS 5.0 (type=0, maj=5, min=0).
         std::vector<uint8_t> buf;
         push_zeros(buf, 8u); // prefix noise
@@ -744,17 +744,17 @@ void register_asset_tests() {
         push_u32_le(buf, (0u << 16u) | (5u << 4u) | 0u); // PS 5.0
         push_zeros(buf, 4u); // trailing bytes
 
-        const auto scan = unitas::scan_dxbc_containers(buf);
-        UNITAS_EXPECT(scan.blobs.size() == 1u);
+        const auto scan = proscenia::scan_dxbc_containers(buf);
+        PROSCENIA_EXPECT(scan.blobs.size() == 1u);
         if (scan.blobs.size() == 1u) {
-            UNITAS_EXPECT(scan.blobs[0].offset_in_payload == 8u);
-            UNITAS_EXPECT(scan.blobs[0].has_shex);
-            UNITAS_EXPECT(scan.blobs[0].stage == unitas::DxbcStage::Pixel);
-            UNITAS_EXPECT(scan.blobs[0].major_version == 5u && scan.blobs[0].minor_version == 0u);
+            PROSCENIA_EXPECT(scan.blobs[0].offset_in_payload == 8u);
+            PROSCENIA_EXPECT(scan.blobs[0].has_shex);
+            PROSCENIA_EXPECT(scan.blobs[0].stage == proscenia::DxbcStage::Pixel);
+            PROSCENIA_EXPECT(scan.blobs[0].major_version == 5u && scan.blobs[0].minor_version == 0u);
         }
     });
 
-    unitas::test::register_test("assets.shader_blob_table_lz4_extract", [] {
+    proscenia::test::register_test("assets.shader_blob_table_lz4_extract", [] {
         // Build a minimal valid DXBC container (52 bytes) encoding VS 4.0 (type=1, maj=4, min=0).
         std::vector<uint8_t> dxbc;
         dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
@@ -795,21 +795,21 @@ void register_asset_tests() {
         push_u32_le(payload, static_cast<uint32_t>(lz4.size()));
         payload.insert(payload.end(), lz4.begin(), lz4.end());
 
-        auto tbl_r = unitas::find_shader_blob_table(payload);
-        UNITAS_EXPECT(tbl_r.has_value());
+        auto tbl_r = proscenia::find_shader_blob_table(payload);
+        PROSCENIA_EXPECT(tbl_r.has_value());
         if (tbl_r) {
-            UNITAS_EXPECT(tbl_r.value().programs.size() == 1u);
-            UNITAS_EXPECT(tbl_r.value().programs[0].platform == 4u);
-            UNITAS_EXPECT(tbl_r.value().programs[0].decompressed_length == 52u);
+            PROSCENIA_EXPECT(tbl_r.value().programs.size() == 1u);
+            PROSCENIA_EXPECT(tbl_r.value().programs[0].platform == 4u);
+            PROSCENIA_EXPECT(tbl_r.value().programs[0].decompressed_length == 52u);
         }
 
-        auto ext_r = unitas::extract_shader_dxbc(payload, 4u);
-        UNITAS_EXPECT(ext_r.has_value());
+        auto ext_r = proscenia::extract_shader_dxbc(payload, 4u);
+        PROSCENIA_EXPECT(ext_r.has_value());
         if (ext_r && ext_r.value().blobs.size() == 1u) {
-            UNITAS_EXPECT(ext_r.value().blobs[0].stage == unitas::DxbcStage::Vertex);
-            UNITAS_EXPECT(ext_r.value().blobs[0].major_version == 4u);
+            PROSCENIA_EXPECT(ext_r.value().blobs[0].stage == proscenia::DxbcStage::Vertex);
+            PROSCENIA_EXPECT(ext_r.value().blobs[0].major_version == 4u);
         }
-        UNITAS_EXPECT(!unitas::extract_shader_dxbc(payload, 99u).has_value());
+        PROSCENIA_EXPECT(!proscenia::extract_shader_dxbc(payload, 99u).has_value());
 
         // Pre-2019.3 flat 1D blob table (Unity 2018.2 layout).
         std::vector<uint8_t> payload_1d;
@@ -824,25 +824,25 @@ void register_asset_tests() {
         push_u32_le(payload_1d, static_cast<uint32_t>(dxbc.size())); // decompressedLengths[0]
         push_u32_le(payload_1d, static_cast<uint32_t>(lz4.size()));
         payload_1d.insert(payload_1d.end(), lz4.begin(), lz4.end());
-        auto ext_1d = unitas::extract_shader_dxbc(payload_1d, 4u);
-        UNITAS_EXPECT(ext_1d.has_value());
+        auto ext_1d = proscenia::extract_shader_dxbc(payload_1d, 4u);
+        PROSCENIA_EXPECT(ext_1d.has_value());
         if (ext_1d && ext_1d.value().blobs.size() == 1u) {
-            UNITAS_EXPECT(ext_1d.value().blobs[0].stage == unitas::DxbcStage::Vertex);
+            PROSCENIA_EXPECT(ext_1d.value().blobs[0].stage == proscenia::DxbcStage::Vertex);
         }
 
         // Synthesizing RDEF on a stripped DXBC must add a valid RDEF chunk detected by scan.
-        auto patched = unitas::synthesize_dxbc_rdef(dxbc);
-        auto pscan = unitas::scan_dxbc_containers(patched);
-        UNITAS_EXPECT(pscan.blobs.size() == 1u);
+        auto patched = proscenia::synthesize_dxbc_rdef(dxbc);
+        auto pscan = proscenia::scan_dxbc_containers(patched);
+        PROSCENIA_EXPECT(pscan.blobs.size() == 1u);
         if (pscan.blobs.size() == 1u) {
-            UNITAS_EXPECT(pscan.blobs[0].has_rdef);
-            UNITAS_EXPECT(pscan.blobs[0].chunk_count == 2u);
+            PROSCENIA_EXPECT(pscan.blobs[0].has_rdef);
+            PROSCENIA_EXPECT(pscan.blobs[0].chunk_count == 2u);
         }
         // Calling again must be a no-op.
-        UNITAS_EXPECT(unitas::synthesize_dxbc_rdef(patched).size() == patched.size());
+        PROSCENIA_EXPECT(proscenia::synthesize_dxbc_rdef(patched).size() == patched.size());
     });
 
-    unitas::test::register_test("assets.decode_material_tex_envs", [] {
+    proscenia::test::register_test("assets.decode_material_tex_envs", [] {
         auto push_f32_le = [](std::vector<uint8_t>& buf, float v) {
             uint32_t u = 0;
             std::memcpy(&u, &v, sizeof(u));
@@ -878,34 +878,34 @@ void register_asset_tests() {
             push_f32_le(buf, 0.5f);       // offset.y
             return buf;
         };
-        auto v6 = unitas::UnityVersion::parse("6000.3.11f1");
-        auto v2020 = unitas::UnityVersion::parse("2020.3.48f1");
-        UNITAS_EXPECT(v6.has_value() && v2020.has_value());
-        auto m6 = unitas::decode_material(build_mat(true), v6.value());
-        UNITAS_EXPECT(m6.has_value());
+        auto v6 = proscenia::UnityVersion::parse("6000.3.11f1");
+        auto v2020 = proscenia::UnityVersion::parse("2020.3.48f1");
+        PROSCENIA_EXPECT(v6.has_value() && v2020.has_value());
+        auto m6 = proscenia::decode_material(build_mat(true), v6.value());
+        PROSCENIA_EXPECT(m6.has_value());
         if (m6) {
-            UNITAS_EXPECT(m6.value().name == "TestMat");
-            UNITAS_EXPECT(m6.value().shader.path_id == 77);
-            UNITAS_EXPECT(m6.value().tex_envs.size() == 1u);
+            PROSCENIA_EXPECT(m6.value().name == "TestMat");
+            PROSCENIA_EXPECT(m6.value().shader.path_id == 77);
+            PROSCENIA_EXPECT(m6.value().tex_envs.size() == 1u);
             if (m6.value().tex_envs.size() == 1u) {
                 const auto& te = m6.value().tex_envs[0];
-                UNITAS_EXPECT(te.name == "_MainTex");
-                UNITAS_EXPECT(te.texture.path_id == 232);
-                UNITAS_EXPECT(te.scale.x == 2.0f && te.scale.y == 3.0f);
-                UNITAS_EXPECT(te.offset.x == 0.25f && te.offset.y == 0.5f);
+                PROSCENIA_EXPECT(te.name == "_MainTex");
+                PROSCENIA_EXPECT(te.texture.path_id == 232);
+                PROSCENIA_EXPECT(te.scale.x == 2.0f && te.scale.y == 3.0f);
+                PROSCENIA_EXPECT(te.offset.x == 0.25f && te.offset.y == 0.5f);
             }
         }
-        auto m20 = unitas::decode_material(build_mat(false), v2020.value());
-        UNITAS_EXPECT(m20.has_value());
+        auto m20 = proscenia::decode_material(build_mat(false), v2020.value());
+        PROSCENIA_EXPECT(m20.has_value());
         if (m20) {
-            UNITAS_EXPECT(m20.value().tex_envs.size() == 1u);
+            PROSCENIA_EXPECT(m20.value().tex_envs.size() == 1u);
             if (m20.value().tex_envs.size() == 1u) {
-                UNITAS_EXPECT(m20.value().tex_envs[0].texture.path_id == 232);
+                PROSCENIA_EXPECT(m20.value().tex_envs[0].texture.path_id == 232);
             }
         }
     });
 
-    unitas::test::register_test("assets.decode_font", [] {
+    proscenia::test::register_test("assets.decode_font", [] {
         std::vector<uint8_t> buf;
         push_aligned_str(buf, "TestFont");
         push_f32_le(buf, 19.5f); // m_LineSpacing
@@ -934,21 +934,21 @@ void register_asset_tests() {
         push_u32_le(buf, 1u);    // m_FontNames
         push_aligned_str(buf, "Test Family");
 
-        auto fr = unitas::decode_font(buf);
-        UNITAS_EXPECT(fr.has_value());
+        auto fr = proscenia::decode_font(buf);
+        PROSCENIA_EXPECT(fr.has_value());
         if (fr) {
-            UNITAS_EXPECT(fr.value().name == "TestFont");
-            UNITAS_EXPECT_NEAR(fr.value().font_size, 16.0f, 1e-5f);
-            UNITAS_EXPECT_NEAR(fr.value().line_spacing, 19.5f, 1e-5f);
-            UNITAS_EXPECT(fr.value().font_data == fake_ttf);
-            UNITAS_EXPECT(fr.value().font_names.size() == 1u &&
+            PROSCENIA_EXPECT(fr.value().name == "TestFont");
+            PROSCENIA_EXPECT_NEAR(fr.value().font_size, 16.0f, 1e-5f);
+            PROSCENIA_EXPECT_NEAR(fr.value().line_spacing, 19.5f, 1e-5f);
+            PROSCENIA_EXPECT(fr.value().font_data == fake_ttf);
+            PROSCENIA_EXPECT(fr.value().font_names.size() == 1u &&
                           fr.value().font_names[0] == "Test Family");
         }
     });
 
-    unitas::test::register_test("assets.object_decoders_unity2018_2", [] {
-        auto v2018 = unitas::UnityVersion::parse("2018.2.19f1").value();
-        auto v6000 = unitas::UnityVersion::parse("6000.3.11f1").value();
+    proscenia::test::register_test("assets.object_decoders_unity2018_2", [] {
+        auto v2018 = proscenia::UnityVersion::parse("2018.2.19f1").value();
+        auto v6000 = proscenia::UnityVersion::parse("6000.3.11f1").value();
 
         // Camera: 24B physical camera block in 2018.2 vs 64B in 6000.x.
         auto make_camera = [&](size_t phys_bytes) {
@@ -977,23 +977,23 @@ void register_asset_tests() {
             push_u32_le(buf, 0x37u);  // culling mask
             return buf;
         };
-        auto cam18 = unitas::decode_camera(make_camera(24u), v2018, false);
-        UNITAS_EXPECT(cam18.has_value());
+        auto cam18 = proscenia::decode_camera(make_camera(24u), v2018, false);
+        PROSCENIA_EXPECT(cam18.has_value());
         if (cam18) {
-            UNITAS_EXPECT(cam18.value().game_object.path_id == 86);
-            UNITAS_EXPECT(cam18.value().enabled && cam18.value().orthographic);
-            UNITAS_EXPECT_NEAR(cam18.value().orthographic_size, 360.0f, 1e-4f);
-            UNITAS_EXPECT_NEAR(cam18.value().far_clip, 1002.0f, 1e-4f);
-            UNITAS_EXPECT(cam18.value().culling_mask == 0x37u);
+            PROSCENIA_EXPECT(cam18.value().game_object.path_id == 86);
+            PROSCENIA_EXPECT(cam18.value().enabled && cam18.value().orthographic);
+            PROSCENIA_EXPECT_NEAR(cam18.value().orthographic_size, 360.0f, 1e-4f);
+            PROSCENIA_EXPECT_NEAR(cam18.value().far_clip, 1002.0f, 1e-4f);
+            PROSCENIA_EXPECT(cam18.value().culling_mask == 0x37u);
         }
         auto cam6_buf = make_camera(64u);
-        auto cam6 = unitas::decode_camera(cam6_buf, v6000, false);
-        auto cam_def = unitas::decode_camera(cam6_buf, false);
-        UNITAS_EXPECT(cam6.has_value() && cam_def.has_value());
+        auto cam6 = proscenia::decode_camera(cam6_buf, v6000, false);
+        auto cam_def = proscenia::decode_camera(cam6_buf, false);
+        PROSCENIA_EXPECT(cam6.has_value() && cam_def.has_value());
         if (cam6 && cam_def) {
-            UNITAS_EXPECT_NEAR(cam6.value().orthographic_size, 360.0f, 1e-4f);
-            UNITAS_EXPECT_NEAR(cam_def.value().orthographic_size, 360.0f, 1e-4f);
-            UNITAS_EXPECT(cam6.value().culling_mask == 0x37u);
+            PROSCENIA_EXPECT_NEAR(cam6.value().orthographic_size, 360.0f, 1e-4f);
+            PROSCENIA_EXPECT_NEAR(cam_def.value().orthographic_size, 360.0f, 1e-4f);
+            PROSCENIA_EXPECT(cam6.value().culling_mask == 0x37u);
         }
 
         // Canvas: 55B in 2018.2 (no gammaSpace / updateRectTransformForStandalone) vs 63B in 6000.x.
@@ -1026,22 +1026,22 @@ void register_asset_tests() {
             return buf;
         };
         auto cv18_buf = make_canvas(false);
-        UNITAS_EXPECT(cv18_buf.size() == 55u);
-        auto cv18 = unitas::decode_canvas(cv18_buf, v2018, false);
-        UNITAS_EXPECT(cv18.has_value());
+        PROSCENIA_EXPECT(cv18_buf.size() == 55u);
+        auto cv18 = proscenia::decode_canvas(cv18_buf, v2018, false);
+        PROSCENIA_EXPECT(cv18.has_value());
         if (cv18) {
-            UNITAS_EXPECT(cv18.value().camera.path_id == 458);
-            UNITAS_EXPECT(cv18.value().sorting_layer_id == 7);
-            UNITAS_EXPECT(cv18.value().sorting_order == 3);
-            UNITAS_EXPECT(cv18.value().target_display == 2);
+            PROSCENIA_EXPECT(cv18.value().camera.path_id == 458);
+            PROSCENIA_EXPECT(cv18.value().sorting_layer_id == 7);
+            PROSCENIA_EXPECT(cv18.value().sorting_order == 3);
+            PROSCENIA_EXPECT(cv18.value().target_display == 2);
         }
         auto cv6_buf = make_canvas(true);
-        UNITAS_EXPECT(cv6_buf.size() == 63u);
-        auto cv6 = unitas::decode_canvas(cv6_buf, v6000, false);
-        auto cv_def = unitas::decode_canvas(cv6_buf, false);
-        UNITAS_EXPECT(cv6.has_value() && cv_def.has_value());
+        PROSCENIA_EXPECT(cv6_buf.size() == 63u);
+        auto cv6 = proscenia::decode_canvas(cv6_buf, v6000, false);
+        auto cv_def = proscenia::decode_canvas(cv6_buf, false);
+        PROSCENIA_EXPECT(cv6.has_value() && cv_def.has_value());
         if (cv6 && cv_def) {
-            UNITAS_EXPECT(cv6.value().sorting_layer_id == 7 && cv_def.value().sorting_order == 3);
+            PROSCENIA_EXPECT(cv6.value().sorting_layer_id == 7 && cv_def.value().sorting_order == 3);
         }
 
         // Texture2D: 2018.2 has no m_IsPreProcessed; m_IsReadable shares 4B slot with m_StreamingMipmaps.
@@ -1068,16 +1068,16 @@ void register_asset_tests() {
         push_u32_le(tex18, 128u);      // StreamingInfo.offset (u32 pre-2020.1)
         push_u32_le(tex18, 4096u);     // StreamingInfo.size
         push_aligned_str(tex18, "sharedassets0.assets.resS");
-        auto tm18 = unitas::decode_texture2d_meta(tex18, v2018, false);
-        UNITAS_EXPECT(tm18.has_value());
+        auto tm18 = proscenia::decode_texture2d_meta(tex18, v2018, false);
+        PROSCENIA_EXPECT(tm18.has_value());
         if (tm18) {
-            UNITAS_EXPECT(tm18.value().name == "UISprite");
-            UNITAS_EXPECT(tm18.value().width == 32 && tm18.value().height == 32);
-            UNITAS_EXPECT(tm18.value().texture_format == 4);
-            UNITAS_EXPECT(tm18.value().is_readable);
-            UNITAS_EXPECT(tm18.value().stream_data.offset == 128u);
-            UNITAS_EXPECT(tm18.value().stream_data.size == 4096u);
-            UNITAS_EXPECT(tm18.value().stream_data.path == "sharedassets0.assets.resS");
+            PROSCENIA_EXPECT(tm18.value().name == "UISprite");
+            PROSCENIA_EXPECT(tm18.value().width == 32 && tm18.value().height == 32);
+            PROSCENIA_EXPECT(tm18.value().texture_format == 4);
+            PROSCENIA_EXPECT(tm18.value().is_readable);
+            PROSCENIA_EXPECT(tm18.value().stream_data.offset == 128u);
+            PROSCENIA_EXPECT(tm18.value().stream_data.size == 4096u);
+            PROSCENIA_EXPECT(tm18.value().stream_data.path == "sharedassets0.assets.resS");
         }
 
         // SpriteRenderer: 2018.2 has 6 u8 flags + align(4) + u32 m_RenderingLayerMask.
@@ -1103,18 +1103,18 @@ void register_asset_tests() {
         push_f32_le(sr18, 0.5f);     // m_Color
         push_u8(sr18, 0u);           // m_FlipX
         push_u8(sr18, 1u);           // m_FlipY
-        auto sr_r = unitas::decode_sprite_renderer(sr18, v2018, false);
-        UNITAS_EXPECT(sr_r.has_value());
+        auto sr_r = proscenia::decode_sprite_renderer(sr18, v2018, false);
+        PROSCENIA_EXPECT(sr_r.has_value());
         if (sr_r) {
-            UNITAS_EXPECT(sr_r.value().sorting_layer_id == 3);
-            UNITAS_EXPECT(sr_r.value().sorting_order == 9);
-            UNITAS_EXPECT(sr_r.value().sprite.path_id == 56);
-            UNITAS_EXPECT_NEAR(sr_r.value().color.a, 0.5f, 1e-5f);
-            UNITAS_EXPECT(!sr_r.value().flip_x && sr_r.value().flip_y);
+            PROSCENIA_EXPECT(sr_r.value().sorting_layer_id == 3);
+            PROSCENIA_EXPECT(sr_r.value().sorting_order == 9);
+            PROSCENIA_EXPECT(sr_r.value().sprite.path_id == 56);
+            PROSCENIA_EXPECT_NEAR(sr_r.value().color.a, 0.5f, 1e-5f);
+            PROSCENIA_EXPECT(!sr_r.value().flip_x && sr_r.value().flip_y);
         }
     });
 
-    unitas::test::register_test("assets.database_mounts_unity3d_v17", [] {
+    proscenia::test::register_test("assets.database_mounts_unity3d_v17", [] {
         auto make_sf_v17 = [&](const std::vector<std::pair<int32_t, std::vector<uint8_t>>>& objs,
                                const std::string& ext_name) {
             std::vector<uint8_t> meta;
@@ -1283,7 +1283,7 @@ void register_asset_tests() {
                 static_cast<uint8_t>((total_sz >> ((7 - i) * 8)) & 0xFFu);
         }
 
-        const fs::path base = fs::temp_directory_path() / "unitas_unity3d_db_test";
+        const fs::path base = fs::temp_directory_path() / "proscenia_unity3d_db_test";
         std::error_code ec;
         fs::remove_all(base, ec);
         write_bytes(base / "UnityPlayer.dll", make_minimal_pe(0x014Cu));
@@ -1291,54 +1291,54 @@ void register_asset_tests() {
         write_bytes(base / "Demo_Data" / "Managed" / "Assembly-CSharp.dll", {0x4D, 0x5A});
         write_bytes(base / "Demo_Data" / "data.unity3d", bundle);
 
-        auto probe_r = unitas::probe_player_directory(base.string());
-        UNITAS_EXPECT(probe_r.has_value());
+        auto probe_r = proscenia::probe_player_directory(base.string());
+        PROSCENIA_EXPECT(probe_r.has_value());
         if (probe_r) {
             const auto& pr = probe_r.value();
-            UNITAS_EXPECT(pr.support == unitas::PlayerSupportStatus::SupportedTarget);
-            UNITAS_EXPECT(pr.pointer_bits == 32u);
-            UNITAS_EXPECT(pr.has_mono_dir && !pr.has_mono_bleeding_edge);
-            UNITAS_EXPECT(pr.has_data_unity3d);
-            UNITAS_EXPECT(pr.unity_version.raw == "2018.2.19f1");
-            UNITAS_EXPECT(pr.serialized_asset_files.size() == 2u);
+            PROSCENIA_EXPECT(pr.support == proscenia::PlayerSupportStatus::SupportedTarget);
+            PROSCENIA_EXPECT(pr.pointer_bits == 32u);
+            PROSCENIA_EXPECT(pr.has_mono_dir && !pr.has_mono_bleeding_edge);
+            PROSCENIA_EXPECT(pr.has_data_unity3d);
+            PROSCENIA_EXPECT(pr.unity_version.raw == "2018.2.19f1");
+            PROSCENIA_EXPECT(pr.serialized_asset_files.size() == 2u);
         }
 
-        unitas::AssetDatabase db((base / "Demo_Data").string());
+        proscenia::AssetDatabase db((base / "Demo_Data").string());
         auto g_r = db.load_global_indices();
-        UNITAS_EXPECT(g_r.has_value());
-        UNITAS_EXPECT(db.build_scenes().size() == 1u &&
+        PROSCENIA_EXPECT(g_r.has_value());
+        PROSCENIA_EXPECT(db.build_scenes().size() == 1u &&
                       db.build_scenes()[0] == "Assets/Scenes/main.unity");
-        UNITAS_EXPECT(db.resource_entry_count() == 1u);
+        PROSCENIA_EXPECT(db.resource_entry_count() == 1u);
 
         auto res_r = db.load_resource("ui/main");
-        UNITAS_EXPECT(res_r.has_value());
+        PROSCENIA_EXPECT(res_r.has_value());
         if (res_r) {
             const auto& ref = res_r.value();
-            UNITAS_EXPECT(ref.file->full_path.find("data.unity3d::level0") != std::string::npos);
-            UNITAS_EXPECT(ref.file->file.header.format_version == 17u);
-            auto cam_r = unitas::decode_camera(ref.payload, ref.file->file.unity_version, false);
-            UNITAS_EXPECT(cam_r.has_value());
+            PROSCENIA_EXPECT(ref.file->full_path.find("data.unity3d::level0") != std::string::npos);
+            PROSCENIA_EXPECT(ref.file->file.header.format_version == 17u);
+            auto cam_r = proscenia::decode_camera(ref.payload, ref.file->file.unity_version, false);
+            PROSCENIA_EXPECT(cam_r.has_value());
             if (cam_r) {
-                UNITAS_EXPECT_NEAR(cam_r.value().orthographic_size, 360.0f, 1e-4f);
+                PROSCENIA_EXPECT_NEAR(cam_r.value().orthographic_size, 360.0f, 1e-4f);
             }
         }
 
         auto builtin_r = db.load_file("Resources/unity_builtin_extra");
-        UNITAS_EXPECT(!builtin_r.has_value() &&
-                      builtin_r.error().code == unitas::ErrorCode::Unsupported);
+        PROSCENIA_EXPECT(!builtin_r.has_value() &&
+                      builtin_r.error().code == proscenia::ErrorCode::Unsupported);
 
         auto slice_r = db.read_stream_slice("sharedassets0.assets.resS", 5u, 4u);
-        UNITAS_EXPECT(slice_r.has_value());
+        PROSCENIA_EXPECT(slice_r.has_value());
         if (slice_r) {
-            UNITAS_EXPECT(std::string(slice_r.value().begin(), slice_r.value().end()) == "DATA");
+            PROSCENIA_EXPECT(std::string(slice_r.value().begin(), slice_r.value().end()) == "DATA");
         }
 
         // Loose file on disk takes precedence over bundled node.
         write_bytes(base / "Demo_Data" / "sharedassets0.assets.resS", {'O', 'V', 'E', 'R'});
         auto over_r = db.read_stream_slice("sharedassets0.assets.resS", 0u, 4u);
-        UNITAS_EXPECT(over_r.has_value());
+        PROSCENIA_EXPECT(over_r.has_value());
         if (over_r) {
-            UNITAS_EXPECT(std::string(over_r.value().begin(), over_r.value().end()) == "OVER");
+            PROSCENIA_EXPECT(std::string(over_r.value().begin(), over_r.value().end()) == "OVER");
         }
 
         fs::remove_all(base, ec);

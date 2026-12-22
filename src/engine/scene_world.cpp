@@ -1,8 +1,8 @@
-#include "unitas/engine/scene_world.hpp"
+#include "proscenia/engine/scene_world.hpp"
 
 #include <algorithm>
 
-namespace unitas {
+namespace proscenia {
 
 InstanceId SceneWorld::create_game_object(std::string name) {
     const InstanceId go_id = objects_.allocate(EngineObjectKind::GameObject, name);
@@ -300,4 +300,4 @@ std::vector<InstanceId> SceneWorld::flush_destroys() {
     return destroyed;
 }
 
-} // namespace unitas
+} // namespace proscenia
