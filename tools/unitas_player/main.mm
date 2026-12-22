@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include "leanclr_backend.h"
+#include "steamworks_dylib_provider.hpp"
 #include "unitas/assets/asset_database.hpp"
 #include "unitas/assets/binary_reader.hpp"
 #include "unitas/assets/boot_manifests.hpp"
@@ -1106,7 +1107,14 @@ int main(int argc, char** argv) {
         const AppInfo app_info =
             read_app_info(data_dir, fs::path(game_dir).filename().string());
 
-        // 1. Initialize script backend (strict no-JIT via C11 ABI).
+        // 1. Initialize optional external Steamworks provider + script backend (strict no-JIT).
+        unitas::SteamworksDylibProvider steam_provider;
+        (void)steam_provider.try_load_from_env();
+        unitas_leanclr_set_steamworks_provider(steam_provider.provider());
+        struct SteamProviderDetachGuard {
+            ~SteamProviderDetachGuard() { unitas_leanclr_set_steamworks_provider(nullptr); }
+        } steam_detach_guard;
+
         unitas_script_host_t* host = nullptr;
         char err_buf[2048] = {};
         unitas_error_buf_t err{err_buf, sizeof(err_buf)};

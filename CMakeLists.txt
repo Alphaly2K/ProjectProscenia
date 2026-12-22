@@ -243,7 +243,9 @@ if(UNITAS_BUILD_TOOLS)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND UNITAS_ENABLE_METAL
        AND UNITAS_LEANCLR_DIR AND UNITAS_LEANCLR_BUILD_DIR)
-        add_executable(unitas_player tools/unitas_player/main.mm)
+        add_executable(unitas_player
+            tools/unitas_player/main.mm
+            tools/unitas_player/steamworks_dylib_provider.cpp)
         target_link_libraries(unitas_player PRIVATE
             unitas_engine unitas_backend_leanclr unitas_render_metal
             "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"

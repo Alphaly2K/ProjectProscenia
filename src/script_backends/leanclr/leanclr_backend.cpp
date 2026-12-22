@@ -23,7 +23,6 @@
 #include "vm/marshal.h"
 #include "vmutils/safehandle.h"
 #include <cerrno>
-#include <dlfcn.h>
 #endif
 
 #include <cstdio>
@@ -783,6 +782,7 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
 
 static unitas_image_decode_fn g_host_image_decoder = nullptr;
 static unitas_opus_decoder_ops_t g_host_opus_ops{};
+static unitas_steamworks_provider_t g_steam_provider{};
 
 extern "C" void unitas_leanclr_set_image_decoder(unitas_image_decode_fn fn) {
     g_host_image_decoder = fn;
@@ -793,6 +793,16 @@ extern "C" void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t*
         g_host_opus_ops = *ops;
     } else {
         std::memset(&g_host_opus_ops, 0, sizeof(g_host_opus_ops));
+    }
+}
+
+extern "C" void unitas_leanclr_set_steamworks_provider(
+    const unitas_steamworks_provider_t* provider) {
+    if (provider && provider->abi_version == UNITAS_STEAMWORKS_PROVIDER_ABI_VERSION &&
+        provider->struct_size >= sizeof(unitas_steamworks_provider_t)) {
+        g_steam_provider = *provider;
+    } else {
+        std::memset(&g_steam_provider, 0, sizeof(g_steam_provider));
     }
 }
 
@@ -1010,60 +1020,101 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("OpusStream::opdec_free", nullptr, opdec_free_inv);
     leanclr_register_pinvoke_func("aokanaproc::opdec_free", nullptr, opdec_free_inv);
     leanclr_register_pinvoke_func("aokanaproc.dll::opdec_free", nullptr, opdec_free_inv);
-    // Optional runtime-loaded native Steamworks C library (never vendored or bypassed).
-    // When UNITAS_STEAM_API_DYLIB is set (e.g. to a user's installed libsteam_api.dylib),
-    // forward SteamAPI_* calls directly to Valve's real library + running Steam client.
-    static void* g_steam_dylib = nullptr;
-    static int (*g_steam_init)(void) = nullptr;
-    static int (*g_steam_is_running)(void) = nullptr;
-    static int (*g_steam_restart)(uint32_t) = nullptr;
-    static void (*g_steam_shutdown)(void) = nullptr;
-    static void (*g_steam_run_callbacks)(void) = nullptr;
-    static int32_t (*g_steam_get_pipe)(void) = nullptr;
-    static int32_t (*g_steam_get_user)(void) = nullptr;
-    static void* (*g_steam_create_iface)(const char*) = nullptr;
+}
+#endif
 
-    const char* steam_dylib_path = std::getenv("UNITAS_STEAM_API_DYLIB");
-    if (steam_dylib_path && steam_dylib_path[0] != '\0') {
-        const char* app_id = std::getenv("UNITAS_STEAM_APP_ID");
-        if (app_id && app_id[0] != '\0') {
-            setenv("SteamAppId", app_id, 1);
-            setenv("SteamGameId", app_id, 1);
-        }
-        g_steam_dylib = dlopen(steam_dylib_path, RTLD_NOW);
-        if (g_steam_dylib) {
-            g_steam_init = reinterpret_cast<int (*)(void)>(dlsym(g_steam_dylib, "SteamAPI_Init"));
-            g_steam_is_running = reinterpret_cast<int (*)(void)>(
-                dlsym(g_steam_dylib, "SteamAPI_IsSteamRunning"));
-            g_steam_restart = reinterpret_cast<int (*)(uint32_t)>(
-                dlsym(g_steam_dylib, "SteamAPI_RestartAppIfNecessary"));
-            g_steam_shutdown =
-                reinterpret_cast<void (*)(void)>(dlsym(g_steam_dylib, "SteamAPI_Shutdown"));
-            g_steam_run_callbacks =
-                reinterpret_cast<void (*)(void)>(dlsym(g_steam_dylib, "SteamAPI_RunCallbacks"));
-            g_steam_get_pipe =
-                reinterpret_cast<int32_t (*)(void)>(dlsym(g_steam_dylib, "SteamAPI_GetHSteamPipe"));
-            g_steam_get_user =
-                reinterpret_cast<int32_t (*)(void)>(dlsym(g_steam_dylib, "SteamAPI_GetHSteamUser"));
-            g_steam_create_iface = reinterpret_cast<void* (*)(const char*)>(
-                dlsym(g_steam_dylib, "SteamInternal_CreateInterface"));
-            std::fprintf(stderr, "[STEAM] loaded native libsteam_api from %s\n", steam_dylib_path);
-        } else {
-            std::fprintf(stderr, "[STEAM] dlopen failed for %s: %s\n", steam_dylib_path, dlerror());
+const char* read_cstr_or_handle(void* arg_obj, std::string& storage) {
+    if (!arg_obj) return nullptr;
+    auto* rt_obj = static_cast<leanclr::vm::RtObject*>(arg_obj);
+    if (rt_obj->klass == leanclr::vm::Class::get_corlib_types().cls_string) {
+        auto* s = static_cast<leanclr::vm::RtString*>(arg_obj);
+        leanclr::utils::Utf8StringBuilder sb;
+        sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
+        sb.sure_null_terminator_but_not_append();
+        storage.assign(sb.get_const_chars(), sb.length());
+        return storage.c_str();
+    }
+    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
+    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
+        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
+    }
+    if (const auto* f = leanclr::vm::Class::get_field_for_name(klass, "handle", true)) {
+        void* hv = nullptr;
+        if (leanclr::vm::Field::get_instance_value(f, rt_obj, &hv).is_ok()) {
+            return static_cast<const char*>(hv);
         }
     }
+    return nullptr;
+}
 
+constexpr const char* kSteamClientGet4[] = {
+    "GetISteamUser",          "GetISteamFriends",       "GetISteamMatchmaking",
+    "GetISteamMatchmakingServers",
+    "GetISteamGenericInterface",
+    "GetISteamUserStats",     "GetISteamApps",          "GetISteamNetworking",
+    "GetISteamRemoteStorage", "GetISteamScreenshots",   "GetISteamGameSearch",
+    "GetISteamHTTP",          "GetISteamController",    "GetISteamUGC",
+    "GetISteamAppList",       "GetISteamMusic",         "GetISteamMusicRemote",
+    "GetISteamHTMLSurface",   "GetISteamInventory",     "GetISteamVideo",
+    "GetISteamParentalSettings",
+    "GetISteamInput",         "GetISteamParties",       "GetISteamRemotePlay",
+    "GetISteamGameServer",    "GetISteamGameServerStats",
+};
+
+template <size_t Idx>
+void steam_client_get4_thunk(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                             const LeanclrStackObject* args, LeanclrStackObject* ret,
+                             LeanclrException**) {
+    void* res = nullptr;
+    if (g_steam_provider.get_client_interface && args) {
+        size_t off = 0;
+        void* self_p = nullptr;
+        int32_t user = 0, pipe = 0;
+        void* ver_obj = nullptr;
+        leanclr_get_argument(args, &off, &self_p, sizeof(self_p));
+        leanclr_get_argument(args, &off, &user, sizeof(user));
+        leanclr_get_argument(args, &off, &pipe, sizeof(pipe));
+        leanclr_get_argument(args, &off, &ver_obj, sizeof(ver_obj));
+        std::string ver_buf;
+        const char* ver = read_cstr_or_handle(ver_obj, ver_buf);
+        if (self_p && ver) {
+            res = g_steam_provider.get_client_interface(g_steam_provider.ctx,
+                                                        kSteamClientGet4[Idx], self_p, user, pipe,
+                                                        ver);
+        }
+    }
+    if (ret) leanclr_set_return_value(ret, &res, sizeof(res));
+}
+
+template <size_t... Idx>
+void register_steam_client_get4(std::index_sequence<Idx...>) {
+    auto reg = [](const char* name, LeanclrMethodInvoker inv) {
+        const bool avail =
+            g_steam_provider.get_client_interface &&
+            (!g_steam_provider.has_client_interface ||
+             g_steam_provider.has_client_interface(g_steam_provider.ctx, name) != 0);
+        if (!avail) return;
+        const std::string pn = std::string("Steamworks.NativeMethods::ISteamClient_") + name;
+        leanclr_register_pinvoke_func(pn.c_str(), nullptr, inv);
+    };
+    (reg(kSteamClientGet4[Idx], &steam_client_get4_thunk<Idx>), ...);
+}
+
+void register_steamworks_pinvokes() {
     auto steam_init_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                              const LeanclrStackObject*, LeanclrStackObject* ret,
                              LeanclrException**) {
-        const int32_t ok = (g_steam_init && g_steam_init() != 0) ? 1 : 0;
-        std::fprintf(stderr, "[STEAM] SteamAPI_Init() -> %d\n", ok);
+        const int32_t ok =
+            (g_steam_provider.init && g_steam_provider.init(g_steam_provider.ctx) != 0) ? 1 : 0;
         if (ret) leanclr_set_return_value(ret, &ok, sizeof(ok));
     };
     auto steam_running_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                 const LeanclrStackObject*, LeanclrStackObject* ret,
                                 LeanclrException**) {
-        const int32_t ok = (g_steam_is_running && g_steam_is_running() != 0) ? 1 : 0;
+        const int32_t ok = (g_steam_provider.is_steam_running &&
+                            g_steam_provider.is_steam_running(g_steam_provider.ctx) != 0)
+                               ? 1
+                               : 0;
         if (ret) leanclr_set_return_value(ret, &ok, sizeof(ok));
     };
     auto steam_restart_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
@@ -1074,121 +1125,58 @@ void register_posix_bcl_shims() {
             size_t off = 0;
             leanclr_get_argument(args, &off, &app_id, sizeof(app_id));
         }
-        const int32_t need_restart = (g_steam_restart && g_steam_restart(app_id) != 0) ? 1 : 0;
-        std::fprintf(stderr, "[STEAM] SteamAPI_RestartAppIfNecessary(%u) -> %d\n", app_id,
-                     need_restart);
-        if (ret) leanclr_set_return_value(ret, &need_restart, sizeof(need_restart));
+        const int32_t need =
+            (g_steam_provider.restart_app_if_necessary &&
+             g_steam_provider.restart_app_if_necessary(g_steam_provider.ctx, app_id) != 0)
+                ? 1
+                : 0;
+        if (ret) leanclr_set_return_value(ret, &need, sizeof(need));
     };
     auto steam_shutdown_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                  const LeanclrStackObject*, LeanclrStackObject*,
                                  LeanclrException**) {
-        if (g_steam_shutdown) g_steam_shutdown();
+        if (g_steam_provider.shutdown) g_steam_provider.shutdown(g_steam_provider.ctx);
     };
     auto steam_run_cb_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                const LeanclrStackObject*, LeanclrStackObject*, LeanclrException**) {
-        if (g_steam_run_callbacks) g_steam_run_callbacks();
+        if (g_steam_provider.run_callbacks) g_steam_provider.run_callbacks(g_steam_provider.ctx);
     };
     auto steam_pipe_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                              const LeanclrStackObject*, LeanclrStackObject* ret,
                              LeanclrException**) {
-        const int32_t p = g_steam_get_pipe ? g_steam_get_pipe() : 0;
+        const int32_t p = g_steam_provider.get_h_steam_pipe
+                              ? g_steam_provider.get_h_steam_pipe(g_steam_provider.ctx)
+                              : 0;
         if (ret) leanclr_set_return_value(ret, &p, sizeof(p));
     };
     auto steam_user_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                              const LeanclrStackObject*, LeanclrStackObject* ret,
                              LeanclrException**) {
-        const int32_t u = g_steam_get_user ? g_steam_get_user() : 0;
+        const int32_t u = g_steam_provider.get_h_steam_user
+                              ? g_steam_provider.get_h_steam_user(g_steam_provider.ctx)
+                              : 0;
         if (ret) leanclr_set_return_value(ret, &u, sizeof(u));
     };
-    static int (*g_steam_userstats_req)(void*) = nullptr;
     auto steam_create_iface_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                      const LeanclrStackObject* args, LeanclrStackObject* ret,
                                      LeanclrException**) {
         void* iface = nullptr;
-        if (g_steam_create_iface && args) {
+        if (g_steam_provider.create_interface && args) {
             size_t off = 0;
             void* arg_obj = nullptr;
             leanclr_get_argument(args, &off, &arg_obj, sizeof(arg_obj));
-            const char* ver = nullptr;
             std::string ver_buf;
-            if (arg_obj) {
-                auto* rt_obj = static_cast<leanclr::vm::RtObject*>(arg_obj);
-                if (rt_obj->klass == leanclr::vm::Class::get_corlib_types().cls_string) {
-                    auto* s = static_cast<leanclr::vm::RtString*>(arg_obj);
-                    leanclr::utils::Utf8StringBuilder sb;
-                    sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
-                    sb.sure_null_terminator_but_not_append();
-                    ver_buf.assign(sb.get_const_chars(), sb.length());
-                    ver = ver_buf.c_str();
-                } else {
-                    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
-                    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-                        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
-                    }
-                    if (const auto* f = leanclr::vm::Class::get_field_for_name(klass, "handle", true)) {
-                        void* hv = nullptr;
-                        if (leanclr::vm::Field::get_instance_value(f, rt_obj, &hv).is_ok()) {
-                            ver = static_cast<const char*>(hv);
-                        }
-                    }
-                }
-            }
-            if (ver) {
-                iface = g_steam_create_iface(ver);
-                std::fprintf(stderr, "[STEAM] SteamInternal_CreateInterface(\"%s\") -> %p\n", ver,
-                             iface);
+            if (const char* ver = read_cstr_or_handle(arg_obj, ver_buf)) {
+                iface = g_steam_provider.create_interface(g_steam_provider.ctx, ver);
             }
         }
         if (ret) leanclr_set_return_value(ret, &iface, sizeof(iface));
     };
-    auto steam_client_get4_inv = [](LeanclrMethodPointer func, const LeanclrMethodInfo*,
-                                    const LeanclrStackObject* args, LeanclrStackObject* ret,
-                                    LeanclrException**) {
+    auto steam_client_utils_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                     const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                     LeanclrException**) {
         void* res = nullptr;
-        if (func && args) {
-            using Fn = void* (*)(void*, int32_t, int32_t, const char*);
-            size_t off = 0;
-            void* self_p = nullptr;
-            int32_t user = 0, pipe = 0;
-            void* ver_obj = nullptr;
-            leanclr_get_argument(args, &off, &self_p, sizeof(self_p));
-            leanclr_get_argument(args, &off, &user, sizeof(user));
-            leanclr_get_argument(args, &off, &pipe, sizeof(pipe));
-            leanclr_get_argument(args, &off, &ver_obj, sizeof(ver_obj));
-            const char* ver = nullptr;
-            std::string ver_buf;
-            if (ver_obj) {
-                auto* rt_obj = static_cast<leanclr::vm::RtObject*>(ver_obj);
-                if (rt_obj->klass == leanclr::vm::Class::get_corlib_types().cls_string) {
-                    auto* s = static_cast<leanclr::vm::RtString*>(ver_obj);
-                    leanclr::utils::Utf8StringBuilder sb;
-                    sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
-                    sb.sure_null_terminator_but_not_append();
-                    ver_buf.assign(sb.get_const_chars(), sb.length());
-                    ver = ver_buf.c_str();
-                } else {
-                    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
-                    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-                        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
-                    }
-                    if (const auto* f = leanclr::vm::Class::get_field_for_name(klass, "handle", true)) {
-                        void* hv = nullptr;
-                        if (leanclr::vm::Field::get_instance_value(f, rt_obj, &hv).is_ok()) {
-                            ver = static_cast<const char*>(hv);
-                        }
-                    }
-                }
-            }
-            if (self_p && ver) res = reinterpret_cast<Fn>(func)(self_p, user, pipe, ver);
-        }
-        if (ret) leanclr_set_return_value(ret, &res, sizeof(res));
-    };
-    auto steam_client_get3_inv = [](LeanclrMethodPointer func, const LeanclrMethodInfo*,
-                                    const LeanclrStackObject* args, LeanclrStackObject* ret,
-                                    LeanclrException**) {
-        void* res = nullptr;
-        if (func && args) {
-            using Fn = void* (*)(void*, int32_t, const char*);
+        if (g_steam_provider.get_client_utils && args) {
             size_t off = 0;
             void* self_p = nullptr;
             int32_t pipe = 0;
@@ -1196,31 +1184,10 @@ void register_posix_bcl_shims() {
             leanclr_get_argument(args, &off, &self_p, sizeof(self_p));
             leanclr_get_argument(args, &off, &pipe, sizeof(pipe));
             leanclr_get_argument(args, &off, &ver_obj, sizeof(ver_obj));
-            const char* ver = nullptr;
             std::string ver_buf;
-            if (ver_obj) {
-                auto* rt_obj = static_cast<leanclr::vm::RtObject*>(ver_obj);
-                if (rt_obj->klass == leanclr::vm::Class::get_corlib_types().cls_string) {
-                    auto* s = static_cast<leanclr::vm::RtString*>(ver_obj);
-                    leanclr::utils::Utf8StringBuilder sb;
-                    sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
-                    sb.sure_null_terminator_but_not_append();
-                    ver_buf.assign(sb.get_const_chars(), sb.length());
-                    ver = ver_buf.c_str();
-                } else {
-                    auto* klass = const_cast<leanclr::metadata::RtClass*>(rt_obj->klass);
-                    for (auto* k = klass; k; k = const_cast<leanclr::metadata::RtClass*>(k->parent)) {
-                        (void)leanclr::vm::Class::initialize_fields(k).is_ok();
-                    }
-                    if (const auto* f = leanclr::vm::Class::get_field_for_name(klass, "handle", true)) {
-                        void* hv = nullptr;
-                        if (leanclr::vm::Field::get_instance_value(f, rt_obj, &hv).is_ok()) {
-                            ver = static_cast<const char*>(hv);
-                        }
-                    }
-                }
+            if (const char* ver = read_cstr_or_handle(ver_obj, ver_buf); self_p && ver) {
+                res = g_steam_provider.get_client_utils(g_steam_provider.ctx, self_p, pipe, ver);
             }
-            if (self_p && ver) res = reinterpret_cast<Fn>(func)(self_p, pipe, ver);
         }
         if (ret) leanclr_set_return_value(ret, &res, sizeof(res));
     };
@@ -1228,16 +1195,21 @@ void register_posix_bcl_shims() {
                                   const LeanclrStackObject* args, LeanclrStackObject* ret,
                                   LeanclrException**) {
         int32_t ok = 0;
-        if (g_steam_userstats_req && args) {
+        if (g_steam_provider.request_current_stats && args) {
             size_t off = 0;
             void* self_p = nullptr;
             leanclr_get_argument(args, &off, &self_p, sizeof(self_p));
             if (self_p) {
-                ok = g_steam_userstats_req(self_p) ? 1 : 0;
+                ok = (g_steam_provider.request_current_stats(g_steam_provider.ctx, self_p) != 0)
+                         ? 1
+                         : 0;
             }
         }
         if (ret) leanclr_set_return_value(ret, &ok, sizeof(ok));
     };
+    auto steam_noop_void = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                              const LeanclrStackObject*, LeanclrStackObject*,
+                              LeanclrException**) {};
 
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_Init", nullptr,
                                   steam_init_inv);
@@ -1253,46 +1225,28 @@ void register_posix_bcl_shims() {
                                   steam_user_inv);
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamInternal_CreateInterface",
                                   nullptr, steam_create_iface_inv);
-    if (g_steam_dylib) {
-        static const char* kClientGet4[] = {
-            "GetISteamUser", "GetISteamFriends", "GetISteamMatchmaking",
-            "GetISteamMatchmakingServers", "GetISteamGenericInterface", "GetISteamUserStats",
-            "GetISteamApps", "GetISteamNetworking", "GetISteamRemoteStorage",
-            "GetISteamScreenshots", "GetISteamGameSearch", "GetISteamHTTP",
-            "GetISteamController", "GetISteamUGC", "GetISteamAppList", "GetISteamMusic",
-            "GetISteamMusicRemote", "GetISteamHTMLSurface", "GetISteamInventory",
-            "GetISteamVideo", "GetISteamParentalSettings", "GetISteamInput",
-            "GetISteamParties", "GetISteamRemotePlay", "GetISteamGameServer",
-            "GetISteamGameServerStats",
-        };
-        for (const char* m : kClientGet4) {
-            std::string sym = std::string("SteamAPI_ISteamClient_") + m;
-            void* fn = dlsym(g_steam_dylib, sym.c_str());
-            if (fn) {
-                std::string pn = std::string("Steamworks.NativeMethods::ISteamClient_") + m;
-                leanclr_register_pinvoke_func(pn.c_str(),
-                                              reinterpret_cast<LeanclrMethodPointer>(fn),
-                                              steam_client_get4_inv);
-            }
-        }
-        if (void* fn = dlsym(g_steam_dylib, "SteamAPI_ISteamClient_GetISteamUtils")) {
-            leanclr_register_pinvoke_func("Steamworks.NativeMethods::ISteamClient_GetISteamUtils",
-                                          reinterpret_cast<LeanclrMethodPointer>(fn),
-                                          steam_client_get3_inv);
-        }
-        g_steam_userstats_req = reinterpret_cast<int (*)(void*)>(
-            dlsym(g_steam_dylib, "SteamAPI_ISteamUserStats_RequestCurrentStats"));
+    if (g_steam_provider.get_client_interface) {
+        register_steam_client_get4(std::make_index_sequence<sizeof(kSteamClientGet4) /
+                                                            sizeof(kSteamClientGet4[0])>{});
+    }
+    if (g_steam_provider.get_client_utils) {
+        leanclr_register_pinvoke_func("Steamworks.NativeMethods::ISteamClient_GetISteamUtils",
+                                      nullptr, steam_client_utils_inv);
+    }
+    if (g_steam_provider.request_current_stats) {
         leanclr_register_pinvoke_func(
             "Steamworks.NativeMethods::ISteamUserStats_RequestCurrentStats", nullptr,
             steam_req_stats_inv);
+    }
+    if (g_steam_provider.init) {
         leanclr_register_pinvoke_func(
             "Steamworks.NativeMethods::ISteamUtils_SetWarningMessageHook", nullptr,
-            posix_win32_noop_void);
+            steam_noop_void);
         leanclr_register_pinvoke_func(
             "Steamworks.NativeMethods::ISteamClient_SetWarningMessageHook", nullptr,
-            posix_win32_noop_void);
+            steam_noop_void);
     }
-    if (g_steam_restart) {
+    if (g_steam_provider.restart_app_if_necessary) {
         leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_RestartAppIfNecessary",
                                       nullptr, steam_restart_inv);
     }
@@ -1300,7 +1254,6 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("steam_api::SteamAPI_Shutdown", nullptr, steam_shutdown_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_RunCallbacks", nullptr, steam_run_cb_inv);
 }
-#endif
 
 unitas_script_status_t lc_init(unitas_script_host_t* host,
                                const unitas_script_host_config_t* config,
@@ -1352,6 +1305,7 @@ unitas_script_status_t lc_init(unitas_script_host_t* host,
 #if !defined(_WIN32)
     register_posix_bcl_shims();
 #endif
+    register_steamworks_pinvokes();
 #if defined(UNITAS_HAS_PURISM)
     unitas_leanclr_register_purism_pinvokes();
 #endif

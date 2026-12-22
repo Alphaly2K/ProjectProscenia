@@ -1,6 +1,7 @@
 #ifndef UNITAS_LEANCLR_BACKEND_H
 #define UNITAS_LEANCLR_BACKEND_H
 
+#include "unitas/platform/steamworks_provider.h"
 #include "unitas/script_abi/unitas_script_host.h"
 
 #ifdef __cplusplus
@@ -38,6 +39,10 @@ typedef struct unitas_opus_decoder_ops {
     void (*free_handle)(void *handle);
 } unitas_opus_decoder_ops_t;
 void unitas_leanclr_set_opus_decoder(const unitas_opus_decoder_ops_t *ops);
+
+/* Optional host-provided Steamworks backend (e.g. macOS runtime libsteam_api.dylib loader
+ * or a future authenticated provider). Pass NULL to detach and report unavailable honestly. */
+void unitas_leanclr_set_steamworks_provider(const unitas_steamworks_provider_t *provider);
 
 #ifdef __cplusplus
 }
