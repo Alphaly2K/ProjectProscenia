@@ -2,6 +2,8 @@
 
 A lightweight, no-JIT-first, clean-interface Unity-compatible player runtime under active initial construction.
 
+> **Disclaimer**: Proscenia is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Unity Technologies or Valve Corporation. All product names, trademarks, and registered trademarks are the property of their respective owners.
+
 > Initial target: **Windows 64-bit Unity Mono builds** (`*_Data/` + `Managed/*.dll`), running across macOS (headless dev/test), iOS (Metal, no JIT), and Android.
 
 ## Hard Constraints
@@ -38,3 +40,11 @@ Inspect a Unity game directory or file:
 ```bash
 ./build/proscenia_probe <path-to-game-dir-or-file>
 ```
+
+## License
+
+Copyright (c) 2026 Alphaly
+
+Proscenia is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE) for the full text.
+
+Optional external dependencies and candidate libraries retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
