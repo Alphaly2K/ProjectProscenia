@@ -12,6 +12,7 @@
 #endif
 #include "proscenia/core/log.hpp"
 #include "proscenia/engine/runtime.hpp"
+#include "proscenia/engine/tmp_sdf_font.hpp"
 #include "proscenia/engine/ui_layout.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
@@ -1681,6 +1682,24 @@ void NativePlatformHost::run_loop() {
 #endif
     };
 
+    std::unordered_map<std::string, std::unique_ptr<proscenia::TmpSdfFont>> sdf_fonts;
+    auto get_tmp_sdf_font = [&](const proscenia::NativeAssetObject* font_nat)
+        -> const proscenia::TmpSdfFont* {
+        if (!assets || !font_nat || font_nat->class_id != 114 || font_nat->file_key.empty() ||
+            font_nat->path_id == 0) {
+            return nullptr;
+        }
+        const std::string fkey = font_nat->file_key + "#" + std::to_string(font_nat->path_id);
+        if (auto it = sdf_fonts.find(fkey); it != sdf_fonts.end()) {
+            return it->second.get();
+        }
+        auto loaded =
+            proscenia::try_load_tmp_sdf_font(*assets, font_nat->file_key, font_nat->path_id);
+        const proscenia::TmpSdfFont* raw = loaded.get();
+        sdf_fonts.emplace(fkey, std::move(loaded));
+        return raw;
+    };
+
     auto get_or_create_text_tex = [&](const std::string& raw_text, float px_size, uint32_t max_w,
                                       uint32_t max_h, int32_t horiz_align,
                                       const proscenia::NativeAssetObject* font_nat)
@@ -1690,12 +1709,15 @@ void NativePlatformHost::run_loop() {
         const std::string clean = strip_rich_text_tags(raw_text);
         if (clean.empty()) return nullptr;
         const std::string font_key = font_nat ? normalize_font_key(font_nat->name_utf8) : std::string{};
-        const std::string use_font = registered_fonts.contains(font_key) ? font_key : std::string{};
+        const bool has_ttf = registered_fonts.contains(font_key);
+        const std::string use_font = has_ttf ? font_key : std::string{};
+        const proscenia::TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
         const uint32_t bucket_px =
             static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
         const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
         const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
-        const std::string key = use_font + ":" + std::to_string(bucket_px) + ":" +
+        const std::string key = (sdf ? ("sdf:" + sdf->name) : ("an:" + use_font)) + ":" +
+                                std::to_string(bucket_px) + ":" +
                                 std::to_string(horiz_align) + ":" + std::to_string(bucket_w) +
                                 "x" + std::to_string(bucket_h) + ":" + clean;
         if (auto it = text_textures.find(key); it != text_textures.end()) {
@@ -1710,8 +1732,16 @@ void NativePlatformHost::run_loop() {
         }
         std::vector<uint8_t> pixels;
         uint32_t tw = 0, th = 0;
-        if (!rasterize_text_android(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
-                                    horiz_align, use_font, tw, th, pixels)) {
+        bool ok = false;
+        if (sdf) {
+            ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                      horiz_align, pixels, tw, th);
+        }
+        if (!ok) {
+            ok = rasterize_text_android(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                        horiz_align, use_font, tw, th, pixels);
+        }
+        if (!ok) {
             return nullptr;
         }
         auto th_r = renderer.create_texture_rgba8(tw, th, pixels);

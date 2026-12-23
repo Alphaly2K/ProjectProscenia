@@ -4,6 +4,7 @@
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/scene_loader.hpp"
+#include "proscenia/engine/tmp_sdf_font.hpp"
 #include "proscenia/engine/ui_layout.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
@@ -734,5 +735,51 @@ void register_engine_tests() {
                               720.0f / 1080.0f, 1e-4f);
         PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 1280.0f, 10.0f), 0.1f,
                               1e-4f);
+    });
+
+    proscenia::test::register_test("engine.tmp_sdf_font_rasterizes_glyph", [] {
+        proscenia::TmpSdfFont font{};
+        font.name = "UnitSDF";
+        font.pt_size = 32.0f;
+        font.line_height = 40.0f;
+        font.ascent = 28.0f;
+        font.atlas_w = 64;
+        font.atlas_h = 64;
+        font.atlas_pad = 4;
+        font.inline_atlas.assign(64u * 64u, 0u);
+        // Paint a solid signed-distance square (alpha=255) inside the glyph rect [10..26, 10..26].
+        for (size_t y = 12; y < 24; ++y) {
+            for (size_t x = 12; x < 24; ++x) {
+                font.inline_atlas[y * 64u + x] = 255u;
+            }
+        }
+        font.atlas_data = font.inline_atlas.data();
+        proscenia::TmpGlyph g{};
+        g.w = 16.0f;
+        g.h = 16.0f;
+        g.bx = 0.0f;
+        g.by = 16.0f;
+        g.adv = 20.0f;
+        g.rx = 10;
+        g.ry = 10;
+        g.rw = 16;
+        g.rh = 16;
+        font.glyphs.emplace(1u, g);
+        font.char_to_glyph.emplace(U'A', 1u);
+
+        proscenia::Vec2 sz{};
+        PROSCENIA_EXPECT(font.measure("A", 32.0f, 128.0f, sz));
+        PROSCENIA_EXPECT(sz.x >= 20.0f && sz.y >= 40.0f);
+        PROSCENIA_EXPECT(!font.measure("?", 32.0f, 128.0f, sz));
+
+        std::vector<uint8_t> rgba;
+        uint32_t out_w = 0, out_h = 0;
+        PROSCENIA_EXPECT(font.rasterize_rgba8("A", 32.0f, 128u, 128u, 1, rgba, out_w, out_h));
+        PROSCENIA_EXPECT(out_w > 0u && out_h > 0u && rgba.size() == out_w * out_h * 4u);
+        uint32_t opaque_px = 0;
+        for (size_t i = 3; i < rgba.size(); i += 4) {
+            if (rgba[i] > 200u) ++opaque_px;
+        }
+        PROSCENIA_EXPECT(opaque_px > 20u);
     });
 }

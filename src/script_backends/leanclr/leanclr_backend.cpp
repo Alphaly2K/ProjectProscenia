@@ -1,4 +1,6 @@
 #include "leanclr_backend.h"
+#include "game_quirks_pinvoke.hpp"
+#include "wire_dllhost_provider.hpp"
 #if defined(PROSCENIA_HAS_PURISM)
 #include "purism_pinvoke_bridge.h"
 #endif
@@ -833,6 +835,7 @@ static proscenia_steamworks_provider_t g_steam_provider{};
 
 extern "C" void proscenia_leanclr_set_image_decoder(proscenia_image_decode_fn fn) {
     g_host_image_decoder = fn;
+    proscenia_leanclr_set_game_quirks_media(g_host_image_decoder, &g_host_opus_ops);
 }
 
 extern "C" void proscenia_leanclr_set_opus_decoder(const proscenia_opus_decoder_ops_t* ops) {
@@ -841,6 +844,7 @@ extern "C" void proscenia_leanclr_set_opus_decoder(const proscenia_opus_decoder_
     } else {
         std::memset(&g_host_opus_ops, 0, sizeof(g_host_opus_ops));
     }
+    proscenia_leanclr_set_game_quirks_media(g_host_image_decoder, &g_host_opus_ops);
 }
 
 extern "C" void proscenia_leanclr_set_steamworks_provider(
@@ -853,8 +857,20 @@ extern "C" void proscenia_leanclr_set_steamworks_provider(
     }
 }
 
-void posix_win32_noop_void(LeanclrMethodPointer, const LeanclrMethodInfo*,
-                            const LeanclrStackObject*, LeanclrStackObject*, LeanclrException**) {}
+extern "C" int proscenia_leanclr_enable_wire_dllhost(const char* dylib_path, const char* dll_dir) {
+    return proscenia::wire_dllhost_enable(dylib_path, dll_dir);
+}
+
+extern "C" int proscenia_leanclr_register_wire_dll_export(const char* pinvoke_key,
+                                                          const char* dll_name,
+                                                          const char* export_name,
+                                                          const char* sig_desc) {
+    return proscenia::wire_dllhost_register_pinvoke(pinvoke_key, dll_name, export_name, sig_desc);
+}
+
+extern "C" void proscenia_leanclr_shutdown_wire_dllhost(void) {
+    proscenia::wire_dllhost_shutdown();
+}
 
 void posix_win32_return_zero_i32(LeanclrMethodPointer, const LeanclrMethodInfo*,
                                    const LeanclrStackObject*, LeanclrStackObject* ret,
@@ -914,10 +930,6 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("user32.dll::IsIconic", nullptr, posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32::FindWindow", nullptr, posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32.dll::FindWindow", nullptr, posix_win32_return_zero_i32);
-    leanclr_register_pinvoke_func("PlatformApi::InitAspect(System.IntPtr)", nullptr,
-                                  posix_win32_noop_void);
-    leanclr_register_pinvoke_func("PlatformApi::InitAspect", nullptr, posix_win32_noop_void);
-    leanclr_register_pinvoke_func("PlatformApi::MovePointerPos", nullptr, posix_win32_noop_void);
     leanclr_register_pinvoke_func("PlatformApi::ClientToScreen", nullptr,
                                   posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32::ClientToScreen", nullptr, posix_win32_return_zero_i32);
@@ -939,7 +951,6 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("kernel32::GetUserDefaultUILanguage", nullptr, win32_ui_lang_inv);
     leanclr_register_pinvoke_func("kernel32.dll::GetUserDefaultUILanguage", nullptr,
                                   win32_ui_lang_inv);
-    leanclr_register_pinvoke_func("aokanaproc::InitAspect", nullptr, posix_win32_noop_void);
     auto webp_decode_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                               const LeanclrStackObject* args, LeanclrStackObject* ret,
                               LeanclrException**) {
@@ -967,8 +978,6 @@ void register_posix_bcl_shims() {
         if (ret) leanclr_set_return_value(ret, &result, sizeof(result));
     };
     leanclr_register_pinvoke_func("WebP::decodewebp", nullptr, webp_decode_inv);
-    leanclr_register_pinvoke_func("aokanaproc::decodewebp", nullptr, webp_decode_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::decodewebp", nullptr, webp_decode_inv);
     auto opdec_load_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                              const LeanclrStackObject* args, LeanclrStackObject* ret,
                              LeanclrException**) {
@@ -1053,20 +1062,10 @@ void register_posix_bcl_shims() {
         }
     };
     leanclr_register_pinvoke_func("OpusStream::opdec_load", nullptr, opdec_load_inv);
-    leanclr_register_pinvoke_func("aokanaproc::opdec_load", nullptr, opdec_load_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_load", nullptr, opdec_load_inv);
     leanclr_register_pinvoke_func("OpusStream::opdec_info", nullptr, opdec_info_inv);
-    leanclr_register_pinvoke_func("aokanaproc::opdec_info", nullptr, opdec_info_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_info", nullptr, opdec_info_inv);
     leanclr_register_pinvoke_func("OpusStream::opdec_read", nullptr, opdec_read_inv);
-    leanclr_register_pinvoke_func("aokanaproc::opdec_read", nullptr, opdec_read_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_read", nullptr, opdec_read_inv);
     leanclr_register_pinvoke_func("OpusStream::opdec_seek", nullptr, opdec_seek_inv);
-    leanclr_register_pinvoke_func("aokanaproc::opdec_seek", nullptr, opdec_seek_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_seek", nullptr, opdec_seek_inv);
     leanclr_register_pinvoke_func("OpusStream::opdec_free", nullptr, opdec_free_inv);
-    leanclr_register_pinvoke_func("aokanaproc::opdec_free", nullptr, opdec_free_inv);
-    leanclr_register_pinvoke_func("aokanaproc.dll::opdec_free", nullptr, opdec_free_inv);
 }
 #endif
 
@@ -1356,6 +1355,7 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
 #if !defined(_WIN32)
     register_posix_bcl_shims();
 #endif
+    proscenia_leanclr_register_game_quirks(g_host_image_decoder, &g_host_opus_ops);
     register_steamworks_pinvokes();
 #if defined(PROSCENIA_HAS_PURISM)
     proscenia_leanclr_register_purism_pinvokes();

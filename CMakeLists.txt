@@ -114,6 +114,7 @@ add_library(proscenia_engine STATIC
     src/engine/scene_loader.cpp
     src/engine/ui_layout.cpp
     src/engine/ui_scene_utils.cpp
+    src/engine/tmp_sdf_font.cpp
     src/engine/icall_registry.cpp
     src/engine/unity_object_bridge.cpp
     src/engine/bridge/bridge_helpers.cpp
@@ -244,6 +245,8 @@ endif()
 if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
     add_library(proscenia_backend_leanclr STATIC
         src/script_backends/leanclr/leanclr_backend.cpp
+        src/script_backends/leanclr/game_quirks_pinvoke.cpp
+        src/script_backends/leanclr/wire_dllhost_provider.cpp
     )
     target_include_directories(proscenia_backend_leanclr PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/leanclr
