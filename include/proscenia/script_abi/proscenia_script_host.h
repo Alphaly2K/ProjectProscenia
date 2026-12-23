@@ -427,6 +427,14 @@ typedef struct proscenia_script_host_vtable {
         proscenia_vm_object_t *out_array,
         proscenia_error_buf_t *out_err
     );
+    /* Optional write into a managed 1D array's contiguous element buffer (may be NULL). */
+    proscenia_script_status_t (*write_array_data)(
+        proscenia_script_host_t *host,
+        proscenia_vm_object_t array_obj,
+        size_t element_offset,
+        const void *src_data,
+        size_t byte_length
+    );
 } proscenia_script_host_vtable_t;
 
 struct proscenia_script_host {

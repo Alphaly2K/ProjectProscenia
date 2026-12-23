@@ -6,6 +6,7 @@
 #include "proscenia/engine/ui_layout.hpp"
 #include "proscenia/script_abi/proscenia_script_host.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,6 +38,8 @@ struct NativeAssetObject {
     bool enabled = true;
     uint32_t layer = 0;
     uint16_t tag = 0;
+    std::string tag_name = "Untagged";
+    std::u16string tag_name_utf16 = u"Untagged";
     Vec3 local_position = Vec3::zero();
     Quat local_rotation = Quat::identity();
     Vec3 local_scale = Vec3::one();
@@ -69,12 +72,17 @@ struct NativeAssetObject {
     int32_t audio_channels = 0;
     int32_t audio_frequency = 0;
     int32_t audio_samples = 0;
+    std::string audio_source_file_key;
+    std::string audio_resource_source;
+    uint64_t audio_resource_offset = 0;
+    uint64_t audio_resource_size = 0;
     NativeAssetObject* bound_clip = nullptr;
     bool audio_loop = false;
     float audio_volume = 1.0f;
     float audio_pitch = 1.0f;
     float audio_time = 0.0f;
     bool audio_playing = false;
+    bool audio_paused = false;
     bool audio_mute = false;
     bool audio_is_stream = false;
     mutable proscenia_vm_gc_handle_t audio_pcm_buf_gc = PROSCENIA_VM_HANDLE_NULL;
@@ -175,10 +183,13 @@ struct NativeAssetObject {
     bool awake_called = false;
     bool on_enable_called = false;
     bool start_called = false;
+    bool destroyed = false;
 };
 
 static_assert(offsetof(NativeAssetObject, instance_id) == 8u,
               "instance_id must sit at byte offset 8 for UnityEngine.Object compatibility");
+
+struct IcallBindingList;
 
 // Bridges UnityEngine.Object, TextAsset, GameObject, Transform, ScriptableObject, and
 // ResourcesAPIInternal::Load across the pure C11 ABI.
@@ -233,10 +244,15 @@ public:
     // Returns the native RectTransform assigned to Slider.m_HandleRect (if any).
     [[nodiscard]] const NativeAssetObject* get_slider_handle_transform(
         proscenia_script_host_t* host, const NativeAssetObject& slider_comp) const;
-    // Dispatches generic EventSystem OnPointerDown/OnPointerClick(PointerEventData) to a component.
+    // Returns UnityEngine.UI.Slider.m_Direction (0=L->R, 1=R->L, 2=B->T, 3=T->B).
+    [[nodiscard]] int32_t get_slider_direction(proscenia_script_host_t* host,
+                                               const NativeAssetObject& slider_comp) const;
+    // Dispatches generic EventSystem pointer callbacks (PointerEventData) to a component.
+    // phase_mask bits: 1=OnPointerEnter, 2=OnPointerDown, 4=OnPointerUp, 8=OnPointerClick.
     [[nodiscard]] bool invoke_pointer_handler(proscenia_script_host_t* host,
                                               const NativeAssetObject* comp,
-                                              proscenia_error_buf_t* out_err);
+                                              proscenia_error_buf_t* out_err,
+                                              uint32_t phase_mask = 0xFu);
     // Reads live text from UnityEngine.UI.Text or TMPro.TMP_Text (fallback: cached ui_text).
     [[nodiscard]] std::string read_live_ui_text(proscenia_script_host_t* host,
                                                 const NativeAssetObject& comp) const;
@@ -265,8 +281,19 @@ public:
         screen_width_ = width > 0 ? width : 1280;
         screen_height_ = height > 0 ? height : 720;
     }
+    // Optional app-private paths for Application.persistentDataPath / temporaryCachePath.
+    // Must be called before register_icalls() to avoid falling back to temp_directory_path().
+    void set_storage_dirs(std::string persistent_dir_utf8, std::string cache_dir_utf8) {
+        persistent_dir_override_ = std::move(persistent_dir_utf8);
+        cache_dir_override_ = std::move(cache_dir_utf8);
+    }
     // Generic legacy UnityEngine.Input state (mouse coordinates in Unity bottom-left pixels).
     void set_pointer_pos(float unity_x, float unity_y) noexcept {
+        if (input_.mouse_held[0] &&
+            (std::fabs(unity_x - input_.mouse_x) > 0.5f ||
+             std::fabs(unity_y - input_.mouse_y) > 0.5f)) {
+            input_.touch_moved = true;
+        }
         input_.mouse_x = unity_x;
         input_.mouse_y = unity_y;
     }
@@ -335,6 +362,9 @@ public:
 
     using AudioVolumeCallback =
         std::function<void(const NativeAssetObject& source, float effective_volume)>;
+    using AudioSampleReadCallback =
+        std::function<bool(const NativeAssetObject& clip, uint64_t offset_frames,
+                           uint32_t frame_count, int32_t channel, float* out_samples)>;
     using ScreenModeCallback =
         std::function<void(int32_t width, int32_t height, int32_t fullscreen_mode)>;
     using ImageDecodeCallback = std::function<bool(const uint8_t* raw_data, size_t raw_len,
@@ -343,6 +373,9 @@ public:
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
+    void set_audio_sample_read_callback(AudioSampleReadCallback cb) {
+        audio_sample_cb_ = std::move(cb);
+    }
     void set_screen_mode_callback(ScreenModeCallback cb) { screen_mode_cb_ = std::move(cb); }
     void set_fullscreen_mode(int32_t mode) noexcept { fullscreen_mode_ = mode; }
     [[nodiscard]] int32_t fullscreen_mode() const noexcept { return fullscreen_mode_; }
@@ -350,6 +383,23 @@ public:
     void set_image_decode_callback(ImageDecodeCallback cb) { image_decode_cb_ = std::move(cb); }
 
 private:
+    struct RectTransformHelper;
+    static proscenia_script_status_t icall_obj_get_name_str(void* ud, proscenia_script_host_t* h,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t* out_err);
+    static proscenia_script_status_t icall_obj_get_name(void* ud, proscenia_script_host_t* h,
+                                                        uint32_t argc,
+                                                        const proscenia_value_t* argv,
+                                                        proscenia_value_t* out_res,
+                                                        proscenia_error_buf_t* out_err);
+    static void append_icalls_core(IcallBindingList& out);
+    static void append_icalls_graphics(IcallBindingList& out);
+    static void append_icalls_ui(IcallBindingList& out);
+    static void append_icalls_media(IcallBindingList& out);
+    static void append_icalls_assets(IcallBindingList& out);
+
     NativeAssetObject* attach_native(proscenia_script_host_t* host, proscenia_vm_object_t vm_obj,
                                      int32_t class_id, std::string name);
     proscenia_vm_assembly_t resolve_assembly(proscenia_script_host_t* host, const std::string& name);
@@ -368,6 +418,20 @@ private:
     NativeAssetObject* clone_hierarchy(proscenia_script_host_t* host, NativeAssetObject* src,
                                        NativeAssetObject* new_parent_tr,
                                        proscenia_error_buf_t* out_err);
+    proscenia_vm_object_t load_asset_bundle_from_file(proscenia_script_host_t* host,
+                                                      const std::string& raw_path,
+                                                      proscenia_error_buf_t* out_err);
+    proscenia_vm_object_t load_asset_from_bundle_by_id(proscenia_script_host_t* host,
+                                                        const NativeAssetObject* ab_nat,
+                                                        int64_t target_pid,
+                                                        std::string_view req_name,
+                                                        proscenia_vm_object_t req_type,
+                                                        proscenia_error_buf_t* out_err);
+    proscenia_vm_object_t load_asset_from_bundle(proscenia_script_host_t* host,
+                                                 const NativeAssetObject* ab_nat,
+                                                 std::string_view req_name,
+                                                 proscenia_vm_object_t req_type,
+                                                 proscenia_error_buf_t* out_err);
 
     AssetDatabase* assets_ = nullptr;
     proscenia_vm_assembly_t core_module_ = PROSCENIA_VM_HANDLE_NULL;
@@ -431,23 +495,51 @@ private:
         int32_t msg_options = 0;
     };
     struct NativeAnimClipData {
+        struct StreamedKey {
+            uint32_t curve_idx = 0;
+            float coeff[4]{};
+        };
+        struct StreamedFrame {
+            float time = 0.0f;
+            std::vector<StreamedKey> keys;
+        };
+        struct GenericBinding {
+            uint32_t path_hash = 0;
+            uint32_t attr_hash = 0;
+            int32_t type_id = 0;
+            uint8_t is_pptr = 0;
+            uint8_t is_int = 0;
+        };
         float start_time = 0.0f;
         float stop_time = 0.0f;
         float sample_rate = 30.0f;
         bool legacy = false;
         bool looping = false;
+        uint32_t streamed_curve_count = 0;
+        int32_t dense_frame_count = 0;
+        uint32_t dense_curve_count = 0;
+        float dense_sample_rate = 30.0f;
+        float dense_begin_time = 0.0f;
+        std::vector<float> dense_samples;
+        std::vector<float> const_curves;
+        std::vector<StreamedFrame> streamed_frames;
+        std::vector<GenericBinding> bindings;
         std::vector<NativeAnimEvent> events;
     };
     struct NativeAnimState {
+        int32_t layer_index = 0;
         uint32_t name_hash = 0;
         uint32_t full_path_hash = 0;
         float speed = 1.0f;
         int32_t clip_index = -1;
+        bool loop = false;
     };
     struct NativeAnimControllerData {
         std::vector<NativeAssetObject*> clips;
         std::vector<NativeAssetObject*> behaviours;
         std::vector<NativeAnimState> states;
+        std::vector<int32_t> default_state_by_layer;
+        std::vector<float> layer_default_weights;
         int32_t default_state_index = 0;
         std::unordered_map<uint32_t, std::string> tos;
     };
@@ -455,8 +547,22 @@ private:
         NativeAssetObject* controller = nullptr;
         int32_t cur_state_index = 0;
         float state_time = 0.0f;
+        float speed = 1.0f;
         bool initialized_smbs = false;
+        bool path_cache_built = false;
         std::vector<float> layer_weights;
+        std::vector<int32_t> cur_state_by_layer;
+        std::vector<float> state_time_by_layer;
+        std::unordered_map<uint32_t, float> param_floats;
+        std::unordered_map<uint32_t, int32_t> param_ints;
+        std::unordered_map<uint32_t, bool> param_bools;
+        std::unordered_map<uint32_t, NativeAssetObject*> path_go_cache;
+    };
+    struct CachedAnimField {
+        proscenia_vm_method_t setter = PROSCENIA_VM_HANDLE_NULL;
+        uint32_t field_id = 0;
+        proscenia_field_kind_t kind = PROSCENIA_FIELD_F32;
+        uint8_t mode = 0; // 0=miss, 1=field, 2=setter_method
     };
     struct PlayerLoopCallback {
         proscenia_vm_gc_handle_t delegate_gc = PROSCENIA_VM_HANDLE_NULL;
@@ -465,8 +571,11 @@ private:
     std::unordered_map<const NativeAssetObject*, NativeAnimClipData> anim_clips_;
     std::unordered_map<const NativeAssetObject*, NativeAnimControllerData> anim_controllers_;
     std::unordered_map<const NativeAssetObject*, NativeAnimatorState> animators_;
+    std::unordered_map<uint64_t, CachedAnimField> anim_field_cache_;
+    std::unordered_map<const NativeAssetObject*, std::vector<float>> clip_pcm_samples_;
     std::vector<PlayerLoopCallback> player_loop_callbacks_;
     float last_delta_time_ = 1.0f / 60.0f;
+    void step_audio_sources(float dt) noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);
     const NativeAssetObject* find_by_instance_id(int32_t instance_id) const noexcept;
@@ -487,6 +596,8 @@ private:
     std::u16string streaming_assets_path_utf16_;
     std::u16string persistent_data_path_utf16_;
     std::u16string temp_cache_path_utf16_;
+    std::string persistent_dir_override_;
+    std::string cache_dir_override_;
     struct PendingAsyncOp {
         NativeAssetObject* native = nullptr;
         proscenia_vm_gc_handle_t op_gc_handle = PROSCENIA_VM_HANDLE_NULL;
@@ -502,6 +613,7 @@ private:
     std::vector<PendingVideoEvent> pending_video_events_;
     struct ActiveCoroutine {
         NativeAssetObject* owner = nullptr;
+        std::string method_name;
         proscenia_vm_gc_handle_t coroutine_gc = PROSCENIA_VM_HANDLE_NULL;
         std::vector<proscenia_vm_gc_handle_t> stack;
         proscenia_vm_gc_handle_t waiting_co_gc = PROSCENIA_VM_HANDLE_NULL;
@@ -509,14 +621,27 @@ private:
         float wait_timer = 0.0f;
         bool cancelled = false;
     };
+    proscenia_vm_object_t start_coroutine_enumerator(proscenia_script_host_t* host,
+                                                     NativeAssetObject* owner,
+                                                     proscenia_vm_object_t enum_obj,
+                                                     const std::string& method_name,
+                                                     proscenia_error_buf_t* out_err);
     void release_coroutine_handles(proscenia_script_host_t* host, ActiveCoroutine& co);
     void inspect_coroutine_yield(proscenia_script_host_t* host, size_t co_index,
                                  proscenia_vm_object_t enum_obj, proscenia_vm_class_t enum_cls,
                                  int depth);
+    struct PendingDestroy {
+        NativeAssetObject* native = nullptr;
+        float remaining = 0.0f;
+    };
+    std::vector<PendingDestroy> pending_destroys_;
+    void destroy_native_object(proscenia_script_host_t* host, NativeAssetObject* nat);
+    void flush_pending_destroys(proscenia_script_host_t* host, float delta_seconds);
     std::vector<ActiveCoroutine> coroutines_;
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
     AudioVolumeCallback audio_volume_cb_;
+    AudioSampleReadCallback audio_sample_cb_;
     ScreenModeCallback screen_mode_cb_;
     TextureBoundCallback texture_bound_cb_;
     ImageDecodeCallback image_decode_cb_;
@@ -529,6 +654,11 @@ private:
     struct InputState {
         float mouse_x = 0.0f;
         float mouse_y = 0.0f;
+        float prev_mouse_x = 0.0f;
+        float prev_mouse_y = 0.0f;
+        float touch_down_x = 0.0f;
+        float touch_down_y = 0.0f;
+        bool touch_moved = false;
         float scroll_x = 0.0f;
         float scroll_y = 0.0f;
         bool mouse_held[5]{};
@@ -539,6 +669,55 @@ private:
         std::unordered_set<int> keys_up;
         bool any_key_down = false;
     } input_;
+    struct DownloadHandlerState {
+        std::vector<uint8_t> bytes;
+        std::u16string text_u16;
+        bool is_asset_bundle = false;
+        bool auto_load_asset_bundle = false;
+        bool is_complete = false;
+        std::string bundle_url;
+        std::string bundle_path;
+        proscenia_vm_gc_handle_t asset_bundle_gc = PROSCENIA_VM_HANDLE_NULL;
+    };
+    struct WebRequestState {
+        std::string url;
+        std::string method = "GET";
+        std::string error;
+        std::u16string error_u16;
+        std::u16string url_u16;
+        std::vector<uint8_t> body;
+        uint64_t downloaded_bytes = 0;
+        DownloadHandlerState* download_handler = nullptr;
+        int64_t response_code = -1;
+        int32_t result = 0; // 0=InProgress, 1=Success, 2=ConnectionError, 3=ProtocolError
+        bool done = false;
+        bool started = false;
+    };
+    struct LoadedAssetBundle {
+        std::string path;
+        const LoadedSerializedFile* sf_ptr = nullptr;
+        LoadedSerializedFile sf_owner;
+        std::vector<std::pair<std::string, PPtr>> container;
+        std::unordered_map<int64_t, proscenia_vm_gc_handle_t> cached_assets;
+        bool loaded_sf = false;
+    };
+    struct AssetBundleManifestState {
+        std::vector<std::string> all_names;
+        std::vector<std::string> variant_names;
+        std::unordered_map<std::string, int32_t> id_by_name;
+        std::unordered_map<int32_t, std::string> name_by_id;
+        std::unordered_map<int32_t, std::array<uint8_t, 16>> hash_by_id;
+        std::unordered_map<int32_t, std::vector<int32_t>> deps_by_id;
+    };
+    std::vector<std::unique_ptr<DownloadHandlerState>> download_handlers_;
+    std::unordered_map<void*, DownloadHandlerState*> download_handler_by_ptr_;
+    std::vector<std::unique_ptr<WebRequestState>> web_requests_;
+    std::unordered_map<void*, WebRequestState*> web_request_by_ptr_;
+    std::unordered_map<const NativeAssetObject*, std::unique_ptr<LoadedAssetBundle>> asset_bundles_;
+    std::unordered_map<const NativeAssetObject*, std::unique_ptr<AssetBundleManifestState>>
+        asset_bundle_manifests_;
+    std::unordered_map<const NativeAssetObject*, std::vector<proscenia_vm_gc_handle_t>>
+        ab_request_assets_;
 };
 
 } // namespace proscenia

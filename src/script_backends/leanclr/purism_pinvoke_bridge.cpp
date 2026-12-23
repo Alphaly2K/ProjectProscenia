@@ -8,7 +8,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -194,6 +198,191 @@ void inv_model_to_ptr(LeanclrMethodPointer, const LeanclrMethodInfo*,
     }
 }
 
+void inv_get_str(LeanclrMethodPointer, const LeanclrMethodInfo*, const LeanclrStackObject*,
+                 LeanclrStackObject* ret, LeanclrException**) {
+    if (ret) {
+        void* p = const_cast<char*>(csmGetExtendedVersionString());
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void inv_error_str(LeanclrMethodPointer, const LeanclrMethodInfo*, const LeanclrStackObject* args,
+                   LeanclrStackObject* ret, LeanclrException**) {
+    csmError err = csmError_NoError;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &err, sizeof(err));
+    }
+    if (ret) {
+        void* p = const_cast<char*>(csmGetErrorString(err));
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void inv_get_i32_void(LeanclrMethodPointer, const LeanclrMethodInfo*, const LeanclrStackObject*,
+                      LeanclrStackObject* ret, LeanclrException**) {
+    if (ret) {
+        const int32_t v = csmGetLogLevel();
+        leanclr_set_return_value(ret, &v, sizeof(v));
+    }
+}
+
+void inv_set_log_level(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                       const LeanclrStackObject* args, LeanclrStackObject*, LeanclrException**) {
+    int32_t lvl = 0;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &lvl, sizeof(lvl));
+    }
+    csmSetLogLevel(lvl);
+}
+
+void inv_get_moc_error(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                       const LeanclrStackObject* args, LeanclrStackObject* ret,
+                       LeanclrException**) {
+    const void* moc = nullptr;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &moc, sizeof(moc));
+    }
+    if (ret) {
+        const int32_t v = csmGetMocError(static_cast<const csmMoc*>(moc));
+        leanclr_set_return_value(ret, &v, sizeof(v));
+    }
+}
+
+void inv_get_last_error(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                        const LeanclrStackObject* args, LeanclrStackObject* ret,
+                        LeanclrException**) {
+    const void* model = nullptr;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &model, sizeof(model));
+    }
+    if (ret) {
+        const int32_t v = csmGetLastError(static_cast<const csmModel*>(model));
+        leanclr_set_return_value(ret, &v, sizeof(v));
+    }
+}
+
+// Cubism 5.3 / Core v6 ABI compatibility fallbacks when linking libPurismCore-v5.a.
+// Per PurismCore docs/COMPAT.md, v5 exposes no parameter-repeat, extended blend-mode,
+// or offscreen tables; synthesize stable read-only buffers derived from v5 state.
+const int32_t* get_constant_int_array(size_t count, int32_t fill_value) {
+    static constexpr size_t kInlineCap = 4096u;
+    static int32_t kZeros[kInlineCap]{};
+    static int32_t kNegOnes[kInlineCap];
+    static std::once_flag init_flag;
+    std::call_once(init_flag, [] {
+        for (size_t i = 0; i < kInlineCap; ++i) kNegOnes[i] = -1;
+    });
+    if (count <= kInlineCap) {
+        return fill_value == 0 ? kZeros : kNegOnes;
+    }
+    static std::mutex mtx;
+    static std::vector<std::unique_ptr<int32_t[]>> large_zero_bufs;
+    static std::vector<std::unique_ptr<int32_t[]>> large_neg_bufs;
+    static size_t max_zero = 0;
+    static size_t max_neg = 0;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto& bufs = fill_value == 0 ? large_zero_bufs : large_neg_bufs;
+    size_t& cur_max = fill_value == 0 ? max_zero : max_neg;
+    if (count > cur_max || bufs.empty()) {
+        auto arr = std::make_unique<int32_t[]>(count);
+        for (size_t i = 0; i < count; ++i) arr[i] = fill_value;
+        bufs.push_back(std::move(arr));
+        cur_max = count;
+    }
+    return bufs.back().get();
+}
+
+void inv_param_repeats_v5(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                          const LeanclrStackObject* args, LeanclrStackObject* ret,
+                          LeanclrException**) {
+    const void* model = nullptr;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &model, sizeof(model));
+    }
+    if (ret) {
+        const int cnt = model ? csmGetParameterCount(static_cast<const csmModel*>(model)) : 0;
+        void* p = const_cast<int32_t*>(
+            get_constant_int_array(cnt > 0 ? static_cast<size_t>(cnt) : 0u, 0));
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void inv_part_offscreen_v5(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                           const LeanclrStackObject* args, LeanclrStackObject* ret,
+                           LeanclrException**) {
+    const void* model = nullptr;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &model, sizeof(model));
+    }
+    if (ret) {
+        const int cnt = model ? csmGetPartCount(static_cast<const csmModel*>(model)) : 0;
+        void* p = const_cast<int32_t*>(
+            get_constant_int_array(cnt > 0 ? static_cast<size_t>(cnt) : 0u, -1));
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void inv_drawable_blend_modes_v5(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                 const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                 LeanclrException**) {
+    const void* model = nullptr;
+    if (args) {
+        size_t off = 0;
+        leanclr_get_argument(args, &off, &model, sizeof(model));
+    }
+    if (ret) {
+        void* p = nullptr;
+        if (model) {
+            const auto* m = static_cast<const csmModel*>(model);
+            const int cnt = csmGetDrawableCount(m);
+            const csmFlags* flags = csmGetDrawableConstantFlags(m);
+            if (cnt > 0 && flags) {
+                static std::mutex mtx;
+                static std::unordered_map<const void*, std::unique_ptr<int32_t[]>> cache;
+                static std::unordered_map<const void*, int> sizes;
+                std::lock_guard<std::mutex> lock(mtx);
+                auto& buf = cache[model];
+                if (!buf || sizes[model] < cnt) {
+                    buf = std::make_unique<int32_t[]>(static_cast<size_t>(cnt));
+                    sizes[model] = cnt;
+                }
+                for (int i = 0; i < cnt; ++i) {
+                    const size_t idx = static_cast<size_t>(i);
+                    if ((flags[idx] & csmBlendAdditive) != 0)
+                        buf[idx] = csmColorBlendType_AddCompatible;
+                    else if ((flags[idx] & csmBlendMultiplicative) != 0)
+                        buf[idx] = csmColorBlendType_MultiplyCompatible;
+                    else buf[idx] = csmColorBlendType_Normal;
+                }
+                p = buf.get();
+            }
+        }
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
+void inv_return_zero_i32(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                         const LeanclrStackObject*, LeanclrStackObject* ret, LeanclrException**) {
+    if (ret) {
+        const int32_t v = 0;
+        leanclr_set_return_value(ret, &v, sizeof(v));
+    }
+}
+
+void inv_return_null_ptr(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                         const LeanclrStackObject*, LeanclrStackObject* ret, LeanclrException**) {
+    if (ret) {
+        void* p = nullptr;
+        leanclr_set_return_value(ret, &p, sizeof(p));
+    }
+}
+
 struct PInvokeEntry {
     const char* name;
     LeanclrMethodInvoker invoker;
@@ -272,6 +461,28 @@ extern "C" void proscenia_leanclr_register_purism_pinvokes(void) {
          inv_cmodel_to_ptr<const csmVector4*, csmGetDrawableScreenColors>},
         {"GetDrawableParentPartIndices",
          inv_cmodel_to_ptr<const int*, csmGetDrawableParentPartIndices>},
+
+        // Extra PurismCore v5 exports and Core v6 ABI compatibility fallbacks.
+        {"GetTrueVersion", inv_void_to_u32<csmGetTrueVersion>},
+        {"GetExtendedVersionString", inv_get_str},
+        {"GetLogLevel", inv_get_i32_void},
+        {"SetLogLevel", inv_set_log_level},
+        {"GetMocError", inv_get_moc_error},
+        {"GetLastError", inv_get_last_error},
+        {"GetErrorString", inv_error_str},
+        {"GetParameterRepeats", inv_param_repeats_v5},
+        {"GetPartOffscreenIndices", inv_part_offscreen_v5},
+        {"GetDrawableBlendModes", inv_drawable_blend_modes_v5},
+        {"GetRenderOrders", inv_cmodel_to_ptr<const int*, csmGetDrawableRenderOrders>},
+        {"GetOffscreenCount", inv_return_zero_i32},
+        {"GetOffscreenBlendModes", inv_return_null_ptr},
+        {"GetOffscreenOpacities", inv_return_null_ptr},
+        {"GetOffscreenOwnerIndices", inv_return_null_ptr},
+        {"GetOffscreenMultiplyColors", inv_return_null_ptr},
+        {"GetOffscreenScreenColors", inv_return_null_ptr},
+        {"GetOffscreenMaskCounts", inv_return_null_ptr},
+        {"GetOffscreenMasks", inv_return_null_ptr},
+        {"GetOffscreenConstantFlags", inv_return_null_ptr},
     };
     for (const auto& entry : kEntries) {
         register_entry(entry.name, entry.invoker);

@@ -91,7 +91,7 @@ std::vector<uint8_t> build_ident_packet(uint32_t channels, uint32_t sample_rate,
 
 std::vector<uint8_t> build_comment_packet() {
     static constexpr const char kVendor[] = "proscenia";
-    constexpr uint32_t kVendorLen = 6u;
+    constexpr uint32_t kVendorLen = sizeof(kVendor) - 1u;
     std::vector<uint8_t> pkt;
     pkt.reserve(7u + 4u + kVendorLen + 4u + 1u);
     pkt.push_back(0x03u);

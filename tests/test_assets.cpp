@@ -8,6 +8,7 @@
 #include "proscenia/assets/fsb5.hpp"
 #include "proscenia/assets/fsb5_vorbis_ogg.hpp"
 #include "proscenia/assets/lz4_block.hpp"
+#include "proscenia/assets/lzma_block.hpp"
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/assets/player_probe.hpp"
 #include "proscenia/assets/serialized_file.hpp"
@@ -654,6 +655,30 @@ void register_asset_tests() {
         PROSCENIA_EXPECT(!proscenia::decompress_lz4_block(bad, 8u).has_value());
     });
 
+    proscenia::test::register_test("assets.lzma_block_decompress", [] {
+        // Synthetic LZMA1 stream (5-byte props + range-coded stream) for
+        // "Proscenia LZMA1 test payload! " repeated 4 times (120 bytes).
+        const std::vector<uint8_t> comp{
+            0x5d, 0x00, 0x00, 0x80, 0x00, 0x00, 0x28, 0x1c, 0x89, 0xe7, 0x66, 0x78, 0x7a,
+            0xd5, 0x11, 0x55, 0xa7, 0x25, 0xa8, 0x62, 0x89, 0x06, 0xb1, 0x96, 0x45, 0xcf,
+            0x46, 0xfa, 0xb8, 0x57, 0xb8, 0xd1, 0xbd, 0x1b, 0xf3, 0xfc, 0xa0, 0x10, 0x64,
+            0x12, 0x72, 0x65, 0xb7, 0xff, 0xff, 0xe3, 0x14, 0x80, 0x00,
+        };
+        auto out_r = proscenia::decompress_lzma_block(comp, 120u);
+        PROSCENIA_EXPECT(out_r.has_value());
+        if (out_r.has_value()) {
+            const std::string got(out_r.value().begin(), out_r.value().end());
+            const std::string unit = "Proscenia LZMA1 test payload! ";
+            PROSCENIA_EXPECT(got == unit + unit + unit + unit);
+        }
+        // Truncated header and invalid props byte must fail cleanly.
+        const std::vector<uint8_t> short_hdr{0x5d, 0x00, 0x00};
+        PROSCENIA_EXPECT(!proscenia::decompress_lzma_block(short_hdr, 10u).has_value());
+        std::vector<uint8_t> bad_props = comp;
+        bad_props[0] = 0xFFu;
+        PROSCENIA_EXPECT(!proscenia::decompress_lzma_block(bad_props, 120u).has_value());
+    });
+
     proscenia::test::register_test("assets.unityfs_directory_extract", [] {
         // Build uncompressed blocksInfo + 1 LZ4-compressed node ("hello_bundle").
         const std::string payload = "hello_bundle";
@@ -701,6 +726,26 @@ void register_asset_tests() {
                 std::string got(node_r.value().begin(), node_r.value().end());
                 PROSCENIA_EXPECT(got == payload);
             }
+            const auto tmp_path = std::filesystem::temp_directory_path() / "proscenia_reg_bundle.ab";
+            {
+                std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(bundle.data()),
+                          static_cast<std::streamsize>(bundle.size()));
+            }
+            proscenia::AssetDatabase db(".");
+            proscenia::SerializedFile empty_sf{};
+            auto reg_r = db.register_bundle_file("CAB-demo", tmp_path.string(), dir_r.value(), {},
+                                                 std::move(empty_sf));
+            PROSCENIA_EXPECT(reg_r.has_value());
+            PROSCENIA_EXPECT(db.load_file("cab-demo").has_value());
+            auto slice_r = db.read_stream_slice("archive:/CAB-demo/CAB-demo", 0u, 5u);
+            PROSCENIA_EXPECT(slice_r.has_value());
+            if (slice_r.has_value()) {
+                PROSCENIA_EXPECT(std::string(slice_r.value().begin(), slice_r.value().end()) ==
+                                 payload.substr(0u, 5u));
+            }
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
         }
     });
 

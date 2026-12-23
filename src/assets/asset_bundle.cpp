@@ -2,6 +2,7 @@
 
 #include "proscenia/assets/binary_reader.hpp"
 #include "proscenia/assets/lz4_block.hpp"
+#include "proscenia/assets/lzma_block.hpp"
 
 #include <cstring>
 #include <fstream>
@@ -90,9 +91,15 @@ Result<AssetBundleDirectory> parse_blocks_info(const AssetBundleHeader& hdr, uin
             return Result<AssetBundleDirectory>::fail(dec_r.error().code, dec_r.error().message);
         }
         info_bytes = std::move(dec_r.value());
+    } else if (hdr.info_compression == BundleCompressionKind::Lzma) {
+        auto dec_r = decompress_lzma_block(comp_info, hdr.uncompressed_blocks_info_size);
+        if (!dec_r) {
+            return Result<AssetBundleDirectory>::fail(dec_r.error().code, dec_r.error().message);
+        }
+        info_bytes = std::move(dec_r.value());
     } else {
         return Result<AssetBundleDirectory>::fail(
-            ErrorCode::Unsupported, "Unsupported UnityFS blocksInfo compression (LZMA/LZHAM)");
+            ErrorCode::Unsupported, "Unsupported UnityFS blocksInfo compression (LZHAM)");
     }
 
     BinaryReader r(info_bytes, ByteOrder::Big);
@@ -196,6 +203,14 @@ Result<std::vector<uint8_t>> extract_node_range_impl(const AssetBundleDirectory&
             if (blk.compression() == BundleCompressionKind::Lz4 ||
                 blk.compression() == BundleCompressionKind::Lz4Hc) {
                 auto dec_r = decompress_lz4_block(src, blk.uncompressed_size);
+                if (!dec_r) {
+                    return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
+                                                              dec_r.error().message);
+                }
+                decoded = std::move(dec_r.value());
+                blk_span = decoded;
+            } else if (blk.compression() == BundleCompressionKind::Lzma) {
+                auto dec_r = decompress_lzma_block(src, blk.uncompressed_size);
                 if (!dec_r) {
                     return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
                                                               dec_r.error().message);

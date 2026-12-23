@@ -56,3 +56,6 @@ void register_metal_tests();
 #ifdef PROSCENIA_HAS_AVAUDIO
 void register_audio_tests();
 #endif
+#ifdef PROSCENIA_HAS_TYRANOR_COMPAT
+void register_tyranor_compat_tests();
+#endif

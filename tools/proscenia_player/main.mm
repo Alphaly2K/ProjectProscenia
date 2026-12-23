@@ -110,10 +110,22 @@ struct UiHitEntry {
     const proscenia::NativeAssetObject* btn_comp = nullptr; // nullptr = modal raycast blocker
     bool is_pointer_only = false;
     bool is_slider = false;
+    int32_t slider_dir = 0; // UnityEngine.UI.Slider.Direction: 0=L->R, 1=R->L, 2=B->T, 3=T->B.
     proscenia::Rect rect;
     proscenia::Rect value_rect; // slider track bounds used for [0, 1] normalization
     std::string name;
 };
+
+float compute_slider_norm(const proscenia::Rect& track, int32_t dir, float gx, float gy) noexcept {
+    if (dir == 2 || dir == 3) {
+        if (track.height <= 1.0f) return 0.0f;
+        const float t = std::clamp((gy - track.y) / track.height, 0.0f, 1.0f);
+        return (dir == 2) ? (1.0f - t) : t;
+    }
+    if (track.width <= 1.0f) return 0.0f;
+    const float t = std::clamp((gx - track.x) / track.width, 0.0f, 1.0f);
+    return (dir == 1) ? (1.0f - t) : t;
+}
 
 struct UiTextAlign {
     CTTextAlignment horiz = kCTTextAlignmentCenter;
@@ -1753,6 +1765,10 @@ int main(int argc, char** argv) {
         std::vector<UiHitEntry> ui_hits;
         const proscenia::NativeAssetObject* active_slider_comp = nullptr;
         proscenia::Rect active_slider_rect{};
+        int32_t active_slider_dir = 0;
+        std::vector<const proscenia::NativeAssetObject*> active_pointer_comps;
+        std::vector<const proscenia::NativeAssetObject*> auto_pointer_comps;
+        int auto_release_frame = -1;
         std::unordered_map<std::string, proscenia::Vec2> text_size_cache;
         uint64_t button_clicks = 0;
         size_t last_ui_quads = 0;
@@ -1791,10 +1807,11 @@ int main(int argc, char** argv) {
                         case NSEventTypeRightMouseDragged: {
                             const auto [mx, my_top] = update_mouse_coords(ev);
                             if (ev.type == NSEventTypeLeftMouseDragged && active_slider_comp &&
-                                active_slider_rect.width > 1.0f) {
-                                const float norm = std::clamp(
-                                    (mx - active_slider_rect.x) / active_slider_rect.width, 0.0f,
-                                    1.0f);
+                                ((active_slider_dir == 2 || active_slider_dir == 3)
+                                     ? (active_slider_rect.height > 1.0f)
+                                     : (active_slider_rect.width > 1.0f))) {
+                                const float norm = compute_slider_norm(
+                                    active_slider_rect, active_slider_dir, mx, my_top);
                                 err_buf[0] = '\0';
                                 (void)obj_bridge.invoke_slider_set(host, active_slider_comp, norm,
                                                                    &err);
@@ -1808,6 +1825,7 @@ int main(int argc, char** argv) {
                                 splash_active = false;
                             } else {
                                 active_slider_comp = nullptr;
+                                active_pointer_comps.clear();
                                 // In Unity ExecuteEvents, primary UGUI controls (Button/Toggle/
                                 // Dropdown/Slider) update state (e.g. Toggle.isOn) before sibling
                                 // EventTrigger / IPointerClickHandler callbacks read it.
@@ -1825,9 +1843,11 @@ int main(int argc, char** argv) {
                                         proscenia::Rect primary_rc = rc;
                                         proscenia::Rect primary_vrc = it->value_rect;
                                         bool primary_slider = false;
+                                        int32_t primary_sdir = 0;
                                         if (!it->is_pointer_only) {
                                             primary_comp = it->btn_comp;
                                             primary_slider = it->is_slider;
+                                            primary_sdir = it->slider_dir;
                                         } else if (hit_go) {
                                             for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
                                                 if (!it2->btn_comp ||
@@ -1843,6 +1863,7 @@ int main(int argc, char** argv) {
                                                         primary_rc = r2;
                                                         primary_vrc = it2->value_rect;
                                                         primary_slider = it2->is_slider;
+                                                        primary_sdir = it2->slider_dir;
                                                         break;
                                                     }
                                                 }
@@ -1854,11 +1875,15 @@ int main(int argc, char** argv) {
                                             if (primary_slider) {
                                                 active_slider_comp = primary_comp;
                                                 active_slider_rect = primary_vrc;
-                                                if (active_slider_rect.width > 1.0f) {
-                                                    const float vnorm = std::clamp(
-                                                        (mx - active_slider_rect.x) /
-                                                            active_slider_rect.width,
-                                                        0.0f, 1.0f);
+                                                active_slider_dir = primary_sdir;
+                                                const bool has_span =
+                                                    (primary_sdir == 2 || primary_sdir == 3)
+                                                        ? (active_slider_rect.height > 1.0f)
+                                                        : (active_slider_rect.width > 1.0f);
+                                                if (has_span) {
+                                                    const float vnorm = compute_slider_norm(
+                                                        active_slider_rect, primary_sdir, mx,
+                                                        my_top);
                                                     ok = obj_bridge.invoke_slider_set(
                                                         host, primary_comp, vnorm, &err);
                                                 }
@@ -1879,18 +1904,36 @@ int main(int argc, char** argv) {
                                                     }
                                                     err_buf[0] = '\0';
                                                     (void)obj_bridge.invoke_pointer_handler(
-                                                        host, sib, &err);
+                                                        host, sib, &err, 0x3u);
+                                                    active_pointer_comps.push_back(sib);
                                                 }
+                                            }
+                                            break;
+                                        }
+                                        if (hit_go) {
+                                            for (const auto* sib : hit_go->components) {
+                                                if (!sib || !sib->enabled ||
+                                                    !sib->is_pointer_handler) {
+                                                    continue;
+                                                }
+                                                err_buf[0] = '\0';
+                                                const bool ok = obj_bridge.invoke_pointer_handler(
+                                                    host, sib, &err, 0x3u);
+                                                active_pointer_comps.push_back(sib);
+                                                ++button_clicks;
+                                                std::printf("[UI] Pointer.Down name=\"%s\" ok=%d %s\n",
+                                                            it->name.c_str(), ok ? 1 : 0, err_buf);
                                             }
                                             break;
                                         }
                                         err_buf[0] = '\0';
                                         const bool ok = obj_bridge.invoke_pointer_handler(
-                                            host, it->btn_comp, &err);
+                                            host, it->btn_comp, &err, 0x3u);
+                                        active_pointer_comps.push_back(it->btn_comp);
                                         ++button_clicks;
-                                        std::printf("[UI] Pointer.Click name=\"%s\" ok=%d %s\n",
+                                        std::printf("[UI] Pointer.Down name=\"%s\" ok=%d %s\n",
                                                     it->name.c_str(), ok ? 1 : 0, err_buf);
-                                        continue;
+                                        break;
                                     }
                                 }
                             }
@@ -1900,6 +1943,19 @@ int main(int argc, char** argv) {
                             active_slider_comp = nullptr;
                             (void)update_mouse_coords(ev);
                             obj_bridge.set_mouse_button(0, false);
+                            for (const auto* pc : active_pointer_comps) {
+                                bool still_live = false;
+                                for (const auto& h : ui_hits) {
+                                    if (h.btn_comp == pc) {
+                                        still_live = true;
+                                        break;
+                                    }
+                                }
+                                if (!still_live) continue;
+                                err_buf[0] = '\0';
+                                (void)obj_bridge.invoke_pointer_handler(host, pc, &err, 0xCu);
+                            }
+                            active_pointer_comps.clear();
                             break;
                         case NSEventTypeRightMouseDown:
                             (void)update_mouse_coords(ev);
@@ -1950,8 +2006,138 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                if (auto_release_frame >= 0 && frame_idx == auto_release_frame) {
+                    auto_release_frame = -1;
+                    obj_bridge.set_mouse_button(0, false);
+                    for (const auto* pc : auto_pointer_comps) {
+                        bool still_live = false;
+                        for (const auto& h : ui_hits) {
+                            if (h.btn_comp == pc) {
+                                still_live = true;
+                                break;
+                            }
+                        }
+                        if (!still_live) continue;
+                        err_buf[0] = '\0';
+                        const bool ok = obj_bridge.invoke_pointer_handler(host, pc, &err, 0xCu);
+                        std::printf("[UI] auto Pointer.UpClick ok=%d %s\n", ok ? 1 : 0, err_buf);
+                    }
+                    auto_pointer_comps.clear();
+                }
+                if (auto_clicks.size() > 0 && !splash_active) {
+                    for (const auto& [cf, nx, ny] : auto_clicks) {
+                        if (cf == frame_idx) {
+                            const float cx = nx * static_cast<float>(cur_w);
+                            const float cy = ny * static_cast<float>(cur_h);
+                            obj_bridge.set_pointer_pos(cx, static_cast<float>(cur_h) - cy);
+                            obj_bridge.set_mouse_button(0, true);
+                            auto_pointer_comps.clear();
+                            for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
+                                const auto& rc = it->rect;
+                                if (cx >= rc.x && cx <= rc.x + rc.width && cy >= rc.y &&
+                                    cy <= rc.y + rc.height) {
+                                    if (!it->btn_comp) {
+                                        std::printf("[UI] auto Click blocked by \"%s\"\n",
+                                                    it->name.c_str());
+                                        break;
+                                    }
+                                    const auto* hit_go = it->btn_comp->owner_go;
+                                    const proscenia::NativeAssetObject* primary_comp = nullptr;
+                                    proscenia::Rect primary_vrc = it->value_rect;
+                                    bool primary_slider = false;
+                                    int32_t primary_sdir = 0;
+                                    if (!it->is_pointer_only) {
+                                        primary_comp = it->btn_comp;
+                                        primary_slider = it->is_slider;
+                                        primary_sdir = it->slider_dir;
+                                    } else if (hit_go) {
+                                        for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
+                                            if (!it2->btn_comp ||
+                                                it2->btn_comp->owner_go != hit_go) {
+                                                break;
+                                            }
+                                            if (!it2->is_pointer_only) {
+                                                const auto& r2 = it2->rect;
+                                                if (cx >= r2.x && cx <= r2.x + r2.width &&
+                                                    cy >= r2.y && cy <= r2.y + r2.height) {
+                                                    primary_comp = it2->btn_comp;
+                                                    primary_vrc = it2->value_rect;
+                                                    primary_slider = it2->is_slider;
+                                                    primary_sdir = it2->slider_dir;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (primary_comp) {
+                                        err_buf[0] = '\0';
+                                        bool ok = false;
+                                        if (primary_slider) {
+                                            const float norm = compute_slider_norm(
+                                                primary_vrc, primary_sdir, cx, cy);
+                                            ok = obj_bridge.invoke_slider_set(host, primary_comp,
+                                                                              norm, &err);
+                                        } else {
+                                            ok = obj_bridge.invoke_button_click(host, primary_comp,
+                                                                                &err);
+                                        }
+                                        ++button_clicks;
+                                        std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
+                                                    primary_slider ? "Slider.value"
+                                                                   : "Button.onClick",
+                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
+                                        if (hit_go) {
+                                            for (const auto* sib : hit_go->components) {
+                                                if (!sib || !sib->enabled ||
+                                                    !sib->is_pointer_handler) {
+                                                    continue;
+                                                }
+                                                err_buf[0] = '\0';
+                                                (void)obj_bridge.invoke_pointer_handler(
+                                                    host, sib, &err, 0x3u);
+                                                auto_pointer_comps.push_back(sib);
+                                            }
+                                        }
+                                        auto_release_frame = frame_idx + 3;
+                                        break;
+                                    }
+                                    if (hit_go) {
+                                        for (const auto* sib : hit_go->components) {
+                                            if (!sib || !sib->enabled ||
+                                                !sib->is_pointer_handler) {
+                                                continue;
+                                            }
+                                            err_buf[0] = '\0';
+                                            const bool ok = obj_bridge.invoke_pointer_handler(
+                                                host, sib, &err, 0x3u);
+                                            auto_pointer_comps.push_back(sib);
+                                            ++button_clicks;
+                                            std::printf("[UI] auto Pointer.Down name=\"%s\" ok=%d %s\n",
+                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
+                                        }
+                                        auto_release_frame = frame_idx + 3;
+                                        break;
+                                    }
+                                    err_buf[0] = '\0';
+                                    const bool ok = obj_bridge.invoke_pointer_handler(
+                                        host, it->btn_comp, &err, 0x3u);
+                                    auto_pointer_comps.push_back(it->btn_comp);
+                                    auto_release_frame = frame_idx + 3;
+                                    ++button_clicks;
+                                    std::printf("[UI] auto Pointer.Down name=\"%s\" ok=%d %s\n",
+                                                it->name.c_str(), ok ? 1 : 0, err_buf);
+                                    break;
+                                }
+                            }
+                            if (auto_pointer_comps.empty()) {
+                                auto_release_frame = frame_idx + 3;
+                            }
+                        }
+                    }
+                }
+
                 // Release LeanCLR cooperative execution lock briefly so ThreadPool async IO runs.
-                if (m_sleep != 0 && frame_idx < 30) {
+                if (m_sleep != 0 && (frame_idx < 30 || (frame_idx & 15) == 0)) {
                     proscenia_value_t ms_arg{};
                     ms_arg.kind = PROSCENIA_VAL_I32;
                     ms_arg.as.i32 = (frame_idx < 10) ? 5 : 2;
@@ -3416,6 +3602,36 @@ int main(int argc, char** argv) {
                         float scale_y = 1.0f;
                     };
                     std::vector<DeferredOverlayCanvas> deferred_overlays;
+                    size_t canvas_hits_start = 0;
+                    auto has_raycast_graphic_for_handler =
+                        [](auto&& self, const proscenia::NativeAssetObject* node, int d) -> bool {
+                        if (!node || !node->active_self || d > 2) return false;
+                        bool has_c = false;
+                        for (const auto* c : node->components) {
+                            if (!c || !c->enabled) continue;
+                            if (c->class_id == 223) has_c = true;
+                            if (d > 0 && (c->is_button || c->is_toggle || c->is_dropdown ||
+                                          c->is_slider || c->is_pointer_handler)) {
+                                return false;
+                            }
+                        }
+                        if (has_c) return false;
+                        for (const auto* c : node->components) {
+                            if (c && c->enabled && c->ui_has_graphic && c->ui_raycast_target) {
+                                return true;
+                            }
+                        }
+                        if (!node->transform) return false;
+                        for (const auto* ch : node->transform->children) {
+                            if (!ch || !ch->owner_go || ch->class_id != 224) continue;
+                            if (std::fabs(ch->local_scale.x) < 1e-4f ||
+                                std::fabs(ch->local_scale.y) < 1e-4f) {
+                                continue;
+                            }
+                            if (self(self, ch->owner_go, d + 1)) return true;
+                        }
+                        return false;
+                    };
                     const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
                     auto walk_ui = [&](auto&& fn, const proscenia::NativeAssetObject* go,
                                        const proscenia::Rect& parent_rect, float parent_alpha,
@@ -3461,6 +3677,7 @@ int main(int argc, char** argv) {
                         bool show_mask_graphic = true;
                         bool has_rect_mask_2d = false;
                         bool go_has_button = false;
+                        bool go_has_canvas = false;
                         bool cr_cull = false;
                         float cr_alpha = 1.0f;
                         proscenia::Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -3469,6 +3686,7 @@ int main(int argc, char** argv) {
 
                         for (const auto* comp : go->components) {
                             if (!comp || !comp->enabled) continue;
+                            if (comp->class_id == 223) go_has_canvas = true;
                             if (comp->class_id == 222) {
                                 cr_cull = comp->cr_cull;
                                 cr_alpha = comp->cr_alpha;
@@ -3632,7 +3850,7 @@ int main(int argc, char** argv) {
                                     const proscenia::Color hit_col =
                                         obj_bridge.read_live_ui_color(host, *comp, false, false);
                                     if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
-                                        ui_hits.push_back(UiHitEntry{nullptr, false, false,
+                                        ui_hits.push_back(UiHitEntry{nullptr, false, false, 0,
                                                                      hit_rect, hit_rect,
                                                                      go->name_utf8});
                                         break;
@@ -3680,21 +3898,38 @@ int main(int argc, char** argv) {
                                     }
                                     s_hit = intersect_rect(current_scissor(), s_hit);
                                     if (s_hit.width > 1.0f && s_hit.height > 1.0f) {
-                                        ui_hits.push_back(UiHitEntry{comp, false, true, s_hit,
-                                                                     track, go->name_utf8});
+                                        const int32_t sdir =
+                                            obj_bridge.get_slider_direction(host, *comp);
+                                        ui_hits.push_back(UiHitEntry{comp, false, true, sdir,
+                                                                     s_hit, track, go->name_utf8});
                                         ++ui_button_count;
                                     }
                                 } else if ((comp->is_button || comp->is_toggle ||
                                             comp->is_dropdown) &&
                                            eff_interact && eff_blocks && hit_rect.width > 1.0f &&
                                            hit_rect.height > 1.0f) {
-                                    ui_hits.push_back(UiHitEntry{comp, false, false, hit_rect,
+                                    ui_hits.push_back(UiHitEntry{comp, false, false, 0, hit_rect,
                                                                  hit_rect, go->name_utf8});
                                     ++ui_button_count;
                                 } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
                                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                                    ui_hits.push_back(UiHitEntry{comp, true, false, hit_rect,
-                                                                 hit_rect, go->name_utf8});
+                                    // Unity UGUI GraphicRaycaster skips non-Graphic handlers:
+                                    // Canvas roots never steal clicks, and background catch-all
+                                    // receivers (e.g. UguiBackgroundRaycastReciever) sit at the
+                                    // bottom of their Canvas below foreground buttons.
+                                    if (has_raycast_graphic_for_handler(
+                                            has_raycast_graphic_for_handler, go, 0)) {
+                                        ui_hits.push_back(UiHitEntry{comp, true, false, 0, hit_rect,
+                                                                     hit_rect, go->name_utf8});
+                                    } else if (!go_has_canvas) {
+                                        const auto ins =
+                                            ui_hits.begin() +
+                                            static_cast<std::ptrdiff_t>(
+                                                std::min(canvas_hits_start, ui_hits.size()));
+                                        ui_hits.insert(ins, UiHitEntry{comp, true, false, 0,
+                                                                       hit_rect, hit_rect,
+                                                                       go->name_utf8});
+                                    }
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {
@@ -4049,6 +4284,7 @@ int main(int argc, char** argv) {
                             }
                         }
                         pref_memo.clear();
+                        canvas_hits_start = ui_hits.size();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
                                 rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/false, false,
                                 true, ui_scale, ui_scale);
@@ -4067,93 +4303,13 @@ int main(int argc, char** argv) {
                         for (const auto& ov : deferred_overlays) {
                             ui_scale = ov.scale_x;
                             pref_memo.clear();
+                            canvas_hits_start = ui_hits.size();
                             walk_ui(walk_ui, ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks,
                                     &ov.rect, ov.rot, 1, /*dump_tree=*/false, false, true,
                                     ov.scale_x, ov.scale_y);
                         }
                     }
                     flush_ui_quads();
-                    if (auto_clicks.size() > 0 && !splash_active) {
-                        for (const auto& [cf, nx, ny] : auto_clicks) {
-                            if (cf == frame_idx) {
-                                const float cx = nx * vw;
-                                const float cy = ny * vh;
-                                for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
-                                    const auto& rc = it->rect;
-                                    if (cx >= rc.x && cx <= rc.x + rc.width && cy >= rc.y &&
-                                        cy <= rc.y + rc.height) {
-                                        if (!it->btn_comp) break;
-                                        const auto* hit_go = it->btn_comp->owner_go;
-                                        const proscenia::NativeAssetObject* primary_comp = nullptr;
-                                        proscenia::Rect primary_vrc = it->value_rect;
-                                        bool primary_slider = false;
-                                        if (!it->is_pointer_only) {
-                                            primary_comp = it->btn_comp;
-                                            primary_slider = it->is_slider;
-                                        } else if (hit_go) {
-                                            for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
-                                                if (!it2->btn_comp ||
-                                                    it2->btn_comp->owner_go != hit_go) {
-                                                    break;
-                                                }
-                                                if (!it2->is_pointer_only) {
-                                                    const auto& r2 = it2->rect;
-                                                    if (cx >= r2.x && cx <= r2.x + r2.width &&
-                                                        cy >= r2.y && cy <= r2.y + r2.height) {
-                                                        primary_comp = it2->btn_comp;
-                                                        primary_vrc = it2->value_rect;
-                                                        primary_slider = it2->is_slider;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (primary_comp) {
-                                            err_buf[0] = '\0';
-                                            bool ok = false;
-                                            if (primary_slider) {
-                                                const float norm =
-                                                    primary_vrc.width > 1.0f
-                                                        ? std::clamp((cx - primary_vrc.x) /
-                                                                         primary_vrc.width,
-                                                                     0.0f, 1.0f)
-                                                        : 0.0f;
-                                                ok = obj_bridge.invoke_slider_set(
-                                                    host, primary_comp, norm, &err);
-                                            } else {
-                                                ok = obj_bridge.invoke_button_click(
-                                                    host, primary_comp, &err);
-                                            }
-                                            ++button_clicks;
-                                            std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
-                                                        primary_slider ? "Slider.value"
-                                                                       : "Button.onClick",
-                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
-                                            if (hit_go) {
-                                                for (const auto* sib : hit_go->components) {
-                                                    if (!sib || !sib->enabled ||
-                                                        !sib->is_pointer_handler) {
-                                                        continue;
-                                                    }
-                                                    err_buf[0] = '\0';
-                                                    (void)obj_bridge.invoke_pointer_handler(
-                                                        host, sib, &err);
-                                                }
-                                            }
-                                            break;
-                                        }
-                                        err_buf[0] = '\0';
-                                        const bool ok = obj_bridge.invoke_pointer_handler(
-                                            host, it->btn_comp, &err);
-                                        ++button_clicks;
-                                        std::printf("[UI] auto Pointer.Click name=\"%s\" ok=%d %s\n",
-                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if (ui_quad_total != last_ui_quads || ui_text_count != last_ui_texts ||
                         ui_button_count != last_buttons ||
                         ui_nine_slice_count != last_nine_slices) {

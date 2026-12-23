@@ -1,0 +1,68 @@
+{
+  "protocol": 1,
+  "label": "Proscenia",
+  "scan": {
+    "match": "all",
+    "markers": [
+      "UnityPlayer.dll",
+      "MonoBleedingEdge",
+      "*_Data"
+    ]
+  },
+  "settings": {
+    "version": 1,
+    "items": [
+      {
+        "key": "width",
+        "type": "integer",
+        "title": "Render width",
+        "description": "Logical viewport width in pixels.",
+        "default": 1280,
+        "min": 320,
+        "max": 3840
+      },
+      {
+        "key": "height",
+        "type": "integer",
+        "title": "Render height",
+        "description": "Logical viewport height in pixels.",
+        "default": 720,
+        "min": 240,
+        "max": 2160
+      },
+      {
+        "key": "skip_splash",
+        "type": "boolean",
+        "title": "Skip splash screen",
+        "default": false
+      },
+      {
+        "key": "silent",
+        "type": "boolean",
+        "title": "Mute audio",
+        "default": false
+      },
+      {
+        "key": "debug_trace",
+        "type": "boolean",
+        "title": "Debug trace",
+        "default": false
+      },
+      {
+        "key": "runtime_paths",
+        "type": "card",
+        "title": "Runtime paths",
+        "description": "Optional external runtime dependencies. Proscenia does not bundle proprietary runtimes.",
+        "items": [
+          {
+            "key": "bcl_dir",
+            "type": "folder",
+            "title": "BCL directory",
+            "description": "Optional folder containing managed BCL assemblies.",
+            "default": ""
+          }
+        ]
+      }
+    ]
+  }
+}

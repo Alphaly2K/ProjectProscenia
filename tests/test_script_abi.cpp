@@ -274,6 +274,121 @@ void register_script_abi_tests() {
                           host, "UnityEngine.Bindings.BindingsAllocator::Free", 1, &span_arg,
                           nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
 
+        // Verify DownloadHandlerAssetBundle creation, flags, and missing-file handling.
+        const char* missing_ab_url = "file:///tmp/proscenia_nonexistent_bundle.ab";
+        proscenia_value_t dh_create_args[3]{};
+        dh_create_args[0].kind = PROSCENIA_VAL_OBJECT;
+        dh_create_args[0].as.obj = PROSCENIA_VM_HANDLE_NULL;
+        dh_create_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        dh_create_args[1].as.utf8 = {missing_ab_url, std::strlen(missing_ab_url)};
+        dh_create_args[2].kind = PROSCENIA_VAL_U32;
+        dh_create_args[2].as.u32 = 0u;
+        proscenia_value_t dh_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.DownloadHandlerAssetBundle::Create", 3,
+                          dh_create_args, &dh_ptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(dh_ptr.kind == PROSCENIA_VAL_PTR && dh_ptr.as.ptr != nullptr);
+
+        proscenia_value_t dh_cached_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.DownloadHandlerAssetBundle::CreateCached",
+                          3, dh_create_args, &dh_cached_ptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(dh_cached_ptr.kind == PROSCENIA_VAL_PTR &&
+                         dh_cached_ptr.as.ptr != nullptr);
+
+        proscenia_value_t auto_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host,
+                          "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                          "get_autoLoadAssetBundle",
+                          1, &dh_ptr, &auto_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(auto_val.kind == PROSCENIA_VAL_BOOL && auto_val.as.b == 0);
+
+        proscenia_value_t set_auto_args[2]{dh_ptr, {}};
+        set_auto_args[1].kind = PROSCENIA_VAL_BOOL;
+        set_auto_args[1].as.b = 1;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host,
+                          "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                          "set_autoLoadAssetBundle",
+                          2, set_auto_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host,
+                          "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                          "get_autoLoadAssetBundle",
+                          1, &dh_ptr, &auto_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(auto_val.kind == PROSCENIA_VAL_BOOL && auto_val.as.b == 1);
+
+        proscenia_value_t complete_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host,
+                          "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                          "get_isDownloadComplete",
+                          1, &dh_ptr, &complete_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(complete_val.kind == PROSCENIA_VAL_BOOL && complete_val.as.b == 0);
+
+        proscenia_value_t uwr_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.UnityWebRequest::Create", 0, nullptr,
+                          &uwr_ptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(uwr_ptr.kind == PROSCENIA_VAL_PTR && uwr_ptr.as.ptr != nullptr);
+        proscenia_value_t set_dh_args[2]{uwr_ptr, dh_ptr};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.UnityWebRequest::SetDownloadHandler", 2,
+                          set_dh_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.UnityWebRequest::BeginWebRequest", 1,
+                          &uwr_ptr, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t uwr_code{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.UnityWebRequest::GetResponseCode", 1,
+                          &uwr_ptr, &uwr_code, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(uwr_code.kind == PROSCENIA_VAL_I64 && uwr_code.as.i64 == 404);
+        proscenia_value_t uwr_ab{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Networking.DownloadHandlerAssetBundle::get_assetBundle",
+                          1, &dh_ptr, &uwr_ab, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(uwr_ab.kind == PROSCENIA_VAL_OBJECT &&
+                         uwr_ab.as.obj == PROSCENIA_VM_HANDLE_NULL);
+
+        // Verify AssetBundle LoadAssetWithSubAssets*/LoadAllAssets* icalls are registered.
+        proscenia_value_t sub_args[3]{};
+        sub_args[0].kind = PROSCENIA_VAL_OBJECT;
+        sub_args[0].as.obj = PROSCENIA_VM_HANDLE_NULL;
+        sub_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        sub_args[1].as.utf8 = {"", 0};
+        sub_args[2].kind = PROSCENIA_VAL_OBJECT;
+        sub_args[2].as.obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_value_t sub_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.AssetBundle::LoadAssetWithSubAssetsAsync_Internal", 3,
+                          sub_args, &sub_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(sub_res.kind == PROSCENIA_VAL_OBJECT &&
+                         sub_res.as.obj == PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.AssetBundle::LoadAllAssets_Internal", 2,
+                          sub_args + 1, &sub_res, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Verify Display dimension icalls used by EventSystem / PhysicsRaycaster.
+        proscenia_value_t disp_w{}, disp_h{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Display::get_renderingWidth",
+                                                 0, nullptr, &disp_w,
+                                                 nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Display::get_renderingHeight", 0, nullptr, &disp_h,
+                          nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(disp_w.kind == PROSCENIA_VAL_I32 && disp_w.as.i32 == 1280);
+        PROSCENIA_EXPECT(disp_h.kind == PROSCENIA_VAL_I32 && disp_h.as.i32 == 720);
+
+        proscenia_value_t preload_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioClip::get_preloadAudioData",
+                                                 0, nullptr, &preload_val,
+                                                 nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(preload_val.kind == PROSCENIA_VAL_BOOL && preload_val.as.b == 1);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.AudioSource::GetOutputDataHelper", 0, nullptr, nullptr,
+                          nullptr) == PROSCENIA_SCRIPT_OK);
+
         bridge.release_all(host);
         runtime.shutdown();
         host->vtable->destroy(host);
@@ -395,6 +510,1017 @@ void register_script_abi_tests() {
 
         bridge.release_all(host);
         runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.audio_source_add_component_and_clock", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_audio = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.AudioModule", nullptr,
+                                                           0, &asm_audio,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        proscenia_vm_class_t cls_clip = 0;
+        proscenia_vm_class_t cls_src = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_audio, "UnityEngine", "AudioClip",
+                                                       &cls_clip) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_audio, "UnityEngine",
+                                                       "AudioSource",
+                                                       &cls_src) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_method_t m_sb = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_src, "get_spatialBlend", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t*, void*) {
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_sb) == PROSCENIA_SCRIPT_OK);
+
+        // Provide m_CachedPtr and create_object_from_type hooks for the mock backend so
+        // AddComponent<AudioSource> and AudioSource/AudioClip icalls run end-to-end.
+        static std::unordered_map<proscenia_vm_object_t, void*> s_cached_ptrs;
+        static proscenia_vm_class_t s_src_cls = 0;
+        static proscenia_vm_class_t s_clip_cls = 0;
+        s_cached_ptrs.clear();
+        s_src_cls = cls_src;
+        s_clip_cls = cls_clip;
+        const auto* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t vt_copy = *orig_vt;
+        vt_copy.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void* ptr) {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) s_cached_ptrs[obj] = ptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void** out_ptr) {
+            if (!out_ptr) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            *out_ptr = nullptr;
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) {
+                if (auto it = s_cached_ptrs.find(obj); it != s_cached_ptrs.end()) {
+                    *out_ptr = it->second;
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.create_object_from_type = [](proscenia_script_host_t* h,
+                                             proscenia_vm_object_t type_obj,
+                                             proscenia_vm_object_t* out_obj,
+                                             proscenia_error_buf_t* err) {
+            return h->vtable->create_object(h, (type_obj == 2u) ? s_clip_cls : s_src_cls, out_obj,
+                                            err);
+        };
+        host->vtable = &vt_copy;
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t go_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t go_args[2]{};
+        go_args[0].kind = PROSCENIA_VAL_OBJECT;
+        go_args[0].as.obj = go_obj;
+        go_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        go_args[1].as.utf8 = {"VoiceNode", 9};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, go_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia_value_t add_args[2]{};
+        add_args[0].kind = PROSCENIA_VAL_OBJECT;
+        add_args[0].as.obj = go_obj;
+        add_args[1].kind = PROSCENIA_VAL_OBJECT;
+        add_args[1].as.obj = 1u; // AudioSource
+        proscenia_value_t src_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &src_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(src_val.kind == PROSCENIA_VAL_OBJECT &&
+                         src_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+
+        // Verify AddComponent classified AudioSource as class_id == 82 (not MonoBehaviour 114).
+        bool found_audio_source = false;
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 82) {
+                found_audio_source = true;
+                break;
+            }
+        }
+        PROSCENIA_EXPECT(found_audio_source);
+
+        // Create a native AudioClip object and initialize it as a 0.5s clip (22050 @ 44100 Hz).
+        add_args[1].as.obj = 2u; // AudioClip
+        proscenia_value_t clip_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &clip_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(clip_val.kind == PROSCENIA_VAL_OBJECT &&
+                         clip_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        proscenia_value_t init_clip[6]{};
+        init_clip[0] = clip_val;
+        init_clip[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        init_clip[1].as.utf8 = {"se_test", 7};
+        init_clip[2].kind = PROSCENIA_VAL_I32;
+        init_clip[2].as.i32 = 22050;
+        init_clip[3].kind = PROSCENIA_VAL_I32;
+        init_clip[3].as.i32 = 2;
+        init_clip[4].kind = PROSCENIA_VAL_I32;
+        init_clip[4].as.i32 = 44100;
+        init_clip[5].kind = PROSCENIA_VAL_BOOL;
+        init_clip[5].as.b = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioClip::CreateUserSound", 6, init_clip, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia_value_t set_clip_args[2]{src_val, clip_val};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::set_clip", 2,
+                                                    set_clip_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // UnPause on a stopped source must not start playback.
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::UnPause", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t playing{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 0);
+
+        // Play -> advance 0.3s -> Pause -> advance 0.5s (frozen) -> UnPause -> advance 0.25s -> done.
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Play", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.3f);
+        proscenia_value_t tval{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_time", 1,
+                                                    &src_val, &tval,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 1);
+        PROSCENIA_EXPECT_NEAR(tval.as.f32, 0.3f, 1e-4f);
+
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Pause", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.5f);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_time", 1,
+                                                    &src_val, &tval,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 0);
+        PROSCENIA_EXPECT_NEAR(tval.as.f32, 0.3f, 1e-4f);
+
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::UnPause", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.25f);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_time", 1,
+                                                    &src_val, &tval,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 0);
+        PROSCENIA_EXPECT_NEAR(tval.as.f32, 0.0f, 1e-4f);
+
+        // Looping clip wraps time instead of stopping.
+        proscenia_value_t loop_args[2]{src_val, {}};
+        loop_args[1].kind = PROSCENIA_VAL_BOOL;
+        loop_args[1].as.b = 1;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::set_loop", 2,
+                                                    loop_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Play", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.65f);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_time", 1,
+                                                    &src_val, &tval,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 1);
+        PROSCENIA_EXPECT_NEAR(tval.as.f32, 0.15f, 1e-4f);
+
+        // Zero-length non-streaming non-looping clip terminates instead of hanging.
+        loop_args[1].as.b = 0;
+        init_clip[2].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioClip::CreateUserSound", 6, init_clip, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::set_loop", 2,
+                                                    loop_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Stop", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Play", 1,
+                                                    &src_val, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.06f);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::get_isPlaying",
+                                                    1, &src_val, &playing,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(playing.as.b == 0);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.coroutine_transform_destroy_and_send_message", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        proscenia_vm_class_t cls_co = 0;
+        proscenia_vm_class_t cls_mb = 0;
+        proscenia_vm_class_t cls_en = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Coroutine",
+                                                       &cls_co) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "Game", "TestBehaviour",
+                                                       &cls_mb) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "Game", "TestEnum",
+                                                       &cls_en) == PROSCENIA_SCRIPT_OK);
+
+        struct MockState {
+            std::unordered_map<proscenia_vm_object_t, void*> cached_ptrs;
+            proscenia_vm_class_t cls_en = 0;
+            proscenia_vm_class_t cls_mb = 0;
+            proscenia_vm_object_t start_enum_obj = 0;
+            proscenia_vm_object_t named_enum_obj = 0;
+            int start_ticks = 0;
+            int named_ticks = 0;
+            int send_msg_calls = 0;
+            int on_disable_calls = 0;
+            int on_destroy_calls = 0;
+        };
+        static MockState s_st;
+        s_st = MockState{};
+        s_st.cls_en = cls_en;
+        s_st.cls_mb = cls_mb;
+
+        proscenia_vm_method_t m_tmp = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_en, "MoveNext", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t self, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t* out, void*) {
+                                 if (self == s_st.start_enum_obj) {
+                                     ++s_st.start_ticks;
+                                     out->kind = PROSCENIA_VAL_BOOL;
+                                     out->as.b = (s_st.start_ticks < 3) ? 1u : 0u;
+                                 } else if (self == s_st.named_enum_obj) {
+                                     ++s_st.named_ticks;
+                                     out->kind = PROSCENIA_VAL_BOOL;
+                                     out->as.b = 1u;
+                                 }
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_mb, "Start", 0,
+                             [](proscenia_script_host_t* h, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t* out, void*) {
+                                 proscenia_vm_object_t eo = 0;
+                                 (void)h->vtable->create_object(h, s_st.cls_en, &eo, nullptr);
+                                 s_st.start_enum_obj = eo;
+                                 out->kind = PROSCENIA_VAL_OBJECT;
+                                 out->as.obj = eo;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_mb, "RunNamed", 0,
+                             [](proscenia_script_host_t* h, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t* out, void*) {
+                                 proscenia_vm_object_t eo = 0;
+                                 (void)h->vtable->create_object(h, s_st.cls_en, &eo, nullptr);
+                                 s_st.named_enum_obj = eo;
+                                 out->kind = PROSCENIA_VAL_OBJECT;
+                                 out->as.obj = eo;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_mb, "Ping", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t*, void*) {
+                                 ++s_st.send_msg_calls;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_mb, "OnDisable", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t*, void*) {
+                                 ++s_st.on_disable_calls;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_mb, "OnDestroy", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t*, void*) {
+                                 ++s_st.on_destroy_calls;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_tmp) == PROSCENIA_SCRIPT_OK);
+
+        const auto* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t vt_copy = *orig_vt;
+        vt_copy.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void* ptr) {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) s_st.cached_ptrs[obj] = ptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void** out_ptr) {
+            if (!out_ptr) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            *out_ptr = nullptr;
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) {
+                if (auto it = s_st.cached_ptrs.find(obj); it != s_st.cached_ptrs.end()) {
+                    *out_ptr = it->second;
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.create_object_from_type = [](proscenia_script_host_t* h,
+                                             proscenia_vm_object_t /*type_obj*/,
+                                             proscenia_vm_object_t* out_obj,
+                                             proscenia_error_buf_t* err) {
+            return h->vtable->create_object(h, s_st.cls_mb, out_obj, err);
+        };
+        host->vtable = &vt_copy;
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t go_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t go_args[2]{};
+        go_args[0].kind = PROSCENIA_VAL_OBJECT;
+        go_args[0].as.obj = go_obj;
+        go_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        go_args[1].as.utf8 = {"TestGO", 6};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, go_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t add_args[2]{};
+        add_args[0].kind = PROSCENIA_VAL_OBJECT;
+        add_args[0].as.obj = go_obj;
+        add_args[1].kind = PROSCENIA_VAL_OBJECT;
+        add_args[1].as.obj = 1u;
+        proscenia_value_t mb_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &mb_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        const proscenia_vm_object_t mb_obj = mb_val.as.obj;
+
+        proscenia::NativeAssetObject* go_nat = nullptr;
+        proscenia::NativeAssetObject* tr_nat = nullptr;
+        proscenia::NativeAssetObject* mb_nat = nullptr;
+        for (const auto& up : bridge.objects()) {
+            if (!up) continue;
+            if (up->class_id == 1) go_nat = up.get();
+            else if (up->class_id == 4) tr_nat = up.get();
+            else if (up->class_id == 114) mb_nat = up.get();
+        }
+        PROSCENIA_EXPECT(go_nat != nullptr && tr_nat != nullptr && mb_nat != nullptr);
+        mb_nat->enabled = true;
+
+        // 1. IEnumerator Start() auto-starts as a coroutine and ticks across frames.
+        bridge.awaken_instantiated_behaviours(host);
+        PROSCENIA_EXPECT(s_st.start_ticks == 1);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(s_st.start_ticks == 2);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(s_st.start_ticks == 3);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(s_st.start_ticks == 3);
+
+        // 2. StartCoroutineManaged (string) + StopCoroutine (string) via ManagedSpanWrapper.
+        struct Span {
+            void* begin;
+            int32_t length;
+        };
+        const std::u16string rn_u16 = u"RunNamed";
+        Span rn_span{const_cast<char16_t*>(rn_u16.data()), static_cast<int32_t>(rn_u16.size())};
+        proscenia_value_t sc_args[2]{};
+        sc_args[0].kind = PROSCENIA_VAL_OBJECT;
+        sc_args[0].as.obj = mb_obj;
+        sc_args[1].kind = PROSCENIA_VAL_PTR;
+        sc_args[1].as.ptr = &rn_span;
+        proscenia_value_t co_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.MonoBehaviour::StartCoroutineManaged_Injected", 2,
+                             sc_args, &co_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(s_st.named_ticks == 1);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(s_st.named_ticks == 2);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.MonoBehaviour::StopCoroutine_Injected", 2, sc_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(s_st.named_ticks == 2);
+
+        // 3. Component::SendMessage_Injected delivers ManagedSpanWrapper even when disabled.
+        mb_nat->enabled = false;
+        const std::u16string ping_u16 = u"Ping";
+        Span ping_span{const_cast<char16_t*>(ping_u16.data()),
+                       static_cast<int32_t>(ping_u16.size())};
+        proscenia_value_t sm_args[2]{};
+        sm_args[0].kind = PROSCENIA_VAL_OBJECT;
+        sm_args[0].as.obj = mb_obj;
+        sm_args[1].kind = PROSCENIA_VAL_PTR;
+        sm_args[1].as.ptr = &ping_span;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Component::SendMessage_Injected", 2, sm_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(s_st.send_msg_calls == 1);
+
+        // 4. TransformDirection ignores scale; TransformVector applies scale & rotation; inverses recover input.
+        const float half = 0.78539816f; // 45 deg -> 90 deg rotation around Y
+        tr_nat->local_rotation = {0.0f, std::sin(half), 0.0f, std::cos(half)};
+        tr_nat->local_scale = {2.0f, 3.0f, 4.0f};
+        proscenia::Vec3 in_v{1.0f, 0.0f, 0.0f};
+        proscenia::Vec3 out_v{};
+        proscenia::Vec3 round_v{};
+        proscenia_value_t td_args[3]{};
+        td_args[0].kind = PROSCENIA_VAL_PTR;
+        td_args[0].as.ptr = tr_nat;
+        td_args[1].kind = PROSCENIA_VAL_PTR;
+        td_args[1].as.ptr = &in_v;
+        td_args[2].kind = PROSCENIA_VAL_PTR;
+        td_args[2].as.ptr = &out_v;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::TransformDirection_Injected", 3,
+                             td_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(out_v.x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(out_v.y, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(out_v.z, -1.0f, 1e-4f);
+        td_args[1].as.ptr = &out_v;
+        td_args[2].as.ptr = &round_v;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::InverseTransformDirection_Injected", 3,
+                             td_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(round_v.x, 1.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(round_v.z, 0.0f, 1e-4f);
+
+        td_args[1].as.ptr = &in_v;
+        td_args[2].as.ptr = &out_v;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::TransformVector_Injected", 3, td_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(out_v.x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(out_v.z, -2.0f, 1e-4f);
+        td_args[1].as.ptr = &out_v;
+        td_args[2].as.ptr = &round_v;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::InverseTransformVector_Injected", 3,
+                             td_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(round_v.x, 1.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(round_v.z, 0.0f, 1e-4f);
+
+        // 5. Object::Destroy defers component teardown and zeroes m_CachedPtr.
+        mb_nat->on_enable_called = true;
+        proscenia_value_t d_args[2]{};
+        d_args[0].kind = PROSCENIA_VAL_OBJECT;
+        d_args[0].as.obj = mb_obj;
+        d_args[1].kind = PROSCENIA_VAL_F32;
+        d_args[1].as.f32 = 0.0f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Object::Destroy", 2, d_args,
+                                                    nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(!mb_nat->destroyed);
+        PROSCENIA_EXPECT(s_st.cached_ptrs[mb_obj] != nullptr);
+        bridge.tick_coroutines(host, 0.016f);
+        PROSCENIA_EXPECT(mb_nat->destroyed);
+        PROSCENIA_EXPECT(s_st.on_disable_calls == 1);
+        PROSCENIA_EXPECT(s_st.on_destroy_calls == 1);
+        PROSCENIA_EXPECT(s_st.cached_ptrs[mb_obj] == nullptr);
+        PROSCENIA_EXPECT(go_nat->components.size() == 1u);
+
+        // DestroyImmediate runs synchronously on a second component.
+        proscenia_value_t mb2_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &mb2_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        const proscenia_vm_object_t mb2_obj = mb2_val.as.obj;
+        proscenia::NativeAssetObject* mb2_nat = nullptr;
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 114 && up.get() != mb_nat) mb2_nat = up.get();
+        }
+        PROSCENIA_EXPECT(mb2_nat != nullptr);
+        mb2_nat->on_enable_called = true;
+        proscenia_value_t di_arg{};
+        di_arg.kind = PROSCENIA_VAL_OBJECT;
+        di_arg.as.obj = mb2_obj;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Object::DestroyImmediate", 1,
+                                                    &di_arg, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(mb2_nat->destroyed);
+        PROSCENIA_EXPECT(s_st.on_disable_calls == 2);
+        PROSCENIA_EXPECT(s_st.on_destroy_calls == 2);
+        PROSCENIA_EXPECT(s_st.cached_ptrs[mb2_obj] == nullptr);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.audio_sample_and_prefab_clone_and_animator", [] {
+        const auto* desc = proscenia_mock_backend_descriptor();
+        PROSCENIA_EXPECT(desc != nullptr);
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(desc->create_host(&host, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        proscenia::RuntimeConfig cfg{};
+        cfg.forbid_jit = true;
+        PROSCENIA_EXPECT(static_cast<bool>(runtime.initialize(cfg)));
+
+        proscenia_vm_assembly_t asm_core = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_assembly_t asm_audio = PROSCENIA_VM_HANDLE_NULL;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.AudioModule", nullptr,
+                                                           0, &asm_audio,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0, cls_src = 0, cls_clip = 0, cls_anim = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_audio, "UnityEngine", "AudioSource",
+                                                       &cls_src) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_audio, "UnityEngine", "AudioClip",
+                                                       &cls_clip) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Animator",
+                                                       &cls_anim) == PROSCENIA_SCRIPT_OK);
+
+        struct MockAudioState {
+            std::unordered_map<proscenia_vm_object_t, void*> cached_ptrs;
+            std::unordered_map<proscenia_vm_object_t, std::vector<float>> arrays;
+            proscenia_vm_object_t next_arr = 9000;
+            proscenia_vm_class_t cls_src = 0;
+        };
+        static MockAudioState s_ast;
+        s_ast = MockAudioState{};
+        s_ast.cls_src = cls_src;
+
+        static proscenia_script_host_vtable_t s_vt;
+        const proscenia_script_host_vtable_t* orig_vt = host->vtable;
+        s_vt = *orig_vt;
+        s_vt.create_object_from_type = [](proscenia_script_host_t* h,
+                                          proscenia_vm_object_t type_obj,
+                                          proscenia_vm_object_t* out_obj,
+                                          proscenia_error_buf_t* err) -> proscenia_script_status_t {
+            return h->vtable->create_object(h, static_cast<proscenia_vm_class_t>(type_obj), out_obj,
+                                            err);
+        };
+        s_vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                const char* name, void* ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) s_ast.cached_ptrs[obj] = ptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        s_vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                const char* name, void** out) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0 && out) {
+                auto it = s_ast.cached_ptrs.find(obj);
+                *out = (it != s_ast.cached_ptrs.end()) ? it->second : nullptr;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        };
+        s_vt.get_array_data = [](proscenia_script_host_t*, proscenia_vm_object_t arr,
+                                 const void** out_data, size_t* out_len,
+                                 size_t* out_es) -> proscenia_script_status_t {
+            auto it = s_ast.arrays.find(arr);
+            if (it == s_ast.arrays.end()) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            *out_data = it->second.data();
+            *out_len = it->second.size();
+            *out_es = sizeof(float);
+            return PROSCENIA_SCRIPT_OK;
+        };
+        s_vt.write_array_data = [](proscenia_script_host_t*, proscenia_vm_object_t arr,
+                                   size_t elem_off, const void* src,
+                                   size_t byte_len) -> proscenia_script_status_t {
+            auto it = s_ast.arrays.find(arr);
+            if (it == s_ast.arrays.end() || elem_off > it->second.size() ||
+                byte_len > (it->second.size() - elem_off) * sizeof(float)) {
+                return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            }
+            std::memcpy(reinterpret_cast<uint8_t*>(it->second.data()) + elem_off * sizeof(float),
+                        src, byte_len);
+            return PROSCENIA_SCRIPT_OK;
+        };
+        host->vtable = &s_vt;
+
+        proscenia_vm_method_t m_sb = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_src, "get_spatialBlend", 0,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t*, void*) {
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_sb) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets("/tmp");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(static_cast<bool>(bridge.register_icalls(host, &assets, asm_core)));
+
+        // Register a 440 Hz synthetic sine sample reader callback.
+        int cb_calls = 0;
+        bridge.set_audio_sample_read_callback(
+            [&](const proscenia::NativeAssetObject&, uint64_t off, uint32_t cnt, int32_t,
+                float* out) -> bool {
+                ++cb_calls;
+                constexpr double kTwoPi = 6.283185307179586;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const double t = static_cast<double>(off + i) / 44100.0;
+                    out[i] = 0.5f * static_cast<float>(std::sin(kTwoPi * 440.0 * t));
+                }
+                return true;
+            });
+
+        // Create GameObject + AudioClip + AudioSource.
+        proscenia_vm_object_t go_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t go_arg{};
+        go_arg.kind = PROSCENIA_VAL_OBJECT;
+        go_arg.as.obj = go_obj;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 1, &go_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::NativeAssetObject* go_nat = nullptr;
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 1) go_nat = up.get();
+        }
+        PROSCENIA_EXPECT(go_nat != nullptr);
+
+        proscenia_value_t clip_add_args[2]{go_arg, {}};
+        clip_add_args[1].kind = PROSCENIA_VAL_OBJECT;
+        clip_add_args[1].as.obj = cls_clip;
+        proscenia_value_t clip_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             clip_add_args, &clip_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        const proscenia_vm_object_t clip_obj = clip_res.as.obj;
+        PROSCENIA_EXPECT(clip_obj != PROSCENIA_VM_HANDLE_NULL);
+        proscenia::NativeAssetObject* clip_nat =
+            bridge.find_native_mut(s_ast.cached_ptrs[clip_obj]);
+        PROSCENIA_EXPECT(clip_nat != nullptr);
+        if (clip_nat) clip_nat->class_id = 83;
+        const char* clip_nm = "TestVoice";
+        proscenia_value_t init_args[6]{};
+        init_args[0].kind = PROSCENIA_VAL_OBJECT;
+        init_args[0].as.obj = clip_obj;
+        init_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        init_args[1].as.utf8 = {clip_nm, std::strlen(clip_nm)};
+        init_args[2].kind = PROSCENIA_VAL_I32;
+        init_args[2].as.i32 = 44100;
+        init_args[3].kind = PROSCENIA_VAL_I32;
+        init_args[3].as.i32 = 1;
+        init_args[4].kind = PROSCENIA_VAL_I32;
+        init_args[4].as.i32 = 44100;
+        init_args[5].kind = PROSCENIA_VAL_BOOL;
+        init_args[5].as.b = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioClip::CreateUserSound",
+                                                    6, init_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_object_t src_obj = 0;
+        proscenia::NativeAssetObject* src_nat = nullptr;
+        proscenia_value_t add_args[2]{};
+        add_args[0].kind = PROSCENIA_VAL_OBJECT;
+        add_args[0].as.obj = go_obj;
+        add_args[1].kind = PROSCENIA_VAL_OBJECT;
+        add_args[1].as.obj = cls_src;
+        proscenia_value_t add_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &add_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        src_obj = add_res.as.obj;
+        PROSCENIA_EXPECT(src_obj != PROSCENIA_VM_HANDLE_NULL);
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 82 && up->owner_go == go_nat) src_nat = up.get();
+        }
+        PROSCENIA_EXPECT(src_nat != nullptr);
+
+        proscenia_value_t sc_args[2]{};
+        sc_args[0].kind = PROSCENIA_VAL_PTR;
+        sc_args[0].as.ptr = src_nat;
+        sc_args[1].kind = PROSCENIA_VAL_PTR;
+        sc_args[1].as.ptr = clip_nat;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::set_clip", 2,
+                                                    sc_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t play_arg{};
+        play_arg.kind = PROSCENIA_VAL_PTR;
+        play_arg.as.ptr = src_nat;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::Play", 1,
+                                                    &play_arg, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Managed float[] path via get_array_data + write_array_data (matches Unity 6).
+        const proscenia_vm_object_t out_arr = s_ast.next_arr++;
+        s_ast.arrays[out_arr].assign(256u, 0.0f);
+        proscenia_value_t go_out[3]{};
+        go_out[0] = play_arg;
+        go_out[1].kind = PROSCENIA_VAL_OBJECT;
+        go_out[1].as.obj = out_arr;
+        go_out[2].kind = PROSCENIA_VAL_I32;
+        go_out[2].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioSource::GetOutputDataHelper", 3, go_out,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        float peak = 0.0f;
+        for (float v : s_ast.arrays[out_arr]) peak = std::max(peak, std::fabs(v));
+        PROSCENIA_EXPECT(cb_calls == 1);
+        PROSCENIA_EXPECT(peak > 0.3f && peak < 0.6f);
+
+        // BlittableArrayWrapper path for GetSpectrumDataHelper -> nonzero FFT peak.
+        struct BlittableArr {
+            void* data;
+            int32_t size;
+            int32_t update_flags;
+        };
+        std::vector<float> spec(256u, 0.0f);
+        BlittableArr wrap{spec.data(), 256, 0};
+        proscenia_value_t sp_args[3]{};
+        sp_args[0] = play_arg;
+        sp_args[1].kind = PROSCENIA_VAL_PTR;
+        sp_args[1].as.ptr = &wrap;
+        sp_args[2].kind = PROSCENIA_VAL_I32;
+        sp_args[2].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioSource::GetSpectrumDataHelper", 3, sp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        float max_mag = 0.0f;
+        for (float v : spec) max_mag = std::max(max_mag, v);
+        PROSCENIA_EXPECT(max_mag > 0.05f);
+
+        // Muted or paused output must return all zeros.
+        proscenia_value_t mute_args[2]{play_arg, {}};
+        mute_args[1].kind = PROSCENIA_VAL_BOOL;
+        mute_args[1].as.b = 1;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioSource::set_mute", 2,
+                                                    mute_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioSource::GetOutputDataHelper", 3, go_out,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        float muted_peak = 0.0f;
+        for (float v : s_ast.arrays[out_arr]) muted_peak = std::max(muted_peak, std::fabs(v));
+        PROSCENIA_EXPECT(muted_peak == 0.0f);
+
+        // AudioClip::SetData / GetData overrides callback PCM cleanly.
+        const proscenia_vm_object_t pcm_in = s_ast.next_arr++;
+        const proscenia_vm_object_t pcm_out = s_ast.next_arr++;
+        s_ast.arrays[pcm_in] = {0.25f, -0.5f, 0.75f, -0.125f};
+        s_ast.arrays[pcm_out].assign(4u, 0.0f);
+        proscenia_value_t sd_args[3]{};
+        sd_args[0].kind = PROSCENIA_VAL_PTR;
+        sd_args[0].as.ptr = clip_nat;
+        sd_args[1].kind = PROSCENIA_VAL_OBJECT;
+        sd_args[1].as.obj = pcm_in;
+        sd_args[2].kind = PROSCENIA_VAL_I32;
+        sd_args[2].as.i32 = 0;
+        proscenia_value_t bres{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioClip::SetData", 3,
+                                                    sd_args, &bres, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bres.as.b == 1);
+        sd_args[1].as.obj = pcm_out;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.AudioClip::GetData", 3,
+                                                    sd_args, &bres, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bres.as.b == 1);
+        PROSCENIA_EXPECT(std::fabs(s_ast.arrays[pcm_out][0] - 0.25f) < 1e-5f);
+        PROSCENIA_EXPECT(std::fabs(s_ast.arrays[pcm_out][1] + 0.5f) < 1e-5f);
+        PROSCENIA_EXPECT(std::fabs(s_ast.arrays[pcm_out][2] - 0.75f) < 1e-5f);
+        PROSCENIA_EXPECT(std::fabs(s_ast.arrays[pcm_out][3] + 0.125f) < 1e-5f);
+
+        // Prefab template stays intact (is_prefab_template == true, m_CachedPtr preserved)
+        // when Internal_CloneSingle is invoked on it.
+        go_nat->is_prefab_template = true;
+        proscenia_value_t clone_arg{};
+        clone_arg.kind = PROSCENIA_VAL_OBJECT;
+        clone_arg.as.obj = go_obj;
+        proscenia_value_t clone_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Object::Internal_CloneSingle", 1, &clone_arg,
+                             &clone_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(go_nat->is_prefab_template);
+        PROSCENIA_EXPECT(!go_nat->destroyed);
+        PROSCENIA_EXPECT(s_ast.cached_ptrs[go_obj] != nullptr);
+
+        // Verify Animator control icalls are bound and execute cleanly.
+        proscenia_value_t anim_obj_args[2]{go_arg, {}};
+        anim_obj_args[1].kind = PROSCENIA_VAL_OBJECT;
+        anim_obj_args[1].as.obj = cls_anim;
+        proscenia_value_t anim_spd_args[2]{};
+        anim_spd_args[0].kind = PROSCENIA_VAL_PTR;
+        anim_spd_args[0].as.ptr = nullptr;
+        anim_spd_args[1].kind = PROSCENIA_VAL_F32;
+        anim_spd_args[1].as.f32 = 2.0f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::set_speed", 2,
+                                                    anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::CrossFade", 2,
+                                                    anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Verify UnityObjectBridge::get_slider_direction reads m_Direction and falls back cleanly.
+        {
+            static int32_t s_dir = 0;
+            static bool s_has_field = true;
+            s_vt.get_field_bytes = [](proscenia_script_host_t*, proscenia_vm_object_t,
+                                      const char* field_name, void* out_buf, size_t buf_size,
+                                      size_t* out_size) -> proscenia_script_status_t {
+                if (s_has_field && field_name && std::strcmp(field_name, "m_Direction") == 0 &&
+                    buf_size >= sizeof(int32_t)) {
+                    std::memcpy(out_buf, &s_dir, sizeof(int32_t));
+                    if (out_size) *out_size = sizeof(int32_t);
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            s_dir = 1; // RightToLeft
+            PROSCENIA_EXPECT(bridge.get_slider_direction(host, *src_nat) == 1);
+            s_dir = 2; // BottomToTop
+            PROSCENIA_EXPECT(bridge.get_slider_direction(host, *src_nat) == 2);
+            s_dir = 3; // TopToBottom
+            PROSCENIA_EXPECT(bridge.get_slider_direction(host, *src_nat) == 3);
+            s_dir = 99; // Out of enum range clamps to LeftToRight (0).
+            PROSCENIA_EXPECT(bridge.get_slider_direction(host, *src_nat) == 0);
+            s_has_field = false;
+            PROSCENIA_EXPECT(bridge.get_slider_direction(host, *src_nat) == 0);
+        }
+
+        // Verify UnityObjectBridge::read_live_ui_text honors TMP maxVisibleCharacters
+        // with UTF-8 codepoint counting and rich-text <...> tag skipping.
+        {
+            static const std::u16string s_text = u"<color=#fff>你好世界</color>";
+            static constexpr proscenia_vm_object_t kTxtObj = 77701;
+            static constexpr proscenia_vm_object_t kStrObj = 77702;
+            static constexpr proscenia_vm_class_t kTxtCls = 77711;
+            static constexpr proscenia_vm_class_t kStrCls = 77712;
+            static constexpr proscenia_vm_method_t kMGetText = 77721;
+            static constexpr proscenia_vm_method_t kMGetLen = 77722;
+            static constexpr proscenia_vm_method_t kMGetChars = 77723;
+            static constexpr proscenia_vm_method_t kMGetMvc = 77724;
+            static int32_t s_mvc = 0;
+            static bool s_has_mvc_field = true;
+            static bool s_has_mvc_getter = false;
+            static int32_t s_getter_mvc = 3;
+
+            s_vt.resolve_handle = [](proscenia_script_host_t*, proscenia_vm_gc_handle_t h,
+                                     proscenia_vm_object_t* out) -> proscenia_script_status_t {
+                if (out) *out = h;
+                return PROSCENIA_SCRIPT_OK;
+            };
+            s_vt.get_object_class = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                       proscenia_vm_class_t* out) -> proscenia_script_status_t {
+                if (!out) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+                if (obj == kTxtObj) {
+                    *out = kTxtCls;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (obj == kStrObj) {
+                    *out = kStrCls;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            s_vt.find_method = [](proscenia_script_host_t*, proscenia_vm_class_t cls,
+                                  const char* name, uint32_t argc,
+                                  proscenia_vm_method_t* out) -> proscenia_script_status_t {
+                if (!out || !name) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+                if (cls == kTxtCls && std::strcmp(name, "get_text") == 0 && argc == 0) {
+                    *out = kMGetText;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (cls == kTxtCls && std::strcmp(name, "get_maxVisibleCharacters") == 0 &&
+                    argc == 0 && s_has_mvc_getter) {
+                    *out = kMGetMvc;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (cls == kStrCls && std::strcmp(name, "get_Length") == 0 && argc == 0) {
+                    *out = kMGetLen;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (cls == kStrCls && std::strcmp(name, "get_Chars") == 0 && argc == 1) {
+                    *out = kMGetChars;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            s_vt.invoke_method = [](proscenia_script_host_t*, proscenia_vm_method_t m,
+                                    proscenia_vm_object_t, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+                if (!out_res) return PROSCENIA_SCRIPT_OK;
+                if (m == kMGetText) {
+                    out_res->kind = PROSCENIA_VAL_OBJECT;
+                    out_res->as.obj = kStrObj;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (m == kMGetLen) {
+                    out_res->kind = PROSCENIA_VAL_I32;
+                    out_res->as.i32 = static_cast<int32_t>(s_text.size());
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (m == kMGetChars && argc >= 1) {
+                    const size_t idx = static_cast<size_t>(argv[0].as.i32);
+                    out_res->kind = PROSCENIA_VAL_I32;
+                    out_res->as.i32 =
+                        idx < s_text.size() ? static_cast<int32_t>(s_text[idx]) : 0;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                if (m == kMGetMvc) {
+                    out_res->kind = PROSCENIA_VAL_I32;
+                    out_res->as.i32 = s_getter_mvc;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            s_vt.get_field_bytes = [](proscenia_script_host_t*, proscenia_vm_object_t,
+                                      const char* field_name, void* out_buf, size_t buf_size,
+                                      size_t* out_size) -> proscenia_script_status_t {
+                if (s_has_mvc_field && field_name &&
+                    std::strcmp(field_name, "m_maxVisibleCharacters") == 0 &&
+                    buf_size >= sizeof(int32_t)) {
+                    std::memcpy(out_buf, &s_mvc, sizeof(int32_t));
+                    if (out_size) *out_size = sizeof(int32_t);
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+
+            proscenia::NativeAssetObject txt_comp{};
+            txt_comp.gc_handle = kTxtObj;
+            txt_comp.ui_text = "fallback";
+            const std::string kFull = "<color=#fff>\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C</color>";
+
+            s_has_mvc_field = true;
+            s_has_mvc_getter = false;
+            s_mvc = 0;
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp).empty());
+
+            s_mvc = 2;
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) ==
+                             "<color=#fff>\xE4\xBD\xA0\xE5\xA5\xBD</color>");
+
+            s_mvc = 99999;
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) == kFull);
+
+            s_has_mvc_field = false;
+            s_has_mvc_getter = true;
+            s_getter_mvc = 3;
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) ==
+                             "<color=#fff>\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96</color>");
+
+            s_has_mvc_getter = false;
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) == kFull);
+        }
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
 }

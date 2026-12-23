@@ -1,0 +1,1048 @@
+#include "proscenia/engine/unity_object_bridge.hpp"
+
+#include "bridge_internal.hpp"
+
+#include "proscenia/assets/asset_bundle.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/core/log.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+namespace proscenia {
+
+using namespace bridge_detail;
+
+void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
+    auto rt_point_in_rect = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !out_res || argc < 2 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
+            argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        Vec2 sp{};
+        std::memcpy(&sp, argv[0].as.ptr, sizeof(Vec2));
+        const NativeAssetObject* rt = self->find_native(argv[1].as.ptr);
+        if (!rt || rt->class_id != 224) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        Vec4 offset{};
+        if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(&offset, argv[3].as.ptr, sizeof(Vec4));
+        }
+        std::vector<const NativeAssetObject*> chain;
+        for (const NativeAssetObject* cur = rt; cur && chain.size() < 32; cur = cur->parent) {
+            chain.push_back(cur);
+        }
+        const NativeAssetObject* root = chain.back();
+        const Vec2 root_sz = RectTransformHelper::calc_size(self, root, 0);
+        const float sw = static_cast<float>(self->screen_width_ > 0 ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : 720);
+        const float sx = (root_sz.x > 1e-3f) ? (sw / root_sz.x) : 1.0f;
+        const float sy = (root_sz.y > 1e-3f) ? (sh / root_sz.y) : 1.0f;
+        // Origin at bottom-left of screen in canvas-logical units.
+        Vec2 pivot_pos{root_sz.x * root->pivot.x, root_sz.y * root->pivot.y};
+        for (size_t i = chain.size() - 1; i > 0; --i) {
+            const NativeAssetObject* ch = chain[i - 1];
+            const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, ch);
+            pivot_pos.x += aref.x + ch->anchored_position.x;
+            pivot_pos.y += aref.y + ch->anchored_position.y;
+        }
+        const Vec2 sz = RectTransformHelper::calc_size(self, rt, 0);
+        const float min_x = (pivot_pos.x - sz.x * rt->pivot.x + offset.x) * sx;
+        const float min_y = (pivot_pos.y - sz.y * rt->pivot.y + offset.y) * sy;
+        const float max_x = (pivot_pos.x + sz.x * (1.0f - rt->pivot.x) - offset.z) * sx;
+        const float max_y = (pivot_pos.y + sz.y * (1.0f - rt->pivot.y) - offset.w) * sy;
+        out_res->as.b = (sp.x >= min_x && sp.x <= max_x && sp.y >= min_y && sp.y <= max_y) ? 1 : 0;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    struct CanvasIcallHelper {
+        static NativeAssetObject* extract_nat(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                              const proscenia_value_t& v) {
+            if (!self) return nullptr;
+            void* p = (v.kind == PROSCENIA_VAL_PTR) ? v.as.ptr : nullptr;
+            if (!p && v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL && h &&
+                h->vtable->get_field_ptr) {
+                (void)h->vtable->get_field_ptr(h, v.as.obj, "m_CachedPtr", &p);
+            }
+            return p ? self->find_native_mut(p) : nullptr;
+        }
+    };
+    auto canvas_get_sorting_order = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t ord = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                ord = nat->canvas_sorting_order;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = ord;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_sorting_order = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t*,
+                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                nat->canvas_sorting_order = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_sorting_layer_id = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t lid = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                lid = nat->canvas_sorting_layer_id;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = lid;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_sorting_layer_id = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t*,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                nat->canvas_sorting_layer_id = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_additional_shader_channels = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                                    const proscenia_value_t* argv,
+                                                    proscenia_value_t* out_res,
+                                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t ch = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                ch = nat->canvas_additional_shader_channels;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = ch;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_additional_shader_channels = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                                    const proscenia_value_t* argv, proscenia_value_t*,
+                                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                nat->canvas_additional_shader_channels = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_override_sorting = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        uint8_t ov = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                ov = nat->canvas_override_sorting ? 1u : 0u;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = ov;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_override_sorting = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t*,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                const bool val = (argv[1].kind == PROSCENIA_VAL_BOOL)
+                                     ? (argv[1].as.b != 0)
+                                     : (argv[1].as.i32 != 0);
+                nat->canvas_override_sorting = val;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_is_root = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        uint8_t is_root = 1;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0]);
+            const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
+            const auto* cur = (go && go->transform) ? go->transform->parent : nullptr;
+            for (int depth = 0; cur && depth < 64; ++depth) {
+                if (cur->owner_go) {
+                    for (const auto* c : cur->owner_go->components) {
+                        if (c && c->class_id == 223) {
+                            is_root = 0;
+                            break;
+                        }
+                    }
+                    if (!is_root) break;
+                }
+                cur = cur->parent;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = is_root;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_root = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0]);
+        if (!nat) return PROSCENIA_SCRIPT_OK;
+        const NativeAssetObject* root = nat;
+        const auto* go = (nat->class_id == 1) ? nat : nat->owner_go;
+        const auto* cur = (go && go->transform) ? go->transform->parent : nullptr;
+        for (int depth = 0; cur && depth < 64; ++depth) {
+            if (cur->owner_go) {
+                for (const auto* c : cur->owner_go->components) {
+                    if (c && c->class_id == 223) {
+                        root = c;
+                        break;
+                    }
+                }
+            }
+            cur = cur->parent;
+        }
+        if (root && root->gc_handle != PROSCENIA_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr &&
+            out_res) {
+            void* ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, root->gc_handle, &ptr) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = ptr;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    struct RectOffsetData {
+        int32_t left = 0, right = 0, top = 0, bottom = 0;
+    };
+    auto rect_offset_create = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                                 proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = new RectOffsetData{};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_destroy = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t*,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            delete static_cast<RectOffsetData*>(argv[0].as.ptr);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_l = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const int32_t v = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
+                              ? static_cast<const RectOffsetData*>(argv[0].as.ptr)->left
+                              : 0;
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_set_l = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            static_cast<RectOffsetData*>(argv[0].as.ptr)->left = argv[1].as.i32;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_r = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const int32_t v = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
+                              ? static_cast<const RectOffsetData*>(argv[0].as.ptr)->right
+                              : 0;
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_set_r = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            static_cast<RectOffsetData*>(argv[0].as.ptr)->right = argv[1].as.i32;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_t = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const int32_t v = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
+                              ? static_cast<const RectOffsetData*>(argv[0].as.ptr)->top
+                              : 0;
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_set_t = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            static_cast<RectOffsetData*>(argv[0].as.ptr)->top = argv[1].as.i32;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_b = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const int32_t v = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
+                              ? static_cast<const RectOffsetData*>(argv[0].as.ptr)->bottom
+                              : 0;
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_set_b = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            static_cast<RectOffsetData*>(argv[0].as.ptr)->bottom = argv[1].as.i32;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_h = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t v = 0;
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const auto* ro = static_cast<const RectOffsetData*>(argv[0].as.ptr);
+            v = ro->left + ro->right;
+        }
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_get_v = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t v = 0;
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const auto* ro = static_cast<const RectOffsetData*>(argv[0].as.ptr);
+            v = ro->top + ro->bottom;
+        }
+        if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = v; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rect_offset_add_rem = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t*,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 3 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr &&
+            argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, argv[1].as.ptr, sizeof(float) * 4u);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    struct GUIStyleData {
+        std::u16string raw_name;
+        int32_t font_size = 12;
+        int32_t alignment = 0;
+        RectOffsetData rect_offsets[4]{};
+        uint64_t style_states[8]{};
+    };
+    auto guistyle_create = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                              proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = new GUIStyleData{};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistyle_destroy = [](void*, proscenia_script_host_t*, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t*,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            delete static_cast<GUIStyleData*>(argv[0].as.ptr);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistyle_get_name = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
+            if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                const auto* st = static_cast<const GUIStyleData*>(argv[0].as.ptr);
+                span->begin = st->raw_name.data();
+                span->length = static_cast<int32_t>(st->raw_name.size());
+            } else {
+                span->begin = nullptr;
+                span->length = 0;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistyle_set_name = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            auto* st = static_cast<GUIStyleData*>(argv[0].as.ptr);
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                st->raw_name.assign(u16, u16 + static_cast<size_t>(span->length));
+            } else {
+                st->raw_name.clear();
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistyle_get_ro_ptr = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        void* p = nullptr;
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* st = static_cast<GUIStyleData*>(argv[0].as.ptr);
+            const int32_t idx = (argv[1].as.i32 >= 0 && argv[1].as.i32 < 4) ? argv[1].as.i32 : 0;
+            p = &st->rect_offsets[idx];
+        }
+        if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = p; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistyle_get_ss_ptr = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        void* p = nullptr;
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* st = static_cast<GUIStyleData*>(argv[0].as.ptr);
+            const int32_t idx = (argv[1].as.i32 >= 0 && argv[1].as.i32 < 8) ? argv[1].as.i32 : 0;
+            p = &st->style_states[idx];
+        }
+        if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = p; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistylestate_init = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                                 proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = new uint64_t[4]{};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto guistylestate_cleanup = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t*,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            delete[] static_cast<uint64_t*>(argv[0].as.ptr);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto event_internal_create = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                                    proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = new uint64_t[16]{};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto event_internal_destroy = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t*,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            delete[] static_cast<uint64_t*>(argv[0].as.ptr);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_get_color = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        Color col{1.0f, 1.0f, 1.0f, 1.0f};
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                col = nat->cr_color;
+            }
+        }
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(argv[1].as.ptr, &col, sizeof(col));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC4;
+            out_res->as.v4 = {col.r, col.g, col.b, col.a};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_set_color = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            Color col{};
+            bool ok = false;
+            if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                std::memcpy(&col, argv[1].as.ptr, sizeof(Color));
+                ok = true;
+            } else if (argv[1].kind == PROSCENIA_VAL_VEC4) {
+                col = Color{argv[1].as.v4.x, argv[1].as.v4.y, argv[1].as.v4.z, argv[1].as.v4.w};
+                ok = true;
+            }
+            if (ok) {
+                if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                    nat->cr_color = col;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_set_alpha = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                if (argv[1].kind == PROSCENIA_VAL_F32) {
+                    nat->cr_alpha = std::clamp(argv[1].as.f32, 0.0f, 1.0f);
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_get_alpha = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        float a = 1.0f;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                a = nat->cr_alpha;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            out_res->as.f32 = a;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_set_cull = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                nat->cr_cull = (argv[1].as.b != 0);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_get_cull = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        uint8_t c = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                c = nat->cr_cull ? 1u : 0u;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = c;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_set_cull_transparent_mesh = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                           const proscenia_value_t* argv, proscenia_value_t*,
+                                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 2) {
+            void* cached = (argv[0].kind == PROSCENIA_VAL_PTR) ? argv[0].as.ptr : nullptr;
+            if (!cached && argv[0].kind == PROSCENIA_VAL_OBJECT && argv[0].as.obj &&
+                h->vtable->get_field_ptr) {
+                (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &cached);
+            }
+            if (auto* nat = self->find_native_mut(cached)) {
+                nat->cr_cull_transparent_mesh = (argv[1].as.b != 0);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_get_cull_transparent_mesh = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        uint8_t c = 1;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1) {
+            void* cached = (argv[0].kind == PROSCENIA_VAL_PTR) ? argv[0].as.ptr : nullptr;
+            if (!cached && argv[0].kind == PROSCENIA_VAL_OBJECT && argv[0].as.obj &&
+                h->vtable->get_field_ptr) {
+                (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &cached);
+            }
+            if (const auto* nat = self->find_native(cached)) {
+                c = nat->cr_cull_transparent_mesh ? 1u : 0u;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = c;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_one_f32 = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                             proscenia_value_t* out_res,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = 1.0f; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_display_size = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t*,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const float sz[2]{static_cast<float>(self ? self->screen_width_ : 1280),
+                              static_cast<float>(self ? self->screen_height_ : 720)};
+            std::memcpy(argv[1].as.ptr, sz, sizeof(sz));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_default_mat = [](void* ud, proscenia_script_host_t* h, uint32_t,
+                                 const proscenia_value_t*, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && h->vtable->create_object && out_res) {
+            const auto cls_mat =
+                self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Material");
+            if (cls_mat != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->create_object(h, cls_mat, &obj, out_err) == PROSCENIA_SCRIPT_OK &&
+                    obj != PROSCENIA_VM_HANDLE_NULL) {
+                    (void)self->attach_native(h, obj, 21, "DefaultCanvasMaterial");
+                    out_res->as.obj = obj;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_world_camera_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        if (self && h && argc >= 1 && out_res && h->vtable->resolve_handle) {
+            const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
+            const auto* cam = n ? n->canvas_world_camera : nullptr;
+            if (cam && cam->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, cam->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                    out_res->as.obj = obj;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_world_camera = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        if (self && h && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && out_res) {
+            const auto* n = self->find_native(argv[0].as.ptr);
+            const auto* cam = n ? n->canvas_world_camera : nullptr;
+            if (cam && cam->gc_handle != PROSCENIA_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr) {
+                void* p = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, cam->gc_handle, &p) == PROSCENIA_SCRIPT_OK) {
+                    out_res->as.ptr = p;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_world_camera = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t*,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->canvas_world_camera =
+                    (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr)
+                        ? self->find_native_mut(argv[1].as.ptr)
+                        : nullptr;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_render_mode = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.i32 = n ? n->canvas_render_mode : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_render_mode = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t*,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR) {
+            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+                n->canvas_render_mode = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_set_alpha = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                const float prev = n->canvas_alpha;
+                n->canvas_alpha = argv[1].as.f32;
+                n->canvas_alpha_touched = true;
+                static const bool trace_ui = (std::getenv("PROSCENIA_TRACE_UI") != nullptr);
+                if (trace_ui && ((prev <= 0.01f && n->canvas_alpha > 0.01f) ||
+                                 (prev > 0.01f && n->canvas_alpha <= 0.01f))) {
+                    std::fprintf(stderr, "[TRACE-CG] go=\"%s\" alpha %.2f -> %.2f\n",
+                                 n->owner_go ? n->owner_go->name_utf8.c_str() : n->name_utf8.c_str(),
+                                 prev, n->canvas_alpha);
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_get_alpha = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.f32 = n ? n->canvas_alpha : 1.0f;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_set_interact = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                const bool next = (argv[1].as.b != 0);
+                if (n->canvas_interactable != next) {
+                    n->canvas_interactable = next;
+                    if (n->owner_go && !n->is_prefab_template) {
+                        self->notify_canvas_group_changed(h, n->owner_go);
+                    }
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_get_interact = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.b = (!n || n->canvas_interactable) ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_set_blocks = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t*,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                n->canvas_blocks_raycasts = (argv[1].as.b != 0);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cg_get_blocks = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.b = (!n || n->canvas_blocks_raycasts) ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto dummy_handle_ptr = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                               proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        static uint8_t kDummyNativeObj[16] = {};
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = kDummyNativeObj;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+
+    const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
+        {"UnityEngine.CanvasRenderer::set_hasPopInstruction", tr_noop},
+        {"UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::get_hasPopInstruction", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_hasPopInstruction_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_absoluteDepth", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_absoluteDepth_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::set_cull", cr_set_cull},
+        {"UnityEngine.CanvasRenderer::set_cull_Injected", cr_set_cull},
+        {"UnityEngine.CanvasRenderer::get_cull", cr_get_cull},
+        {"UnityEngine.CanvasRenderer::get_cull_Injected", cr_get_cull},
+        {"UnityEngine.CanvasRenderer::set_cullTransparentMesh", cr_set_cull_transparent_mesh},
+        {"UnityEngine.CanvasRenderer::set_cullTransparentMesh_Injected",
+         cr_set_cull_transparent_mesh},
+        {"UnityEngine.CanvasRenderer::get_cullTransparentMesh", cr_get_cull_transparent_mesh},
+        {"UnityEngine.CanvasRenderer::get_cullTransparentMesh_Injected",
+         cr_get_cull_transparent_mesh},
+        {"UnityEngine.CanvasRenderer::Clear", tr_noop},
+        {"UnityEngine.CanvasRenderer::Clear_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetAlpha", cr_set_alpha},
+        {"UnityEngine.CanvasRenderer::SetAlpha_Injected", cr_set_alpha},
+        {"UnityEngine.CanvasRenderer::GetAlpha", cr_get_alpha},
+        {"UnityEngine.CanvasRenderer::GetAlpha_Injected", cr_get_alpha},
+        {"UnityEngine.CanvasRenderer::SetColor", cr_set_color},
+        {"UnityEngine.CanvasRenderer::SetColor_Injected", cr_set_color},
+        {"UnityEngine.CanvasRenderer::GetColor", cr_get_color},
+        {"UnityEngine.CanvasRenderer::GetColor_Injected", cr_get_color},
+        {"UnityEngine.CanvasRenderer::SetMaterial_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetTexture_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetMesh_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::EnableRectClipping_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::DisableRectClipping_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::get_hasRectClipping_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_materialCount", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_materialCount_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::set_materialCount", tr_noop},
+        {"UnityEngine.CanvasRenderer::set_materialCount_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::GetMaterial", canvas_null_ptr},
+        {"UnityEngine.CanvasRenderer::GetMaterial_Injected", canvas_null_ptr},
+        {"UnityEngine.CanvasRenderer::get_popMaterialCount", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_popMaterialCount_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::set_popMaterialCount", tr_noop},
+        {"UnityEngine.CanvasRenderer::set_popMaterialCount_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetPopMaterial", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetPopMaterial_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::GetPopMaterial", canvas_null_ptr},
+        {"UnityEngine.CanvasRenderer::GetPopMaterial_Injected", canvas_null_ptr},
+        {"UnityEngine.CanvasRenderer::SetMaterial", tr_noop},
+        {"UnityEngine.Canvas::get_targetDisplay", cam_zero_i32},
+        {"UnityEngine.Canvas::get_targetDisplay_Injected", cam_zero_i32},
+        {"UnityEngine.Canvas::get_worldCamera", canvas_get_world_camera_obj},
+        {"UnityEngine.Canvas::get_worldCamera_Injected", canvas_get_world_camera},
+        {"UnityEngine.Canvas::set_worldCamera_Injected", canvas_set_world_camera},
+        {"UnityEngine.Canvas::get_renderMode", canvas_get_render_mode},
+        {"UnityEngine.Canvas::get_renderMode_Injected", canvas_get_render_mode},
+        {"UnityEngine.Canvas::set_renderMode_Injected", canvas_set_render_mode},
+        {"UnityEngine.Canvas::get_sortingOrder", canvas_get_sorting_order},
+        {"UnityEngine.Canvas::get_sortingOrder_Injected", canvas_get_sorting_order},
+        {"UnityEngine.Canvas::set_sortingOrder", canvas_set_sorting_order},
+        {"UnityEngine.Canvas::set_sortingOrder_Injected", canvas_set_sorting_order},
+        {"UnityEngine.Canvas::get_sortingLayerID", canvas_get_sorting_layer_id},
+        {"UnityEngine.Canvas::get_sortingLayerID_Injected", canvas_get_sorting_layer_id},
+        {"UnityEngine.Canvas::set_sortingLayerID", canvas_set_sorting_layer_id},
+        {"UnityEngine.Canvas::set_sortingLayerID_Injected", canvas_set_sorting_layer_id},
+        {"UnityEngine.Canvas::get_additionalShaderChannels", canvas_get_additional_shader_channels},
+        {"UnityEngine.Canvas::get_additionalShaderChannels_Injected",
+         canvas_get_additional_shader_channels},
+        {"UnityEngine.Canvas::set_additionalShaderChannels", canvas_set_additional_shader_channels},
+        {"UnityEngine.Canvas::set_additionalShaderChannels_Injected",
+         canvas_set_additional_shader_channels},
+        {"UnityEngine.Canvas::get_targetDisplay", cam_zero_i32},
+        {"UnityEngine.Canvas::get_targetDisplay_Injected", cam_zero_i32},
+        {"UnityEngine.Canvas::get_overrideSorting", canvas_get_override_sorting},
+        {"UnityEngine.Canvas::get_overrideSorting_Injected", canvas_get_override_sorting},
+        {"UnityEngine.Canvas::set_overrideSorting", canvas_set_override_sorting},
+        {"UnityEngine.Canvas::set_overrideSorting_Injected", canvas_set_override_sorting},
+        {"UnityEngine.Canvas::get_pixelPerfect_Injected", app_get_is_editor},
+        {"UnityEngine.Canvas::set_pixelPerfect_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_planeDistance_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::set_planeDistance_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_scaleFactor", canvas_one_f32},
+        {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::set_scaleFactor", tr_noop},
+        {"UnityEngine.Canvas::set_scaleFactor_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_one_f32},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::set_referencePixelsPerUnit", tr_noop},
+        {"UnityEngine.Canvas::set_referencePixelsPerUnit_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_isRootCanvas", canvas_get_is_root},
+        {"UnityEngine.Canvas::get_isRootCanvas_Injected", canvas_get_is_root},
+        {"UnityEngine.Canvas::get_rootCanvas", canvas_get_root},
+        {"UnityEngine.Canvas::get_rootCanvas_Injected", canvas_get_root},
+        {"UnityEngine.Canvas::get_renderingDisplaySize_Injected", canvas_display_size},
+        {"UnityEngine.Canvas::GetDefaultCanvasMaterial", canvas_default_mat},
+        {"UnityEngine.Canvas::GetETC1SupportedCanvasMaterial", canvas_default_mat},
+        {"UnityEngine.Canvas::ForceUpdateCanvases", tr_noop},
+        {"UnityEngine.CanvasGroup::get_alpha", cg_get_alpha},
+        {"UnityEngine.CanvasGroup::get_alpha_Injected", cg_get_alpha},
+        {"UnityEngine.CanvasGroup::set_alpha", cg_set_alpha},
+        {"UnityEngine.CanvasGroup::set_alpha_Injected", cg_set_alpha},
+        {"UnityEngine.CanvasGroup::get_interactable", cg_get_interact},
+        {"UnityEngine.CanvasGroup::get_interactable_Injected", cg_get_interact},
+        {"UnityEngine.CanvasGroup::set_interactable", cg_set_interact},
+        {"UnityEngine.CanvasGroup::set_interactable_Injected", cg_set_interact},
+        {"UnityEngine.CanvasGroup::get_blocksRaycasts", cg_get_blocks},
+        {"UnityEngine.CanvasGroup::get_blocksRaycasts_Injected", cg_get_blocks},
+        {"UnityEngine.CanvasGroup::set_blocksRaycasts", cg_set_blocks},
+        {"UnityEngine.CanvasGroup::set_blocksRaycasts_Injected", cg_set_blocks},
+        {"UnityEngine.CanvasGroup::get_ignoreParentGroups", app_get_is_editor},
+        {"UnityEngine.CanvasGroup::get_ignoreParentGroups_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasGroup::set_ignoreParentGroups", tr_noop},
+        {"UnityEngine.CanvasGroup::set_ignoreParentGroups_Injected", tr_noop},
+        {"UnityEngine.RectTransformUtility::PointInRectangle", rt_point_in_rect},
+        {"UnityEngine.RectTransformUtility::PointInRectangle_Injected", rt_point_in_rect},
+        {"UnityEngine.RectOffset::InternalCreate", rect_offset_create},
+        {"UnityEngine.RectOffset::InternalDestroy", rect_offset_destroy},
+        {"UnityEngine.RectOffset::get_left_Injected", rect_offset_get_l},
+        {"UnityEngine.RectOffset::set_left_Injected", rect_offset_set_l},
+        {"UnityEngine.RectOffset::get_right_Injected", rect_offset_get_r},
+        {"UnityEngine.RectOffset::set_right_Injected", rect_offset_set_r},
+        {"UnityEngine.RectOffset::get_top_Injected", rect_offset_get_t},
+        {"UnityEngine.RectOffset::set_top_Injected", rect_offset_set_t},
+        {"UnityEngine.RectOffset::get_bottom_Injected", rect_offset_get_b},
+        {"UnityEngine.RectOffset::set_bottom_Injected", rect_offset_set_b},
+        {"UnityEngine.RectOffset::get_horizontal_Injected", rect_offset_get_h},
+        {"UnityEngine.RectOffset::get_vertical_Injected", rect_offset_get_v},
+        {"UnityEngine.RectOffset::Add_Injected", rect_offset_add_rem},
+        {"UnityEngine.RectOffset::Remove_Injected", rect_offset_add_rem},
+        {"UnityEngine.Event::Internal_Create", event_internal_create},
+        {"UnityEngine.Event::Internal_Destroy", event_internal_destroy},
+        {"UnityEngine.Event::CopyFromPtr_Injected", tr_noop},
+        {"UnityEngine.Event::get_type_Injected", cam_zero_i32},
+        {"UnityEngine.Event::GetEventCount", cam_zero_i32},
+        {"UnityEngine.Event::PopEvent_Injected", app_get_is_editor},
+        {"UnityEngine.Event::Internal_Use", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_Create", guistyle_create},
+        {"UnityEngine.GUIStyle::Internal_Destroy", guistyle_destroy},
+        {"UnityEngine.GUIStyle::Internal_Copy_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_rawName_Injected", guistyle_get_name},
+        {"UnityEngine.GUIStyle::set_rawName_Injected", guistyle_set_name},
+        {"UnityEngine.GUIStyle::get_fontSize_Injected", cam_zero_i32},
+        {"UnityEngine.GUIStyle::set_fontSize_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_alignment_Injected", cam_zero_i32},
+        {"UnityEngine.GUIStyle::set_alignment_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::set_wordWrap_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_wordWrap_Injected", app_get_is_editor},
+        {"UnityEngine.GUIStyle::set_richText_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_richText_Injected", app_get_is_editor},
+        {"UnityEngine.GUIStyle::set_contentOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_contentOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::set_clipOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_clipOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::set_Internal_clipOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_Internal_clipOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::set_fixedWidth_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_fixedWidth_Injected", shader_zero_f32},
+        {"UnityEngine.GUIStyle::set_fixedHeight_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_fixedHeight_Injected", shader_zero_f32},
+        {"UnityEngine.GUIStyle::set_stretchWidth_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_stretchWidth_Injected", app_get_is_editor},
+        {"UnityEngine.GUIStyle::set_stretchHeight_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_stretchHeight_Injected", app_get_is_editor},
+        {"UnityEngine.GUIStyle::set_clipping_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_clipping_Injected", cam_zero_i32},
+        {"UnityEngine.GUIStyle::set_imagePosition_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_imagePosition_Injected", cam_zero_i32},
+        {"UnityEngine.GUIStyle::set_fontStyle_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_fontStyle_Injected", cam_zero_i32},
+        {"UnityEngine.GUIStyle::set_font_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_font_Injected", canvas_null_ptr},
+        {"UnityEngine.GUIStyle::set_isGizmo_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::get_isGizmo_Injected", app_get_is_editor},
+        {"UnityEngine.GUIStyle::Internal_GetCursorFlashOffset", shader_zero_f32},
+        {"UnityEngine.GUIStyle::Internal_CalcSizeWithConstraints_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_CalcMinMaxWidth_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_GetTextRectOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::SetDefaultFont_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::GetDefaultFont_Injected", canvas_null_ptr},
+        {"UnityEngine.GUIStyle::GetStyleStatePtr_Injected", guistyle_get_ss_ptr},
+        {"UnityEngine.GUIStyle::AssignStyleState_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::GetRectOffsetPtr_Injected", guistyle_get_ro_ptr},
+        {"UnityEngine.GUIStyle::AssignRectOffset_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_Draw_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_Draw2_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_CalcSize_Injected", tr_noop},
+        {"UnityEngine.GUIStyle::Internal_CalcHeight_Injected", shader_zero_f32},
+        {"UnityEngine.GUIStyleState::Init", guistylestate_init},
+        {"UnityEngine.GUIStyleState::Cleanup", guistylestate_cleanup},
+        {"UnityEngine.GUIStyleState::set_textColor_Injected", tr_noop},
+        {"UnityEngine.GUIStyleState::get_textColor_Injected", tr_noop},
+        {"UnityEngine.GUIStyleState::set_background_Injected", tr_noop},
+        {"UnityEngine.GUIStyleState::get_background_Injected", canvas_null_ptr},
+        {"UnityEngine.TextGenerator::Internal_Create", dummy_handle_ptr},
+        {"UnityEngine.TextGenerator::get_rectExtents_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memset(argv[1].as.ptr, 0, sizeof(Rect));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.TouchScreenKeyboard::get_isInPlaceEditingAllowed", app_get_is_editor},
+        {"UnityEngine.TouchScreenKeyboard::get_isSupported", app_get_is_editor},
+    };
+    for (const auto& b : bindings) {
+        out.add(b.sig, b.fn);
+    }
+}
+
+} // namespace proscenia

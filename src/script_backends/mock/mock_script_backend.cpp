@@ -504,6 +504,7 @@ const proscenia_script_host_vtable_t kMockVtable = {
     nullptr,
     nullptr,
     nullptr,
+    nullptr,
 };
 
 proscenia_script_status_t mock_create_host(proscenia_script_host_t** out_host,

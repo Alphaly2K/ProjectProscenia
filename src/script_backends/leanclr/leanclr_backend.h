@@ -44,6 +44,11 @@ void proscenia_leanclr_set_opus_decoder(const proscenia_opus_decoder_ops_t *ops)
  * or a future authenticated provider). Pass NULL to detach and report unavailable honestly. */
 void proscenia_leanclr_set_steamworks_provider(const proscenia_steamworks_provider_t *provider);
 
+/* Optional host-provided log sink for LeanCLR messages (level: 0=Debug, 1=Info, 2=Warning,
+ * 3=Error, 4=Fatal). Pass NULL to restore default stderr logging. */
+typedef void (*proscenia_leanclr_log_fn)(int32_t level, const char *message_utf8);
+void proscenia_leanclr_set_log_callback(proscenia_leanclr_log_fn fn);
+
 #ifdef __cplusplus
 }
 #endif

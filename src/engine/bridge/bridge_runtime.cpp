@@ -1,0 +1,2567 @@
+#include "proscenia/engine/unity_object_bridge.hpp"
+
+#include "bridge_internal.hpp"
+
+#include "proscenia/assets/asset_bundle.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/core/log.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+namespace proscenia {
+
+using namespace bridge_detail;
+
+UnityObjectBridge::~UnityObjectBridge() {
+    objects_.clear();
+    by_ptr_.clear();
+    by_resource_key_.clear();
+    by_asset_key_.clear();
+    assemblies_.clear();
+    classes_.clear();
+}
+
+const NativeAssetObject* UnityObjectBridge::find_native(const void* cached_ptr) const noexcept {
+    if (!cached_ptr) return nullptr;
+    auto it = by_ptr_.find(cached_ptr);
+    return it != by_ptr_.end() ? it->second : nullptr;
+}
+
+NativeAssetObject* UnityObjectBridge::find_native_mut(const void* cached_ptr) noexcept {
+    if (!cached_ptr) return nullptr;
+    auto it = by_ptr_.find(cached_ptr);
+    return it != by_ptr_.end() ? it->second : nullptr;
+}
+
+const NativeAssetObject* UnityObjectBridge::find_go_by_name(std::string_view name) const noexcept {
+    for (const auto& up : objects_) {
+        if (up && up->class_id == 1 && up->name_utf8 == name) {
+            return up.get();
+        }
+    }
+    return nullptr;
+}
+
+void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
+    if (host && host->vtable && host->vtable->release_handle) {
+        for (auto& co : coroutines_) {
+            release_coroutine_handles(host, co);
+        }
+        for (auto& op : pending_async_ops_) {
+            if (op.op_gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, op.op_gc_handle);
+            }
+        }
+        for (auto& plc : player_loop_callbacks_) {
+            if (plc.delegate_gc != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, plc.delegate_gc);
+            }
+        }
+        for (auto& [rn, vec] : ab_request_assets_) {
+            (void)rn;
+            for (auto gh : vec) {
+                if (gh != PROSCENIA_VM_HANDLE_NULL) {
+                    host->vtable->release_handle(host, gh);
+                }
+            }
+        }
+        for (auto& dh : download_handlers_) {
+            if (dh && dh->asset_bundle_gc != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, dh->asset_bundle_gc);
+                dh->asset_bundle_gc = PROSCENIA_VM_HANDLE_NULL;
+            }
+        }
+        for (auto& obj : objects_) {
+            if (obj->audio_pcm_buf_gc != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, obj->audio_pcm_buf_gc);
+                obj->audio_pcm_buf_gc = PROSCENIA_VM_HANDLE_NULL;
+                obj->audio_pcm_buf_len = 0;
+            }
+            if (obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, obj->gc_handle);
+                obj->gc_handle = PROSCENIA_VM_HANDLE_NULL;
+            }
+        }
+    }
+    player_loop_callbacks_.clear();
+    anim_clips_.clear();
+    anim_controllers_.clear();
+    animators_.clear();
+    coroutines_.clear();
+    pending_async_ops_.clear();
+    pending_video_events_.clear();
+    ab_request_assets_.clear();
+    asset_bundle_manifests_.clear();
+    asset_bundles_.clear();
+    web_request_by_ptr_.clear();
+    web_requests_.clear();
+    download_handler_by_ptr_.clear();
+    download_handlers_.clear();
+    meshes_.clear();
+    renderer_mpbs_.clear();
+    by_resource_key_.clear();
+    by_asset_key_.clear();
+    by_ptr_.clear();
+    assemblies_.clear();
+    classes_.clear();
+    objects_.clear();
+}
+
+size_t UnityObjectBridge::materialize_scene(proscenia_script_host_t* host,
+                                            const std::string& scene_file_name) {
+    if (!host || !assets_ || scene_file_name.empty()) return 0u;
+    auto sf_r = assets_->load_file(scene_file_name);
+    if (!sf_r) return 0u;
+    const auto* sf = sf_r.value();
+    size_t count = 0u;
+    char err_buf[256] = {};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    for (const auto& obj : sf->file.objects) {
+        if (obj.class_id != 1) continue;
+        auto pl_r = sf->file.object_payload(sf->raw_bytes, obj);
+        if (!pl_r) continue;
+        ResolvedAssetRef ref{sf, &obj, pl_r.value()};
+        if (auto mat = materialize_object(host, ref, &err, 0); mat && mat.value()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+const NativeAssetObject* UnityObjectBridge::find_relative_transform(
+    const NativeAssetObject* base, std::u16string_view path, bool active_only) noexcept {
+    if (!base) return nullptr;
+    const auto* cur = (base->class_id == 1) ? base->transform : base;
+    if (!cur) return nullptr;
+    if (path.empty()) return cur;
+
+    // Unity Transform.Find treats paths strictly relative to base (leading '/' does not jump to root).
+    size_t pos = 0;
+    if (path[0] == u'/') {
+        return nullptr;
+    }
+    while (pos < path.size() && cur) {
+        const size_t slash = path.find(u'/', pos);
+        const std::u16string_view seg = (slash == std::u16string_view::npos)
+                                            ? path.substr(pos)
+                                            : path.substr(pos, slash - pos);
+        pos = (slash == std::u16string_view::npos) ? path.size() : slash + 1;
+        if (seg.empty() || seg == u".") continue;
+        if (seg == u"..") {
+            cur = cur->parent;
+            continue;
+        }
+        const NativeAssetObject* next = nullptr;
+        for (const auto* ch : cur->children) {
+            if (!ch) continue;
+            const auto* go = ch->owner_go;
+            if (active_only && go && !go->active_self) continue;
+            const std::u16string& name =
+                (go && !go->name_utf16.empty()) ? go->name_utf16 : ch->name_utf16;
+            if (name == seg) {
+                next = ch;
+                break;
+            }
+        }
+        cur = next;
+    }
+    return cur;
+}
+
+void UnityObjectBridge::awaken_hierarchy_immediate(proscenia_script_host_t* host,
+                                                   NativeAssetObject* root) {
+    if (!host || !root || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    NativeAssetObject* root_go = (root->class_id == 1) ? root : root->owner_go;
+    if (!root_go) return;
+    std::vector<NativeAssetObject*> behaviours;
+    std::unordered_set<NativeAssetObject*> visited;
+    auto collect = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+        if (!go || depth > 32 || !visited.insert(go).second) return;
+        for (auto* c : go->components) {
+            if (c && c->class_id == 114 && !c->is_prefab_template &&
+                c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                behaviours.push_back(c);
+            }
+        }
+        if (go->transform) {
+            for (auto* ch : go->transform->children) {
+                if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+            }
+        }
+    };
+    collect(collect, root_go, 0);
+
+    auto invoke_phase = [&](const char* method_name, int phase) {
+        for (auto* nat : behaviours) {
+            if (!nat->owner_go || !is_go_hierarchy_active(nat->owner_go)) continue;
+            if (phase == 0 && nat->awake_called) continue;
+            if (phase == 1 && (!nat->enabled || nat->on_enable_called)) continue;
+            if (phase == 0) nat->awake_called = true;
+            else nat->on_enable_called = true;
+
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                obj == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+                cls == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls, method_name, 0u, &m) == PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char err_buf[512] = {};
+                proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+                proscenia_value_t start_ret{};
+                if (host->vtable->invoke_method(host, m, obj, 0u, nullptr,
+                                                phase == 2 ? &start_ret : nullptr,
+                                                &err) != PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Warning,
+                                std::string("Behaviour.") + method_name + " warning (" +
+                                    nat->script_full_name + "): " + err_buf);
+                } else if (phase == 2 && start_ret.kind == PROSCENIA_VAL_OBJECT &&
+                           start_ret.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                    // Per Unity MonoBehaviour.Start docs, Start() may return IEnumerator
+                    // to run automatically as a coroutine on the behaviour.
+                    proscenia_vm_class_t rcls = PROSCENIA_VM_HANDLE_NULL;
+                    proscenia_vm_method_t m_next = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->get_object_class(host, start_ret.as.obj, &rcls) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        rcls != PROSCENIA_VM_HANDLE_NULL &&
+                        host->vtable->find_method(host, rcls, "MoveNext", 0u, &m_next) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        m_next != PROSCENIA_VM_HANDLE_NULL) {
+                        (void)start_coroutine_enumerator(host, nat, start_ret.as.obj, "Start",
+                                                         nullptr);
+                    }
+                }
+            }
+        }
+    };
+    invoke_phase("Awake", 0);
+    invoke_phase("OnEnable", 1);
+}
+
+void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    if (!pending_video_events_.empty() && host->vtable->get_object_class) {
+        std::vector<PendingVideoEvent> vbatch;
+        vbatch.swap(pending_video_events_);
+        std::vector<PendingVideoEvent> next_vbatch;
+        for (auto ev : vbatch) {
+            if (!ev.native || ev.native->vp_generation != ev.generation) continue;
+            if (ev.delay_ticks > 0) {
+                --ev.delay_ticks;
+                next_vbatch.push_back(ev);
+                continue;
+            }
+            if (ev.kind == VideoEventKind::Started) {
+                ev.native->vp_time = 0.05;
+            } else if (ev.kind == VideoEventKind::LoopPointReached && !ev.native->vp_loop) {
+                ev.native->vp_time = 0.25;
+                ev.native->vp_playing = false;
+            }
+            const char* cb_name = nullptr;
+            if (ev.kind == VideoEventKind::PrepareCompleted) {
+                cb_name = "InvokePrepareCompletedCallback_Internal";
+            } else if (ev.kind == VideoEventKind::Started) {
+                cb_name = "InvokeStartedCallback_Internal";
+            } else {
+                cb_name = "InvokeLoopPointReachedCallback_Internal";
+            }
+            if (ev.native->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t vp_obj = PROSCENIA_VM_HANDLE_NULL;
+                proscenia_vm_class_t vp_cls = PROSCENIA_VM_HANDLE_NULL;
+                proscenia_vm_method_t m_cb = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->resolve_handle(host, ev.native->gc_handle, &vp_obj) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    vp_obj != PROSCENIA_VM_HANDLE_NULL &&
+                    host->vtable->get_object_class(host, vp_obj, &vp_cls) == PROSCENIA_SCRIPT_OK &&
+                    host->vtable->find_method(host, vp_cls, cb_name, 1u, &m_cb) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    m_cb != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_value_t arg{};
+                    arg.kind = PROSCENIA_VAL_OBJECT;
+                    arg.as.obj = vp_obj;
+                    char err_buf[512] = {};
+                    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+                    const auto st = host->vtable->invoke_method(host, m_cb, PROSCENIA_VM_HANDLE_NULL,
+                                                                1u, &arg, nullptr, &err);
+                    if (st != PROSCENIA_SCRIPT_OK) {
+                        log_message(LogLevel::Warning,
+                                    std::string("VideoPlayer callback ") + cb_name +
+                                        " error: " + err_buf);
+                    }
+                } else {
+                    log_message(LogLevel::Warning,
+                                std::string("VideoPlayer callback not found: ") + cb_name);
+                }
+            } else {
+                log_message(LogLevel::Warning,
+                            std::string("VideoPlayer missing gc_handle for ") + cb_name);
+            }
+            if (ev.kind == VideoEventKind::Started && ev.native->vp_playing &&
+                !ev.native->vp_loop) {
+                // Keep vp_playing true through several frames so scripts polling isPlaying
+                // reliably observe true -> false before LoopPointReached fires.
+                next_vbatch.push_back(
+                    {ev.native, VideoEventKind::LoopPointReached, ev.generation, 8});
+            }
+            if (ev.kind == VideoEventKind::PrepareCompleted && ev.native->vp_playing &&
+                !ev.native->vp_loop) {
+                next_vbatch.push_back({ev.native, VideoEventKind::Started, ev.generation, 2});
+            }
+        }
+        for (const auto& nv : next_vbatch) {
+            pending_video_events_.push_back(nv);
+        }
+    }
+    if (pending_async_ops_.empty()) {
+        return;
+    }
+    const auto cls_op = resolve_class(host, "UnityEngine.CoreModule", "UnityEngine",
+                                      "AsyncOperation");
+    proscenia_vm_method_t m_complete = PROSCENIA_VM_HANDLE_NULL;
+    if (cls_op != PROSCENIA_VM_HANDLE_NULL) {
+        (void)host->vtable->find_method(host, cls_op, "InvokeCompletionEvent", 0u, &m_complete);
+    }
+    std::vector<PendingAsyncOp> batch;
+    batch.swap(pending_async_ops_);
+    for (auto& op : batch) {
+        if (op.native && op.native->owner_go) {
+            awaken_hierarchy_immediate(host, op.native->owner_go);
+        }
+        if (op.op_gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t op_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, op.op_gc_handle, &op_obj) == PROSCENIA_SCRIPT_OK &&
+                op_obj != PROSCENIA_VM_HANDLE_NULL && m_complete != PROSCENIA_VM_HANDLE_NULL) {
+                char err_buf[512] = {};
+                proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+                const auto st =
+                    host->vtable->invoke_method(host, m_complete, op_obj, 0u, nullptr, nullptr, &err);
+                if (st != PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Error,
+                                std::string("AsyncOperation.InvokeCompletionEvent error: ") + err_buf);
+                }
+            }
+            if (host->vtable->release_handle) {
+                host->vtable->release_handle(host, op.op_gc_handle);
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::set_mouse_button(int button, bool down) noexcept {
+    if (button < 0 || button >= 5) return;
+    if (down && !input_.mouse_held[button]) {
+        input_.mouse_down[button] = true;
+        input_.any_key_down = true;
+        if (button == 0) {
+            input_.touch_down_x = input_.mouse_x;
+            input_.touch_down_y = input_.mouse_y;
+            input_.prev_mouse_x = input_.mouse_x;
+            input_.prev_mouse_y = input_.mouse_y;
+            input_.touch_moved = false;
+        }
+    } else if (!down && input_.mouse_held[button]) {
+        input_.mouse_up[button] = true;
+    }
+    input_.mouse_held[button] = down;
+}
+
+void UnityObjectBridge::set_key(int unity_keycode, bool down) noexcept {
+    if (down) {
+        if (!input_.keys_held.contains(unity_keycode)) {
+            input_.keys_down.insert(unity_keycode);
+            input_.any_key_down = true;
+        }
+        input_.keys_held.insert(unity_keycode);
+    } else {
+        if (input_.keys_held.contains(unity_keycode)) {
+            input_.keys_up.insert(unity_keycode);
+        }
+        input_.keys_held.erase(unity_keycode);
+    }
+}
+
+void UnityObjectBridge::end_input_frame() noexcept {
+    for (int i = 0; i < 5; ++i) {
+        input_.mouse_down[i] = false;
+        input_.mouse_up[i] = false;
+    }
+    input_.prev_mouse_x = input_.mouse_x;
+    input_.prev_mouse_y = input_.mouse_y;
+    input_.touch_moved = false;
+    input_.keys_down.clear();
+    input_.keys_up.clear();
+    input_.any_key_down = false;
+    input_.scroll_x = 0.0f;
+    input_.scroll_y = 0.0f;
+}
+
+void invoke_behaviour_sync_phase(proscenia_script_host_t* host, NativeAssetObject* comp,
+                                 const char* method_name) {
+    if (!host || !comp || !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method ||
+        comp->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+        cls == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls, method_name, 0u, &m) == PROSCENIA_SCRIPT_OK &&
+        m != PROSCENIA_VM_HANDLE_NULL) {
+        char err_buf[512] = {};
+        proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+        if (host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &err) !=
+            PROSCENIA_SCRIPT_OK) {
+            log_message(LogLevel::Warning, std::string("Behaviour.") + method_name + " warning (" +
+                                               comp->script_full_name + "): " + err_buf);
+        }
+    }
+}
+
+void bridge_detail::wake_go_subtree_on_activate(proscenia_script_host_t* host, NativeAssetObject* go_nat, int depth) {
+    if (!host || !go_nat || go_nat->is_prefab_template || depth > 16) return;
+    if (!go_nat->active_self) return;
+    const auto comps = go_nat->components;
+    for (auto* comp : comps) {
+        if (!comp || comp->class_id != 114 || comp->is_prefab_template) continue;
+        if (!comp->awake_called) {
+            comp->awake_called = true;
+            invoke_behaviour_sync_phase(host, comp, "Awake");
+        }
+        if (comp->enabled && !comp->on_enable_called) {
+            comp->on_enable_called = true;
+            invoke_behaviour_sync_phase(host, comp, "OnEnable");
+        }
+    }
+    if (go_nat->transform) {
+        const auto children = go_nat->transform->children;
+        for (auto* ch_tr : children) {
+            if (ch_tr && ch_tr->owner_go) {
+                wake_go_subtree_on_activate(host, ch_tr->owner_go, depth + 1);
+            }
+        }
+    }
+}
+
+void bridge_detail::disable_go_subtree_on_deactivate(proscenia_script_host_t* host, NativeAssetObject* go_nat,
+                                      int depth) {
+    if (!host || !go_nat || go_nat->is_prefab_template || depth > 16) return;
+    const auto comps = go_nat->components;
+    for (auto* comp : comps) {
+        if (!comp || comp->class_id != 114 || comp->is_prefab_template) continue;
+        if (comp->on_enable_called) {
+            comp->on_enable_called = false;
+            invoke_behaviour_sync_phase(host, comp, "OnDisable");
+        }
+    }
+    if (go_nat->transform) {
+        const auto children = go_nat->transform->children;
+        for (auto* ch_tr : children) {
+            if (ch_tr && ch_tr->owner_go && ch_tr->owner_go->active_self) {
+                disable_go_subtree_on_deactivate(host, ch_tr->owner_go, depth + 1);
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::awaken_instantiated_behaviours(proscenia_script_host_t* host) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    auto run_phase = [&](const char* method_name, int phase) {
+        const size_t n = objects_.size();
+        std::vector<NativeAssetObject*> order;
+        order.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            auto* nat = objects_[i].get();
+            if (!nat || nat->class_id != 114 || !nat->owner_go || nat->is_prefab_template ||
+                nat->destroyed || nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            order.push_back(nat);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                             return a->execution_order < b->execution_order;
+                         });
+        for (auto* nat : order) {
+            if (!nat->owner_go || !is_go_hierarchy_active(nat->owner_go)) continue;
+            if (phase == 0) {
+                if (!nat->awake_called) {
+                    nat->awake_called = true;
+                    invoke_behaviour_sync_phase(host, nat, "Awake");
+                }
+                // Match Unity's documented per-object Awake -> OnEnable pairing across
+                // Script Execution Order so lower-order behaviours run OnEnable before
+                // higher-order Awake() methods mutate their initialized state.
+                if (nat->owner_go && is_go_hierarchy_active(nat->owner_go) && nat->enabled &&
+                    !nat->on_enable_called) {
+                    nat->on_enable_called = true;
+                    invoke_behaviour_sync_phase(host, nat, "OnEnable");
+                }
+                continue;
+            }
+            if (phase == 2 && (!nat->enabled || nat->start_called)) continue;
+            nat->start_called = true;
+
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                obj == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+                cls == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls, method_name, 0u, &m) == PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char err_buf[512] = {};
+                proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+                proscenia_value_t start_ret{};
+                if (host->vtable->invoke_method(host, m, obj, 0u, nullptr,
+                                                phase == 2 ? &start_ret : nullptr,
+                                                &err) != PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Warning,
+                                std::string("Behaviour.") + method_name + " warning (" +
+                                    nat->script_full_name + "): " + err_buf);
+                } else if (phase == 2 && start_ret.kind == PROSCENIA_VAL_OBJECT &&
+                           start_ret.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                    // Per Unity MonoBehaviour.Start docs, Start() may return IEnumerator
+                    // to run automatically as a coroutine on the behaviour.
+                    proscenia_vm_class_t rcls = PROSCENIA_VM_HANDLE_NULL;
+                    proscenia_vm_method_t m_next = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->get_object_class(host, start_ret.as.obj, &rcls) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        rcls != PROSCENIA_VM_HANDLE_NULL &&
+                        host->vtable->find_method(host, rcls, "MoveNext", 0u, &m_next) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        m_next != PROSCENIA_VM_HANDLE_NULL) {
+                        (void)start_coroutine_enumerator(host, nat, start_ret.as.obj, "Start",
+                                                         nullptr);
+                    }
+                }
+            }
+        }
+    };
+    run_phase("Awake", 0);
+    run_phase("Start", 2);
+}
+
+bool UnityObjectBridge::invoke_audio_pcm_reader(proscenia_script_host_t* host,
+                                                const NativeAssetObject& clip,
+                                                uint32_t frame_count,
+                                                std::vector<float>& out_interleaved) const {
+    out_interleaved.clear();
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method || !host->vtable->create_float_array ||
+        !host->vtable->get_array_data || !host->vtable->retain_handle) {
+        return false;
+    }
+    if (!clip.audio_is_stream || clip.gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+        clip.audio_channels <= 0 || frame_count == 0u) {
+        return false;
+    }
+    proscenia_vm_object_t clip_obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, clip.gc_handle, &clip_obj) != PROSCENIA_SCRIPT_OK ||
+        clip_obj == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, clip_obj, &cls) != PROSCENIA_SCRIPT_OK ||
+        cls == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_method_t m_invoke = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls, "InvokePCMReaderCallback_Internal", 1u, &m_invoke) !=
+            PROSCENIA_SCRIPT_OK ||
+        m_invoke == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+
+    const uint32_t total_floats = frame_count * static_cast<uint32_t>(clip.audio_channels);
+    proscenia_vm_object_t arr_obj = PROSCENIA_VM_HANDLE_NULL;
+    if (clip.audio_pcm_buf_gc != PROSCENIA_VM_HANDLE_NULL && clip.audio_pcm_buf_len == total_floats) {
+        if (host->vtable->resolve_handle(host, clip.audio_pcm_buf_gc, &arr_obj) !=
+            PROSCENIA_SCRIPT_OK) {
+            arr_obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+    }
+    if (arr_obj == PROSCENIA_VM_HANDLE_NULL) {
+        if (clip.audio_pcm_buf_gc != PROSCENIA_VM_HANDLE_NULL && host->vtable->release_handle) {
+            host->vtable->release_handle(host, clip.audio_pcm_buf_gc);
+            clip.audio_pcm_buf_gc = PROSCENIA_VM_HANDLE_NULL;
+            clip.audio_pcm_buf_len = 0;
+        }
+        char err_buf[256] = {};
+        proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+        if (host->vtable->create_float_array(host, total_floats, &arr_obj, &err) !=
+                PROSCENIA_SCRIPT_OK ||
+            arr_obj == PROSCENIA_VM_HANDLE_NULL) {
+            return false;
+        }
+        proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->retain_handle(host, arr_obj, 0, &gh) == PROSCENIA_SCRIPT_OK &&
+            gh != PROSCENIA_VM_HANDLE_NULL) {
+            clip.audio_pcm_buf_gc = gh;
+            clip.audio_pcm_buf_len = total_floats;
+        }
+    }
+
+    proscenia_value_t arg{};
+    arg.kind = PROSCENIA_VAL_OBJECT;
+    arg.as.obj = arr_obj;
+    char err_buf[512] = {};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    if (host->vtable->invoke_method(host, m_invoke, clip_obj, 1u, &arg, nullptr, &err) !=
+        PROSCENIA_SCRIPT_OK) {
+        return false;
+    }
+
+    const void* raw_ptr = nullptr;
+    size_t arr_len = 0;
+    size_t elem_sz = 0;
+    if (host->vtable->get_array_data(host, arr_obj, &raw_ptr, &arr_len, &elem_sz) !=
+            PROSCENIA_SCRIPT_OK ||
+        !raw_ptr || elem_sz != sizeof(float) || arr_len == 0) {
+        return false;
+    }
+    const auto* src = static_cast<const float*>(raw_ptr);
+    out_interleaved.assign(src, src + arr_len);
+    return true;
+}
+
+void UnityObjectBridge::invoke_application_quit(proscenia_script_host_t* host) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    const size_t n = objects_.size();
+    std::vector<NativeAssetObject*> order;
+    order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        auto* nat = objects_[i].get();
+        if (!nat || nat->class_id != 114 || nat->is_prefab_template ||
+            nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+            continue;
+        }
+        order.push_back(nat);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                         return a->execution_order < b->execution_order;
+                     });
+    for (auto* nat : order) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+            obj == PROSCENIA_VM_HANDLE_NULL) {
+            continue;
+        }
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+            cls == PROSCENIA_VM_HANDLE_NULL) {
+            continue;
+        }
+        proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, "OnApplicationQuit", 0u, &m) == PROSCENIA_SCRIPT_OK &&
+            m != PROSCENIA_VM_HANDLE_NULL) {
+            char err_buf[512] = {};
+            proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+            if (host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &err) !=
+                PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Warning,
+                            "Behaviour.OnApplicationQuit warning (" + nat->script_full_name +
+                                "): " + err_buf);
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::release_coroutine_handles(proscenia_script_host_t* host,
+                                                    ActiveCoroutine& co) {
+    if (!host || !host->vtable || !host->vtable->release_handle) {
+        co.coroutine_gc = PROSCENIA_VM_HANDLE_NULL;
+        co.waiting_co_gc = PROSCENIA_VM_HANDLE_NULL;
+        co.waiting_async_gc = PROSCENIA_VM_HANDLE_NULL;
+        co.stack.clear();
+        return;
+    }
+    if (co.coroutine_gc != PROSCENIA_VM_HANDLE_NULL) {
+        host->vtable->release_handle(host, co.coroutine_gc);
+        co.coroutine_gc = PROSCENIA_VM_HANDLE_NULL;
+    }
+    if (co.waiting_co_gc != PROSCENIA_VM_HANDLE_NULL) {
+        host->vtable->release_handle(host, co.waiting_co_gc);
+        co.waiting_co_gc = PROSCENIA_VM_HANDLE_NULL;
+    }
+    if (co.waiting_async_gc != PROSCENIA_VM_HANDLE_NULL) {
+        host->vtable->release_handle(host, co.waiting_async_gc);
+        co.waiting_async_gc = PROSCENIA_VM_HANDLE_NULL;
+    }
+    for (auto gh : co.stack) {
+        if (gh != PROSCENIA_VM_HANDLE_NULL) {
+            host->vtable->release_handle(host, gh);
+        }
+    }
+    co.stack.clear();
+}
+
+void UnityObjectBridge::inspect_coroutine_yield(proscenia_script_host_t* host, size_t co_index,
+                                                proscenia_vm_object_t enum_obj,
+                                                proscenia_vm_class_t enum_cls, int depth) {
+    if (!host || !host->vtable || depth > 8 || co_index >= coroutines_.size() ||
+        coroutines_[co_index].cancelled || !host->vtable->find_method ||
+        !host->vtable->invoke_method || !host->vtable->get_object_class ||
+        !host->vtable->retain_handle) {
+        return;
+    }
+    proscenia_vm_method_t m_cur = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, enum_cls, "System.Collections.IEnumerator.get_Current", 0u,
+                                  &m_cur) != PROSCENIA_SCRIPT_OK ||
+        m_cur == PROSCENIA_VM_HANDLE_NULL) {
+        if (host->vtable->find_method(host, enum_cls, "get_Current", 0u, &m_cur) !=
+                PROSCENIA_SCRIPT_OK ||
+            m_cur == PROSCENIA_VM_HANDLE_NULL) {
+            return;
+        }
+    }
+    char ebuf[256] = {};
+    proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+    proscenia_value_t cv{};
+    if (host->vtable->invoke_method(host, m_cur, enum_obj, 0u, nullptr, &cv, &eb) !=
+            PROSCENIA_SCRIPT_OK ||
+        cv.kind != PROSCENIA_VAL_OBJECT || cv.as.obj == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    proscenia_vm_class_t ccls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, cv.as.obj, &ccls) != PROSCENIA_SCRIPT_OK ||
+        ccls == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    const proscenia_vm_class_t cls_wfs =
+        resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "WaitForSeconds");
+    if (cls_wfs != PROSCENIA_VM_HANDLE_NULL && ccls == cls_wfs && host->vtable->get_field_bytes) {
+        float secs = 0.0f;
+        size_t got = 0;
+        if (host->vtable->get_field_bytes(host, cv.as.obj, "m_Seconds", &secs, sizeof(secs),
+                                          &got) == PROSCENIA_SCRIPT_OK &&
+            got == sizeof(float) && secs > 0.0f) {
+            coroutines_[co_index].wait_timer = secs;
+        }
+        return;
+    }
+    const proscenia_vm_class_t cls_co =
+        resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "Coroutine");
+    if (cls_co != PROSCENIA_VM_HANDLE_NULL && ccls == cls_co) {
+        // Wait only if the target coroutine is still alive.
+        bool target_alive = false;
+        if (host->vtable->resolve_handle) {
+            for (size_t j = 0; j < coroutines_.size(); ++j) {
+                if (coroutines_[j].cancelled || coroutines_[j].coroutine_gc == PROSCENIA_VM_HANDLE_NULL)
+                    continue;
+                proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->resolve_handle(host, coroutines_[j].coroutine_gc, &resolved) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    resolved == cv.as.obj) {
+                    target_alive = true;
+                    break;
+                }
+            }
+        }
+        if (target_alive) {
+            proscenia_vm_gc_handle_t wgh = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->retain_handle(host, cv.as.obj, 0, &wgh) == PROSCENIA_SCRIPT_OK &&
+                wgh != PROSCENIA_VM_HANDLE_NULL) {
+                coroutines_[co_index].waiting_co_gc = wgh;
+            }
+        }
+        return;
+    }
+    proscenia_vm_method_t m_mn = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, ccls, "MoveNext", 0u, &m_mn) != PROSCENIA_SCRIPT_OK ||
+        m_mn == PROSCENIA_VM_HANDLE_NULL) {
+        // Check AsyncOperation (not an IEnumerator, polls get_isDone).
+        proscenia_vm_method_t m_done = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, ccls, "get_isDone", 0u, &m_done) == PROSCENIA_SCRIPT_OK &&
+            m_done != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_gc_handle_t agh = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->retain_handle(host, cv.as.obj, 0, &agh) != PROSCENIA_SCRIPT_OK) {
+                agh = PROSCENIA_VM_HANDLE_NULL;
+            }
+            proscenia_value_t drv{};
+            const auto dst =
+                host->vtable->invoke_method(host, m_done, cv.as.obj, 0u, nullptr, &drv, &eb);
+            if (co_index >= coroutines_.size() || coroutines_[co_index].cancelled) {
+                if (agh != PROSCENIA_VM_HANDLE_NULL && host->vtable->release_handle) {
+                    host->vtable->release_handle(host, agh);
+                }
+                return;
+            }
+            if (dst == PROSCENIA_SCRIPT_OK && drv.as.b == 0 && agh != PROSCENIA_VM_HANDLE_NULL) {
+                coroutines_[co_index].waiting_async_gc = agh;
+            } else if (agh != PROSCENIA_VM_HANDLE_NULL && host->vtable->release_handle) {
+                host->vtable->release_handle(host, agh);
+            }
+        }
+        return;
+    }
+    // Nested IEnumerator or CustomYieldInstruction (WaitUntil/WaitWhile/WaitForSecondsRealtime).
+    if (coroutines_[co_index].stack.size() >= 16u) {
+        return;
+    }
+    proscenia_vm_gc_handle_t sub_gh = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->retain_handle(host, cv.as.obj, 0, &sub_gh) != PROSCENIA_SCRIPT_OK ||
+        sub_gh == PROSCENIA_VM_HANDLE_NULL) {
+        return;
+    }
+    coroutines_[co_index].stack.push_back(sub_gh);
+    proscenia_vm_method_t m_kw = PROSCENIA_VM_HANDLE_NULL;
+    const bool is_custom_yield =
+        (host->vtable->find_method(host, ccls, "get_keepWaiting", 0u, &m_kw) == PROSCENIA_SCRIPT_OK &&
+         m_kw != PROSCENIA_VM_HANDLE_NULL);
+    // Regular nested IEnumerator starts stepping immediately (matches Unity StartCoroutine docs).
+    if (!is_custom_yield) {
+        proscenia_value_t srv{};
+        ebuf[0] = '\0';
+        const auto sst = host->vtable->invoke_method(host, m_mn, cv.as.obj, 0u, nullptr, &srv, &eb);
+        if (co_index >= coroutines_.size() || coroutines_[co_index].cancelled) {
+            return;
+        }
+        if (sst != PROSCENIA_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        std::string("Nested coroutine MoveNext warning: ") + ebuf);
+            if (!coroutines_[co_index].stack.empty()) {
+                const auto popped = coroutines_[co_index].stack.back();
+                coroutines_[co_index].stack.pop_back();
+                if (host->vtable->release_handle && popped != PROSCENIA_VM_HANDLE_NULL) {
+                    host->vtable->release_handle(host, popped);
+                }
+            }
+        } else if (srv.as.b == 0) {
+            if (!coroutines_[co_index].stack.empty()) {
+                const auto popped = coroutines_[co_index].stack.back();
+                coroutines_[co_index].stack.pop_back();
+                if (host->vtable->release_handle && popped != PROSCENIA_VM_HANDLE_NULL) {
+                    host->vtable->release_handle(host, popped);
+                }
+            }
+        } else {
+            inspect_coroutine_yield(host, co_index, cv.as.obj, ccls, depth + 1);
+        }
+    }
+}
+
+proscenia_vm_object_t UnityObjectBridge::start_coroutine_enumerator(
+    proscenia_script_host_t* host, NativeAssetObject* owner, proscenia_vm_object_t enum_obj,
+    const std::string& method_name, proscenia_error_buf_t* out_err) {
+    if (!host || !host->vtable || enum_obj == PROSCENIA_VM_HANDLE_NULL) {
+        return PROSCENIA_VM_HANDLE_NULL;
+    }
+    // Allocate UnityEngine.Coroutine handle first.
+    proscenia_vm_object_t co_obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->create_object) {
+        const auto cls_co =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "Coroutine");
+        if (cls_co != PROSCENIA_VM_HANDLE_NULL) {
+            (void)host->vtable->create_object(host, cls_co, &co_obj, out_err);
+        }
+    }
+    // Pin coroutine and enumerator across MoveNext() so GC cannot sweep them mid-step.
+    proscenia_vm_gc_handle_t co_gc = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_gc_handle_t en_gc = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->retain_handle) {
+        if (co_obj != PROSCENIA_VM_HANDLE_NULL) {
+            (void)host->vtable->retain_handle(host, co_obj, 0, &co_gc);
+        }
+        (void)host->vtable->retain_handle(host, enum_obj, 0, &en_gc);
+    }
+    // Step MoveNext() synchronously once (matches standard Unity StartCoroutine semantics).
+    bool keep_running = false;
+    proscenia_vm_class_t ecls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class && host->vtable->find_method &&
+        host->vtable->invoke_method) {
+        proscenia_vm_method_t m_next = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, enum_obj, &ecls) == PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, ecls, "MoveNext", 0u, &m_next) == PROSCENIA_SCRIPT_OK &&
+            m_next != PROSCENIA_VM_HANDLE_NULL) {
+            char ebuf[256] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            proscenia_value_t rv{};
+            const auto st =
+                host->vtable->invoke_method(host, m_next, enum_obj, 0u, nullptr, &rv, &eb);
+            if (st == PROSCENIA_SCRIPT_OK) {
+                keep_running = (rv.as.b != 0);
+            } else {
+                log_message(LogLevel::Warning,
+                            std::string("StartCoroutine.MoveNext warning: ") + ebuf);
+            }
+        }
+    }
+    if (keep_running && en_gc != PROSCENIA_VM_HANDLE_NULL) {
+        ActiveCoroutine entry{};
+        entry.owner = owner;
+        entry.method_name = method_name;
+        entry.coroutine_gc = co_gc;
+        entry.stack.push_back(en_gc);
+        const size_t new_idx = coroutines_.size();
+        coroutines_.push_back(std::move(entry));
+        if (ecls != PROSCENIA_VM_HANDLE_NULL) {
+            inspect_coroutine_yield(host, new_idx, enum_obj, ecls, 0);
+        }
+    } else if (host->vtable->release_handle) {
+        if (co_gc != PROSCENIA_VM_HANDLE_NULL) host->vtable->release_handle(host, co_gc);
+        if (en_gc != PROSCENIA_VM_HANDLE_NULL) host->vtable->release_handle(host, en_gc);
+    }
+    return co_obj;
+}
+
+void UnityObjectBridge::tick_coroutines(proscenia_script_host_t* host, float delta_seconds) {
+    if (delta_seconds > 0.0f && delta_seconds < 0.25f) {
+        last_delta_time_ = delta_seconds;
+    }
+    step_audio_sources(delta_seconds);
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    if (coroutines_.empty()) {
+        flush_pending_destroys(host, delta_seconds);
+        return;
+    }
+    const size_t n = coroutines_.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (coroutines_[i].cancelled || coroutines_[i].stack.empty()) {
+            coroutines_[i].cancelled = true;
+            continue;
+        }
+        if (coroutines_[i].owner && coroutines_[i].owner->owner_go &&
+            !is_go_hierarchy_active(coroutines_[i].owner->owner_go)) {
+            continue;
+        }
+        if (coroutines_[i].wait_timer > 0.0f) {
+            coroutines_[i].wait_timer -= (delta_seconds > 0.0f ? delta_seconds : 0.0f);
+            if (coroutines_[i].wait_timer > 0.0f) continue;
+            coroutines_[i].wait_timer = 0.0f;
+        }
+        if (coroutines_[i].waiting_co_gc != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t target_obj = PROSCENIA_VM_HANDLE_NULL;
+            bool still_alive = false;
+            if (host->vtable->resolve_handle(host, coroutines_[i].waiting_co_gc, &target_obj) ==
+                    PROSCENIA_SCRIPT_OK &&
+                target_obj != PROSCENIA_VM_HANDLE_NULL) {
+                for (size_t j = 0; j < coroutines_.size(); ++j) {
+                    if (coroutines_[j].cancelled ||
+                        coroutines_[j].coroutine_gc == PROSCENIA_VM_HANDLE_NULL) {
+                        continue;
+                    }
+                    proscenia_vm_object_t other = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->resolve_handle(host, coroutines_[j].coroutine_gc, &other) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        other == target_obj) {
+                        still_alive = true;
+                        break;
+                    }
+                }
+            }
+            if (still_alive) continue;
+            if (host->vtable->release_handle) {
+                host->vtable->release_handle(host, coroutines_[i].waiting_co_gc);
+            }
+            coroutines_[i].waiting_co_gc = PROSCENIA_VM_HANDLE_NULL;
+        }
+        if (coroutines_[i].waiting_async_gc != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t op_obj = PROSCENIA_VM_HANDLE_NULL;
+            bool done = true;
+            if (host->vtable->resolve_handle(host, coroutines_[i].waiting_async_gc, &op_obj) ==
+                    PROSCENIA_SCRIPT_OK &&
+                op_obj != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_class_t ocls = PROSCENIA_VM_HANDLE_NULL;
+                proscenia_vm_method_t m_done = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->get_object_class(host, op_obj, &ocls) == PROSCENIA_SCRIPT_OK &&
+                    host->vtable->find_method(host, ocls, "get_isDone", 0u, &m_done) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    m_done != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_value_t drv{};
+                    char ebuf[128] = {};
+                    proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                    if (host->vtable->invoke_method(host, m_done, op_obj, 0u, nullptr, &drv, &eb) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        drv.as.b == 0) {
+                        done = false;
+                    }
+                }
+            }
+            if (!done) continue;
+            if (host->vtable->release_handle) {
+                host->vtable->release_handle(host, coroutines_[i].waiting_async_gc);
+            }
+            coroutines_[i].waiting_async_gc = PROSCENIA_VM_HANDLE_NULL;
+        }
+
+        // Step the top of wait_stack; if a nested IEnumerator/CustomYieldInstruction completes,
+        // pop it and immediately resume its parent in the same frame.
+        int unwind_guard = 0;
+        while (!coroutines_[i].cancelled && !coroutines_[i].stack.empty() && unwind_guard++ < 16) {
+            const proscenia_vm_gc_handle_t top_gh = coroutines_[i].stack.back();
+            proscenia_vm_object_t enum_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, top_gh, &enum_obj) != PROSCENIA_SCRIPT_OK ||
+                enum_obj == PROSCENIA_VM_HANDLE_NULL) {
+                coroutines_[i].stack.pop_back();
+                if (host->vtable->release_handle && top_gh != PROSCENIA_VM_HANDLE_NULL) {
+                    host->vtable->release_handle(host, top_gh);
+                }
+                continue;
+            }
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_next = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, enum_obj, &cls) != PROSCENIA_SCRIPT_OK ||
+                host->vtable->find_method(host, cls, "MoveNext", 0u, &m_next) != PROSCENIA_SCRIPT_OK) {
+                coroutines_[i].stack.pop_back();
+                if (host->vtable->release_handle && top_gh != PROSCENIA_VM_HANDLE_NULL) {
+                    host->vtable->release_handle(host, top_gh);
+                }
+                continue;
+            }
+            const bool is_root = (coroutines_[i].stack.size() == 1u);
+            char ebuf[256] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            proscenia_value_t rv{};
+            const auto st =
+                host->vtable->invoke_method(host, m_next, enum_obj, 0u, nullptr, &rv, &eb);
+            if (st != PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Warning,
+                            std::string("Coroutine.MoveNext warning: ") + ebuf);
+                coroutines_[i].cancelled = true;
+                break;
+            }
+            if (rv.as.b == 0) {
+                if (!coroutines_[i].stack.empty()) {
+                    const auto popped = coroutines_[i].stack.back();
+                    coroutines_[i].stack.pop_back();
+                    if (host->vtable->release_handle && popped != PROSCENIA_VM_HANDLE_NULL) {
+                        host->vtable->release_handle(host, popped);
+                    }
+                }
+                if (is_root || coroutines_[i].stack.empty()) {
+                    coroutines_[i].cancelled = true;
+                    break;
+                }
+                // Parent resumes right away on the same frame.
+                continue;
+            }
+            // If this is a CustomYieldInstruction, leave it on the stack without inspecting Current.
+            proscenia_vm_method_t m_kw = PROSCENIA_VM_HANDLE_NULL;
+            if (!is_root &&
+                host->vtable->find_method(host, cls, "get_keepWaiting", 0u, &m_kw) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_kw != PROSCENIA_VM_HANDLE_NULL) {
+                break;
+            }
+            inspect_coroutine_yield(host, i, enum_obj, cls, 0);
+            break;
+        }
+    }
+    size_t write = 0;
+    for (size_t read = 0; read < coroutines_.size(); ++read) {
+        if (coroutines_[read].cancelled) {
+            release_coroutine_handles(host, coroutines_[read]);
+        } else {
+            if (write != read) coroutines_[write] = std::move(coroutines_[read]);
+            ++write;
+        }
+    }
+    coroutines_.resize(write);
+    flush_pending_destroys(host, delta_seconds);
+}
+
+void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
+                                              NativeAssetObject* nat) {
+    if (!nat || nat->destroyed || nat->is_prefab_template) {
+        return;
+    }
+    nat->destroyed = true;
+    auto clear_cached_ptr = [&](NativeAssetObject* target) {
+        if (!host || !host->vtable || !target || target->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+            !host->vtable->resolve_handle || !host->vtable->set_field_ptr) {
+            return;
+        }
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, target->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            (void)host->vtable->set_field_ptr(host, obj, "m_CachedPtr", nullptr);
+        }
+    };
+    if (nat->class_id == 1) {
+        nat->active_self = false;
+        if (nat->transform && nat->transform->parent) {
+            auto& siblings = nat->transform->parent->children;
+            siblings.erase(std::remove(siblings.begin(), siblings.end(), nat->transform),
+                           siblings.end());
+            nat->transform->parent = nullptr;
+        }
+        if (nat->transform) {
+            const auto children = nat->transform->children;
+            nat->transform->children.clear();
+            for (auto* ch_tr : children) {
+                if (ch_tr && ch_tr->owner_go) {
+                    destroy_native_object(host, ch_tr->owner_go);
+                }
+            }
+        }
+        const auto comps = nat->components;
+        nat->components.clear();
+        for (auto* comp : comps) {
+            if (comp && !comp->destroyed) {
+                destroy_native_object(host, comp);
+            }
+        }
+        clear_cached_ptr(nat);
+        return;
+    }
+    if (nat->class_id == 114) {
+        if (nat->on_enable_called) {
+            nat->on_enable_called = false;
+            invoke_behaviour_sync_phase(host, nat, "OnDisable");
+        }
+        invoke_behaviour_sync_phase(host, nat, "OnDestroy");
+        for (auto& co : coroutines_) {
+            if (co.owner == nat) co.cancelled = true;
+        }
+    }
+    nat->enabled = false;
+    if (nat->owner_go) {
+        auto& comps = nat->owner_go->components;
+        comps.erase(std::remove(comps.begin(), comps.end(), nat), comps.end());
+        nat->owner_go = nullptr;
+    }
+    clear_cached_ptr(nat);
+}
+
+void UnityObjectBridge::flush_pending_destroys(proscenia_script_host_t* host, float delta_seconds) {
+    if (pending_destroys_.empty()) return;
+    const float step = (delta_seconds > 0.0f) ? delta_seconds : 0.0f;
+    std::vector<PendingDestroy> batch;
+    batch.swap(pending_destroys_);
+    std::vector<PendingDestroy> remaining;
+    for (auto& item : batch) {
+        if (!item.native || item.native->destroyed) continue;
+        if (item.remaining > 0.0f) {
+            item.remaining -= step;
+            if (item.remaining > 0.0f) {
+                remaining.push_back(item);
+                continue;
+            }
+        }
+        destroy_native_object(host, item.native);
+    }
+    if (!remaining.empty()) {
+        pending_destroys_.insert(pending_destroys_.end(), remaining.begin(), remaining.end());
+    }
+}
+
+void UnityObjectBridge::notify_canvas_group_changed(proscenia_script_host_t* host,
+                                                    NativeAssetObject* root_go) {
+    if (!host || !host->vtable || !root_go || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    std::unordered_set<NativeAssetObject*> visited;
+    auto dfs = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+        if (!go || depth > 24 || !visited.insert(go).second) return;
+        for (auto* c : go->components) {
+            if (!c || c->class_id != 114 || c->is_prefab_template ||
+                c->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, c->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+                obj != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+                host->vtable->find_method(host, cls, "OnCanvasGroupChanged", 0u, &m) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char ebuf[128] = {};
+                proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                (void)host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &eb);
+            }
+        }
+        if (go->transform) {
+            for (auto* ch : go->transform->children) {
+                if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+            }
+        }
+    };
+    dfs(dfs, root_go, 0);
+}
+
+const NativeAssetObject* UnityObjectBridge::find_by_instance_id(
+    int32_t instance_id) const noexcept {
+    if (instance_id == 0) return nullptr;
+    for (const auto& up : objects_) {
+        if (up && up->instance_id == instance_id) return up.get();
+    }
+    return nullptr;
+}
+
+void UnityObjectBridge::step_audio_sources(float dt) noexcept {
+    if (dt <= 0.0f) return;
+    for (auto& up : objects_) {
+        if (!up || up->class_id != 82 || !up->audio_playing || up->audio_paused) continue;
+        const auto* clip = up->bound_clip;
+        if (!clip) {
+            up->audio_playing = false;
+            up->audio_time = 0.0f;
+            continue;
+        }
+        const float pitch = up->audio_pitch > 0.0f ? up->audio_pitch : 0.0f;
+        if (clip->audio_length > 0.0f) {
+            up->audio_time += dt * pitch;
+            if (up->audio_time >= clip->audio_length) {
+                if (up->audio_loop) {
+                    up->audio_time = std::fmod(up->audio_time, clip->audio_length);
+                } else {
+                    up->audio_playing = false;
+                    up->audio_paused = false;
+                    up->audio_time = 0.0f;
+                }
+            }
+        } else if (!clip->audio_is_stream && !up->audio_loop) {
+            up->audio_time += dt;
+            if (up->audio_time >= 0.05f) {
+                up->audio_playing = false;
+                up->audio_paused = false;
+                up->audio_time = 0.0f;
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) {
+    if (!host || !host->vtable || animators_.empty() || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    struct RawAnimStateInfo {
+        int32_t m_Name = 0;
+        int32_t m_Path = 0;
+        float m_NormalizedTime = 0.0f;
+        float m_Length = 0.0f;
+        float m_Speed = 1.0f;
+        float m_SpeedMultiplier = 1.0f;
+        int32_t m_Tag = 0;
+        int32_t m_Loop = 0;
+    };
+    auto make_state_info_obj = [&](const NativeAnimState& st, float clip_len,
+                                   bool looping, float state_time) -> proscenia_vm_object_t {
+        if (cls_anim_state_info_ == PROSCENIA_VM_HANDLE_NULL || !host->vtable->create_object ||
+            !host->vtable->set_field_data) {
+            return PROSCENIA_VM_HANDLE_NULL;
+        }
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        char ebuf[128] = {};
+        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->create_object(host, cls_anim_state_info_, &obj, &eb) !=
+                PROSCENIA_SCRIPT_OK ||
+            obj == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_VM_HANDLE_NULL;
+        }
+        RawAnimStateInfo raw{};
+        raw.m_Name = static_cast<int32_t>(st.name_hash);
+        raw.m_Path = static_cast<int32_t>(st.full_path_hash);
+        raw.m_Length = clip_len > 0.0f ? clip_len : 1.0f;
+        raw.m_Speed = st.speed;
+        raw.m_SpeedMultiplier = 1.0f;
+        raw.m_Loop = looping ? 1 : 0;
+        raw.m_NormalizedTime = state_time / raw.m_Length;
+        size_t need = 0;
+        if (host->vtable->get_serializable_fields &&
+            host->vtable->get_serializable_fields(host, cls_anim_state_info_, nullptr, 0, &need) ==
+                PROSCENIA_SCRIPT_OK &&
+            need > 0) {
+            std::vector<proscenia_field_desc_t> flds(need);
+            if (host->vtable->get_serializable_fields(host, cls_anim_state_info_, flds.data(), need,
+                                                      &need) == PROSCENIA_SCRIPT_OK) {
+                for (const auto& f : flds) {
+                    if (!f.name) continue;
+                    if (std::strcmp(f.name, "m_Name") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Name, 4);
+                    } else if (std::strcmp(f.name, "m_Path") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Path, 4);
+                    } else if (std::strcmp(f.name, "m_NormalizedTime") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind,
+                                                     &raw.m_NormalizedTime, 4);
+                    } else if (std::strcmp(f.name, "m_Length") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Length,
+                                                     4);
+                    } else if (std::strcmp(f.name, "m_Speed") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Speed,
+                                                     4);
+                    } else if (std::strcmp(f.name, "m_SpeedMultiplier") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind,
+                                                     &raw.m_SpeedMultiplier, 4);
+                    } else if (std::strcmp(f.name, "m_Tag") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Tag, 4);
+                    } else if (std::strcmp(f.name, "m_Loop") == 0) {
+                        host->vtable->set_field_data(host, obj, f.field_id, f.kind, &raw.m_Loop, 4);
+                    }
+                }
+            }
+        }
+        return obj;
+    };
+
+    auto eval_muscle_clip_curve = [](const NativeAnimClipData& clip, uint32_t curve_idx,
+                                     float t) -> std::optional<float> {
+        if (curve_idx < clip.streamed_curve_count) {
+            bool found = false;
+            float best_time = -1e38f;
+            float best_val = 0.0f;
+            for (const auto& fr : clip.streamed_frames) {
+                if (fr.time > t) break;
+                for (const auto& sk : fr.keys) {
+                    if (sk.curve_idx == curve_idx) {
+                        const float dt_k = (fr.time > -1e30f) ? (t - fr.time) : 0.0f;
+                        const float v = ((sk.coeff[0] * dt_k + sk.coeff[1]) * dt_k +
+                                         sk.coeff[2]) *
+                                            dt_k +
+                                        sk.coeff[3];
+                        if (std::isfinite(v)) {
+                            best_time = fr.time;
+                            best_val = v;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            (void)best_time;
+            return found ? std::optional<float>(best_val) : std::nullopt;
+        }
+        const uint32_t dense_rel = curve_idx - clip.streamed_curve_count;
+        if (dense_rel < clip.dense_curve_count && clip.dense_frame_count > 0 &&
+            !clip.dense_samples.empty()) {
+            const float fpos = std::max(0.0f, (t - clip.dense_begin_time) * clip.dense_sample_rate);
+            const int32_t f0 =
+                std::min<int32_t>(static_cast<int32_t>(std::floor(fpos)), clip.dense_frame_count - 1);
+            const int32_t f1 = std::min<int32_t>(f0 + 1, clip.dense_frame_count - 1);
+            const float alpha = std::clamp(fpos - static_cast<float>(f0), 0.0f, 1.0f);
+            const size_t i0 = static_cast<size_t>(f0) * clip.dense_curve_count + dense_rel;
+            const size_t i1 = static_cast<size_t>(f1) * clip.dense_curve_count + dense_rel;
+            if (i0 < clip.dense_samples.size() && i1 < clip.dense_samples.size()) {
+                return clip.dense_samples[i0] * (1.0f - alpha) + clip.dense_samples[i1] * alpha;
+            }
+            return std::nullopt;
+        }
+        const uint32_t const_rel = dense_rel - clip.dense_curve_count;
+        if (const_rel < clip.const_curves.size()) {
+            return clip.const_curves[const_rel];
+        }
+        return std::nullopt;
+    };
+
+    const uint32_t kAttrValue = unity_crc32("Value");
+    const uint32_t kAttrPosX = unity_crc32("m_LocalPosition.x");
+    const uint32_t kAttrPosY = unity_crc32("m_LocalPosition.y");
+    const uint32_t kAttrPosZ = unity_crc32("m_LocalPosition.z");
+    const uint32_t kAttrScaleX = unity_crc32("m_LocalScale.x");
+    const uint32_t kAttrScaleY = unity_crc32("m_LocalScale.y");
+    const uint32_t kAttrScaleZ = unity_crc32("m_LocalScale.z");
+
+    auto apply_binding_float = [&](NativeAssetObject* target_go,
+                                   const NativeAnimClipData::GenericBinding& gb, float val) {
+        if (!target_go || !std::isfinite(val)) return;
+        if (gb.type_id == 4 && target_go->transform) {
+            if (gb.attr_hash == kAttrPosX) target_go->transform->local_position.x = val;
+            else if (gb.attr_hash == kAttrPosY) target_go->transform->local_position.y = val;
+            else if (gb.attr_hash == kAttrPosZ) target_go->transform->local_position.z = val;
+            else if (gb.attr_hash == kAttrScaleX) target_go->transform->local_scale.x = val;
+            else if (gb.attr_hash == kAttrScaleY) target_go->transform->local_scale.y = val;
+            else if (gb.attr_hash == kAttrScaleZ) target_go->transform->local_scale.z = val;
+            return;
+        }
+        if (gb.type_id != 114 || gb.is_pptr != 0) return;
+        for (auto* comp : target_go->components) {
+            if (!comp || comp->class_id != 114 || comp->destroyed ||
+                comp->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                !obj ||
+                host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK || !cls) {
+                continue;
+            }
+            const uint64_t key =
+                (static_cast<uint64_t>(cls) * 11400714819323198485ull) ^ gb.attr_hash;
+            auto cit = anim_field_cache_.find(key);
+            if (cit == anim_field_cache_.end()) {
+                CachedAnimField cf{};
+                if (gb.attr_hash == kAttrValue) {
+                    proscenia_vm_method_t m_set = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->find_method(host, cls, "set_Value", 1u, &m_set) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        m_set != PROSCENIA_VM_HANDLE_NULL) {
+                        cf.setter = m_set;
+                        cf.mode = 2;
+                    }
+                }
+                if (cf.mode == 0 && host->vtable->get_serializable_fields &&
+                    host->vtable->set_field_data) {
+                    size_t need = 0;
+                    if (host->vtable->get_serializable_fields(host, cls, nullptr, 0, &need) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        need > 0) {
+                        std::vector<proscenia_field_desc_t> flds(need);
+                        if (host->vtable->get_serializable_fields(host, cls, flds.data(), need,
+                                                                  &need) == PROSCENIA_SCRIPT_OK) {
+                            for (const auto& f : flds) {
+                                if (!f.name) continue;
+                                if (unity_crc32(f.name) == gb.attr_hash &&
+                                    (f.kind == PROSCENIA_FIELD_F32 ||
+                                     f.kind == PROSCENIA_FIELD_I32 ||
+                                     f.kind == PROSCENIA_FIELD_BOOL)) {
+                                    cf.field_id = f.field_id;
+                                    cf.kind = f.kind;
+                                    cf.mode = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                cit = anim_field_cache_.emplace(key, cf).first;
+            }
+            if (cit->second.mode == 2 && cit->second.setter != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t av{};
+                av.kind = PROSCENIA_VAL_F32;
+                av.as.f32 = val;
+                (void)host->vtable->invoke_method(host, cit->second.setter, obj, 1u, &av, nullptr,
+                                                  nullptr);
+                return;
+            }
+            if (cit->second.mode == 1 && host->vtable->set_field_data) {
+                if (cit->second.kind == PROSCENIA_FIELD_F32) {
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &val, 4);
+                } else if (cit->second.kind == PROSCENIA_FIELD_I32) {
+                    const int32_t iv = static_cast<int32_t>(std::llround(val));
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &iv, 4);
+                } else if (cit->second.kind == PROSCENIA_FIELD_BOOL) {
+                    const uint8_t bv = (val != 0.0f) ? 1u : 0u;
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &bv, 1);
+                }
+                return;
+            }
+        }
+    };
+
+    for (auto& [anim_nat, ast] : animators_) {
+        if (!anim_nat || !anim_nat->enabled || anim_nat->destroyed || anim_nat->is_prefab_template ||
+            !ast.controller) {
+            continue;
+        }
+        if (anim_nat->owner_go && !is_go_hierarchy_active(anim_nat->owner_go)) continue;
+        auto cit = anim_controllers_.find(ast.controller);
+        if (cit == anim_controllers_.end()) continue;
+        const auto& ctrl = cit->second;
+        if (ctrl.clips.empty()) continue;
+
+        if (!ast.path_cache_built && anim_nat->owner_go) {
+            ast.path_cache_built = true;
+            ast.path_go_cache.emplace(unity_crc32(""), anim_nat->owner_go);
+            auto walk_paths = [&](auto&& fn, NativeAssetObject* go, const std::string& prefix,
+                                  int depth) -> void {
+                if (!go || !go->transform || depth > 24) return;
+                for (auto* ch_tr : go->transform->children) {
+                    if (!ch_tr || !ch_tr->owner_go) continue;
+                    const std::string rel =
+                        prefix.empty() ? ch_tr->owner_go->name_utf8
+                                       : (prefix + "/" + ch_tr->owner_go->name_utf8);
+                    ast.path_go_cache.emplace(unity_crc32(rel), ch_tr->owner_go);
+                    fn(fn, ch_tr->owner_go, rel, depth + 1);
+                }
+            };
+            walk_paths(walk_paths, anim_nat->owner_go, "", 0);
+        }
+
+        const size_t layer_count = std::max<size_t>(1u, ast.cur_state_by_layer.size());
+        if (ast.cur_state_by_layer.size() < layer_count) {
+            ast.cur_state_by_layer.resize(layer_count, ast.cur_state_index);
+        }
+        if (ast.state_time_by_layer.size() < layer_count) {
+            ast.state_time_by_layer.resize(layer_count, ast.state_time);
+        }
+        if (ast.layer_weights.size() < layer_count) {
+            ast.layer_weights.resize(layer_count, 1.0f);
+        }
+
+        for (size_t li = 0; li < layer_count; ++li) {
+            const float lw = (li == 0u) ? 1.0f : ast.layer_weights[li];
+            const int32_t s_idx = ast.cur_state_by_layer[li];
+            NativeAnimState cur_st{};
+            if (s_idx >= 0 && static_cast<size_t>(s_idx) < ctrl.states.size()) {
+                cur_st = ctrl.states[static_cast<size_t>(s_idx)];
+            } else {
+                cur_st.clip_index = 0;
+            }
+            const NativeAnimClipData* clip_data = nullptr;
+            float clip_len = 1.0f;
+            bool looping = cur_st.loop;
+            if (cur_st.clip_index >= 0 &&
+                static_cast<size_t>(cur_st.clip_index) < ctrl.clips.size()) {
+                const auto* clip_nat = ctrl.clips[static_cast<size_t>(cur_st.clip_index)];
+                if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
+                    clip_data = &clit->second;
+                    if (clip_data->stop_time > clip_data->start_time) {
+                        clip_len = clip_data->stop_time - clip_data->start_time;
+                    }
+                    looping = looping || clip_data->looping;
+                }
+            }
+
+            if (li == 0u && !ast.initialized_smbs && !ctrl.behaviours.empty() &&
+                anim_nat->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                ast.initialized_smbs = true;
+                proscenia_vm_object_t anim_obj = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->resolve_handle(host, anim_nat->gc_handle, &anim_obj) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    anim_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_vm_object_t si_obj =
+                        make_state_info_obj(cur_st, clip_len, looping, ast.state_time_by_layer[li]);
+                    for (const auto* smb : ctrl.behaviours) {
+                        if (!smb || smb->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+                        proscenia_vm_object_t smb_obj = PROSCENIA_VM_HANDLE_NULL;
+                        proscenia_vm_class_t smb_cls = PROSCENIA_VM_HANDLE_NULL;
+                        proscenia_vm_method_t m_enter = PROSCENIA_VM_HANDLE_NULL;
+                        if (host->vtable->resolve_handle(host, smb->gc_handle, &smb_obj) !=
+                                PROSCENIA_SCRIPT_OK ||
+                            !smb_obj ||
+                            host->vtable->get_object_class(host, smb_obj, &smb_cls) !=
+                                PROSCENIA_SCRIPT_OK ||
+                            !smb_cls) {
+                            continue;
+                        }
+                        if (host->vtable->find_method(host, smb_cls, "OnStateEnter", 3u, &m_enter) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            m_enter != PROSCENIA_VM_HANDLE_NULL) {
+                            proscenia_value_t args[3]{};
+                            args[0].kind = PROSCENIA_VAL_OBJECT;
+                            args[0].as.obj = anim_obj;
+                            args[1].kind = PROSCENIA_VAL_OBJECT;
+                            args[1].as.obj = si_obj;
+                            args[2].kind = PROSCENIA_VAL_I32;
+                            args[2].as.i32 = 0;
+                            char ebuf[512] = {};
+                            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                            if (host->vtable->invoke_method(host, m_enter, smb_obj, 3u, args,
+                                                            nullptr, &eb) != PROSCENIA_SCRIPT_OK) {
+                                log_message(LogLevel::Warning,
+                                            "SMB.OnStateEnter warning (" + smb->script_full_name +
+                                                "): " + ebuf);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (clip_data && lw > 0.001f && !clip_data->bindings.empty()) {
+                const float raw_t = ast.state_time_by_layer[li];
+                const float sample_t =
+                    clip_data->start_time +
+                    (looping ? std::fmod(std::max(0.0f, raw_t), clip_len)
+                             : std::clamp(raw_t, 0.0f, clip_len));
+                for (uint32_t bi = 0; bi < static_cast<uint32_t>(clip_data->bindings.size()); ++bi) {
+                    const auto& gb = clip_data->bindings[bi];
+                    auto pit = ast.path_go_cache.find(gb.path_hash);
+                    if (pit == ast.path_go_cache.end() || !pit->second) continue;
+                    if (auto val = eval_muscle_clip_curve(*clip_data, bi, sample_t); val) {
+                        apply_binding_float(pit->second, gb, val.value());
+                    }
+                }
+            }
+
+            const float spd = (cur_st.speed > 0.0f ? cur_st.speed : 1.0f) *
+                              (ast.speed > 0.0f ? ast.speed : 1.0f);
+            float next_t = ast.state_time_by_layer[li] + (dt > 0.0f ? dt : 0.0f) * spd;
+            if (looping && clip_len > 0.001f && next_t >= clip_len) {
+                next_t = std::fmod(next_t, clip_len);
+            }
+            ast.state_time_by_layer[li] = next_t;
+        }
+        ast.cur_state_index = ast.cur_state_by_layer[0];
+        ast.state_time = ast.state_time_by_layer[0];
+    }
+}
+
+void UnityObjectBridge::invoke_player_loop_callbacks(proscenia_script_host_t* host) {
+    if (!host || !host->vtable || player_loop_callbacks_.empty() ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return;
+    }
+    const size_t n = player_loop_callbacks_.size();
+    for (size_t i = 0; i < n; ++i) {
+        const auto gh = player_loop_callbacks_[i].delegate_gc;
+        if (gh == PROSCENIA_VM_HANDLE_NULL) continue;
+        proscenia_vm_object_t del_obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t del_cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_inv = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, gh, &del_obj) != PROSCENIA_SCRIPT_OK || !del_obj ||
+            host->vtable->get_object_class(host, del_obj, &del_cls) != PROSCENIA_SCRIPT_OK ||
+            !del_cls ||
+            host->vtable->find_method(host, del_cls, "Invoke", 0u, &m_inv) != PROSCENIA_SCRIPT_OK ||
+            !m_inv) {
+            continue;
+        }
+        char ebuf[512] = {};
+        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->invoke_method(host, m_inv, del_obj, 0u, nullptr, nullptr, &eb) !=
+            PROSCENIA_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        "PlayerLoop callback warning (" + player_loop_callbacks_[i].phase_name +
+                            "): " + ebuf);
+        }
+    }
+}
+
+void UnityObjectBridge::tick_behaviour_update(proscenia_script_host_t* host,
+                                              const std::string& full_name_filter) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    // Snapshot count so Update() adding new objects doesn't invalidate iteration.
+    const size_t n = objects_.size();
+    std::vector<const NativeAssetObject*> order;
+    order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto* nat = objects_[i].get();
+        if (!nat || nat->class_id != 114 || nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+        if (nat->is_prefab_template || nat->destroyed) continue;
+        if (!full_name_filter.empty() && nat->script_full_name != full_name_filter) continue;
+        order.push_back(nat);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const NativeAssetObject* a, const NativeAssetObject* b) {
+                         return a->execution_order < b->execution_order;
+                     });
+    auto invoke_named = [&](const char* method_name) {
+        for (const auto* nat : order) {
+            if (!nat->enabled || nat->destroyed) continue;
+            if (nat->owner_go && !is_go_hierarchy_active(nat->owner_go)) continue;
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                obj == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+                cls == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_method_t m_upd = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls, method_name, 0u, &m_upd) == PROSCENIA_SCRIPT_OK &&
+                m_upd != PROSCENIA_VM_HANDLE_NULL) {
+                char err_buf[512] = {};
+                proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+                if (host->vtable->invoke_method(host, m_upd, obj, 0u, nullptr, nullptr, &err) !=
+                    PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Error,
+                                std::string("Behaviour.") + method_name + " error (" +
+                                    nat->script_full_name + "): " + err_buf);
+                }
+            }
+        }
+    };
+    invoke_named("FixedUpdate");
+    invoke_named("Update");
+    step_animators(host, last_delta_time_);
+    invoke_named("LateUpdate");
+    invoke_player_loop_callbacks(host);
+}
+
+bool UnityObjectBridge::invoke_button_click(proscenia_script_host_t* host,
+                                            const NativeAssetObject* btn_comp,
+                                            proscenia_error_buf_t* out_err) {
+    if (!host || !host->vtable || !btn_comp || btn_comp->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return false;
+    }
+    proscenia_vm_object_t btn_obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, btn_comp->gc_handle, &btn_obj) != PROSCENIA_SCRIPT_OK ||
+        btn_obj == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_class_t btn_cls = PROSCENIA_VM_HANDLE_NULL;
+    if (btn_comp->is_toggle) {
+        proscenia_vm_method_t m_get_on = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_set_on = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != PROSCENIA_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "get_isOn", 0u, &m_get_on) !=
+                PROSCENIA_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "set_isOn", 1u, &m_set_on) !=
+                PROSCENIA_SCRIPT_OK) {
+            return false;
+        }
+        proscenia_value_t cur{};
+        if (host->vtable->invoke_method(host, m_get_on, btn_obj, 0u, nullptr, &cur, out_err) !=
+            PROSCENIA_SCRIPT_OK) {
+            return false;
+        }
+        proscenia_value_t next{};
+        next.kind = PROSCENIA_VAL_BOOL;
+        next.as.b = cur.as.b ? 0u : 1u;
+        return host->vtable->invoke_method(host, m_set_on, btn_obj, 1u, &next, nullptr, out_err) ==
+               PROSCENIA_SCRIPT_OK;
+    }
+    if (btn_comp->is_dropdown) {
+        void* dd_ptr = nullptr;
+        if (host->vtable->get_field_ptr) {
+            (void)host->vtable->get_field_ptr(host, btn_obj, "m_Dropdown", &dd_ptr);
+        }
+        if (dd_ptr) {
+            proscenia_vm_method_t m_hide = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->get_object_class(host, btn_obj, &btn_cls) == PROSCENIA_SCRIPT_OK &&
+                host->vtable->find_method(host, btn_cls, "Hide", 0u, &m_hide) == PROSCENIA_SCRIPT_OK &&
+                m_hide != PROSCENIA_VM_HANDLE_NULL) {
+                return host->vtable->invoke_method(host, m_hide, btn_obj, 0u, nullptr, nullptr,
+                                                   out_err) == PROSCENIA_SCRIPT_OK;
+            }
+        }
+        proscenia_vm_method_t m_show = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != PROSCENIA_SCRIPT_OK ||
+            host->vtable->find_method(host, btn_cls, "Show", 0u, &m_show) != PROSCENIA_SCRIPT_OK) {
+            return false;
+        }
+        uint8_t valid_tpl = 0;
+        if (host->vtable->get_field_bytes) {
+            size_t sz = 0;
+            (void)host->vtable->get_field_bytes(host, btn_obj, "validTemplate", &valid_tpl, 1, &sz);
+        }
+        if (!valid_tpl) {
+            proscenia_vm_method_t m_setup = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, btn_cls, "SetupTemplate", 0u, &m_setup) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_setup != PROSCENIA_VM_HANDLE_NULL) {
+                char sbuf[256] = {};
+                proscenia_error_buf_t serr{sbuf, sizeof(sbuf)};
+                (void)host->vtable->invoke_method(host, m_setup, btn_obj, 0u, nullptr, nullptr,
+                                                  &serr);
+            }
+        }
+        return host->vtable->invoke_method(host, m_show, btn_obj, 0u, nullptr, nullptr, out_err) ==
+               PROSCENIA_SCRIPT_OK;
+    }
+    proscenia_vm_method_t m_get_click = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, btn_obj, &btn_cls) != PROSCENIA_SCRIPT_OK ||
+        host->vtable->find_method(host, btn_cls, "get_onClick", 0u, &m_get_click) !=
+            PROSCENIA_SCRIPT_OK) {
+        return false;
+    }
+    proscenia_value_t ev_val{};
+    if (host->vtable->invoke_method(host, m_get_click, btn_obj, 0u, nullptr, &ev_val, out_err) !=
+            PROSCENIA_SCRIPT_OK ||
+        ev_val.as.obj == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_class_t ev_cls = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_method_t m_invoke = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, ev_val.as.obj, &ev_cls) != PROSCENIA_SCRIPT_OK ||
+        host->vtable->find_method(host, ev_cls, "Invoke", 0u, &m_invoke) != PROSCENIA_SCRIPT_OK) {
+        return false;
+    }
+    return host->vtable->invoke_method(host, m_invoke, ev_val.as.obj, 0u, nullptr, nullptr,
+                                       out_err) == PROSCENIA_SCRIPT_OK;
+}
+
+bool UnityObjectBridge::invoke_slider_set(proscenia_script_host_t* host,
+                                          const NativeAssetObject* slider_comp,
+                                          float normalized_value,
+                                          proscenia_error_buf_t* out_err) {
+    if (!host || !host->vtable || !slider_comp || slider_comp->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return false;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, slider_comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL ||
+        host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+        cls == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_method_t m_set = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls, "set_normalizedValue", 1u, &m_set) !=
+            PROSCENIA_SCRIPT_OK ||
+        m_set == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_value_t arg{};
+    arg.kind = PROSCENIA_VAL_F32;
+    arg.as.f32 = std::clamp(normalized_value, 0.0f, 1.0f);
+    return host->vtable->invoke_method(host, m_set, obj, 1u, &arg, nullptr, out_err) ==
+           PROSCENIA_SCRIPT_OK;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_slider_handle_transform(
+    proscenia_script_host_t* host, const NativeAssetObject& slider_comp) const {
+    if (!host || !host->vtable || !host->vtable->resolve_handle || !host->vtable->get_field_ptr ||
+        slider_comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+        return nullptr;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, slider_comp.gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return nullptr;
+    }
+    void* handle_raw = nullptr;
+    if (host->vtable->get_field_ptr(host, obj, "m_HandleRect", &handle_raw) != PROSCENIA_SCRIPT_OK ||
+        !handle_raw) {
+        return nullptr;
+    }
+    proscenia_value_t v{};
+    v.kind = PROSCENIA_VAL_OBJECT;
+    v.as.obj = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(handle_raw));
+    return find_native(extract_native_ptr(host, v));
+}
+
+int32_t UnityObjectBridge::get_slider_direction(proscenia_script_host_t* host,
+                                                const NativeAssetObject& slider_comp) const {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        slider_comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+        return 0;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, slider_comp.gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return 0;
+    }
+    if (host->vtable->get_field_bytes) {
+        int32_t dir = 0;
+        size_t got = 0;
+        if (host->vtable->get_field_bytes(host, obj, "m_Direction", &dir, sizeof(dir), &got) ==
+                PROSCENIA_SCRIPT_OK &&
+            got == sizeof(dir) && dir >= 0 && dir <= 3) {
+            return dir;
+        }
+    }
+    if (host->vtable->get_object_class && host->vtable->find_method &&
+        host->vtable->invoke_method) {
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_dir = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK && cls &&
+            host->vtable->find_method(host, cls, "get_direction", 0u, &m_dir) ==
+                PROSCENIA_SCRIPT_OK &&
+            m_dir != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_value_t res{};
+            if (host->vtable->invoke_method(host, m_dir, obj, 0u, nullptr, &res, nullptr) ==
+                    PROSCENIA_SCRIPT_OK &&
+                (res.kind == PROSCENIA_VAL_I32 || res.kind == PROSCENIA_VAL_U32) &&
+                res.as.i32 >= 0 && res.as.i32 <= 3) {
+                return res.as.i32;
+            }
+        }
+    }
+    return 0;
+}
+
+bool UnityObjectBridge::invoke_pointer_handler(proscenia_script_host_t* host,
+                                               const NativeAssetObject* comp,
+                                               proscenia_error_buf_t* out_err,
+                                               uint32_t phase_mask) {
+    if (!host || !host->vtable || !comp || comp->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return false;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL ||
+        host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+        cls == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    proscenia_vm_object_t ped = PROSCENIA_VM_HANDLE_NULL;
+    const auto cls_ped =
+        resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "PointerEventData");
+    const auto cls_es =
+        resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "EventSystem");
+    proscenia_vm_object_t hit_go_obj = PROSCENIA_VM_HANDLE_NULL;
+    if (comp->owner_go && comp->owner_go->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        (void)host->vtable->resolve_handle(host, comp->owner_go->gc_handle, &hit_go_obj);
+    }
+    proscenia_vm_object_t ev_sys = PROSCENIA_VM_HANDLE_NULL;
+    if (cls_es != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_method_t m_cur = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_value_t es_val{};
+        char ebuf[128] = {};
+        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->find_method(host, cls_es, "get_current", 0u, &m_cur) ==
+                PROSCENIA_SCRIPT_OK &&
+            m_cur != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->invoke_method(host, m_cur, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr, &es_val,
+                                        &eb) == PROSCENIA_SCRIPT_OK &&
+            es_val.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+            ev_sys = es_val.as.obj;
+        }
+        if (ev_sys != PROSCENIA_VM_HANDLE_NULL && hit_go_obj != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_method_t m_sel = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_es, "SetSelectedGameObject", 1u, &m_sel) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_sel != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t sarg{};
+                sarg.kind = PROSCENIA_VAL_OBJECT;
+                sarg.as.obj = hit_go_obj;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_sel, ev_sys, 1u, &sarg, nullptr, &eb);
+            }
+        }
+    }
+    if (cls_ped != PROSCENIA_VM_HANDLE_NULL && host->vtable->create_object) {
+        char ebuf[128] = {};
+        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->create_object(host, cls_ped, &ped, &eb) == PROSCENIA_SCRIPT_OK &&
+            ped != PROSCENIA_VM_HANDLE_NULL) {
+            if (ev_sys != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_method_t m_ctor = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->find_method(host, cls_ped, ".ctor", 1u, &m_ctor) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    m_ctor != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_value_t carg{};
+                    carg.kind = PROSCENIA_VAL_OBJECT;
+                    carg.as.obj = ev_sys;
+                    ebuf[0] = '\0';
+                    (void)host->vtable->invoke_method(host, m_ctor, ped, 1u, &carg, nullptr, &eb);
+                }
+            }
+            if (hit_go_obj != PROSCENIA_VM_HANDLE_NULL) {
+                const char* go_setters[4]{"set_pointerPress", "set_rawPointerPress",
+                                          "set_pointerEnter", "set_pointerDrag"};
+                for (const char* sn : go_setters) {
+                    proscenia_vm_method_t ms = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->find_method(host, cls_ped, sn, 1u, &ms) == PROSCENIA_SCRIPT_OK &&
+                        ms != PROSCENIA_VM_HANDLE_NULL) {
+                        proscenia_value_t garg{};
+                        garg.kind = PROSCENIA_VAL_OBJECT;
+                        garg.as.obj = hit_go_obj;
+                        ebuf[0] = '\0';
+                        (void)host->vtable->invoke_method(host, ms, ped, 1u, &garg, nullptr, &eb);
+                    }
+                }
+            }
+            proscenia_vm_method_t m_cc = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_ped, "set_clickCount", 1u, &m_cc) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_cc != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t iarg{};
+                iarg.kind = PROSCENIA_VAL_I32;
+                iarg.as.i32 = 1;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_cc, ped, 1u, &iarg, nullptr, &eb);
+            }
+            proscenia_vm_method_t m_btn = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_ped, "set_button", 1u, &m_btn) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_btn != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t barg{};
+                barg.kind = PROSCENIA_VAL_I32;
+                barg.as.i32 = 0; // InputButton.Left
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_btn, ped, 1u, &barg, nullptr, &eb);
+            }
+            proscenia_vm_method_t m_elig = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_ped, "set_eligibleForClick", 1u, &m_elig) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_elig != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t earg{};
+                earg.kind = PROSCENIA_VAL_BOOL;
+                earg.as.b = 1u;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_elig, ped, 1u, &earg, nullptr, &eb);
+            }
+            proscenia_vm_method_t m_pid = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls_ped, "set_pointerId", 1u, &m_pid) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_pid != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t parg_id{};
+                parg_id.kind = PROSCENIA_VAL_I32;
+                parg_id.as.i32 = 0;
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_pid, ped, 1u, &parg_id, nullptr, &eb);
+            }
+            proscenia_vm_method_t m_pos = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_value_t parg{};
+            parg.kind = PROSCENIA_VAL_VEC2;
+            parg.as.v2 = {input_.mouse_x, input_.mouse_y};
+            if (host->vtable->find_method(host, cls_ped, "set_position", 1u, &m_pos) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_pos != PROSCENIA_VM_HANDLE_NULL) {
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_pos, ped, 1u, &parg, nullptr, &eb);
+            }
+            if (host->vtable->find_method(host, cls_ped, "set_pressPosition", 1u, &m_pos) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_pos != PROSCENIA_VM_HANDLE_NULL) {
+                ebuf[0] = '\0';
+                (void)host->vtable->invoke_method(host, m_pos, ped, 1u, &parg, nullptr, &eb);
+            }
+        }
+    }
+    proscenia_value_t arg{};
+    arg.kind = PROSCENIA_VAL_OBJECT;
+    arg.as.obj = ped;
+    bool invoked = false;
+    constexpr struct {
+        const char* name;
+        uint32_t bit;
+    } kHandlers[4]{
+        {"OnPointerEnter", 1u},
+        {"OnPointerDown", 2u},
+        {"OnPointerUp", 4u},
+        {"OnPointerClick", 8u},
+    };
+    for (const auto& h : kHandlers) {
+        if ((phase_mask & h.bit) == 0u) continue;
+        proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, h.name, 1u, &m) == PROSCENIA_SCRIPT_OK &&
+            m != PROSCENIA_VM_HANDLE_NULL) {
+            if (host->vtable->invoke_method(host, m, obj, 1u, &arg, nullptr, out_err) ==
+                PROSCENIA_SCRIPT_OK) {
+                invoked = true;
+            }
+        }
+    }
+    return invoked;
+}
+
+std::string UnityObjectBridge::read_live_ui_text(proscenia_script_host_t* host,
+                                                 const NativeAssetObject& comp) const {
+    if (!host || !host->vtable || comp.gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+        !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+        !host->vtable->find_method || !host->vtable->invoke_method) {
+        return comp.ui_text;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return comp.ui_text;
+    }
+    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_method_t m_gt = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+        host->vtable->find_method(host, cls, "get_text", 0u, &m_gt) != PROSCENIA_SCRIPT_OK) {
+        return comp.ui_text;
+    }
+    char ebuf[128] = {};
+    proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+    proscenia_value_t tv{};
+    if (host->vtable->invoke_method(host, m_gt, obj, 0u, nullptr, &tv, &eb) != PROSCENIA_SCRIPT_OK) {
+        return comp.ui_text;
+    }
+    if (tv.as.obj == PROSCENIA_VM_HANDLE_NULL) return {};
+    std::string text = read_managed_string_utf8(host, tv.as.obj, 512u);
+    if (text.empty()) return text;
+
+    // Respect TextMeshPro TMP_Text.maxVisibleCharacters (default 99999) for typewriter reveals.
+    int32_t max_vis = -1;
+    if (host->vtable->get_field_bytes) {
+        size_t got = 0;
+        int32_t fv = -1;
+        if (host->vtable->get_field_bytes(host, obj, "m_maxVisibleCharacters", &fv, sizeof(fv),
+                                          &got) == PROSCENIA_SCRIPT_OK &&
+            got == sizeof(fv)) {
+            max_vis = fv;
+        }
+    }
+    if (max_vis < 0) {
+        proscenia_vm_method_t m_mvc = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, "get_maxVisibleCharacters", 0u, &m_mvc) ==
+                PROSCENIA_SCRIPT_OK &&
+            m_mvc != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_value_t mv{};
+            ebuf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_mvc, obj, 0u, nullptr, &mv, &eb) ==
+                    PROSCENIA_SCRIPT_OK &&
+                mv.kind == PROSCENIA_VAL_I32) {
+                max_vis = mv.as.i32;
+            }
+        }
+    }
+    if (max_vis == 0) {
+        return {};
+    }
+    if (max_vis > 0 && max_vis < 99999) {
+        // Count visible Unicode code points while skipping rich-text <...> tags.
+        int32_t seen = 0;
+        size_t i = 0;
+        const size_t n = text.size();
+        std::string out;
+        out.reserve(n);
+        while (i < n) {
+            if (text[i] == '<') {
+                const size_t gt = text.find('>', i + 1);
+                if (gt != std::string::npos) {
+                    // Preserve tags emitted before the cutoff and trailing closing tags.
+                    if (seen < max_vis || (i + 1 < n && text[i + 1] == '/')) {
+                        out.append(text, i, gt - i + 1);
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+            }
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            size_t adv = 1;
+            if ((c & 0xE0u) == 0xC0u) adv = 2;
+            else if ((c & 0xF0u) == 0xE0u) adv = 3;
+            else if ((c & 0xF8u) == 0xF0u) adv = 4;
+            if (i + adv > n) adv = n - i;
+            if (seen < max_vis) {
+                out.append(text, i, adv);
+                ++seen;
+            }
+            i += adv;
+        }
+        return out;
+    }
+    return text;
+}
+
+float UnityObjectBridge::read_live_ui_font_size(proscenia_script_host_t* host,
+                                                const NativeAssetObject& comp) const {
+    if (comp.ui_font_size > 1.0f) return comp.ui_font_size;
+    if (host && host->vtable && comp.gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+        host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_fs = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls, "get_fontSize", 0u, &m_fs) == PROSCENIA_SCRIPT_OK) {
+            char ebuf[128] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            proscenia_value_t fv{};
+            if (host->vtable->invoke_method(host, m_fs, obj, 0u, nullptr, &fv, &eb) ==
+                PROSCENIA_SCRIPT_OK) {
+                if (fv.kind == PROSCENIA_VAL_F32 && fv.as.f32 > 1.0f) return fv.as.f32;
+                if (fv.kind == PROSCENIA_VAL_I32 && fv.as.i32 > 1) return static_cast<float>(fv.as.i32);
+            }
+        }
+    }
+    return 36.0f;
+}
+
+int32_t UnityObjectBridge::read_live_ui_alignment(proscenia_script_host_t* host,
+                                                  const NativeAssetObject& comp) const {
+    if (comp.ui_text_alignment >= 0) return comp.ui_text_alignment;
+    if (host && host->vtable && comp.gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+        host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_al = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls, "get_alignment", 0u, &m_al) == PROSCENIA_SCRIPT_OK) {
+            char ebuf[128] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            proscenia_value_t av{};
+            if (host->vtable->invoke_method(host, m_al, obj, 0u, nullptr, &av, &eb) ==
+                PROSCENIA_SCRIPT_OK) {
+                return av.as.i32;
+            }
+        }
+    }
+    return -1;
+}
+
+Color UnityObjectBridge::read_live_ui_color(proscenia_script_host_t* host,
+                                            const NativeAssetObject& comp, bool is_text,
+                                            bool is_tmp) const {
+    const Color fallback = is_text ? comp.ui_text_color : comp.ui_color;
+    if (!host || !host->vtable || !host->vtable->get_field_bytes ||
+        !host->vtable->resolve_handle || comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+        return fallback;
+    }
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return fallback;
+    }
+    Color out = fallback;
+    size_t sz = 0;
+    const char* fname = (is_text && is_tmp) ? "m_fontColor" : "m_Color";
+    if (host->vtable->get_field_bytes(host, obj, fname, &out, sizeof(out), &sz) ==
+            PROSCENIA_SCRIPT_OK &&
+        sz == sizeof(out)) {
+        return out;
+    }
+    return fallback;
+}
+
+const NativeAssetObject* UnityObjectBridge::read_live_ui_font(
+    proscenia_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            void* font_raw = nullptr;
+            if (comp.ui_is_tmp) {
+                (void)host->vtable->get_field_ptr(host, obj, "m_fontAsset", &font_raw);
+            }
+            if (!font_raw) {
+                void* fd_raw = nullptr;
+                if (host->vtable->get_field_ptr(host, obj, "m_FontData", &fd_raw) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    fd_raw) {
+                    (void)host->vtable->get_field_ptr(
+                        host, static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(fd_raw)),
+                        "m_Font", &font_raw);
+                }
+            }
+            if (font_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(font_raw)),
+                        "m_CachedPtr", &cached) == PROSCENIA_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_font_asset;
+}
+
+const NativeAssetObject* UnityObjectBridge::read_live_ui_sprite(
+    proscenia_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            void* sp_raw = nullptr;
+            (void)host->vtable->get_field_ptr(host, obj, "m_OverrideSprite", &sp_raw);
+            if (!sp_raw) {
+                (void)host->vtable->get_field_ptr(host, obj, "m_Sprite", &sp_raw);
+            }
+            if (sp_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(sp_raw)),
+                        "m_CachedPtr", &cached) == PROSCENIA_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_sprite;
+}
+
+const NativeAssetObject* UnityObjectBridge::read_live_ui_texture(
+    proscenia_script_host_t* host, const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+        comp.gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            void* tex_raw = nullptr;
+            if (host->vtable->get_field_ptr(host, obj, "m_Texture", &tex_raw) == PROSCENIA_SCRIPT_OK &&
+                tex_raw) {
+                void* cached = nullptr;
+                if (host->vtable->get_field_ptr(
+                        host,
+                        static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(tex_raw)),
+                        "m_CachedPtr", &cached) == PROSCENIA_SCRIPT_OK &&
+                    cached) {
+                    if (const auto* nat = find_native(cached)) return nat;
+                }
+            }
+        }
+    }
+    return comp.ui_texture;
+}
+
+Rect UnityObjectBridge::read_live_ui_uv_rect(proscenia_script_host_t* host,
+                                             const NativeAssetObject& comp) const {
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_field_bytes &&
+        comp.gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            Rect out = comp.ui_uv_rect;
+            size_t sz = 0;
+            if (host->vtable->get_field_bytes(host, obj, "m_UVRect", &out, sizeof(out), &sz) ==
+                    PROSCENIA_SCRIPT_OK &&
+                sz == sizeof(out)) {
+                return out;
+            }
+        }
+    }
+    return comp.ui_uv_rect;
+}
+
+bool UnityObjectBridge::read_live_ui_material_st(proscenia_script_host_t* host,
+                                                 const NativeAssetObject& comp, Vec2& out_scale,
+                                                 Vec2& out_offset) const {
+    out_scale = Vec2{1.0f, 1.0f};
+    out_offset = Vec2{0.0f, 0.0f};
+    if (!host || !host->vtable || !host->vtable->resolve_handle || !host->vtable->get_field_ptr ||
+        comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    const auto pit = shader_prop_ids_.find("_MainTex");
+    if (pit == shader_prop_ids_.end()) return false;
+    const int32_t main_tex_id = pit->second;
+    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->resolve_handle(host, comp.gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+        obj == PROSCENIA_VM_HANDLE_NULL) {
+        return false;
+    }
+    void* mat_raw = nullptr;
+    if (host->vtable->get_field_ptr(host, obj, "m_Material", &mat_raw) != PROSCENIA_SCRIPT_OK ||
+        !mat_raw) {
+        return false;
+    }
+    void* cached = nullptr;
+    if (host->vtable->get_field_ptr(
+            host, static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(mat_raw)),
+            "m_CachedPtr", &cached) != PROSCENIA_SCRIPT_OK ||
+        !cached) {
+        return false;
+    }
+    const auto* mat = find_native(cached);
+    if (!mat) return false;
+    bool changed = false;
+    if (auto sit = material_tex_scales_.find(mat); sit != material_tex_scales_.end()) {
+        for (const auto& kv : sit->second) {
+            if (kv.first == main_tex_id) {
+                out_scale = kv.second;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (auto oit = material_tex_offsets_.find(mat); oit != material_tex_offsets_.end()) {
+        for (const auto& kv : oit->second) {
+            if (kv.first == main_tex_id) {
+                out_offset = kv.second;
+                changed = true;
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+bool UnityObjectBridge::invoke_behaviour_method(proscenia_script_host_t* host,
+                                                const std::string& full_name,
+                                                const std::string& method_name,
+                                                proscenia_error_buf_t* out_err) {
+    if (!host || !host->vtable || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return false;
+    }
+    for (const auto& up : objects_) {
+        const auto* nat = up.get();
+        if (!nat || nat->class_id != 114 || nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+        if (nat->script_full_name != full_name) continue;
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, nat->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+            obj == PROSCENIA_VM_HANDLE_NULL) {
+            continue;
+        }
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+            cls == PROSCENIA_VM_HANDLE_NULL) {
+            continue;
+        }
+        proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls, method_name.c_str(), 0u, &m) == PROSCENIA_SCRIPT_OK &&
+            m != PROSCENIA_VM_HANDLE_NULL) {
+            return host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, out_err) ==
+                   PROSCENIA_SCRIPT_OK;
+        }
+    }
+    return false;
+}
+
+int32_t UnityObjectBridge::intern_shader_prop_id(std::string_view name) {
+    std::string key = name.empty() ? "<empty>" : std::string(name);
+    auto [it, inserted] = shader_prop_ids_.emplace(key, next_shader_prop_id_);
+    if (inserted) {
+        if (shader_prop_names_.size() < static_cast<size_t>(next_shader_prop_id_)) {
+            shader_prop_names_.resize(static_cast<size_t>(next_shader_prop_id_));
+        }
+        shader_prop_names_[static_cast<size_t>(next_shader_prop_id_ - 1)] = std::move(key);
+        ++next_shader_prop_id_;
+    }
+    return it->second;
+}
+
+std::string_view UnityObjectBridge::shader_prop_name(int32_t prop_id) const noexcept {
+    if (prop_id <= 0 || static_cast<size_t>(prop_id - 1) >= shader_prop_names_.size()) {
+        return {};
+    }
+    return shader_prop_names_[static_cast<size_t>(prop_id - 1)];
+}
+
+std::optional<float> UnityObjectBridge::get_material_float(const NativeAssetObject* mat,
+                                                           std::string_view name) const noexcept {
+    if (!mat) return std::nullopt;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return std::nullopt;
+    const auto mit = material_floats_.find(mat);
+    if (mit == material_floats_.end()) return std::nullopt;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return std::nullopt;
+}
+
+std::optional<Color> UnityObjectBridge::get_material_color(const NativeAssetObject* mat,
+                                                           std::string_view name) const noexcept {
+    if (!mat) return std::nullopt;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return std::nullopt;
+    const auto mit = material_colors_.find(mat);
+    if (mit == material_colors_.end()) return std::nullopt;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return std::nullopt;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_material_texture(
+    const NativeAssetObject* mat, std::string_view name) const noexcept {
+    if (!mat) return nullptr;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return nullptr;
+    const auto mit = material_textures_.find(mat);
+    if (mit == material_textures_.end()) return nullptr;
+    for (const auto& kv : mit->second) {
+        if (kv.first == pit->second) return kv.second;
+    }
+    return nullptr;
+}
+
+const UnityObjectBridge::NativeMeshData* UnityObjectBridge::get_mesh_data(
+    const NativeAssetObject* mesh) const noexcept {
+    if (!mesh) return nullptr;
+    auto it = meshes_.find(mesh);
+    return (it != meshes_.end()) ? &it->second : nullptr;
+}
+
+const NativeAssetObject* UnityObjectBridge::find_mesh_filter_mesh(
+    const NativeAssetObject* go) const noexcept {
+    if (!go) return nullptr;
+    for (const auto* c : go->components) {
+        if (c && c->class_id == 33 && c->mesh_filter_mesh) {
+            return c->mesh_filter_mesh;
+        }
+    }
+    return nullptr;
+}
+
+const NativeAssetObject* UnityObjectBridge::get_renderer_material(
+    const NativeAssetObject* rend) const noexcept {
+    if (!rend || rend->renderer_materials.empty()) return nullptr;
+    return rend->renderer_materials[0];
+}
+
+std::optional<float> UnityObjectBridge::get_renderer_float(const NativeAssetObject* rend,
+                                                           std::string_view name) const noexcept {
+    if (!rend) return std::nullopt;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.floats) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_float(get_renderer_material(rend), name);
+}
+
+std::optional<Color> UnityObjectBridge::get_renderer_color(const NativeAssetObject* rend,
+                                                           std::string_view name) const noexcept {
+    if (!rend) return std::nullopt;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.colors) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_color(get_renderer_material(rend), name);
+}
+
+const NativeAssetObject* UnityObjectBridge::get_renderer_texture(
+    const NativeAssetObject* rend, std::string_view name) const noexcept {
+    if (!rend) return nullptr;
+    if (auto pit = shader_prop_ids_.find(std::string(name)); pit != shader_prop_ids_.end()) {
+        if (auto mit = renderer_mpbs_.find(rend); mit != renderer_mpbs_.end()) {
+            for (const auto& kv : mit->second.textures) {
+                if (kv.first == pit->second) return kv.second;
+            }
+        }
+    }
+    return get_material_texture(get_renderer_material(rend), name);
+}
+
+
+} // namespace proscenia

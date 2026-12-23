@@ -25,6 +25,7 @@
 #include <cerrno>
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,6 +74,7 @@ struct LeanClrImpl {
 // LeanCLR's file loader and public invoker callbacks carry no host user_data pointer.
 std::mutex g_loader_mutex;
 LeanClrImpl* g_active_impl = nullptr;
+std::atomic<proscenia_leanclr_log_fn> g_log_callback{nullptr};
 
 void format_exception_err(proscenia_error_buf_t* out_err, const char* prefix, LeanclrException* ex) {
     if (!out_err || !out_err->data || out_err->capacity == 0) {
@@ -194,6 +196,20 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
         }
     }
     if (!binding || !binding->fn || !binding->host) {
+        if (rt_m && rt_m->parent && rt_m->parent->name && rt_m->name) {
+            std::string mkey;
+            if (rt_m->parent->namespaze && rt_m->parent->namespaze[0] != '\0') {
+                mkey.append(rt_m->parent->namespaze);
+                mkey.push_back('.');
+            }
+            mkey.append(rt_m->parent->name);
+            mkey.append("::");
+            mkey.append(rt_m->name);
+            if (auto cb = g_log_callback.load(std::memory_order_acquire)) {
+                const std::string msg = "[MISSING_ICALL] " + mkey;
+                cb(static_cast<int32_t>(leanclr::host::LogLevel::Warning), msg.c_str());
+            }
+        }
         if (exception) {
             *exception = reinterpret_cast<LeanclrException*>(
                 leanclr::vm::Exception::raise_error_as_exception(
@@ -326,7 +342,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
             case leanclr::metadata::RtElementType::ValueType: {
                 auto vcls_r = leanclr::vm::Class::get_class_from_typesig(param_sig);
                 if (vcls_r.is_ok()) {
-                    const auto* vk = vcls_r.unwrap();
+                    auto* vk = vcls_r.unwrap();
                     if (vk && vk->namespaze && vk->name &&
                         std::strcmp(vk->namespaze, "UnityEngine") == 0) {
                         if (std::strcmp(vk->name, "Vector3") == 0) {
@@ -360,8 +376,15 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                         }
                     }
                     if (vk) {
+                        const bool fields_ready =
+                            leanclr::vm::Class::has_initialized_part(
+                                vk, leanclr::metadata::RtClassInitPart::Field) ||
+                            (leanclr::vm::Class::initialize_super_types(vk).is_ok() &&
+                             leanclr::vm::Class::initialize_fields(vk).is_ok());
                         const uint32_t sz =
-                            leanclr::vm::Class::get_instance_size_without_object_header(vk);
+                            fields_ready
+                                ? leanclr::vm::Class::get_instance_size_without_object_header(vk)
+                                : 0u;
                         if (sz == 4u) {
                             int32_t v = 0;
                             leanclr_get_argument(args, &offset, &v, sizeof(v));
@@ -1288,6 +1311,10 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
     host_cb.load_assembly = leanclr_file_loader;
     host_cb.log = [](leanclr::host::LogLevel lvl, const char* msg) {
         if (!msg) return;
+        if (auto cb = g_log_callback.load(std::memory_order_acquire)) {
+            cb(static_cast<int32_t>(lvl), msg);
+            return;
+        }
         if (lvl >= leanclr::host::LogLevel::Warning || std::getenv("PROSCENIA_TRACE_ICALLS") != nullptr) {
             std::fprintf(stderr, "[LeanCLR] %s", msg);
             const size_t n = std::strlen(msg);
@@ -1554,7 +1581,15 @@ proscenia_script_status_t lc_retain_handle(proscenia_script_host_t* host, prosce
     if (!impl || !out_handle || obj == PROSCENIA_VM_HANDLE_NULL) {
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
-    void* gc_h = leanclr_retain_object(reinterpret_cast<void*>(static_cast<uintptr_t>(obj)));
+    auto* rt_obj = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(obj));
+    if (!rt_obj->klass) {
+        if (auto cb = g_log_callback.load(std::memory_order_acquire)) {
+            cb(static_cast<int32_t>(leanclr::host::LogLevel::Error),
+               "lc_retain_handle rejected object with null klass");
+        }
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    void* gc_h = leanclr_retain_object(rt_obj);
     if (!gc_h) {
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
@@ -1646,6 +1681,14 @@ proscenia_script_status_t lc_invoke_method(proscenia_script_host_t* host, prosce
                 leanclr_push_argument(stack_args, &off, &p, sizeof(void*));
                 break;
             }
+            case PROSCENIA_VAL_VEC2:
+                if (off + sizeof(v.as.v2) <= arg_buf.size() * sizeof(uint64_t)) {
+                    leanclr_push_argument(stack_args, &off, &v.as.v2, sizeof(v.as.v2));
+                } else {
+                    set_err(out_err, "VEC2 argument overflow in LeanCLR invoke");
+                    return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+                }
+                break;
             default:
                 set_err(out_err, "unsupported argument value kind for LeanCLR invoke");
                 return PROSCENIA_SCRIPT_ERR_UNSUPPORTED;
@@ -1721,11 +1764,43 @@ proscenia_script_status_t lc_invoke_method(proscenia_script_host_t* host, prosce
                     break;
                 }
                 default: {
-                    void* p = nullptr;
-                    leanclr_get_return_value(stack_ret, &p, sizeof(void*));
-                    out_result->kind = PROSCENIA_VAL_OBJECT;
-                    out_result->as.obj =
-                        static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                    const auto ret_et = rt_m->return_type->ele_type;
+                    bool is_ref =
+                        (ret_et == leanclr::metadata::RtElementType::Class ||
+                         ret_et == leanclr::metadata::RtElementType::Object ||
+                         ret_et == leanclr::metadata::RtElementType::String ||
+                         ret_et == leanclr::metadata::RtElementType::Array ||
+                         ret_et == leanclr::metadata::RtElementType::SZArray);
+                    if (!is_ref && ret_et == leanclr::metadata::RtElementType::GenericInst) {
+                        auto rcls_r = leanclr::vm::Class::get_class_from_typesig(rt_m->return_type);
+                        is_ref = rcls_r.is_ok() && rcls_r.unwrap() &&
+                                 !leanclr::vm::Class::is_value_type(rcls_r.unwrap());
+                    }
+                    if (is_ref) {
+                        void* p = nullptr;
+                        leanclr_get_return_value(stack_ret, &p, sizeof(void*));
+                        out_result->kind = PROSCENIA_VAL_OBJECT;
+                        out_result->as.obj =
+                            static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(p));
+                    } else if (ret_et == leanclr::metadata::RtElementType::Ptr ||
+                               ret_et == leanclr::metadata::RtElementType::ByRef ||
+                               ret_et == leanclr::metadata::RtElementType::I ||
+                               ret_et == leanclr::metadata::RtElementType::U) {
+                        void* p = nullptr;
+                        leanclr_get_return_value(stack_ret, &p, sizeof(void*));
+                        out_result->kind = PROSCENIA_VAL_PTR;
+                        out_result->as.ptr = p;
+                    } else if (ret_et == leanclr::metadata::RtElementType::ValueType &&
+                               ret_slots == 1u) {
+                        auto rcls_r = leanclr::vm::Class::get_class_from_typesig(rt_m->return_type);
+                        if (rcls_r.is_ok() && rcls_r.unwrap() &&
+                            leanclr::vm::Class::is_enum_type(rcls_r.unwrap())) {
+                            int32_t v = 0;
+                            leanclr_get_return_value(stack_ret, &v, sizeof(v));
+                            out_result->kind = PROSCENIA_VAL_I32;
+                            out_result->as.i32 = v;
+                        }
+                    }
                     break;
                 }
             }
@@ -1838,6 +1913,39 @@ proscenia_script_status_t lc_get_array_data(proscenia_script_host_t* host, prosc
     *out_data = leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr);
     *out_length = static_cast<size_t>(len);
     *out_elem_size = leanclr::vm::Array::get_array_element_size(arr);
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t lc_write_array_data(proscenia_script_host_t* host,
+                                              proscenia_vm_object_t array_obj,
+                                              size_t element_offset, const void* src_data,
+                                              size_t byte_length) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || array_obj == PROSCENIA_VM_HANDLE_NULL ||
+        (byte_length > 0u && !src_data)) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* arr = reinterpret_cast<leanclr::vm::RtArray*>(static_cast<uintptr_t>(array_obj));
+    if (!arr || !arr->klass || !leanclr::vm::Class::is_array_or_szarray(arr->klass)) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    const int32_t len = leanclr::vm::Array::get_array_length(arr);
+    const size_t elem_size = leanclr::vm::Array::get_array_element_size(arr);
+    if (len < 0 || elem_size == 0u) {
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
+    }
+    if (element_offset > static_cast<size_t>(len)) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    const size_t rem_elems = static_cast<size_t>(len) - element_offset;
+    if (byte_length > rem_elems * elem_size) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    if (byte_length > 0u) {
+        auto* dst =
+            leanclr::vm::Array::get_array_data_start_as<uint8_t>(arr) + element_offset * elem_size;
+        std::memcpy(dst, src_data, byte_length);
+    }
     return PROSCENIA_SCRIPT_OK;
 }
 
@@ -2672,12 +2780,12 @@ proscenia_script_status_t lc_create_object_array(proscenia_script_host_t* host,
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
-    for (size_t i = 0; i < count; ++i) {
-        auto* p = items ? reinterpret_cast<leanclr::vm::RtObject*>(
-                              static_cast<uintptr_t>(items[i]))
-                        : nullptr;
-        leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
-            arr, static_cast<int32_t>(i), p);
+    if (items) {
+        for (size_t i = 0; i < count; ++i) {
+            auto* p = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(items[i]));
+            leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
+                arr, static_cast<int32_t>(i), p);
+        }
     }
     *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
     return PROSCENIA_SCRIPT_OK;
@@ -2712,12 +2820,12 @@ proscenia_script_status_t lc_create_object_array_from_type(proscenia_script_host
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
     auto* arr = arr_r.unwrap();
-    for (size_t i = 0; i < count; ++i) {
-        auto* p = items ? reinterpret_cast<leanclr::vm::RtObject*>(
-                              static_cast<uintptr_t>(items[i]))
-                        : nullptr;
-        leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
-            arr, static_cast<int32_t>(i), p);
+    if (items) {
+        for (size_t i = 0; i < count; ++i) {
+            auto* p = reinterpret_cast<leanclr::vm::RtObject*>(static_cast<uintptr_t>(items[i]));
+            leanclr::vm::Array::set_array_data_at<leanclr::vm::RtObject*>(
+                arr, static_cast<int32_t>(i), p);
+        }
     }
     *out_array = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(arr));
     return PROSCENIA_SCRIPT_OK;
@@ -2768,6 +2876,7 @@ const proscenia_script_host_vtable_t kLeanClrVtable = {
     lc_get_array_data,
     lc_create_string,
     lc_create_float_array,
+    lc_write_array_data,
 };
 
 proscenia_script_status_t lc_create_host(proscenia_script_host_t** out_host,
@@ -2802,6 +2911,10 @@ extern "C" {
 
 const proscenia_script_backend_descriptor_t* proscenia_leanclr_backend_descriptor(void) {
     return &kLeanClrDescriptor;
+}
+
+void proscenia_leanclr_set_log_callback(proscenia_leanclr_log_fn fn) {
+    g_log_callback.store(fn, std::memory_order_release);
 }
 
 } // extern "C"

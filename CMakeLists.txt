@@ -12,8 +12,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(PROSCENIA_BUILD_TESTS "Build Proscenia unit and ABI tests" ON)
 option(PROSCENIA_BUILD_TOOLS "Build Proscenia CLI tools" ON)
 option(PROSCENIA_ENABLE_METAL "Build Metal rendering backend on Apple platforms" ON)
+option(PROSCENIA_ENABLE_GLES "Build EGL/OpenGL ES 3.0 rendering backend on Android" ON)
 option(PROSCENIA_ENABLE_AVAUDIO "Build AVAudioEngine audio backend on Apple platforms" ON)
+option(PROSCENIA_ENABLE_AAUDIO "Build AAudio audio backend on Android (API 26+)" ON)
 option(PROSCENIA_ENABLE_OPUS "Build optional Ogg Opus decoder when libopus is found" ON)
+option(PROSCENIA_ENABLE_TYRANOR_COMPAT "Build Tyranor-Next runtime module compatibility layer" ON)
 set(PROSCENIA_OPUS_DIR "" CACHE PATH "Optional prefix containing include/opus/opus.h and lib/libopus")
 set(PROSCENIA_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(PROSCENIA_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
@@ -66,6 +69,7 @@ add_library(proscenia_assets STATIC
     src/assets/fsb5.cpp
     src/assets/fsb5_vorbis_ogg.cpp
     src/assets/lz4_block.cpp
+    src/assets/lzma_block.cpp
     src/assets/boot_manifests.cpp
     src/assets/clr_metadata_probe.cpp
     src/assets/shader_probe.cpp
@@ -111,12 +115,71 @@ add_library(proscenia_engine STATIC
     src/engine/ui_layout.cpp
     src/engine/icall_registry.cpp
     src/engine/unity_object_bridge.cpp
+    src/engine/bridge/bridge_helpers.cpp
+    src/engine/bridge/bridge_runtime.cpp
+    src/engine/bridge/bridge_materialize.cpp
+    src/engine/bridge/bridge_icalls_core.cpp
+    src/engine/bridge/bridge_icalls_graphics.cpp
+    src/engine/bridge/bridge_icalls_ui.cpp
+    src/engine/bridge/bridge_icalls_media.cpp
+    src/engine/bridge/bridge_icalls_assets.cpp
     src/engine/player_loop.cpp
     src/engine/runtime.cpp
 )
 target_include_directories(proscenia_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(proscenia_engine PUBLIC proscenia_core proscenia_assets proscenia_script_abi)
+if(ANDROID AND PROSCENIA_ENABLE_GLES)
+    target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_GLES=1)
+endif()
 proscenia_apply_warnings(proscenia_engine)
+
+# ---------------------------------------------------------------------------
+# Optional Tyranor-Next third-party runtime module compatibility layer.
+# Sits strictly above proscenia_engine (never linked into core/engine or backends).
+# ---------------------------------------------------------------------------
+set(PROSCENIA_ANDROID_API 0)
+if(ANDROID)
+    if(DEFINED ANDROID_PLATFORM_LEVEL AND ANDROID_PLATFORM_LEVEL GREATER 0)
+        set(PROSCENIA_ANDROID_API "${ANDROID_PLATFORM_LEVEL}")
+    elseif(DEFINED CMAKE_ANDROID_API AND CMAKE_ANDROID_API GREATER 0)
+        set(PROSCENIA_ANDROID_API "${CMAKE_ANDROID_API}")
+    elseif(CMAKE_SYSTEM_VERSION GREATER 1)
+        set(PROSCENIA_ANDROID_API "${CMAKE_SYSTEM_VERSION}")
+    endif()
+endif()
+if(PROSCENIA_ENABLE_TYRANOR_COMPAT)
+    add_library(proscenia_tyranor_compat STATIC
+        src/compat/tyranor/tyranor_adapter.cpp
+    )
+    target_include_directories(proscenia_tyranor_compat PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(proscenia_tyranor_compat PUBLIC proscenia_engine)
+    proscenia_apply_warnings(proscenia_tyranor_compat)
+
+    if(ANDROID)
+        add_library(proscenia_tyranor_jni SHARED
+            src/compat/tyranor/tyranor_jni.cpp
+        )
+        target_link_libraries(proscenia_tyranor_jni PRIVATE proscenia_tyranor_compat android log)
+        if(PROSCENIA_ENABLE_GLES)
+            target_link_libraries(proscenia_tyranor_jni PRIVATE proscenia_render_gles)
+            target_compile_definitions(proscenia_tyranor_jni PRIVATE PROSCENIA_HAS_GLES=1)
+        endif()
+        if(PROSCENIA_ENABLE_AAUDIO AND PROSCENIA_ANDROID_API GREATER_EQUAL 26)
+            target_link_libraries(proscenia_tyranor_jni PRIVATE proscenia_audio_aaudio)
+            target_compile_definitions(proscenia_tyranor_jni PRIVATE PROSCENIA_HAS_AAUDIO=1)
+        endif()
+        if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
+            target_link_libraries(proscenia_tyranor_jni PRIVATE proscenia_backend_leanclr)
+            target_compile_definitions(proscenia_tyranor_jni PRIVATE PROSCENIA_HAS_LEANCLR=1)
+        endif()
+        if(PROSCENIA_STB_DIR)
+            target_include_directories(proscenia_tyranor_jni SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
+            target_link_libraries(proscenia_tyranor_jni PRIVATE proscenia_stb_vorbis)
+            target_compile_definitions(proscenia_tyranor_jni PRIVATE PROSCENIA_HAS_STB_VORBIS=1)
+        endif()
+        proscenia_apply_warnings(proscenia_tyranor_jni)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Script backends.
@@ -155,6 +218,28 @@ if(APPLE AND PROSCENIA_ENABLE_AVAUDIO)
     proscenia_apply_warnings(proscenia_audio_av)
 endif()
 
+if(ANDROID AND PROSCENIA_ENABLE_GLES)
+    add_library(proscenia_render_gles STATIC
+        src/render/gles/gles_render_backend.cpp
+    )
+    target_include_directories(proscenia_render_gles PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(proscenia_render_gles PUBLIC proscenia_core EGL GLESv3 android)
+    proscenia_apply_warnings(proscenia_render_gles)
+endif()
+
+if(ANDROID AND PROSCENIA_ENABLE_AAUDIO)
+    if(PROSCENIA_ANDROID_API GREATER_EQUAL 26)
+        add_library(proscenia_audio_aaudio STATIC
+            src/audio/android/aaudio_backend.cpp
+        )
+        target_include_directories(proscenia_audio_aaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(proscenia_audio_aaudio PUBLIC proscenia_core aaudio)
+        proscenia_apply_warnings(proscenia_audio_aaudio)
+    else()
+        message(STATUS "Proscenia: skipping AAudio backend (Android API=${PROSCENIA_ANDROID_API} < 26)")
+    endif()
+endif()
+
 if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
     add_library(proscenia_backend_leanclr STATIC
         src/script_backends/leanclr/leanclr_backend.cpp
@@ -186,6 +271,11 @@ if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
         )
     endif()
     proscenia_apply_warnings(proscenia_backend_leanclr)
+endif()
+
+if(PROSCENIA_STB_DIR)
+    add_library(proscenia_stb_vorbis STATIC ${PROSCENIA_STB_DIR}/stb_vorbis.c)
+    target_compile_definitions(proscenia_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
 endif()
 
 if(PROSCENIA_BUILD_TOOLS)
@@ -229,8 +319,6 @@ if(PROSCENIA_BUILD_TOOLS)
     endif()
 
     if(PROSCENIA_STB_DIR)
-        add_library(proscenia_stb_vorbis STATIC ${PROSCENIA_STB_DIR}/stb_vorbis.c)
-        target_compile_definitions(proscenia_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
         add_executable(proscenia_audio_smoke tools/proscenia_audio_smoke/main.cpp)
         target_include_directories(proscenia_audio_smoke SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
         target_link_libraries(proscenia_audio_smoke PRIVATE proscenia_assets proscenia_stb_vorbis)
@@ -293,7 +381,17 @@ if(PROSCENIA_BUILD_TESTS)
         tests/test_engine.cpp
         tests/test_script_abi.cpp
     )
-    target_link_libraries(proscenia_tests PRIVATE proscenia_engine proscenia_backend_mock)
+    target_link_libraries(proscenia_tests PRIVATE proscenia_backend_mock)
+    if(PROSCENIA_ENABLE_TYRANOR_COMPAT)
+        target_link_libraries(proscenia_tests PRIVATE proscenia_tyranor_compat)
+        target_compile_definitions(proscenia_tests PRIVATE
+            PROSCENIA_HAS_TYRANOR_COMPAT=1
+            PROSCENIA_TYRANOR_MANIFEST_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_tyranor_module/src/main/res/raw/tyranor_runtime.json"
+        )
+        target_sources(proscenia_tests PRIVATE tests/test_tyranor_compat.cpp)
+    else()
+        target_link_libraries(proscenia_tests PRIVATE proscenia_engine)
+    endif()
     if(APPLE AND PROSCENIA_ENABLE_METAL)
         target_link_libraries(proscenia_tests PRIVATE proscenia_render_metal)
         target_compile_definitions(proscenia_tests PRIVATE PROSCENIA_HAS_METAL=1)

@@ -12,6 +12,9 @@ int main() {
 #ifdef PROSCENIA_HAS_AVAUDIO
     register_audio_tests();
 #endif
+#ifdef PROSCENIA_HAS_TYRANOR_COMPAT
+    register_tyranor_compat_tests();
+#endif
 
     int passed = 0;
     for (const auto& tc : proscenia::test::registry()) {

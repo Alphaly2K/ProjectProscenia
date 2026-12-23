@@ -190,6 +190,47 @@ Result<const LoadedSerializedFile*> AssetDatabase::load_file(const std::string& 
     return Result<const LoadedSerializedFile*>::ok(raw_ptr);
 }
 
+Result<const LoadedSerializedFile*> AssetDatabase::register_bundle_file(
+    const std::string& main_node_path, const std::string& archive_path,
+    AssetBundleDirectory directory, std::vector<uint8_t> raw_bytes, SerializedFile file) {
+    const std::string key = to_lower_ascii(basename_of(main_node_path));
+    if (key.empty()) {
+        return Result<const LoadedSerializedFile*>::fail(ErrorCode::InvalidArgument,
+                                                         "AssetBundle main node path is empty");
+    }
+    if (auto it = files_.find(key); it != files_.end() && it->second) {
+        return Result<const LoadedSerializedFile*>::ok(it->second.get());
+    }
+    auto mounted = std::make_unique<MountedUnityFs>();
+    mounted->archive_path = archive_path;
+    mounted->directory = std::move(directory);
+    mounted->node_by_base.reserve(mounted->directory.nodes.size());
+    mounted->node_by_path.reserve(mounted->directory.nodes.size());
+    for (size_t i = 0; i < mounted->directory.nodes.size(); ++i) {
+        const auto& node = mounted->directory.nodes[i];
+        const std::string norm_path = normalize_lower_path(node.path);
+        const std::string base_key = to_lower_ascii(basename_of(node.path));
+        mounted->node_by_path.emplace(norm_path, i);
+        mounted->node_by_base.emplace(base_key, i);
+        bundle_stream_by_path_.emplace(norm_path, mounted.get());
+        bundle_stream_by_base_.emplace(base_key, mounted.get());
+    }
+    bundle_mounts_.push_back(std::move(mounted));
+
+    auto entry = std::make_unique<LoadedSerializedFile>();
+    entry->key = key;
+    entry->full_path = archive_path + "::" + main_node_path;
+    entry->raw_bytes = std::move(raw_bytes);
+    entry->file = std::move(file);
+    entry->object_index.reserve(entry->file.objects.size());
+    for (size_t i = 0; i < entry->file.objects.size(); ++i) {
+        entry->object_index.emplace(entry->file.objects[i].path_id, i);
+    }
+    const LoadedSerializedFile* raw_ptr = entry.get();
+    files_.emplace(key, std::move(entry));
+    return Result<const LoadedSerializedFile*>::ok(raw_ptr);
+}
+
 Result<ResolvedAssetRef> AssetDatabase::find_object(const LoadedSerializedFile& file,
                                                     int64_t path_id) const {
     auto it = file.object_index.find(path_id);
@@ -324,6 +365,21 @@ Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string&
             if (const AssetBundleNodeInfo* node = unity3d_->find_node(stream_path)) {
                 return unity3d_->directory.extract_node_range_from_file(
                     unity3d_->archive_path, node->path, offset, size);
+            }
+        }
+        const std::string norm_path = normalize_lower_path(stream_path);
+        if (auto it = bundle_stream_by_path_.find(norm_path);
+            it != bundle_stream_by_path_.end() && it->second) {
+            if (const AssetBundleNodeInfo* node = it->second->find_node(stream_path)) {
+                return it->second->directory.extract_node_range_from_file(
+                    it->second->archive_path, node->path, offset, size);
+            }
+        }
+        if (auto it = bundle_stream_by_base_.find(base_lower);
+            it != bundle_stream_by_base_.end() && it->second) {
+            if (const AssetBundleNodeInfo* node = it->second->find_node(stream_path)) {
+                return it->second->directory.extract_node_range_from_file(
+                    it->second->archive_path, node->path, offset, size);
             }
         }
         return Result<std::vector<uint8_t>>::fail(ErrorCode::NotFound,

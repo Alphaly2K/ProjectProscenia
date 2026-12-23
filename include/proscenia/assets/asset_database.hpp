@@ -1,5 +1,6 @@
 #pragma once
 
+#include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/assets/serialized_file.hpp"
 #include "proscenia/assets/texture_decoder.hpp"
@@ -40,6 +41,19 @@ public:
     AssetDatabase& operator=(const AssetDatabase&) = delete;
 
     [[nodiscard]] const std::string& data_dir() const noexcept { return data_dir_; }
+    [[nodiscard]] int32_t target_platform() const noexcept {
+        if (!ggm_key_.empty()) {
+            if (auto it = files_.find(ggm_key_);
+                it != files_.end() && it->second && it->second->file.target_platform > 0) {
+                return it->second->file.target_platform;
+            }
+        }
+        for (const auto& [k, f] : files_) {
+            (void)k;
+            if (f && f->file.target_platform > 0) return f->file.target_platform;
+        }
+        return 0;
+    }
 
     // Loads and caches a SerializedFile by relative name (case-insensitive basename lookup).
     [[nodiscard]] Result<const LoadedSerializedFile*> load_file(const std::string& name_or_path);
@@ -52,6 +66,13 @@ public:
 
     [[nodiscard]] Result<MonoScriptAsset> resolve_mono_script(const LoadedSerializedFile& owner,
                                                               const PPtr& script_pptr);
+
+    // Registers a SerializedFile extracted from a mounted AssetBundle along with its
+    // sibling stream nodes (*.resS / *.resource) so PPtrs, textures, and audio streams
+    // resolve identically to files in data_dir.
+    [[nodiscard]] Result<const LoadedSerializedFile*> register_bundle_file(
+        const std::string& main_node_path, const std::string& archive_path,
+        AssetBundleDirectory directory, std::vector<uint8_t> raw_bytes, SerializedFile file);
 
     // Parses BuildSettings + ResourceManager from globalgamemanagers if present.
     [[nodiscard]] Result<void> load_global_indices();
@@ -86,6 +107,9 @@ private:
     std::vector<std::string> build_scenes_;
     mutable bool unity3d_checked_ = false;
     mutable std::unique_ptr<MountedUnityFs> unity3d_;
+    std::vector<std::unique_ptr<MountedUnityFs>> bundle_mounts_;
+    std::unordered_map<std::string, const MountedUnityFs*> bundle_stream_by_path_;
+    std::unordered_map<std::string, const MountedUnityFs*> bundle_stream_by_base_;
 };
 
 } // namespace proscenia

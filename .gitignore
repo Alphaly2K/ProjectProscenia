@@ -1,5 +1,8 @@
 build/
 build-*/
+.cxx/
+.gradle/
+*.apk
 .DS_Store
 *.o
 *.a
