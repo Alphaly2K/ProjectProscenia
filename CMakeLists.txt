@@ -419,5 +419,17 @@ if(PROSCENIA_BUILD_TESTS)
         proscenia_apply_warnings(test_wire_dllhost)
         add_test(NAME wire_dllhost_c_abi
             COMMAND test_wire_dllhost "${PROSCENIA_WIRE_DLLHOST_LIB}" "${PROSCENIA_WIRE_TEST_DLL}")
+
+        add_executable(test_wire_dllhost_provider
+            src/script_backends/leanclr/wire_dllhost_provider.cpp
+            tests/test_wire_dllhost_provider.cpp)
+        target_compile_definitions(test_wire_dllhost_provider PRIVATE LEANCLR_STATIC=1)
+        target_include_directories(test_wire_dllhost_provider PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/wire_dllhost_stub
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/leanclr)
+        target_link_libraries(test_wire_dllhost_provider PRIVATE ${CMAKE_DL_LIBS})
+        proscenia_apply_warnings(test_wire_dllhost_provider)
+        add_test(NAME wire_dllhost_provider
+            COMMAND test_wire_dllhost_provider "${PROSCENIA_WIRE_DLLHOST_LIB}" "${PROSCENIA_WIRE_TEST_DLL}")
     endif()
 endif()
