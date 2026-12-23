@@ -53,8 +53,31 @@ struct WireHostState {
     proscenia_wire_dllhost_api_t api{};
     std::string dll_dir;
     std::unordered_map<std::string, std::unique_ptr<LoadedDll>> loaded;
+    std::unordered_map<std::string, size_t> slot_by_key;
     std::vector<std::unique_ptr<BindingSpec>> bindings;
 };
+
+bool is_valid_sig_desc(std::string_view sig) {
+    if (sig.empty()) return false;
+    const char ret = sig[0];
+    if (ret != 'v' && ret != 'b' && ret != 'i' && ret != 'q' && ret != 'f' && ret != 'd' &&
+        ret != 'S') {
+        return false;
+    }
+    for (size_t i = 1u; i < sig.size(); ++i) {
+        const char k = sig[i];
+        if (k == 'b' || k == 'i' || k == 'q' || k == 'f' || k == 'd' || k == 's') {
+            continue;
+        }
+        if ((k == '<' || k == '>' || k == '=') && i + 1u < sig.size() &&
+            (sig[i + 1u] == 'i' || sig[i + 1u] == 'q')) {
+            ++i;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 WireHostState& state() {
     static WireHostState s;
@@ -133,7 +156,11 @@ void invoke_binding_slot(size_t slot, const LeanclrStackObject* args, LeanclrSta
     for (size_t i = 0; i < arg_sig.size() && ok; ++i) {
         const char k = arg_sig[i];
         const size_t pos = raw_args.size();
-        if (k == 'i') {
+        if (k == 'b') {
+            uint8_t v = 0;
+            if (args) leanclr_get_argument(args, &off, &v, sizeof(v));
+            raw_args.push_back(static_cast<uint64_t>(v != 0u ? 1u : 0u));
+        } else if (k == 'i') {
             int32_t v = 0;
             if (args) leanclr_get_argument(args, &off, &v, sizeof(v));
             raw_args.push_back(static_cast<uint64_t>(static_cast<uint32_t>(v)));
@@ -141,6 +168,26 @@ void invoke_binding_slot(size_t slot, const LeanclrStackObject* args, LeanclrSta
             uint64_t v = 0;
             if (args) leanclr_get_argument(args, &off, &v, sizeof(v));
             raw_args.push_back(v);
+        } else if (k == 's') {
+            const char* cstr = nullptr;
+            if (args) leanclr_get_argument(args, &off, &cstr, sizeof(cstr));
+            uint64_t guest_addr = 0;
+            if (cstr) {
+                const size_t slen = std::strlen(cstr) + 1u;
+                guest_addr = dll->api->alloc(dll->host, static_cast<uint64_t>(slen));
+                if (guest_addr == 0u) {
+                    ok = false;
+                    break;
+                }
+                if (dll->api->write_mem(dll->host, guest_addr,
+                                        reinterpret_cast<const uint8_t*>(cstr), slen) != 0) {
+                    dll->api->free_mem(dll->host, guest_addr);
+                    ok = false;
+                    break;
+                }
+                temps.push_back(TempBuf{guest_addr, nullptr, slen, false});
+            }
+            raw_args.push_back(guest_addr);
         } else if (k == 'f') {
             float fv = 0.0f;
             if (args) leanclr_get_argument(args, &off, &fv, sizeof(fv));
@@ -227,7 +274,10 @@ void invoke_binding_slot(size_t slot, const LeanclrStackObject* args, LeanclrSta
     }
 
     if (ret && ok) {
-        if (ret_kind == 'i') {
+        if (ret_kind == 'b') {
+            const uint8_t v = (ret_int & 0xFFu) != 0u ? 1u : 0u;
+            leanclr_set_return_value(ret, &v, sizeof(v));
+        } else if (ret_kind == 'i') {
             const uint32_t v = static_cast<uint32_t>(ret_int);
             leanclr_set_return_value(ret, &v, sizeof(v));
         } else if (ret_kind == 'q') {
@@ -241,6 +291,37 @@ void invoke_binding_slot(size_t slot, const LeanclrStackObject* args, LeanclrSta
             double dv = 0.0;
             std::memcpy(&dv, &ret_xmm0, sizeof(dv));
             leanclr_set_return_value(ret, &dv, sizeof(dv));
+        } else if (ret_kind == 'S') {
+            thread_local std::string g_last_ret_str;
+            g_last_ret_str.clear();
+            const char* out_ptr = nullptr;
+            if (ret_int != 0u && dll->api->read_mem) {
+                constexpr size_t kMaxRetStr = 65536u;
+                uint64_t cur = ret_int;
+                bool found_nul = false;
+                while (g_last_ret_str.size() < kMaxRetStr && !found_nul) {
+                    const size_t page_rem = 4096u - static_cast<size_t>(cur & 0xFFFu);
+                    const size_t chunk = std::min({size_t{64u}, page_rem,
+                                                   kMaxRetStr - g_last_ret_str.size()});
+                    char buf[64];
+                    if (dll->api->read_mem(dll->host, cur,
+                                           reinterpret_cast<uint8_t*>(buf), chunk) != 0) {
+                        break;
+                    }
+                    const void* nul = std::memchr(buf, '\0', chunk);
+                    if (nul) {
+                        const size_t n = static_cast<size_t>(
+                            static_cast<const char*>(nul) - buf);
+                        g_last_ret_str.append(buf, n);
+                        found_nul = true;
+                    } else {
+                        g_last_ret_str.append(buf, chunk);
+                        cur += static_cast<uint64_t>(chunk);
+                    }
+                }
+                if (found_nul) out_ptr = g_last_ret_str.c_str();
+            }
+            leanclr_set_return_value(ret, &out_ptr, sizeof(out_ptr));
         }
     }
 }
@@ -334,11 +415,20 @@ void wire_dllhost_shutdown() {
 int wire_dllhost_register_pinvoke(const char* pinvoke_key, const char* dll_name,
                                   const char* export_name, const char* sig_desc) {
 #if defined(LEANCLR_STATIC)
-    if (!pinvoke_key || !dll_name || !export_name || !sig_desc || sig_desc[0] == '\0') {
+    if (!pinvoke_key || !dll_name || !export_name || !sig_desc || !is_valid_sig_desc(sig_desc)) {
         return -1;
     }
     auto& st = state();
     std::lock_guard<std::mutex> lock(st.mu);
+    const std::string key(pinvoke_key);
+    if (auto it = st.slot_by_key.find(key); it != st.slot_by_key.end()) {
+        BindingSpec& existing = *st.bindings[it->second];
+        existing.dll_name = dll_name;
+        existing.export_name = export_name;
+        existing.sig_desc = sig_desc;
+        leanclr_register_pinvoke_func(pinvoke_key, nullptr, get_thunk(it->second));
+        return 0;
+    }
     const size_t slot = st.bindings.size();
     if (slot >= kMaxWireBindings) return -2;
     auto spec = std::make_unique<BindingSpec>();
@@ -347,6 +437,7 @@ int wire_dllhost_register_pinvoke(const char* pinvoke_key, const char* dll_name,
     spec->sig_desc = sig_desc;
     g_binding_slots[slot] = spec.get();
     st.bindings.push_back(std::move(spec));
+    st.slot_by_key.emplace(key, slot);
     leanclr_register_pinvoke_func(pinvoke_key, nullptr, get_thunk(slot));
     return 0;
 #else

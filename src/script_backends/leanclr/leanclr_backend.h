@@ -50,7 +50,8 @@ typedef void (*proscenia_leanclr_log_fn)(int32_t level, const char *message_utf8
 void proscenia_leanclr_set_log_callback(proscenia_leanclr_log_fn fn);
 
 /* Optional dlopen-backed Win64 DLL fallback host powered by wire (no-JIT PE32+ interpreter).
- * `sig_desc`: "<ret><arg0><arg1>..." where ret in {v,i,q,f,d} and args in {i,q,f,d,<i,<q,>i,>q,=i,=q}.
+ * `sig_desc`: "<ret><arg0><arg1>..." where ret in {v,b,i,q,f,d,S} and args in
+ * {b,i,q,f,d,s,<i,<q,>i,>q,=i,=q} (s/S = UTF-8 C-string, b = 1-byte bool).
  * Disabled by default; returns 0 on success. */
 int proscenia_leanclr_enable_wire_dllhost(const char *dylib_path, const char *dll_dir);
 int proscenia_leanclr_register_wire_dll_export(const char *pinvoke_key, const char *dll_name,
