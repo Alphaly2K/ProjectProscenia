@@ -528,6 +528,8 @@ int main(int argc, char** argv) {
                          "Usage: proscenia_player <unity-game-dir> <bcl_dir> "
                          "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
                          "[--vorbis-headers=<dir>] [--width=1280] [--height=720] "
+                         "[--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
+                         "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
                          "[--dump-frame=N:<path.png>]\n");
             return 2;
         }
@@ -542,6 +544,15 @@ int main(int argc, char** argv) {
         int min_loading_ms = 600;
         bool explicit_min_loading = false;
         std::string vorbis_dir;
+        std::string wire_dylib;
+        std::string wire_dll_dir;
+        struct WireMapArg {
+            std::string key;
+            std::string dll;
+            std::string exp;
+            std::string sig;
+        };
+        std::vector<WireMapArg> wire_maps;
         uint32_t win_w = 1280u;
         uint32_t win_h = 720u;
 
@@ -580,6 +591,30 @@ int main(int argc, char** argv) {
                 explicit_min_loading = true;
             } else if (arg.starts_with("--vorbis-headers=")) {
                 vorbis_dir = parse_str_flag(arg, "--vorbis-headers=");
+            } else if (arg.starts_with("--wire-dllhost=")) {
+                wire_dylib = parse_str_flag(arg, "--wire-dllhost=");
+            } else if (arg.starts_with("--wire-dll-dir=")) {
+                wire_dll_dir = parse_str_flag(arg, "--wire-dll-dir=");
+            } else if (arg.starts_with("--wire-map=")) {
+                // Parse from the right so C# "Ns.Class::Method" keeps its internal "::".
+                const std::string spec = parse_str_flag(arg, "--wire-map=");
+                const auto c3 = spec.rfind(':');
+                const auto c2 = (c3 != std::string::npos && c3 > 0u) ? spec.rfind(':', c3 - 1u)
+                                                                     : std::string::npos;
+                const auto c1 = (c2 != std::string::npos && c2 > 0u) ? spec.rfind(':', c2 - 1u)
+                                                                     : std::string::npos;
+                if (c1 != std::string::npos && c2 != std::string::npos && c3 != std::string::npos &&
+                    c1 > 0u && c2 > c1 + 1u && c3 > c2 + 1u && c3 + 1u < spec.size()) {
+                    wire_maps.push_back(WireMapArg{
+                        spec.substr(0u, c1),
+                        spec.substr(c1 + 1u, c2 - c1 - 1u),
+                        spec.substr(c2 + 1u, c3 - c2 - 1u),
+                        spec.substr(c3 + 1u),
+                    });
+                } else {
+                    std::fprintf(stderr, "warning: ignoring malformed --wire-map=%s\n",
+                                 spec.c_str());
+                }
             } else if (arg.starts_with("--width=")) {
                 win_w = static_cast<uint32_t>(std::max(320, parse_int_flag(arg, "--width=", 1280)));
             } else if (arg.starts_with("--height=")) {
@@ -605,7 +640,10 @@ int main(int argc, char** argv) {
         (void)steam_provider.try_load_from_env();
         proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
         struct SteamProviderDetachGuard {
-            ~SteamProviderDetachGuard() { proscenia_leanclr_set_steamworks_provider(nullptr); }
+            ~SteamProviderDetachGuard() {
+                proscenia_leanclr_set_steamworks_provider(nullptr);
+                proscenia_leanclr_shutdown_wire_dllhost();
+            }
         } steam_detach_guard;
 
         proscenia_script_host_t* host = nullptr;
@@ -626,6 +664,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: runtime init failed: %s\n", r.error().message.c_str());
             host->vtable->destroy(host);
             return 1;
+        }
+        if (!wire_dylib.empty()) {
+            const std::string eff_dir =
+                wire_dll_dir.empty() ? (fs::path(data_dir) / "Plugins" / "x86_64").string()
+                                     : wire_dll_dir;
+            if (proscenia_leanclr_enable_wire_dllhost(wire_dylib.c_str(), eff_dir.c_str()) == 0) {
+                std::printf("[WIRE] enabled dllhost=%s dir=%s\n", wire_dylib.c_str(),
+                            eff_dir.c_str());
+                for (const auto& wm : wire_maps) {
+                    const int rc = proscenia_leanclr_register_wire_dll_export(
+                        wm.key.c_str(), wm.dll.c_str(), wm.exp.c_str(), wm.sig.c_str());
+                    std::printf("[WIRE] map %s -> %s!%s (%s) rc=%d\n", wm.key.c_str(),
+                                wm.dll.c_str(), wm.exp.c_str(), wm.sig.c_str(), rc);
+                }
+            } else {
+                std::fprintf(stderr, "warning: failed to enable --wire-dllhost=%s\n",
+                             wire_dylib.c_str());
+            }
         }
 
         // 2. Initialize AssetDatabase and core managed assemblies.

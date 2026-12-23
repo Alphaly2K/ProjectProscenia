@@ -408,4 +408,16 @@ if(PROSCENIA_BUILD_TESTS)
     endif()
     proscenia_apply_warnings(proscenia_tests)
     add_test(NAME proscenia_tests COMMAND proscenia_tests)
+
+    set(PROSCENIA_WIRE_DLLHOST_LIB "" CACHE FILEPATH "Optional path to libwire_dllhost.{dylib,so} for ctest")
+    set(PROSCENIA_WIRE_TEST_DLL "" CACHE FILEPATH "Optional path to PE32+ test DLL for wire_dllhost ctest")
+    if(PROSCENIA_WIRE_DLLHOST_LIB AND PROSCENIA_WIRE_TEST_DLL)
+        add_executable(test_wire_dllhost tests/test_wire_dllhost.cpp)
+        target_include_directories(test_wire_dllhost PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/leanclr)
+        target_link_libraries(test_wire_dllhost PRIVATE ${CMAKE_DL_LIBS})
+        proscenia_apply_warnings(test_wire_dllhost)
+        add_test(NAME wire_dllhost_c_abi
+            COMMAND test_wire_dllhost "${PROSCENIA_WIRE_DLLHOST_LIB}" "${PROSCENIA_WIRE_TEST_DLL}")
+    endif()
 endif()
