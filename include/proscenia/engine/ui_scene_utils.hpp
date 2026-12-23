@@ -1,0 +1,140 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "proscenia/core/math.hpp"
+#include "proscenia/engine/ui_layout.hpp"
+
+namespace proscenia {
+
+struct NativeAssetObject;
+
+// Platform-independent 2D/UI/scene utilities shared across player targets (macOS, Android, etc.).
+// Keeps Unity UGUI/Canvas/RectTransform/Transform/Text alignment and hit-testing behavior aligned.
+
+std::string to_lower_ascii(std::string_view s);
+std::string strip_rich_text_tags(std::string_view in);
+std::string normalize_font_key(std::string_view s);
+
+struct UiTextAlign {
+    int32_t horiz = 1; // 0=Left, 1=Center, 2=Right, 3=Justified
+    int32_t vert = 1;  // 0=Top, 1=Middle, 2=Bottom
+};
+
+// Maps UnityEngine.TextAnchor (0..8) or TMPro.TextAlignmentOptions flags into alignment indices.
+// Basis: public UnityEngine.TextAnchor and TMPro.TextAlignmentOptions documentation.
+UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept;
+bool is_tmp_text_component(const NativeAssetObject& comp) noexcept;
+
+Rect intersect_rect(const Rect& a, const Rect& b) noexcept;
+float quat_to_screen_rotation_rad(const Quat& q) noexcept;
+
+// Normalizes pointer coordinates against a Slider track honoring UnityEngine.UI.Slider.Direction:
+// 0=LeftToRight, 1=RightToLeft, 2=BottomToTop, 3=TopToBottom (top-down screen coordinates).
+float compute_slider_norm(const Rect& track, int32_t dir, float gx, float gy) noexcept;
+
+// Double-precision column-major 4x4 transform matching Unity Y-up TRS order so BackToFrontZ
+// deltas and nested 3D rotations remain accurate across targets.
+struct Mat4d {
+    double m[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+
+    static Mat4d trs(const Vec3& t, const Quat& q, const Vec3& s) noexcept;
+    static Mat4d mul(const Mat4d& a, const Mat4d& b) noexcept;
+    void transform_point(double px, double py, double pz, double& ox, double& oy,
+                         double& oz) const noexcept;
+    double wx() const noexcept { return m[12]; }
+    double wy() const noexcept { return m[13]; }
+    double wz() const noexcept { return m[14]; }
+};
+
+Mat4d compute_world_mat4d(const NativeAssetObject* go) noexcept;
+bool is_hierarchy_active(const NativeAssetObject* go) noexcept;
+void compute_world_trs_2d(const NativeAssetObject* go, float& wx, float& wy, float& wz, float& sx,
+                          float& sy, float& rot_rad) noexcept;
+
+struct UiHitEntry {
+    const NativeAssetObject* comp = nullptr; // nullptr = opaque/raycast blocker
+    bool is_pointer_only = false;
+    bool is_slider = false;
+    int32_t slider_dir = 0;
+    Rect rect{};
+    Rect value_rect{}; // slider track bounds used for [0, 1] normalization
+    std::string name;
+};
+
+// Returns true if `node` (or a non-interactive, non-Canvas descendant within depth <= 2) holds an
+// enabled Graphic with raycastTarget enabled, matching Unity UGUI GraphicRaycaster bubbling rules.
+bool has_raycast_graphic_for_handler(const NativeAssetObject* node, int depth = 0) noexcept;
+
+// Inserts a pointer-handler hit entry honoring GraphicRaycaster ordering:
+// - Graphic-backed handlers (including direct-child Graphic containers) push at the foreground.
+// - Non-Graphic Canvas roots are skipped so they never steal clicks.
+// - Non-Graphic background catch-all receivers insert at `canvas_hits_start` (above lower
+//   Canvases, below foreground buttons/modals in the same or higher Canvases).
+void insert_ui_pointer_hit(std::vector<UiHitEntry>& ui_hits, size_t canvas_hits_start,
+                           const NativeAssetObject* comp, bool go_has_canvas, const Rect& hit_rect,
+                           std::string_view go_name);
+
+struct UiClickTarget {
+    bool hit = false;
+    bool blocked = false;
+    std::string blocked_name;
+    const NativeAssetObject* primary_comp = nullptr;
+    bool primary_slider = false;
+    int32_t primary_slider_dir = 0;
+    Rect primary_value_rect{};
+    std::string hit_name;
+    std::vector<const NativeAssetObject*> pointer_comps;
+};
+
+// Resolves a screen-space pointer down event against `ui_hits` (topmost first).
+// Matches Unity ExecuteEvents ordering: primary UGUI control (Button/Toggle/Dropdown/Slider)
+// updates before sibling IPointer*Handler / EventTrigger callbacks; hitting a pointer-only
+// control dispatches all enabled sibling pointer handlers on its GameObject and stops.
+UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, float gx, float gy);
+
+struct RootCanvasItem {
+    const NativeAssetObject* cv = nullptr;
+    const NativeAssetObject* go = nullptr;
+    float cam_depth = 0.0f;
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    int32_t render_mode = 0;
+    float sort_depth = 0.0f;
+    float anc_alpha = 1.0f;
+    bool anc_interact = true;
+    bool anc_blocks = true;
+};
+
+struct DeferredOverlayCanvas {
+    const NativeAssetObject* go = nullptr;
+    Rect rect{};
+    int32_t sorting_order = 0;
+    float alpha = 1.0f;
+    bool interact = true;
+    bool blocks = true;
+    float rot = 0.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+};
+
+// Collects active, visible root Canvases with CanvasGroup ancestor propagation and sorts them by
+// (camera depth, sortingLayerID, sortingOrder, planeDistance/localPosition.z descending).
+std::vector<RootCanvasItem> collect_sorted_root_canvases(
+    const std::vector<std::unique_ptr<NativeAssetObject>>& objects);
+
+// Computes effective UI scale from CanvasScaler ScaleWithScreenSize (matchWidthOrHeight log2 lerp)
+// falling back to vh / 1080.0f, clamped to >= 0.1f.
+float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, float vh) noexcept;
+
+Rect compute_rect_transform_scaled(const NativeAssetObject* tr, const Rect& parent_rect, float sx,
+                                   float sy) noexcept;
+
+LayoutElementSpec get_game_object_layout_element(const NativeAssetObject* go) noexcept;
+
+} // namespace proscenia

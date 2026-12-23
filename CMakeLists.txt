@@ -113,6 +113,7 @@ add_library(proscenia_engine STATIC
     src/engine/scene_world.cpp
     src/engine/scene_loader.cpp
     src/engine/ui_layout.cpp
+    src/engine/ui_scene_utils.cpp
     src/engine/icall_registry.cpp
     src/engine/unity_object_bridge.cpp
     src/engine/bridge/bridge_helpers.cpp

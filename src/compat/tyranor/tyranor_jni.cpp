@@ -13,6 +13,7 @@
 #include "proscenia/core/log.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/ui_layout.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
 
 #if defined(PROSCENIA_HAS_GLES)
@@ -64,82 +65,34 @@ namespace {
 
 constexpr const char* kLogTag = "ProsceniaTyranor";
 
+using proscenia::compute_canvas_scale_factor;
+using proscenia::compute_rect_transform_scaled;
+using proscenia::compute_slider_norm;
+using proscenia::compute_world_mat4d;
+using proscenia::compute_world_trs_2d;
+using proscenia::collect_sorted_root_canvases;
+using proscenia::DeferredOverlayCanvas;
+using proscenia::get_game_object_layout_element;
+using proscenia::insert_ui_pointer_hit;
+using proscenia::intersect_rect;
+using proscenia::is_hierarchy_active;
+using proscenia::is_tmp_text_component;
+using proscenia::map_text_alignment_full;
+using proscenia::Mat4d;
+using proscenia::normalize_font_key;
+using proscenia::quat_to_screen_rotation_rad;
+using proscenia::resolve_ui_click_target;
+using proscenia::RootCanvasItem;
+using proscenia::strip_rich_text_tags;
+using proscenia::to_lower_ascii;
+using proscenia::UiHitEntry;
+using proscenia::UiTextAlign;
+
 JavaVM* g_jvm = nullptr;
 jclass g_activity_cls = nullptr;
 jmethodID g_decode_mid = nullptr;
 jmethodID g_register_font_mid = nullptr;
 jmethodID g_raster_text_mid = nullptr;
-
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
-
-std::string strip_rich_text_tags(std::string_view in) {
-    std::string out;
-    out.reserve(in.size());
-    bool in_tag = false;
-    std::string tag;
-    for (char ch : in) {
-        if (ch == '<') {
-            in_tag = true;
-            tag.clear();
-        } else if (ch == '>' && in_tag) {
-            in_tag = false;
-            const std::string low = to_lower_ascii(tag);
-            if (low == "br" || low == "br/" || low == "br /") {
-                out.push_back('\n');
-            }
-        } else if (in_tag) {
-            tag.push_back(ch);
-        } else {
-            out.push_back(ch);
-        }
-    }
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' ||
-                            out.back() == '\n')) {
-        out.pop_back();
-    }
-    return out;
-}
-
-std::string normalize_font_key(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char ch : s) {
-        if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') continue;
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    if (out.size() > 3u && out.ends_with("sdf")) out.resize(out.size() - 3u);
-    return out;
-}
-
-struct UiTextAlign {
-    int32_t horiz = 1; // 0=left, 1=center, 2=right
-    int32_t vert = 1;  // 0=top, 1=middle, 2=bottom
-};
-
-UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
-    UiTextAlign out{};
-    if (unity_align < 0) return out;
-    if (is_tmp) {
-        const int32_t h = unity_align & 0xFF;
-        if (h == 1) out.horiz = 0;
-        else if (h == 4) out.horiz = 2;
-        else out.horiz = 1;
-        const int32_t v = unity_align & 0xFF00;
-        if (v & 0x0100) out.vert = 0;
-        else if (v & 0x0400) out.vert = 2;
-        else out.vert = 1;
-        return out;
-    }
-    out.horiz = std::clamp(unity_align % 3, 0, 2);
-    out.vert = std::clamp(unity_align / 3, 0, 2);
-    return out;
-}
 
 bool register_embedded_font_android(const std::string& key, const std::vector<uint8_t>& bytes,
                                     const std::string& cache_dir) {
@@ -293,21 +246,6 @@ int decode_image_android(const uint8_t* raw_data, size_t raw_len, uint8_t* out_b
     if (in_arr) env->DeleteLocalRef(in_arr);
     if (attached) g_jvm->DetachCurrentThread();
     return ok;
-}
-
-float quat_to_screen_rotation_rad(const proscenia::Quat& q) noexcept {
-    // Negated Z rotation matches top-down screen Y convention in tools/proscenia_player.
-    const float siny = 2.0f * (q.w * q.z + q.x * q.y);
-    const float cosy = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
-    return -std::atan2(siny, cosy);
-}
-
-proscenia::Rect intersect_rect(const proscenia::Rect& a, const proscenia::Rect& b) noexcept {
-    const float x0 = std::max(a.x, b.x);
-    const float y0 = std::max(a.y, b.y);
-    const float x1 = std::min(a.x + a.width, b.x + b.width);
-    const float y1 = std::min(a.y + a.height, b.y + b.height);
-    return proscenia::Rect{x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
 }
 
 // Async-signal-safe crash breadcrumb buffers (written only on owning thread before signals).
@@ -540,38 +478,6 @@ struct GpuTextureEntry {
     uint32_t height = 0;
     int64_t last_frame = 0;
 };
-
-struct UiHitEntry {
-    const proscenia::NativeAssetObject* comp = nullptr;
-    bool is_pointer_only = false;
-    bool is_slider = false;
-    int32_t slider_dir = 0; // UnityEngine.UI.Slider.Direction: 0=L->R, 1=R->L, 2=B->T, 3=T->B.
-    proscenia::Rect rect;
-    proscenia::Rect value_rect;
-    std::string name;
-};
-
-float compute_slider_norm(const proscenia::Rect& track, int32_t dir, float gx, float gy) noexcept {
-    if (dir == 2 || dir == 3) {
-        if (track.height <= 1.0f) return 0.0f;
-        const float t = std::clamp((gy - track.y) / track.height, 0.0f, 1.0f);
-        return (dir == 2) ? (1.0f - t) : t;
-    }
-    if (track.width <= 1.0f) return 0.0f;
-    const float t = std::clamp((gx - track.x) / track.width, 0.0f, 1.0f);
-    return (dir == 1) ? (1.0f - t) : t;
-}
-
-bool is_hierarchy_active(const proscenia::NativeAssetObject* go) noexcept {
-    int depth = 0;
-    while (go && depth < 64) {
-        if (!go->active_self) return false;
-        const auto* tr = go->transform;
-        go = (tr && tr->parent && tr->parent->owner_go) ? tr->parent->owner_go : nullptr;
-        ++depth;
-    }
-    return true;
-}
 
 const proscenia::NativeAssetObject* find_canvas_renderer(
     const proscenia::NativeAssetObject* go) noexcept {
@@ -2030,86 +1936,45 @@ void NativePlatformHost::run_loop() {
                     active_slider_comp = nullptr;
                     active_pointer_comps.clear();
                     obj_bridge->set_mouse_button(0, true);
-                    for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
-                        if (gx < it->rect.x || gx > it->rect.x + it->rect.width ||
-                            gy < it->rect.y || gy > it->rect.y + it->rect.height) {
-                            continue;
-                        }
-                        if (!it->comp) {
-                            break;
-                        }
-                        const auto* hit_go = it->comp->owner_go;
-                        const proscenia::NativeAssetObject* primary_comp = nullptr;
-                        proscenia::Rect primary_vrc = it->value_rect;
-                        bool primary_slider = false;
-                        int32_t primary_sdir = 0;
-                        if (!it->is_pointer_only) {
-                            primary_comp = it->comp;
-                            primary_slider = it->is_slider;
-                            primary_sdir = it->slider_dir;
-                        } else if (hit_go) {
-                            for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
-                                if (!it2->comp || it2->comp->owner_go != hit_go) break;
-                                if (!it2->is_pointer_only &&
-                                    gx >= it2->rect.x && gx <= it2->rect.x + it2->rect.width &&
-                                    gy >= it2->rect.y && gy <= it2->rect.y + it2->rect.height) {
-                                    primary_comp = it2->comp;
-                                    primary_vrc = it2->value_rect;
-                                    primary_slider = it2->is_slider;
-                                    primary_sdir = it2->slider_dir;
-                                    break;
-                                }
-                            }
-                        }
+                    const auto hit = resolve_ui_click_target(ui_hits, gx, gy);
+                    if (hit.hit && !hit.blocked) {
                         char cbuf[256] = {};
                         proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
-                        if (primary_comp) {
+                        if (hit.primary_comp) {
                             bool ok = false;
-                            if (primary_slider) {
-                                active_slider_comp = primary_comp;
-                                active_slider_rect = primary_vrc;
-                                active_slider_dir = primary_sdir;
-                                const bool has_span = (primary_sdir == 2 || primary_sdir == 3)
+                            if (hit.primary_slider) {
+                                active_slider_comp = hit.primary_comp;
+                                active_slider_rect = hit.primary_value_rect;
+                                active_slider_dir = hit.primary_slider_dir;
+                                const bool has_span = (active_slider_dir == 2 || active_slider_dir == 3)
                                                           ? (active_slider_rect.height > 1.0f)
                                                           : (active_slider_rect.width > 1.0f);
                                 if (has_span) {
                                     const float vnorm = compute_slider_norm(
-                                        active_slider_rect, primary_sdir, gx, gy);
-                                    ok = obj_bridge->invoke_slider_set(script_host, primary_comp,
-                                                                       vnorm, &cerr);
+                                        active_slider_rect, active_slider_dir, gx, gy);
+                                    ok = obj_bridge->invoke_slider_set(
+                                        script_host, hit.primary_comp, vnorm, &cerr);
                                 }
                             } else {
-                                ok = obj_bridge->invoke_button_click(script_host, primary_comp,
+                                ok = obj_bridge->invoke_button_click(script_host, hit.primary_comp,
                                                                      &cerr);
                             }
                             if (ok) ++click_count;
-                            if (hit_go) {
-                                for (const auto* sib : hit_go->components) {
-                                    if (!sib || !sib->enabled || !sib->is_pointer_handler) continue;
-                                    cbuf[0] = '\0';
-                                    (void)obj_bridge->invoke_pointer_handler(script_host, sib,
-                                                                             &cerr, 0x3u);
-                                    active_pointer_comps.push_back(sib);
-                                }
+                            for (const auto* sib : hit.pointer_comps) {
+                                cbuf[0] = '\0';
+                                (void)obj_bridge->invoke_pointer_handler(script_host, sib, &cerr,
+                                                                         0x3u);
+                                active_pointer_comps.push_back(sib);
                             }
-                            break;
-                        }
-                        if (hit_go) {
-                            for (const auto* sib : hit_go->components) {
-                                if (!sib || !sib->enabled || !sib->is_pointer_handler) continue;
+                        } else {
+                            for (const auto* sib : hit.pointer_comps) {
                                 cbuf[0] = '\0';
                                 const bool ok = obj_bridge->invoke_pointer_handler(
                                     script_host, sib, &cerr, 0x3u);
                                 active_pointer_comps.push_back(sib);
                                 if (ok) ++click_count;
                             }
-                            break;
                         }
-                        const bool ok = obj_bridge->invoke_pointer_handler(script_host, it->comp,
-                                                                           &cerr, 0x3u);
-                        active_pointer_comps.push_back(it->comp);
-                        if (ok) ++click_count;
-                        break;
                     }
                 } else if (ev.action == 2 && active_slider_comp &&
                            ((active_slider_dir == 2 || active_slider_dir == 3)
@@ -2408,23 +2273,6 @@ void NativePlatformHost::run_loop() {
                 // highest-depth active orthographic Camera (default orthoSize=5.0).
                 spr_quads_last = 0;
                 {
-                    auto world_trs = [](const proscenia::NativeAssetObject* go, float& wx,
-                                        float& wy, float& wz, float& sx, float& sy,
-                                        float& rot_rad) {
-                        wx = wy = wz = rot_rad = 0.0f;
-                        sx = sy = 1.0f;
-                        const auto* tr = go ? go->transform : nullptr;
-                        int d = 0;
-                        while (tr && d++ < 32) {
-                            wx = wx * tr->local_scale.x + tr->local_position.x;
-                            wy = wy * tr->local_scale.y + tr->local_position.y;
-                            wz += tr->local_position.z;
-                            sx *= tr->local_scale.x;
-                            sy *= tr->local_scale.y;
-                            rot_rad += quat_to_screen_rotation_rad(tr->local_rotation);
-                            tr = tr->parent;
-                        }
-                    };
                     float cam_x = 0.0f, cam_y = 0.0f, ortho_size = 5.0f;
                     bool found_cam = false;
                     float best_depth = -1e9f;
@@ -2441,7 +2289,8 @@ void NativePlatformHost::run_loop() {
                                 ortho_size = c->cam_ortho_size;
                             }
                             float dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
-                            world_trs(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
+                            compute_world_trs_2d(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy,
+                                                 drot);
                         }
                     }
                     struct WorldSpriteItem {
@@ -2460,8 +2309,8 @@ void NativePlatformHost::run_loop() {
                         }
                         WorldSpriteItem item{};
                         item.sr = sr;
-                        world_trs(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
-                                  item.rot);
+                        compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx,
+                                             item.sy, item.rot);
                         world_sprites.push_back(item);
                     }
                     if (!world_sprites.empty()) {
@@ -2527,70 +2376,6 @@ void NativePlatformHost::run_loop() {
                         float ortho_size = 5.0f, depth = 0.0f;
                         int32_t culling_mask = -1;
                         bool ortho = false;
-                    };
-                    struct Mat4d {
-                        double m[16]{1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
-                        static Mat4d trs(const proscenia::Vec3& t, const proscenia::Quat& q,
-                                         const proscenia::Vec3& s) noexcept {
-                            const double qx = q.x, qy = q.y, qz = q.z, qw = q.w;
-                            const double xx = qx * qx, yy = qy * qy, zz = qz * qz;
-                            const double xy = qx * qy, xz = qx * qz, yz = qy * qz;
-                            const double wx = qw * qx, wy = qw * qy, wz = qw * qz;
-                            const double sx = s.x, sy = s.y, sz = s.z;
-                            Mat4d out{};
-                            out.m[0] = (1.0 - 2.0 * (yy + zz)) * sx;
-                            out.m[1] = (2.0 * (xy + wz)) * sx;
-                            out.m[2] = (2.0 * (xz - wy)) * sx;
-                            out.m[4] = (2.0 * (xy - wz)) * sy;
-                            out.m[5] = (1.0 - 2.0 * (xx + zz)) * sy;
-                            out.m[6] = (2.0 * (yz + wx)) * sy;
-                            out.m[8] = (2.0 * (xz + wy)) * sz;
-                            out.m[9] = (2.0 * (yz - wx)) * sz;
-                            out.m[10] = (1.0 - 2.0 * (xx + yy)) * sz;
-                            out.m[12] = t.x;
-                            out.m[13] = t.y;
-                            out.m[14] = t.z;
-                            out.m[15] = 1.0;
-                            return out;
-                        }
-                        static Mat4d mul(const Mat4d& a, const Mat4d& b) noexcept {
-                            Mat4d out{};
-                            for (int col = 0; col < 4; ++col) {
-                                for (int row = 0; row < 4; ++row) {
-                                    double sum = 0.0;
-                                    for (int k = 0; k < 4; ++k) {
-                                        sum += a.m[k * 4 + row] * b.m[col * 4 + k];
-                                    }
-                                    out.m[col * 4 + row] = sum;
-                                }
-                            }
-                            return out;
-                        }
-                        void transform_point(double px, double py, double pz, double& ox,
-                                             double& oy, double& oz) const noexcept {
-                            ox = m[0] * px + m[4] * py + m[8] * pz + m[12];
-                            oy = m[1] * px + m[5] * py + m[9] * pz + m[13];
-                            oz = m[2] * px + m[6] * py + m[10] * pz + m[14];
-                        }
-                        double wx() const noexcept { return m[12]; }
-                        double wy() const noexcept { return m[13]; }
-                        double wz() const noexcept { return m[14]; }
-                    };
-                    auto compute_world_mat4d = [](const proscenia::NativeAssetObject* go) -> Mat4d {
-                        std::vector<const proscenia::NativeAssetObject*> chain;
-                        const auto* tr = go ? go->transform : nullptr;
-                        int guard = 0;
-                        while (tr && guard++ < 32) {
-                            chain.push_back(tr);
-                            tr = tr->parent;
-                        }
-                        Mat4d w{};
-                        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                            const auto* t = *it;
-                            w = Mat4d::mul(
-                                w, Mat4d::trs(t->local_position, t->local_rotation, t->local_scale));
-                        }
-                        return w;
                     };
                     std::vector<CamInfo> active_cams;
                     for (const auto& up : obj_bridge->objects()) {
@@ -3202,145 +2987,11 @@ void NativePlatformHost::run_loop() {
                         drew_any = true;
                     }
                 };
-                struct RootCanvasItem {
-                    const proscenia::NativeAssetObject* cv = nullptr;
-                    const proscenia::NativeAssetObject* go = nullptr;
-                    float cam_depth = 0.0f;
-                    int32_t sorting_layer_id = 0;
-                    int32_t sorting_order = 0;
-                    float sort_depth = 0.0f;
-                    float anc_alpha = 1.0f;
-                    bool anc_interact = true;
-                    bool anc_blocks = true;
-                };
-                std::vector<RootCanvasItem> root_canvases;
-                for (const auto& up : obj_bridge->objects()) {
-                    const auto* obj = up.get();
-                    if (!obj || obj->class_id != 223 || !obj->enabled || !obj->owner_go ||
-                        !obj->owner_go->active_self || obj->owner_go->is_prefab_template) {
-                        continue;
-                    }
-                    const auto* go = obj->owner_go;
-                    bool has_cg = false;
-                    bool touched_visible = false;
-                    bool self_ignores_parent = false;
-                    for (const auto* c : go->components) {
-                        if (c && c->class_id == 225 && c->enabled) {
-                            has_cg = true;
-                            if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
-                                touched_visible = true;
-                            }
-                            if (c->canvas_ignore_parent_groups) self_ignores_parent = true;
-                        }
-                    }
-                    bool has_parent_canvas = false;
-                    bool parent_inactive = false;
-                    bool anc_has_cg = false;
-                    bool anc_touched_visible = false;
-                    bool ignore_higher = self_ignores_parent;
-                    float anc_alpha = 1.0f;
-                    bool anc_interact = true;
-                    bool anc_blocks = true;
-                    int d = 0;
-                    const auto* tr = go->transform;
-                    const auto* pgo = (tr && tr->parent) ? tr->parent->owner_go : nullptr;
-                    while (pgo && d < 64) {
-                        if (!pgo->active_self) {
-                            parent_inactive = true;
-                            break;
-                        }
-                        for (const auto* pc : pgo->components) {
-                            if (!pc) continue;
-                            if (pc->class_id == 223 && pc->enabled) {
-                                has_parent_canvas = true;
-                            }
-                            if (pc->class_id == 225 && pc->enabled && !ignore_higher) {
-                                anc_has_cg = true;
-                                anc_alpha = proscenia::combine_canvas_group_alpha(
-                                    anc_alpha, pc->canvas_alpha, pc->canvas_ignore_parent_groups);
-                                anc_interact = pc->canvas_ignore_parent_groups
-                                                   ? pc->canvas_interactable
-                                                   : (anc_interact && pc->canvas_interactable);
-                                anc_blocks = pc->canvas_ignore_parent_groups
-                                                 ? pc->canvas_blocks_raycasts
-                                                 : (anc_blocks && pc->canvas_blocks_raycasts);
-                                if (pc->canvas_alpha_touched && pc->canvas_alpha > 0.01f) {
-                                    anc_touched_visible = true;
-                                }
-                                if (pc->canvas_ignore_parent_groups) ignore_higher = true;
-                            }
-                        }
-                        if (has_parent_canvas) break;
-                        pgo = (pgo->transform && pgo->transform->parent)
-                                  ? pgo->transform->parent->owner_go
-                                  : nullptr;
-                        ++d;
-                    }
-                    if (has_parent_canvas || parent_inactive) continue;
-                    const bool any_cg = has_cg || anc_has_cg;
-                    const bool any_touched_visible = (has_cg ? touched_visible : true) &&
-                                                     (anc_has_cg ? anc_touched_visible : true) &&
-                                                     (touched_visible || anc_touched_visible);
-                    if (any_cg && !any_touched_visible && !go->is_prefab_template) continue;
-                    if (anc_alpha <= 0.01f) continue;
-                    float cam_depth = 0.0f;
-                    if (obj->canvas_world_camera) {
-                        cam_depth = obj->canvas_world_camera->cam_depth;
-                    } else if (obj->canvas_render_mode == 0) {
-                        cam_depth = 1.0e6f;
-                    }
-                    const float sort_depth =
-                        (obj->canvas_render_mode == 1)
-                            ? obj->canvas_plane_distance
-                            : (tr ? tr->local_position.z : 0.0f);
-                    root_canvases.push_back(RootCanvasItem{
-                        obj, go, cam_depth, obj->canvas_sorting_layer_id,
-                        obj->canvas_sorting_order, sort_depth, anc_alpha, anc_interact,
-                        anc_blocks});
-                }
+                std::vector<RootCanvasItem> root_canvases =
+                    collect_sorted_root_canvases(obj_bridge->objects());
                 canvas_count_last = root_canvases.size();
-                std::stable_sort(
-                    root_canvases.begin(), root_canvases.end(),
-                    [](const RootCanvasItem& a, const RootCanvasItem& b) {
-                        if (std::fabs(a.cam_depth - b.cam_depth) > 1e-4f) {
-                            return a.cam_depth < b.cam_depth;
-                        }
-                        if (a.sorting_layer_id != b.sorting_layer_id) {
-                            return a.sorting_layer_id < b.sorting_layer_id;
-                        }
-                        if (a.sorting_order != b.sorting_order) {
-                            return a.sorting_order < b.sorting_order;
-                        }
-                        if (std::fabs(a.sort_depth - b.sort_depth) > 0.01f) {
-                            return a.sort_depth > b.sort_depth;
-                        }
-                        return false;
-                    });
-
-                auto get_layout_elem = [](const proscenia::NativeAssetObject* go)
-                    -> proscenia::LayoutElementSpec {
-                    if (!go) return {};
-                    for (const auto* c : go->components) {
-                        if (c && c->enabled && c->layout_elem.has_element) {
-                            return c->layout_elem;
-                        }
-                    }
-                    return {};
-                };
 
                 float ui_scale = vh / 1080.0f;
-                auto compute_rect_scaled = [&](const proscenia::NativeAssetObject* tr,
-                                               const proscenia::Rect& parent_rect, float sx,
-                                               float sy) -> proscenia::Rect {
-                    return proscenia::solve_rect_transform(
-                        parent_rect,
-                        proscenia::UiRectInput{
-                            tr->anchor_min, tr->anchor_max,
-                            proscenia::Vec2{tr->anchored_position.x * sx,
-                                            tr->anchored_position.y * sy},
-                            proscenia::Vec2{tr->size_delta.x * sx, tr->size_delta.y * sy},
-                            tr->pivot});
-                };
 
                 std::unordered_map<const proscenia::NativeAssetObject*, proscenia::Vec2> pref_memo;
                 auto measure_preferred = [&](auto&& fn, const proscenia::NativeAssetObject* go,
@@ -3354,7 +3005,7 @@ void NativePlatformHost::run_loop() {
                         return it->second;
                     }
                     const auto* tr = go->transform;
-                    const proscenia::LayoutElementSpec le = get_layout_elem(go);
+                    const proscenia::LayoutElementSpec le = get_game_object_layout_element(go);
                     const proscenia::LayoutGroupSpec* lg = nullptr;
                     for (const auto* c : go->components) {
                         if (c && c->enabled &&
@@ -3365,14 +3016,15 @@ void NativePlatformHost::run_loop() {
                     }
                     const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
                     const bool stretched_y = std::fabs(tr->anchor_max.y - tr->anchor_min.y) > 1e-4f;
-                    const proscenia::Rect nat = compute_rect_scaled(tr, fallback_rect, ui_scale, ui_scale);
+                    const proscenia::Rect nat =
+                        compute_rect_transform_scaled(tr, fallback_rect, ui_scale, ui_scale);
                     float pw = 0.0f, ph = 0.0f;
                     if (lg) {
                         std::vector<proscenia::Vec2> c_sizes;
                         for (const auto* ch_tr : tr->children) {
                             if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
                                 ch_tr->class_id != 224 ||
-                                get_layout_elem(ch_tr->owner_go).ignore_layout) {
+                                get_game_object_layout_element(ch_tr->owner_go).ignore_layout) {
                                 continue;
                             }
                             c_sizes.push_back(fn(fn, ch_tr->owner_go, fallback_rect, depth + 1));
@@ -3461,48 +3113,8 @@ void NativePlatformHost::run_loop() {
                     return out;
                 };
 
-                struct DeferredOverlayCanvas {
-                    const proscenia::NativeAssetObject* go = nullptr;
-                    proscenia::Rect rect;
-                    int32_t sorting_order = 0;
-                    float alpha = 1.0f;
-                    bool interact = true;
-                    bool blocks = true;
-                    float rot = 0.0f;
-                    float sx = 1.0f;
-                    float sy = 1.0f;
-                };
                 std::vector<DeferredOverlayCanvas> deferred_overlays;
                 size_t canvas_hits_start = 0;
-                auto has_raycast_graphic_for_handler =
-                    [](auto&& self, const proscenia::NativeAssetObject* node, int d) -> bool {
-                    if (!node || !node->active_self || d > 2) return false;
-                    bool has_c = false;
-                    for (const auto* c : node->components) {
-                        if (!c || !c->enabled) continue;
-                        if (c->class_id == 223) has_c = true;
-                        if (d > 0 && (c->is_button || c->is_toggle || c->is_dropdown ||
-                                      c->is_slider || c->is_pointer_handler)) {
-                            return false;
-                        }
-                    }
-                    if (has_c) return false;
-                    for (const auto* c : node->components) {
-                        if (c && c->enabled && c->ui_has_graphic && c->ui_raycast_target) {
-                            return true;
-                        }
-                    }
-                    if (!node->transform) return false;
-                    for (const auto* ch : node->transform->children) {
-                        if (!ch || !ch->owner_go || ch->class_id != 224) continue;
-                        if (std::fabs(ch->local_scale.x) < 1e-4f ||
-                            std::fabs(ch->local_scale.y) < 1e-4f) {
-                            continue;
-                        }
-                        if (self(self, ch->owner_go, d + 1)) return true;
-                    }
-                    return false;
-                };
 
                 std::function<void(const proscenia::NativeAssetObject*, const proscenia::Rect&,
                                    float, bool, bool, const proscenia::Rect*, float, int, bool,
@@ -3530,7 +3142,8 @@ void NativePlatformHost::run_loop() {
                                 const proscenia::Rect ov_rect =
                                     override_rect
                                         ? *override_rect
-                                        : compute_rect_scaled(tr, parent_rect, parent_sx, parent_sy);
+                                        : compute_rect_transform_scaled(tr, parent_rect, parent_sx,
+                                                                        parent_sy);
                                 deferred_overlays.push_back(DeferredOverlayCanvas{
                                     go, ov_rect, c->canvas_sorting_order, parent_alpha,
                                     parent_interact, parent_blocks, accum_rot, parent_sx,
@@ -3581,8 +3194,9 @@ void NativePlatformHost::run_loop() {
                     const float eff_rot = accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
                     proscenia::Rect rect = override_rect
                                                ? *override_rect
-                                               : compute_rect_scaled(tr, parent_rect, parent_sx,
-                                                                     parent_sy);
+                                               : compute_rect_transform_scaled(tr, parent_rect,
+                                                                               parent_sx,
+                                                                               parent_sy);
                     if (fit_h > 0 || fit_v > 0) {
                         const proscenia::Vec2 pref =
                             measure_preferred(measure_preferred, go, rect, depth);
@@ -3657,7 +3271,8 @@ void NativePlatformHost::run_loop() {
                                         proscenia::Rect srect = rect;
                                         float csx = eff_sx, csy = eff_sy;
                                         for (auto ci = chain.rbegin(); ci != chain.rend(); ++ci) {
-                                            srect = compute_rect_scaled(*ci, srect, csx, csy);
+                                            srect = compute_rect_transform_scaled(*ci, srect, csx,
+                                                                                  csy);
                                             csx *= std::fabs((*ci)->local_scale.x);
                                             csy *= std::fabs((*ci)->local_scale.y);
                                         }
@@ -3691,21 +3306,8 @@ void NativePlatformHost::run_loop() {
                                 UiHitEntry{c, false, false, 0, hit_rect, hit_rect, go->name_utf8});
                         } else if (c->is_pointer_handler && eff_interact && eff_blocks &&
                                    hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                            // Unity UGUI GraphicRaycaster skips non-Graphic handlers: Canvas roots
-                            // never steal clicks, and background catch-all receivers sit at the
-                            // bottom of their Canvas below foreground buttons.
-                            if (has_raycast_graphic_for_handler(has_raycast_graphic_for_handler,
-                                                                go, 0)) {
-                                ui_hits.push_back(UiHitEntry{c, true, false, 0, hit_rect, hit_rect,
-                                                             go->name_utf8});
-                            } else if (!go_has_canvas) {
-                                const auto ins =
-                                    ui_hits.begin() +
-                                    static_cast<std::ptrdiff_t>(
-                                        std::min(canvas_hits_start, ui_hits.size()));
-                                ui_hits.insert(ins, UiHitEntry{c, true, false, 0, hit_rect,
-                                                               hit_rect, go->name_utf8});
-                            }
+                            insert_ui_pointer_hit(ui_hits, canvas_hits_start, c, go_has_canvas,
+                                                  hit_rect, go->name_utf8);
                         }
                         if (!c->ui_has_graphic || culled) continue;
                         if (has_mask && !show_mask_graphic) continue;
@@ -3723,6 +3325,26 @@ void NativePlatformHost::run_loop() {
                         if (c->ui_is_raw_image) {
                             const auto* tn = obj_bridge->read_live_ui_texture(script_host, *c);
                             if (tn && tn->class_id == 84) {
+                                // Custom post-process UI materials on a RenderTexture RawImage
+                                // commonly pack non-RGB parameters into Graphic.m_Color;
+                                // neutralize RGB without custom shader execution (matches
+                                // tools/proscenia_player/main.mm).
+                                if (script_host->vtable->resolve_handle &&
+                                    script_host->vtable->get_field_ptr) {
+                                    proscenia_vm_object_t ro = PROSCENIA_VM_HANDLE_NULL;
+                                    void* mp = nullptr;
+                                    if (script_host->vtable->resolve_handle(
+                                            script_host, c->gc_handle, &ro) == PROSCENIA_SCRIPT_OK &&
+                                        ro &&
+                                        script_host->vtable->get_field_ptr(
+                                            script_host, ro, "m_Material", &mp) ==
+                                            PROSCENIA_SCRIPT_OK &&
+                                        mp) {
+                                        col.r = cr ? std::clamp(cr->cr_color.r, 0.0f, 1.0f) : 1.0f;
+                                        col.g = cr ? std::clamp(cr->cr_color.g, 0.0f, 1.0f) : 1.0f;
+                                        col.b = cr ? std::clamp(cr->cr_color.b, 0.0f, 1.0f) : 1.0f;
+                                    }
+                                }
                                 auto rtit = offscreen_rts.find(tn);
                                 if (rtit != offscreen_rts.end() &&
                                     rtit->second.handle != proscenia::kNullTextureHandle) {
@@ -3836,11 +3458,7 @@ void NativePlatformHost::run_loop() {
                             rect.width < 8.0f || rect.height < 8.0f) {
                             continue;
                         }
-                        const bool is_tmp =
-                            c->ui_is_tmp ||
-                            c->script_full_name.find("TMP") != std::string::npos ||
-                            c->script_full_name.find("TMPro") != std::string::npos ||
-                            c->script_full_name.find("TextMeshPro") != std::string::npos;
+                        const bool is_tmp = is_tmp_text_component(*c);
                         const proscenia::Color live_tc =
                             obj_bridge->read_live_ui_color(script_host, *c, true, is_tmp);
                         proscenia::Color draw_tc{live_tc.r, live_tc.g, live_tc.b,
@@ -3908,14 +3526,14 @@ void NativePlatformHost::run_loop() {
                                 ch_tr->class_id != 224) {
                                 continue;
                             }
-                            const auto le = get_layout_elem(ch_tr->owner_go);
+                            const auto le = get_game_object_layout_element(ch_tr->owner_go);
                             if (le.ignore_layout) {
                                 free_children.push_back(ch_tr->owner_go);
                                 continue;
                             }
                             layout_children.push_back(ch_tr->owner_go);
                             const proscenia::Rect nat_r =
-                                compute_rect_scaled(ch_tr, rect, eff_sx, eff_sy);
+                                compute_rect_transform_scaled(ch_tr, rect, eff_sx, eff_sy);
                             const proscenia::Vec2 pref =
                                 measure_preferred(measure_preferred, ch_tr->owner_go, rect,
                                                   depth + 1);
@@ -3997,19 +3615,7 @@ void NativePlatformHost::run_loop() {
                         ++next_world_mesh;
                     }
                     // Look up CanvasScaler (MonoBehaviour cid=114), NOT Canvas (cid=223).
-                    ui_scale = vh / 1080.0f;
-                    for (const auto* c : rc.go->components) {
-                        if (c && c->class_id == 114 && c->enabled && c->canvas_scale_mode == 1 &&
-                            c->canvas_ref_resolution.x > 1.0f &&
-                            c->canvas_ref_resolution.y > 1.0f) {
-                            const float log_w = std::log2(vw / c->canvas_ref_resolution.x);
-                            const float log_h = std::log2(vh / c->canvas_ref_resolution.y);
-                            const float m = c->canvas_match_wh;
-                            ui_scale = std::pow(2.0f, log_w * (1.0f - m) + log_h * m);
-                            break;
-                        }
-                    }
-                    ui_scale = std::max(0.1f, ui_scale);
+                    ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
                     pref_memo.clear();
                     canvas_hits_start = ui_hits.size();
                     visit_ui(rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
@@ -4033,11 +3639,11 @@ void NativePlatformHost::run_loop() {
                                          return a.sorting_order < b.sorting_order;
                                      });
                     for (const auto& ov : deferred_overlays) {
-                        ui_scale = ov.sx;
+                        ui_scale = ov.scale_x;
                         pref_memo.clear();
                         canvas_hits_start = ui_hits.size();
                         visit_ui(ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks, &ov.rect, ov.rot,
-                                 1, true, false, ov.sx, ov.sy);
+                                 1, true, false, ov.scale_x, ov.scale_y);
                     }
                 }
                 flush_ui_quads();

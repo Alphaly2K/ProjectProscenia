@@ -5,8 +5,10 @@
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/scene_loader.hpp"
 #include "proscenia/engine/ui_layout.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -518,5 +520,219 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"Hidden", true) == nullptr);
         PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"UI/Missing", false) == nullptr);
         PROSCENIA_EXPECT(proscenia::UnityObjectBridge::find_relative_transform(&root_tr, u"../../Escape", false) == nullptr);
+    });
+
+    proscenia::test::register_test("engine.ui_scene_utils_text_math_and_transforms", [] {
+        PROSCENIA_EXPECT(proscenia::to_lower_ascii("HeLLo-123") == "hello-123");
+        PROSCENIA_EXPECT(proscenia::strip_rich_text_tags("<color=#fff>Hi<br/>All</color>  \n") ==
+                         "Hi\nAll");
+        PROSCENIA_EXPECT(proscenia::normalize_font_key("Noto Sans-JP_Regular SDF") ==
+                         "notosansjpregular");
+
+        const auto ugui_br = proscenia::map_text_alignment_full(8, false);
+        PROSCENIA_EXPECT(ugui_br.horiz == 2 && ugui_br.vert == 2);
+        const auto tmp_tj = proscenia::map_text_alignment_full(0x0108, true);
+        PROSCENIA_EXPECT(tmp_tj.horiz == 3 && tmp_tj.vert == 0);
+        const auto tmp_br = proscenia::map_text_alignment_full(0x0404, true);
+        PROSCENIA_EXPECT(tmp_br.horiz == 2 && tmp_br.vert == 2);
+
+        proscenia::NativeAssetObject txt_comp{};
+        PROSCENIA_EXPECT(!proscenia::is_tmp_text_component(txt_comp));
+        txt_comp.script_full_name = "TMPro.TextMeshProUGUI";
+        PROSCENIA_EXPECT(proscenia::is_tmp_text_component(txt_comp));
+
+        const proscenia::Rect track{100.0f, 50.0f, 200.0f, 100.0f};
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_slider_norm(track, 0, 150.0f, 0.0f), 0.25f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_slider_norm(track, 1, 150.0f, 0.0f), 0.75f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_slider_norm(track, 2, 0.0f, 75.0f), 0.75f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_slider_norm(track, 3, 0.0f, 75.0f), 0.25f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(
+            proscenia::compute_slider_norm(proscenia::Rect{0, 0, 0, 0}, 0, 5.0f, 5.0f), 0.0f,
+            1e-5f);
+
+        const auto inter = proscenia::intersect_rect({10, 20, 50, 40}, {30, 30, 40, 50});
+        PROSCENIA_EXPECT_NEAR(inter.x, 30.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(inter.y, 30.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(inter.width, 30.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(inter.height, 30.0f, 1e-4f);
+        const auto disjoint = proscenia::intersect_rect({0, 0, 10, 10}, {20, 20, 10, 10});
+        PROSCENIA_EXPECT_NEAR(disjoint.width, 0.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(disjoint.height, 0.0f, 1e-5f);
+
+        const float half_pi_over_2 = 0.70710678f;
+        const float rot = proscenia::quat_to_screen_rotation_rad(
+            proscenia::Quat{0.0f, 0.0f, half_pi_over_2, half_pi_over_2});
+        PROSCENIA_EXPECT_NEAR(rot, -1.5707963f, 1e-4f);
+
+        proscenia::NativeAssetObject parent_go{}, parent_tr{}, child_go{}, child_tr{};
+        parent_go.class_id = 1;
+        parent_go.active_self = true;
+        parent_go.transform = &parent_tr;
+        parent_tr.class_id = 4;
+        parent_tr.owner_go = &parent_go;
+        parent_tr.local_position = {10.0f, 5.0f, 2.0f};
+        parent_tr.local_scale = {2.0f, 3.0f, 1.0f};
+        parent_tr.local_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+        child_go.class_id = 1;
+        child_go.active_self = true;
+        child_go.transform = &child_tr;
+        child_tr.class_id = 4;
+        child_tr.owner_go = &child_go;
+        child_tr.parent = &parent_tr;
+        child_tr.local_position = {4.0f, -2.0f, 3.0f};
+        child_tr.local_scale = {0.5f, 2.0f, 1.0f};
+        child_tr.local_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+
+        const auto wm = proscenia::compute_world_mat4d(&child_go);
+        double ox = 0.0, oy = 0.0, oz = 0.0;
+        wm.transform_point(2.0, 1.0, 0.0, ox, oy, oz);
+        PROSCENIA_EXPECT_NEAR(static_cast<float>(ox), 20.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(static_cast<float>(oy), 5.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(static_cast<float>(oz), 5.0f, 1e-4f);
+
+        float wx = 0, wy = 0, wz = 0, sx = 1, sy = 1, r2d = 0;
+        proscenia::compute_world_trs_2d(&child_go, wx, wy, wz, sx, sy, r2d);
+        PROSCENIA_EXPECT_NEAR(wx, 18.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(wy, -1.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(wz, 5.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sx, 1.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sy, 6.0f, 1e-4f);
+
+        PROSCENIA_EXPECT(proscenia::is_hierarchy_active(&child_go));
+        child_go.is_prefab_template = true;
+        PROSCENIA_EXPECT(!proscenia::is_hierarchy_active(&child_go));
+        child_go.is_prefab_template = false;
+        parent_go.active_self = false;
+        PROSCENIA_EXPECT(!proscenia::is_hierarchy_active(&child_go));
+    });
+
+    proscenia::test::register_test("engine.ui_scene_utils_hit_test_and_canvases", [] {
+        proscenia::NativeAssetObject bg_go{}, bg_tr{}, bg_ptr{}, fg_go{}, fg_tr{}, fg_btn{},
+            fg_ptr{}, fg_gfx{}, child_go{}, child_tr{}, child_gfx{}, cv_go{}, cv_tr{}, cv_ptr{};
+
+        auto init_rt = [](proscenia::NativeAssetObject& go, proscenia::NativeAssetObject& tr,
+                          const char* name) {
+            go.class_id = 1;
+            go.name_utf8 = name;
+            go.active_self = true;
+            go.transform = &tr;
+            tr.class_id = 224;
+            tr.owner_go = &go;
+            tr.local_scale = {1.0f, 1.0f, 1.0f};
+        };
+        init_rt(bg_go, bg_tr, "CatchAll");
+        init_rt(fg_go, fg_tr, "Button");
+        init_rt(child_go, child_tr, "ButtonLabel");
+        init_rt(cv_go, cv_tr, "CanvasRoot");
+
+        bg_ptr.owner_go = &bg_go;
+        bg_ptr.enabled = true;
+        bg_ptr.is_pointer_handler = true;
+        bg_go.components = {&bg_ptr};
+
+        fg_btn.owner_go = &fg_go;
+        fg_btn.enabled = true;
+        fg_btn.is_button = true;
+        fg_ptr.owner_go = &fg_go;
+        fg_ptr.enabled = true;
+        fg_ptr.is_pointer_handler = true;
+        fg_gfx.owner_go = &child_go;
+        fg_gfx.enabled = true;
+        fg_gfx.ui_has_graphic = true;
+        fg_gfx.ui_raycast_target = true;
+        child_go.components = {&fg_gfx};
+        child_tr.parent = &fg_tr;
+        fg_tr.children = {&child_tr};
+        fg_go.components = {&fg_btn, &fg_ptr};
+
+        cv_ptr.owner_go = &cv_go;
+        cv_ptr.enabled = true;
+        cv_ptr.is_pointer_handler = true;
+        cv_go.components = {&cv_ptr};
+
+        // Direct-child raycast Graphic makes handler foreground-eligible; Canvas root skipped.
+        PROSCENIA_EXPECT(!proscenia::has_raycast_graphic_for_handler(&bg_go));
+        PROSCENIA_EXPECT(proscenia::has_raycast_graphic_for_handler(&fg_go));
+
+        std::vector<proscenia::UiHitEntry> hits;
+        hits.push_back(proscenia::UiHitEntry{&fg_btn, false, false, 0, {10, 10, 80, 40},
+                                             {10, 10, 80, 40}, "Button"});
+        proscenia::insert_ui_pointer_hit(hits, 0u, &bg_ptr, false, {0, 0, 200, 200}, "CatchAll");
+        proscenia::insert_ui_pointer_hit(hits, 0u, &cv_ptr, true, {0, 0, 200, 200}, "CanvasRoot");
+        PROSCENIA_EXPECT(hits.size() == 2u);
+        PROSCENIA_EXPECT(hits[0].comp == &bg_ptr);
+        PROSCENIA_EXPECT(hits[1].comp == &fg_btn);
+
+        proscenia::insert_ui_pointer_hit(hits, 0u, &fg_ptr, false, {10, 10, 80, 40}, "Button");
+        PROSCENIA_EXPECT(hits.size() == 3u && hits[2].comp == &fg_ptr);
+
+        const auto btn_hit = proscenia::resolve_ui_click_target(hits, 20.0f, 20.0f);
+        PROSCENIA_EXPECT(btn_hit.hit && !btn_hit.blocked && btn_hit.primary_comp == &fg_btn);
+        PROSCENIA_EXPECT(btn_hit.pointer_comps.size() == 1u &&
+                         btn_hit.pointer_comps[0] == &fg_ptr);
+
+        const auto bg_hit = proscenia::resolve_ui_click_target(hits, 150.0f, 150.0f);
+        PROSCENIA_EXPECT(bg_hit.hit && !bg_hit.blocked && bg_hit.primary_comp == nullptr);
+        PROSCENIA_EXPECT(bg_hit.pointer_comps.size() == 1u &&
+                         bg_hit.pointer_comps[0] == &bg_ptr);
+
+        hits.push_back(
+            proscenia::UiHitEntry{nullptr, false, false, 0, {0, 0, 50, 50}, {0, 0, 50, 50}, "Wall"});
+        const auto blk = proscenia::resolve_ui_click_target(hits, 20.0f, 20.0f);
+        PROSCENIA_EXPECT(blk.hit && blk.blocked && blk.blocked_name == "Wall");
+
+        // collect_sorted_root_canvases + compute_canvas_scale_factor.
+        std::vector<std::unique_ptr<proscenia::NativeAssetObject>> objs;
+        auto mk = [&]() -> proscenia::NativeAssetObject* {
+            objs.push_back(std::make_unique<proscenia::NativeAssetObject>());
+            return objs.back().get();
+        };
+        auto* c1_go = mk();
+        auto* c1_tr = mk();
+        auto* c1_cv = mk();
+        auto* c1_sc = mk();
+        init_rt(*c1_go, *c1_tr, "CanvasA");
+        c1_cv->class_id = 223;
+        c1_cv->enabled = true;
+        c1_cv->owner_go = c1_go;
+        c1_cv->canvas_render_mode = 0;
+        c1_cv->canvas_sorting_order = 10;
+        c1_sc->class_id = 114;
+        c1_sc->enabled = true;
+        c1_sc->owner_go = c1_go;
+        c1_sc->canvas_scale_mode = 1;
+        c1_sc->canvas_ref_resolution = {1920.0f, 1080.0f};
+        c1_sc->canvas_match_wh = 1.0f;
+        c1_go->components = {c1_cv, c1_sc};
+
+        auto* c2_go = mk();
+        auto* c2_tr = mk();
+        auto* c2_cv = mk();
+        init_rt(*c2_go, *c2_tr, "CanvasB");
+        c2_cv->class_id = 223;
+        c2_cv->enabled = true;
+        c2_cv->owner_go = c2_go;
+        c2_cv->canvas_render_mode = 0;
+        c2_cv->canvas_sorting_order = 2;
+        c2_go->components = {c2_cv};
+
+        auto* pref_go = mk();
+        auto* pref_tr = mk();
+        auto* pref_cv = mk();
+        init_rt(*pref_go, *pref_tr, "PrefabCanvas");
+        pref_go->is_prefab_template = true;
+        pref_cv->class_id = 223;
+        pref_cv->enabled = true;
+        pref_cv->owner_go = pref_go;
+        pref_go->components = {pref_cv};
+
+        const auto sorted = proscenia::collect_sorted_root_canvases(objs);
+        PROSCENIA_EXPECT(sorted.size() == 2u);
+        PROSCENIA_EXPECT(sorted[0].go == c2_go && sorted[1].go == c1_go);
+
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 1280.0f, 720.0f),
+                              720.0f / 1080.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 1280.0f, 10.0f), 0.1f,
+                              1e-4f);
     });
 }

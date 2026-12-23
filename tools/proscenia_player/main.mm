@@ -14,6 +14,7 @@
 #include "proscenia/assets/player_probe.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/ui_layout.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
 #include "proscenia/render/metal_render_backend.hpp"
 
@@ -106,39 +107,33 @@ struct TextTextureEntry {
     uint32_t height = 0;
 };
 
-struct UiHitEntry {
-    const proscenia::NativeAssetObject* btn_comp = nullptr; // nullptr = modal raycast blocker
-    bool is_pointer_only = false;
-    bool is_slider = false;
-    int32_t slider_dir = 0; // UnityEngine.UI.Slider.Direction: 0=L->R, 1=R->L, 2=B->T, 3=T->B.
-    proscenia::Rect rect;
-    proscenia::Rect value_rect; // slider track bounds used for [0, 1] normalization
-    std::string name;
-};
+using proscenia::compute_canvas_scale_factor;
+using proscenia::compute_rect_transform_scaled;
+using proscenia::compute_slider_norm;
+using proscenia::compute_world_mat4d;
+using proscenia::compute_world_trs_2d;
+using proscenia::DeferredOverlayCanvas;
+using proscenia::get_game_object_layout_element;
+using proscenia::insert_ui_pointer_hit;
+using proscenia::intersect_rect;
+using proscenia::is_hierarchy_active;
+using proscenia::is_tmp_text_component;
+using proscenia::map_text_alignment_full;
+using proscenia::Mat4d;
+using proscenia::normalize_font_key;
+using proscenia::quat_to_screen_rotation_rad;
+using proscenia::resolve_ui_click_target;
+using proscenia::RootCanvasItem;
+using proscenia::strip_rich_text_tags;
+using proscenia::to_lower_ascii;
+using proscenia::UiHitEntry;
+using proscenia::UiTextAlign;
 
-float compute_slider_norm(const proscenia::Rect& track, int32_t dir, float gx, float gy) noexcept {
-    if (dir == 2 || dir == 3) {
-        if (track.height <= 1.0f) return 0.0f;
-        const float t = std::clamp((gy - track.y) / track.height, 0.0f, 1.0f);
-        return (dir == 2) ? (1.0f - t) : t;
-    }
-    if (track.width <= 1.0f) return 0.0f;
-    const float t = std::clamp((gx - track.x) / track.width, 0.0f, 1.0f);
-    return (dir == 1) ? (1.0f - t) : t;
-}
-
-struct UiTextAlign {
-    CTTextAlignment horiz = kCTTextAlignmentCenter;
-    int vert = 1; // 0=Top, 1=Middle, 2=Bottom
-};
-
-proscenia::Rect intersect_rect(const proscenia::Rect& a, const proscenia::Rect& b) noexcept {
-    const float x0 = std::max(a.x, b.x);
-    const float y0 = std::max(a.y, b.y);
-    const float x1 = std::min(a.x + a.width, b.x + b.width);
-    const float y1 = std::min(a.y + a.height, b.y + b.height);
-    if (x1 <= x0 || y1 <= y0) return proscenia::Rect{x0, y0, 0.0f, 0.0f};
-    return proscenia::Rect{x0, y0, x1 - x0, y1 - y0};
+CTTextAlignment to_ct_alignment(int32_t horiz) noexcept {
+    if (horiz == 0) return kCTTextAlignmentLeft;
+    if (horiz == 2) return kCTTextAlignmentRight;
+    if (horiz == 3) return kCTTextAlignmentJustified;
+    return kCTTextAlignmentCenter;
 }
 
 struct AppInfo {
@@ -192,13 +187,6 @@ bool save_rgba8_png(const std::string& path, uint32_t w, uint32_t h,
     }
 }
 
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return out;
-}
-
 AppInfo read_app_info(const std::string& data_dir, const std::string& fallback_name) {
     AppInfo info{};
     info.product = fallback_name;
@@ -214,80 +202,6 @@ AppInfo read_app_info(const std::string& data_dir, const std::string& fallback_n
         if (!line2.empty()) info.product = std::move(line2);
     }
     return info;
-}
-
-// Strips simple Unity/TMP markup tags so rendered CoreText stays readable.
-std::string strip_rich_text_tags(std::string_view in) {
-    std::string out;
-    out.reserve(in.size());
-    bool in_tag = false;
-    std::string tag;
-    for (char ch : in) {
-        if (ch == '<') {
-            in_tag = true;
-            tag.clear();
-        } else if (ch == '>' && in_tag) {
-            in_tag = false;
-            const std::string low = to_lower_ascii(tag);
-            if (low == "br" || low == "br/" || low == "br /") {
-                out.push_back('\n');
-            }
-        } else if (in_tag) {
-            tag.push_back(ch);
-        } else {
-            out.push_back(ch);
-        }
-    }
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' ||
-                            out.back() == '\n')) {
-        out.pop_back();
-    }
-    return out;
-}
-
-// Converts a Unity Z-up quaternion to clockwise screen-space rotation (radians, Y-down).
-float quat_to_screen_rotation_rad(const proscenia::Quat& q) noexcept {
-    const float siny_cosp = 2.0f * (q.w * q.z + q.x * q.y);
-    const float cosy_cosp = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
-    return -std::atan2(siny_cosp, cosy_cosp);
-}
-
-// Maps Unity TextAnchor (0..8) or TMP TextAlignmentOptions into horizontal + vertical alignment.
-// Basis: public UnityEngine.TextAnchor and TMPro.TextAlignmentOptions documentation.
-UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
-    UiTextAlign out{};
-    if (unity_align < 0) return out;
-    if (is_tmp) {
-        const int32_t h = unity_align & 0xFF;
-        if (h == 1) out.horiz = kCTTextAlignmentLeft;
-        else if (h == 4) out.horiz = kCTTextAlignmentRight;
-        else if (h == 8) out.horiz = kCTTextAlignmentJustified;
-        else out.horiz = kCTTextAlignmentCenter;
-
-        const int32_t v = unity_align & 0xFF00;
-        if (v & 0x0100) out.vert = 0;      // Top
-        else if (v & 0x0400) out.vert = 2; // Bottom
-        else out.vert = 1;                 // Middle / Baseline / Midline / Capline
-        return out;
-    }
-    const int32_t col = std::clamp(unity_align % 3, 0, 2);
-    if (col == 0) out.horiz = kCTTextAlignmentLeft;
-    else if (col == 2) out.horiz = kCTTextAlignmentRight;
-    else out.horiz = kCTTextAlignmentCenter;
-    out.vert = std::clamp(unity_align / 3, 0, 2);
-    return out;
-}
-
-// Normalizes Unity Font / TMP_FontAsset names for fuzzy family lookup.
-std::string normalize_font_key(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char ch : s) {
-        if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') continue;
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    if (out.size() > 3u && out.ends_with("sdf")) out.resize(out.size() - 3u);
-    return out;
 }
 
 struct EmbeddedFontRegistry {
@@ -1826,114 +1740,54 @@ int main(int argc, char** argv) {
                             } else {
                                 active_slider_comp = nullptr;
                                 active_pointer_comps.clear();
-                                // In Unity ExecuteEvents, primary UGUI controls (Button/Toggle/
-                                // Dropdown/Slider) update state (e.g. Toggle.isOn) before sibling
-                                // EventTrigger / IPointerClickHandler callbacks read it.
-                                for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
-                                    const auto& rc = it->rect;
-                                    if (mx >= rc.x && mx <= rc.x + rc.width &&
-                                        my_top >= rc.y && my_top <= rc.y + rc.height) {
-                                        if (!it->btn_comp) {
-                                            std::printf("[UI] Click blocked by \"%s\"\n",
-                                                        it->name.c_str());
-                                            break;
-                                        }
-                                        const auto* hit_go = it->btn_comp->owner_go;
-                                        const proscenia::NativeAssetObject* primary_comp = nullptr;
-                                        proscenia::Rect primary_rc = rc;
-                                        proscenia::Rect primary_vrc = it->value_rect;
-                                        bool primary_slider = false;
-                                        int32_t primary_sdir = 0;
-                                        if (!it->is_pointer_only) {
-                                            primary_comp = it->btn_comp;
-                                            primary_slider = it->is_slider;
-                                            primary_sdir = it->slider_dir;
-                                        } else if (hit_go) {
-                                            for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
-                                                if (!it2->btn_comp ||
-                                                    it2->btn_comp->owner_go != hit_go) {
-                                                    break;
-                                                }
-                                                if (!it2->is_pointer_only) {
-                                                    const auto& r2 = it2->rect;
-                                                    if (mx >= r2.x && mx <= r2.x + r2.width &&
-                                                        my_top >= r2.y &&
-                                                        my_top <= r2.y + r2.height) {
-                                                        primary_comp = it2->btn_comp;
-                                                        primary_rc = r2;
-                                                        primary_vrc = it2->value_rect;
-                                                        primary_slider = it2->is_slider;
-                                                        primary_sdir = it2->slider_dir;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (primary_comp) {
-                                            err_buf[0] = '\0';
-                                            bool ok = false;
-                                            if (primary_slider) {
-                                                active_slider_comp = primary_comp;
-                                                active_slider_rect = primary_vrc;
-                                                active_slider_dir = primary_sdir;
-                                                const bool has_span =
-                                                    (primary_sdir == 2 || primary_sdir == 3)
-                                                        ? (active_slider_rect.height > 1.0f)
-                                                        : (active_slider_rect.width > 1.0f);
-                                                if (has_span) {
-                                                    const float vnorm = compute_slider_norm(
-                                                        active_slider_rect, primary_sdir, mx,
-                                                        my_top);
-                                                    ok = obj_bridge.invoke_slider_set(
-                                                        host, primary_comp, vnorm, &err);
-                                                }
-                                            } else {
-                                                ok = obj_bridge.invoke_button_click(
-                                                    host, primary_comp, &err);
-                                            }
-                                            ++button_clicks;
-                                            std::printf("[UI] %s name=\"%s\" ok=%d %s\n",
-                                                        primary_slider ? "Slider.value"
-                                                                       : "Button.onClick",
-                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
-                                            if (hit_go) {
-                                                for (const auto* sib : hit_go->components) {
-                                                    if (!sib || !sib->enabled ||
-                                                        !sib->is_pointer_handler) {
-                                                        continue;
-                                                    }
-                                                    err_buf[0] = '\0';
-                                                    (void)obj_bridge.invoke_pointer_handler(
-                                                        host, sib, &err, 0x3u);
-                                                    active_pointer_comps.push_back(sib);
-                                                }
-                                            }
-                                            break;
-                                        }
-                                        if (hit_go) {
-                                            for (const auto* sib : hit_go->components) {
-                                                if (!sib || !sib->enabled ||
-                                                    !sib->is_pointer_handler) {
-                                                    continue;
-                                                }
-                                                err_buf[0] = '\0';
-                                                const bool ok = obj_bridge.invoke_pointer_handler(
-                                                    host, sib, &err, 0x3u);
-                                                active_pointer_comps.push_back(sib);
-                                                ++button_clicks;
-                                                std::printf("[UI] Pointer.Down name=\"%s\" ok=%d %s\n",
-                                                            it->name.c_str(), ok ? 1 : 0, err_buf);
-                                            }
-                                            break;
-                                        }
+                                const auto hit = resolve_ui_click_target(ui_hits, mx, my_top);
+                                if (hit.blocked) {
+                                    std::printf("[UI] Click blocked by \"%s\"\n",
+                                                hit.blocked_name.c_str());
+                                } else if (hit.hit) {
+                                    if (hit.primary_comp) {
                                         err_buf[0] = '\0';
-                                        const bool ok = obj_bridge.invoke_pointer_handler(
-                                            host, it->btn_comp, &err, 0x3u);
-                                        active_pointer_comps.push_back(it->btn_comp);
+                                        bool ok = false;
+                                        if (hit.primary_slider) {
+                                            active_slider_comp = hit.primary_comp;
+                                            active_slider_rect = hit.primary_value_rect;
+                                            active_slider_dir = hit.primary_slider_dir;
+                                            const bool has_span =
+                                                (active_slider_dir == 2 || active_slider_dir == 3)
+                                                    ? (active_slider_rect.height > 1.0f)
+                                                    : (active_slider_rect.width > 1.0f);
+                                            if (has_span) {
+                                                const float vnorm = compute_slider_norm(
+                                                    active_slider_rect, active_slider_dir, mx,
+                                                    my_top);
+                                                ok = obj_bridge.invoke_slider_set(
+                                                    host, hit.primary_comp, vnorm, &err);
+                                            }
+                                        } else {
+                                            ok = obj_bridge.invoke_button_click(
+                                                host, hit.primary_comp, &err);
+                                        }
                                         ++button_clicks;
-                                        std::printf("[UI] Pointer.Down name=\"%s\" ok=%d %s\n",
-                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
-                                        break;
+                                        std::printf("[UI] %s name=\"%s\" ok=%d %s\n",
+                                                    hit.primary_slider ? "Slider.value"
+                                                                       : "Button.onClick",
+                                                    hit.hit_name.c_str(), ok ? 1 : 0, err_buf);
+                                        for (const auto* sib : hit.pointer_comps) {
+                                            err_buf[0] = '\0';
+                                            (void)obj_bridge.invoke_pointer_handler(host, sib, &err,
+                                                                                    0x3u);
+                                            active_pointer_comps.push_back(sib);
+                                        }
+                                    } else {
+                                        for (const auto* sib : hit.pointer_comps) {
+                                            err_buf[0] = '\0';
+                                            const bool ok = obj_bridge.invoke_pointer_handler(
+                                                host, sib, &err, 0x3u);
+                                            active_pointer_comps.push_back(sib);
+                                            ++button_clicks;
+                                            std::printf("[UI] Pointer.Down name=\"%s\" ok=%d %s\n",
+                                                        hit.hit_name.c_str(), ok ? 1 : 0, err_buf);
+                                        }
                                     }
                                 }
                             }
@@ -1946,7 +1800,7 @@ int main(int argc, char** argv) {
                             for (const auto* pc : active_pointer_comps) {
                                 bool still_live = false;
                                 for (const auto& h : ui_hits) {
-                                    if (h.btn_comp == pc) {
+                                    if (h.comp == pc) {
                                         still_live = true;
                                         break;
                                     }
@@ -2012,7 +1866,7 @@ int main(int argc, char** argv) {
                     for (const auto* pc : auto_pointer_comps) {
                         bool still_live = false;
                         for (const auto& h : ui_hits) {
-                            if (h.btn_comp == pc) {
+                            if (h.comp == pc) {
                                 still_live = true;
                                 break;
                             }
@@ -2032,102 +1886,46 @@ int main(int argc, char** argv) {
                             obj_bridge.set_pointer_pos(cx, static_cast<float>(cur_h) - cy);
                             obj_bridge.set_mouse_button(0, true);
                             auto_pointer_comps.clear();
-                            for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
-                                const auto& rc = it->rect;
-                                if (cx >= rc.x && cx <= rc.x + rc.width && cy >= rc.y &&
-                                    cy <= rc.y + rc.height) {
-                                    if (!it->btn_comp) {
-                                        std::printf("[UI] auto Click blocked by \"%s\"\n",
-                                                    it->name.c_str());
-                                        break;
-                                    }
-                                    const auto* hit_go = it->btn_comp->owner_go;
-                                    const proscenia::NativeAssetObject* primary_comp = nullptr;
-                                    proscenia::Rect primary_vrc = it->value_rect;
-                                    bool primary_slider = false;
-                                    int32_t primary_sdir = 0;
-                                    if (!it->is_pointer_only) {
-                                        primary_comp = it->btn_comp;
-                                        primary_slider = it->is_slider;
-                                        primary_sdir = it->slider_dir;
-                                    } else if (hit_go) {
-                                        for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
-                                            if (!it2->btn_comp ||
-                                                it2->btn_comp->owner_go != hit_go) {
-                                                break;
-                                            }
-                                            if (!it2->is_pointer_only) {
-                                                const auto& r2 = it2->rect;
-                                                if (cx >= r2.x && cx <= r2.x + r2.width &&
-                                                    cy >= r2.y && cy <= r2.y + r2.height) {
-                                                    primary_comp = it2->btn_comp;
-                                                    primary_vrc = it2->value_rect;
-                                                    primary_slider = it2->is_slider;
-                                                    primary_sdir = it2->slider_dir;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (primary_comp) {
-                                        err_buf[0] = '\0';
-                                        bool ok = false;
-                                        if (primary_slider) {
-                                            const float norm = compute_slider_norm(
-                                                primary_vrc, primary_sdir, cx, cy);
-                                            ok = obj_bridge.invoke_slider_set(host, primary_comp,
-                                                                              norm, &err);
-                                        } else {
-                                            ok = obj_bridge.invoke_button_click(host, primary_comp,
-                                                                                &err);
-                                        }
-                                        ++button_clicks;
-                                        std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
-                                                    primary_slider ? "Slider.value"
-                                                                   : "Button.onClick",
-                                                    it->name.c_str(), ok ? 1 : 0, err_buf);
-                                        if (hit_go) {
-                                            for (const auto* sib : hit_go->components) {
-                                                if (!sib || !sib->enabled ||
-                                                    !sib->is_pointer_handler) {
-                                                    continue;
-                                                }
-                                                err_buf[0] = '\0';
-                                                (void)obj_bridge.invoke_pointer_handler(
-                                                    host, sib, &err, 0x3u);
-                                                auto_pointer_comps.push_back(sib);
-                                            }
-                                        }
-                                        auto_release_frame = frame_idx + 3;
-                                        break;
-                                    }
-                                    if (hit_go) {
-                                        for (const auto* sib : hit_go->components) {
-                                            if (!sib || !sib->enabled ||
-                                                !sib->is_pointer_handler) {
-                                                continue;
-                                            }
-                                            err_buf[0] = '\0';
-                                            const bool ok = obj_bridge.invoke_pointer_handler(
-                                                host, sib, &err, 0x3u);
-                                            auto_pointer_comps.push_back(sib);
-                                            ++button_clicks;
-                                            std::printf("[UI] auto Pointer.Down name=\"%s\" ok=%d %s\n",
-                                                        it->name.c_str(), ok ? 1 : 0, err_buf);
-                                        }
-                                        auto_release_frame = frame_idx + 3;
-                                        break;
-                                    }
+                            const auto hit = resolve_ui_click_target(ui_hits, cx, cy);
+                            if (hit.blocked) {
+                                std::printf("[UI] auto Click blocked by \"%s\"\n",
+                                            hit.blocked_name.c_str());
+                            } else if (hit.hit) {
+                                if (hit.primary_comp) {
                                     err_buf[0] = '\0';
-                                    const bool ok = obj_bridge.invoke_pointer_handler(
-                                        host, it->btn_comp, &err, 0x3u);
-                                    auto_pointer_comps.push_back(it->btn_comp);
-                                    auto_release_frame = frame_idx + 3;
+                                    bool ok = false;
+                                    if (hit.primary_slider) {
+                                        const float norm = compute_slider_norm(
+                                            hit.primary_value_rect, hit.primary_slider_dir, cx, cy);
+                                        ok = obj_bridge.invoke_slider_set(host, hit.primary_comp,
+                                                                          norm, &err);
+                                    } else {
+                                        ok = obj_bridge.invoke_button_click(host, hit.primary_comp,
+                                                                            &err);
+                                    }
                                     ++button_clicks;
-                                    std::printf("[UI] auto Pointer.Down name=\"%s\" ok=%d %s\n",
-                                                it->name.c_str(), ok ? 1 : 0, err_buf);
-                                    break;
+                                    std::printf("[UI] auto %s name=\"%s\" ok=%d %s\n",
+                                                hit.primary_slider ? "Slider.value"
+                                                                   : "Button.onClick",
+                                                hit.hit_name.c_str(), ok ? 1 : 0, err_buf);
+                                    for (const auto* sib : hit.pointer_comps) {
+                                        err_buf[0] = '\0';
+                                        (void)obj_bridge.invoke_pointer_handler(host, sib, &err,
+                                                                                0x3u);
+                                        auto_pointer_comps.push_back(sib);
+                                    }
+                                } else {
+                                    for (const auto* sib : hit.pointer_comps) {
+                                        err_buf[0] = '\0';
+                                        const bool ok = obj_bridge.invoke_pointer_handler(
+                                            host, sib, &err, 0x3u);
+                                        auto_pointer_comps.push_back(sib);
+                                        ++button_clicks;
+                                        std::printf("[UI] auto Pointer.Down name=\"%s\" ok=%d %s\n",
+                                                    hit.hit_name.c_str(), ok ? 1 : 0, err_buf);
+                                    }
                                 }
+                                auto_release_frame = frame_idx + 3;
                             }
                             if (auto_pointer_comps.empty()) {
                                 auto_release_frame = frame_idx + 3;
@@ -2499,82 +2297,6 @@ int main(int argc, char** argv) {
                         float ortho_size = 5.0f, depth = 0.0f;
                         int32_t culling_mask = -1;
                         bool ortho = false;
-                    };
-                    // Double-precision column-major 4x4 transform matching Unity Y-up TRS order
-                    // so BackToFrontZ deltas (~1e-5 around z=20) and 3D rotations stay exact.
-                    struct Mat4d {
-                        double m[16]{1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
-                        static Mat4d trs(const proscenia::Vec3& t, const proscenia::Quat& q,
-                                         const proscenia::Vec3& s) noexcept {
-                            const double qx = q.x, qy = q.y, qz = q.z, qw = q.w;
-                            const double xx = qx * qx, yy = qy * qy, zz = qz * qz;
-                            const double xy = qx * qy, xz = qx * qz, yz = qy * qz;
-                            const double wx = qw * qx, wy = qw * qy, wz = qw * qz;
-                            const double sx = s.x, sy = s.y, sz = s.z;
-                            Mat4d out{};
-                            out.m[0] = (1.0 - 2.0 * (yy + zz)) * sx;
-                            out.m[1] = (2.0 * (xy + wz)) * sx;
-                            out.m[2] = (2.0 * (xz - wy)) * sx;
-                            out.m[4] = (2.0 * (xy - wz)) * sy;
-                            out.m[5] = (1.0 - 2.0 * (xx + zz)) * sy;
-                            out.m[6] = (2.0 * (yz + wx)) * sy;
-                            out.m[8] = (2.0 * (xz + wy)) * sz;
-                            out.m[9] = (2.0 * (yz - wx)) * sz;
-                            out.m[10] = (1.0 - 2.0 * (xx + yy)) * sz;
-                            out.m[12] = t.x;
-                            out.m[13] = t.y;
-                            out.m[14] = t.z;
-                            out.m[15] = 1.0;
-                            return out;
-                        }
-                        static Mat4d mul(const Mat4d& a, const Mat4d& b) noexcept {
-                            Mat4d out{};
-                            for (int col = 0; col < 4; ++col) {
-                                for (int row = 0; row < 4; ++row) {
-                                    double sum = 0.0;
-                                    for (int k = 0; k < 4; ++k) {
-                                        sum += a.m[k * 4 + row] * b.m[col * 4 + k];
-                                    }
-                                    out.m[col * 4 + row] = sum;
-                                }
-                            }
-                            return out;
-                        }
-                        void transform_point(double px, double py, double pz, double& ox,
-                                             double& oy, double& oz) const noexcept {
-                            ox = m[0] * px + m[4] * py + m[8] * pz + m[12];
-                            oy = m[1] * px + m[5] * py + m[9] * pz + m[13];
-                            oz = m[2] * px + m[6] * py + m[10] * pz + m[14];
-                        }
-                        double wx() const noexcept { return m[12]; }
-                        double wy() const noexcept { return m[13]; }
-                        double wz() const noexcept { return m[14]; }
-                    };
-                    auto compute_world_mat4d = [](const proscenia::NativeAssetObject* go) -> Mat4d {
-                        std::vector<const proscenia::NativeAssetObject*> chain;
-                        const auto* tr = go ? go->transform : nullptr;
-                        int guard = 0;
-                        while (tr && guard++ < 32) {
-                            chain.push_back(tr);
-                            tr = tr->parent;
-                        }
-                        Mat4d w{};
-                        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                            const auto* t = *it;
-                            w = Mat4d::mul(
-                                w, Mat4d::trs(t->local_position, t->local_rotation, t->local_scale));
-                        }
-                        return w;
-                    };
-                    auto is_hierarchy_active = [](const proscenia::NativeAssetObject* go) -> bool {
-                        if (!go || !go->active_self || go->is_prefab_template) return false;
-                        const auto* tr = go->transform ? go->transform->parent : nullptr;
-                        int g = 0;
-                        while (tr && g++ < 32) {
-                            if (tr->owner_go && !tr->owner_go->active_self) return false;
-                            tr = tr->parent;
-                        }
-                        return true;
                     };
                     std::vector<CamInfo> active_cams;
                     for (const auto& up : obj_bridge.objects()) {
@@ -3111,19 +2833,7 @@ int main(int argc, char** argv) {
                         auto world_trs = [](const proscenia::NativeAssetObject* go, float& wx,
                                             float& wy, float& wz, float& sx, float& sy,
                                             float& rot_rad) {
-                            wx = wy = wz = rot_rad = 0.0f;
-                            sx = sy = 1.0f;
-                            const auto* tr = go ? go->transform : nullptr;
-                            int d = 0;
-                            while (tr && d++ < 32) {
-                                wx = wx * tr->local_scale.x + tr->local_position.x;
-                                wy = wy * tr->local_scale.y + tr->local_position.y;
-                                wz += tr->local_position.z;
-                                sx *= tr->local_scale.x;
-                                sy *= tr->local_scale.y;
-                                rot_rad += quat_to_screen_rotation_rad(tr->local_rotation);
-                                tr = tr->parent;
-                            }
+                            compute_world_trs_2d(go, wx, wy, wz, sx, sy, rot_rad);
                         };
                         for (const auto& up : obj_bridge.objects()) {
                             const auto* c = up.get();
@@ -3213,147 +2923,22 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // Collect & sort active root Canvases by sortingOrder.
-                    struct RootCanvas {
-                        const proscenia::NativeAssetObject* go = nullptr;
-                        float cam_depth = 0.0f;
-                        int32_t sorting_layer_id = 0;
-                        int32_t sorting_order = 0;
-                        int32_t render_mode = 0;
-                        float sort_depth = 0.0f;
-                        bool is_loading = false;
-                        float anc_alpha = 1.0f;
-                        bool anc_interact = true;
-                        bool anc_blocks = true;
-                    };
-                    std::vector<RootCanvas> root_canvases;
-                    for (const auto& up : obj_bridge.objects()) {
-                        const auto* go = up.get();
-                        if (!go || go->class_id != 1 || !go->active_self || !go->transform ||
-                            go->transform->class_id != 224) {
-                            continue;
-                        }
-                        bool has_canvas = false;
-                        float cam_depth = 0.0f;
-                        int32_t sort_layer = 0;
-                        int32_t sort_order = 0;
-                        int32_t rmode = 0;
-                        float sort_depth = 0.0f;
-                        bool has_cg = false;
-                        bool touched_visible = false;
-                        for (const auto* c : go->components) {
-                            if (!c) continue;
-                            if (c->class_id == 223 && c->enabled) {
-                                has_canvas = true;
-                                sort_layer = c->canvas_sorting_layer_id;
-                                sort_order = c->canvas_sorting_order;
-                                rmode = c->canvas_render_mode;
-                                if (c->canvas_world_camera) {
-                                    cam_depth = c->canvas_world_camera->cam_depth;
-                                } else if (rmode == 0) {
-                                    cam_depth = 1.0e6f;
+                    // Collect & sort active root Canvases using shared engine logic.
+                    std::vector<RootCanvasItem> root_canvases =
+                        proscenia::collect_sorted_root_canvases(obj_bridge.objects());
+                    if (min_loading_ms > 0) {
+                        for (auto& rc : root_canvases) {
+                            if (to_lower_ascii(rc.go->name_utf8).find("loading") !=
+                                std::string::npos) {
+                                if (loading_hold_until_ms == 0) {
+                                    loading_hold_until_ms = total_ms + min_loading_ms;
                                 }
-                                sort_depth = (rmode == 1) ? c->canvas_plane_distance
-                                                          : go->transform->local_position.z;
-                            }
-                            if (c->class_id == 225 && c->enabled) {
-                                has_cg = true;
-                                if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
-                                    touched_visible = true;
+                                if (total_ms < loading_hold_until_ms) {
+                                    rc.anc_alpha = 1.0f;
                                 }
                             }
                         }
-                        if (!has_canvas) continue;
-
-                        // Walk ancestors for nested Canvases, inactive parents, and parent
-                        // CanvasGroups (e.g. TimerUI[CanvasGroup alpha=0] -> Canvas -> Image).
-                        bool ancestor_canvas = false;
-                        bool ancestor_inactive = false;
-                        bool self_ignores_parent = false;
-                        for (const auto* c : go->components) {
-                            if (c && c->class_id == 225 && c->enabled &&
-                                c->canvas_ignore_parent_groups) {
-                                self_ignores_parent = true;
-                            }
-                        }
-                        float anc_alpha = 1.0f;
-                        bool anc_interact = true;
-                        bool anc_blocks = true;
-                        bool anc_has_cg = false;
-                        bool anc_touched_visible = false;
-                        bool ignore_higher = self_ignores_parent;
-                        for (const auto* p = go->transform->parent; p; p = p->parent) {
-                            if (!p->owner_go) continue;
-                            if (!p->owner_go->active_self) {
-                                ancestor_inactive = true;
-                                break;
-                            }
-                            for (const auto* c : p->owner_go->components) {
-                                if (!c) continue;
-                                if (c->class_id == 223 && c->enabled) {
-                                    ancestor_canvas = true;
-                                }
-                                if (c->class_id == 225 && c->enabled && !ignore_higher) {
-                                    anc_has_cg = true;
-                                    anc_alpha = proscenia::combine_canvas_group_alpha(
-                                        anc_alpha, c->canvas_alpha,
-                                        c->canvas_ignore_parent_groups);
-                                    anc_interact = c->canvas_ignore_parent_groups
-                                                       ? c->canvas_interactable
-                                                       : (anc_interact && c->canvas_interactable);
-                                    anc_blocks = c->canvas_ignore_parent_groups
-                                                     ? c->canvas_blocks_raycasts
-                                                     : (anc_blocks && c->canvas_blocks_raycasts);
-                                    if (c->canvas_alpha_touched && c->canvas_alpha > 0.01f) {
-                                        anc_touched_visible = true;
-                                    }
-                                    if (c->canvas_ignore_parent_groups) {
-                                        ignore_higher = true;
-                                    }
-                                }
-                            }
-                            if (ancestor_canvas) break;
-                        }
-                        if (ancestor_canvas || ancestor_inactive) continue;
-
-                        const std::string low_name = to_lower_ascii(go->name_utf8);
-                        const bool is_loading = (low_name.find("loading") != std::string::npos);
-                        if (is_loading && (touched_visible || anc_touched_visible) &&
-                            min_loading_ms > 0 && loading_hold_until_ms == 0) {
-                            loading_hold_until_ms = total_ms + min_loading_ms;
-                        }
-                        const bool hold_loading =
-                            is_loading && min_loading_ms > 0 && total_ms < loading_hold_until_ms;
-                        const bool any_cg = has_cg || anc_has_cg;
-                        const bool any_touched_visible =
-                            (has_cg ? touched_visible : true) &&
-                            (anc_has_cg ? anc_touched_visible : true) &&
-                            (touched_visible || anc_touched_visible);
-                        const bool plain_scene_canvas = !any_cg && !go->is_prefab_template;
-                        if (!any_touched_visible && !hold_loading && !plain_scene_canvas) {
-                            continue;
-                        }
-                        if (anc_alpha <= 0.01f && !hold_loading) continue;
-                        root_canvases.push_back(RootCanvas{
-                            go, cam_depth, sort_layer, sort_order, rmode, sort_depth, is_loading,
-                            hold_loading ? 1.0f : anc_alpha, anc_interact, anc_blocks});
                     }
-                    std::stable_sort(root_canvases.begin(), root_canvases.end(),
-                                     [](const RootCanvas& a, const RootCanvas& b) {
-                                         if (std::fabs(a.cam_depth - b.cam_depth) > 1e-4f) {
-                                             return a.cam_depth < b.cam_depth;
-                                         }
-                                         if (a.sorting_layer_id != b.sorting_layer_id) {
-                                             return a.sorting_layer_id < b.sorting_layer_id;
-                                         }
-                                         if (a.sorting_order != b.sorting_order) {
-                                             return a.sorting_order < b.sorting_order;
-                                         }
-                                         if (std::fabs(a.sort_depth - b.sort_depth) > 0.01f) {
-                                             return a.sort_depth > b.sort_depth;
-                                         }
-                                         return false;
-                                     });
 
                     std::vector<proscenia::UiQuadItem> ui_quads;
                     std::vector<proscenia::Rect> scissor_stack;
@@ -3375,17 +2960,10 @@ int main(int argc, char** argv) {
                         }
                     };
 
-                    auto compute_rect_scaled = [&](const proscenia::NativeAssetObject* tr,
-                                                   const proscenia::Rect& parent_rect, float sx,
-                                                   float sy) -> proscenia::Rect {
-                        proscenia::UiRectInput ri{};
-                        ri.anchor_min = tr->anchor_min;
-                        ri.anchor_max = tr->anchor_max;
-                        ri.anchored_position = {tr->anchored_position.x * sx,
-                                                tr->anchored_position.y * sy};
-                        ri.size_delta = {tr->size_delta.x * sx, tr->size_delta.y * sy};
-                        ri.pivot = tr->pivot;
-                        return proscenia::solve_rect_transform(parent_rect, ri);
+                    auto compute_rect_scaled = [](const proscenia::NativeAssetObject* tr,
+                                                  const proscenia::Rect& parent_rect, float sx,
+                                                  float sy) -> proscenia::Rect {
+                        return compute_rect_transform_scaled(tr, parent_rect, sx, sy);
                     };
                     auto compute_rect = [&](const proscenia::NativeAssetObject* tr,
                                             const proscenia::Rect& parent_rect) -> proscenia::Rect {
@@ -3394,14 +2972,7 @@ int main(int argc, char** argv) {
 
                     auto get_layout_elem = [](const proscenia::NativeAssetObject* go)
                         -> proscenia::LayoutElementSpec {
-                        proscenia::LayoutElementSpec out{};
-                        if (!go) return out;
-                        for (const auto* c : go->components) {
-                            if (c && c->enabled && c->layout_elem.has_element) {
-                                return c->layout_elem;
-                            }
-                        }
-                        return out;
+                        return get_game_object_layout_element(go);
                     };
 
                     auto measure_cached_text = [&](const std::string& raw_text, float px_size,
@@ -3590,48 +3161,8 @@ int main(int argc, char** argv) {
                         return result;
                     };
 
-                    struct DeferredOverlayCanvas {
-                        const proscenia::NativeAssetObject* go = nullptr;
-                        proscenia::Rect rect;
-                        int32_t sorting_order = 0;
-                        float alpha = 1.0f;
-                        bool interact = true;
-                        bool blocks = true;
-                        float rot = 0.0f;
-                        float scale_x = 1.0f;
-                        float scale_y = 1.0f;
-                    };
                     std::vector<DeferredOverlayCanvas> deferred_overlays;
                     size_t canvas_hits_start = 0;
-                    auto has_raycast_graphic_for_handler =
-                        [](auto&& self, const proscenia::NativeAssetObject* node, int d) -> bool {
-                        if (!node || !node->active_self || d > 2) return false;
-                        bool has_c = false;
-                        for (const auto* c : node->components) {
-                            if (!c || !c->enabled) continue;
-                            if (c->class_id == 223) has_c = true;
-                            if (d > 0 && (c->is_button || c->is_toggle || c->is_dropdown ||
-                                          c->is_slider || c->is_pointer_handler)) {
-                                return false;
-                            }
-                        }
-                        if (has_c) return false;
-                        for (const auto* c : node->components) {
-                            if (c && c->enabled && c->ui_has_graphic && c->ui_raycast_target) {
-                                return true;
-                            }
-                        }
-                        if (!node->transform) return false;
-                        for (const auto* ch : node->transform->children) {
-                            if (!ch || !ch->owner_go || ch->class_id != 224) continue;
-                            if (std::fabs(ch->local_scale.x) < 1e-4f ||
-                                std::fabs(ch->local_scale.y) < 1e-4f) {
-                                continue;
-                            }
-                            if (self(self, ch->owner_go, d + 1)) return true;
-                        }
-                        return false;
-                    };
                     const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
                     auto walk_ui = [&](auto&& fn, const proscenia::NativeAssetObject* go,
                                        const proscenia::Rect& parent_rect, float parent_alpha,
@@ -3913,23 +3444,8 @@ int main(int argc, char** argv) {
                                     ++ui_button_count;
                                 } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
                                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                                    // Unity UGUI GraphicRaycaster skips non-Graphic handlers:
-                                    // Canvas roots never steal clicks, and background catch-all
-                                    // receivers (e.g. UguiBackgroundRaycastReciever) sit at the
-                                    // bottom of their Canvas below foreground buttons.
-                                    if (has_raycast_graphic_for_handler(
-                                            has_raycast_graphic_for_handler, go, 0)) {
-                                        ui_hits.push_back(UiHitEntry{comp, true, false, 0, hit_rect,
-                                                                     hit_rect, go->name_utf8});
-                                    } else if (!go_has_canvas) {
-                                        const auto ins =
-                                            ui_hits.begin() +
-                                            static_cast<std::ptrdiff_t>(
-                                                std::min(canvas_hits_start, ui_hits.size()));
-                                        ui_hits.insert(ins, UiHitEntry{comp, true, false, 0,
-                                                                       hit_rect, hit_rect,
-                                                                       go->name_utf8});
-                                    }
+                                    insert_ui_pointer_hit(ui_hits, canvas_hits_start, comp,
+                                                          go_has_canvas, hit_rect, go->name_utf8);
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                                     !(has_mask && !show_mask_graphic)) {
@@ -4096,13 +3612,7 @@ int main(int argc, char** argv) {
                                 }
                                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text &&
                                     rect.width >= 8.0f && rect.height >= 8.0f) {
-                                    const bool is_tmp =
-                                        comp->ui_is_tmp ||
-                                        (comp->script_full_name.find("TMP") != std::string::npos ||
-                                         comp->script_full_name.find("TMPro") !=
-                                             std::string::npos ||
-                                         comp->script_full_name.find("TextMeshPro") !=
-                                             std::string::npos);
+                                    const bool is_tmp = is_tmp_text_component(*comp);
                                     const proscenia::Color live_txt_col =
                                         obj_bridge.read_live_ui_color(host, *comp, true, is_tmp);
                                     const proscenia::Color draw_txt_col{
@@ -4126,9 +3636,11 @@ int main(int argc, char** argv) {
                                             map_text_alignment_full(live_al, is_tmp);
                                         const auto* font_nat =
                                             obj_bridge.read_live_ui_font(host, *comp);
+                                        const CTTextAlignment ct_horiz =
+                                            to_ct_alignment(align.horiz);
                                         if (const auto* te = get_or_create_text_tex(
                                                 live, px, static_cast<uint32_t>(rect.width),
-                                                static_cast<uint32_t>(rect.height), align.horiz,
+                                                static_cast<uint32_t>(rect.height), ct_horiz,
                                                 font_nat)) {
                                             float tw = static_cast<float>(te->width);
                                             float th = static_cast<float>(te->height);
@@ -4140,8 +3652,8 @@ int main(int argc, char** argv) {
                                                 th *= s;
                                             }
                                             float tx = rect.x + (rect.width - tw) * 0.5f;
-                                            if (align.horiz == kCTTextAlignmentLeft) tx = rect.x;
-                                            else if (align.horiz == kCTTextAlignmentRight) {
+                                            if (ct_horiz == kCTTextAlignmentLeft) tx = rect.x;
+                                            else if (ct_horiz == kCTTextAlignmentRight) {
                                                 tx = rect.x + rect.width - tw;
                                             }
                                             float ty = rect.y + (rect.height - th) * 0.5f;
@@ -4270,19 +3782,7 @@ int main(int argc, char** argv) {
                             draw_world_mesh(wm);
                             ++next_world_mesh;
                         }
-                        ui_scale = vh / 1080.0f;
-                        for (const auto* c : rc.go->components) {
-                            if (c && c->class_id == 114 && c->enabled &&
-                                c->canvas_scale_mode == 1 &&
-                                c->canvas_ref_resolution.x > 1.0f &&
-                                c->canvas_ref_resolution.y > 1.0f) {
-                                const float log_w = std::log2(vw / c->canvas_ref_resolution.x);
-                                const float log_h = std::log2(vh / c->canvas_ref_resolution.y);
-                                const float m = c->canvas_match_wh;
-                                ui_scale = std::pow(2.0f, log_w * (1.0f - m) + log_h * m);
-                                break;
-                            }
-                        }
+                        ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
                         pref_memo.clear();
                         canvas_hits_start = ui_hits.size();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
