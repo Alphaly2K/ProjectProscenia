@@ -38,7 +38,9 @@
 #include <unordered_map>
 #include <vector>
 #if !defined(_WIN32)
+#include <climits>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -631,7 +633,29 @@ void posix_kernel32_get_file_attributes_ex(LeanclrMethodPointer, const LeanclrMe
             }
             std::memset(file_info, 0, 36u); // sizeof(WIN32_FILE_ATTRIBUTE_DATA)
             struct stat st{};
-            if (::stat(path.c_str(), &st) == 0) {
+            int stat_rc = ::stat(path.c_str(), &st);
+            if (stat_rc != 0 && errno == ENOENT) {
+                // Windows-targeted Unity games (e.g. Utage) strip "file:///" (8 chars)
+                // from "file:///abs/path" before File.Exists; Windows BCL then expands
+                // the resulting relative path against cwd (<cwd>/abs/path). Retry as
+                // an absolute POSIX path when cwd is non-root.
+                char cwd_buf[PATH_MAX] = {};
+                if (::getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
+                    std::string cwd(cwd_buf);
+                    while (cwd.size() > 1u && cwd.back() == '/') {
+                        cwd.pop_back();
+                    }
+                    if (cwd.size() > 1u && path.size() > cwd.size() + 1u &&
+                        path.compare(0, cwd.size(), cwd) == 0 && path[cwd.size()] == '/') {
+                        const std::string abs_path = path.substr(cwd.size());
+                        if (::stat(abs_path.c_str(), &st) == 0) {
+                            path = abs_path;
+                            stat_rc = 0;
+                        }
+                    }
+                }
+            }
+            if (stat_rc == 0) {
                 const uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
                 const uint64_t fsz = static_cast<uint64_t>(st.st_size);
                 const uint32_t hi = static_cast<uint32_t>(fsz >> 32u);

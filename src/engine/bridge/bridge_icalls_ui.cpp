@@ -631,6 +631,15 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = 1.0f; }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto canvas_hundred_f32 = [](void*, proscenia_script_host_t*, uint32_t,
+                                 const proscenia_value_t*, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            out_res->as.f32 = 100.0f;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto canvas_display_size = [](void* ud, proscenia_script_host_t*, uint32_t argc,
                                   const proscenia_value_t* argv, proscenia_value_t*,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -920,8 +929,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_one_f32},
         {"UnityEngine.Canvas::set_scaleFactor", tr_noop},
         {"UnityEngine.Canvas::set_scaleFactor_Injected", tr_noop},
-        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_one_f32},
-        {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_hundred_f32},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_hundred_f32},
         {"UnityEngine.Canvas::set_referencePixelsPerUnit", tr_noop},
         {"UnityEngine.Canvas::set_referencePixelsPerUnit_Injected", tr_noop},
         {"UnityEngine.Canvas::get_isRootCanvas", canvas_get_is_root},

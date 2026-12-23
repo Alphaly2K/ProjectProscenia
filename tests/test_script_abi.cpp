@@ -1363,6 +1363,27 @@ void register_script_abi_tests() {
         PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::CrossFade", 2,
                                                     anim_spd_args, nullptr,
                                                     nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::SetBoolString", 2,
+                                                    anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::SetFloatString", 2,
+                                                    anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::SetIntegerString",
+                                                    2, anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Animator::SetTriggerString",
+                                                    2, anim_spd_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Animator::ResetTriggerString", 2, anim_spd_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t ref_ppu{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_referencePixelsPerUnit", 0, nullptr,
+                             &ref_ppu, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ref_ppu.kind == PROSCENIA_VAL_F32 &&
+                         std::fabs(ref_ppu.as.f32 - 100.0f) < 1e-4f);
 
         // Verify UnityObjectBridge::get_slider_direction reads m_Direction and falls back cleanly.
         {
