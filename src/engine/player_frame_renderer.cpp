@@ -1352,6 +1352,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             for (const auto* c : go->components) {
                 if (!c) continue;
                 if (c->class_id == 223) info += " [Canvas]";
+                if (c->class_id == 95) info += " [Anim95]";
+                if (c->class_id == 111) info += " [Anim111]";
                 if (c->class_id == 225) {
                     info += " [CG a=" + std::to_string(c->canvas_alpha) +
                             " t=" + (c->canvas_alpha_touched ? "1" : "0") + "]";

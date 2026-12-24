@@ -1551,7 +1551,10 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     // legacy curve arrays are empty (standard Mecanim / Live2D clips).
                     (void)r.read_i32(); // m_WrapMode
                     (void)r.skip(24u);  // m_Bounds
-                    if (auto msz_r = r.read_u32(); msz_r && msz_r.value() <= ref.payload.size()) {
+                    // m_MuscleClipSize is the runtime in-memory ClipMuscleConstant allocation size
+                    // (can exceed serialized payload size on compact clips), so validate against
+                    // actual remaining bytes per field rather than capping msz_r by payload size.
+                    if (auto msz_r = r.read_u32(); msz_r) {
                         bool mok = static_cast<bool>(
                             r.skip(40u + 12u + 16u)); // m_RootX + m_LookAtPos + m_LookAtWeight
                         auto goals_r = mok ? r.read_u32() : Result<uint32_t>::fail(ErrorCode::FormatError, "");

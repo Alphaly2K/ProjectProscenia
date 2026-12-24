@@ -1407,6 +1407,9 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
     const uint32_t kAttrScaleX = unity_crc32("m_LocalScale.x");
     const uint32_t kAttrScaleY = unity_crc32("m_LocalScale.y");
     const uint32_t kAttrScaleZ = unity_crc32("m_LocalScale.z");
+    const uint32_t kAttrAlpha = unity_crc32("m_Alpha");
+    const uint32_t kAttrPivotX = unity_crc32("m_Pivot.x");
+    const uint32_t kAttrPivotY = unity_crc32("m_Pivot.y");
 
     auto apply_binding_float = [&](NativeAssetObject* target_go,
                                    const NativeAnimClipData::GenericBinding& gb, float val) {
@@ -1418,6 +1421,20 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
             else if (gb.attr_hash == kAttrScaleX) target_go->transform->local_scale.x = val;
             else if (gb.attr_hash == kAttrScaleY) target_go->transform->local_scale.y = val;
             else if (gb.attr_hash == kAttrScaleZ) target_go->transform->local_scale.z = val;
+            return;
+        }
+        if (gb.type_id == 224 && gb.is_pptr == 0 && target_go->transform) {
+            if (gb.attr_hash == kAttrPivotX) target_go->transform->pivot.x = val;
+            else if (gb.attr_hash == kAttrPivotY) target_go->transform->pivot.y = val;
+            return;
+        }
+        if (gb.type_id == 225 && gb.attr_hash == kAttrAlpha && gb.is_pptr == 0) {
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 225 || comp->destroyed) continue;
+                comp->canvas_alpha = std::clamp(val, 0.0f, 1.0f);
+                comp->canvas_alpha_touched = true;
+                return;
+            }
             return;
         }
         if (gb.type_id != 114 || gb.is_pptr != 0) return;
@@ -1614,13 +1631,78 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
                     clip_data->start_time +
                     (looping ? std::fmod(std::max(0.0f, raw_t), clip_len)
                              : std::clamp(raw_t, 0.0f, clip_len));
-                for (uint32_t bi = 0; bi < static_cast<uint32_t>(clip_data->bindings.size()); ++bi) {
-                    const auto& gb = clip_data->bindings[bi];
+                // Track sequential curve cursor: Unity Transform vector bindings (attrs 1/2/3/4:
+                // position/rotation/scale/euler) occupy 3/4/3/3 consecutive curve indices.
+                uint32_t curve_idx = 0u;
+                for (const auto& gb : clip_data->bindings) {
                     auto pit = ast.path_go_cache.find(gb.path_hash);
-                    if (pit == ast.path_go_cache.end() || !pit->second) continue;
-                    if (auto val = eval_muscle_clip_curve(*clip_data, bi, sample_t); val) {
-                        apply_binding_float(pit->second, gb, val.value());
+                    NativeAssetObject* target_go =
+                        (pit != ast.path_go_cache.end()) ? pit->second : nullptr;
+                    if (gb.type_id == 4 && gb.is_pptr == 0 && gb.attr_hash >= 1u &&
+                        gb.attr_hash <= 4u) {
+                        const uint32_t width = (gb.attr_hash == 2u) ? 4u : 3u;
+                        if (target_go && target_go->transform) {
+                            if (gb.attr_hash == 1u) {
+                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
+                                    vx && std::isfinite(vx.value())) {
+                                    target_go->transform->local_position.x = vx.value();
+                                }
+                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
+                                                                     sample_t);
+                                    vy && std::isfinite(vy.value())) {
+                                    target_go->transform->local_position.y = vy.value();
+                                }
+                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
+                                                                     sample_t);
+                                    vz && std::isfinite(vz.value())) {
+                                    target_go->transform->local_position.z = vz.value();
+                                }
+                            } else if (gb.attr_hash == 2u) {
+                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
+                                    vx && std::isfinite(vx.value())) {
+                                    target_go->transform->local_rotation.x = vx.value();
+                                }
+                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
+                                                                     sample_t);
+                                    vy && std::isfinite(vy.value())) {
+                                    target_go->transform->local_rotation.y = vy.value();
+                                }
+                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
+                                                                     sample_t);
+                                    vz && std::isfinite(vz.value())) {
+                                    target_go->transform->local_rotation.z = vz.value();
+                                }
+                                if (auto vw = eval_muscle_clip_curve(*clip_data, curve_idx + 3u,
+                                                                     sample_t);
+                                    vw && std::isfinite(vw.value())) {
+                                    target_go->transform->local_rotation.w = vw.value();
+                                }
+                            } else if (gb.attr_hash == 3u) {
+                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
+                                    vx && std::isfinite(vx.value())) {
+                                    target_go->transform->local_scale.x = vx.value();
+                                }
+                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
+                                                                     sample_t);
+                                    vy && std::isfinite(vy.value())) {
+                                    target_go->transform->local_scale.y = vy.value();
+                                }
+                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
+                                                                     sample_t);
+                                    vz && std::isfinite(vz.value())) {
+                                    target_go->transform->local_scale.z = vz.value();
+                                }
+                            }
+                        }
+                        curve_idx += width;
+                        continue;
                     }
+                    if (target_go) {
+                        if (auto val = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t); val) {
+                            apply_binding_float(target_go, gb, val.value());
+                        }
+                    }
+                    curve_idx += 1u;
                 }
             }
 

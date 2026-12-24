@@ -783,6 +783,139 @@ void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
     }
 }
 
+std::string posix_k32_string_to_path(void* name_ptr) {
+    if (!name_ptr) return {};
+    auto* s = static_cast<leanclr::vm::RtString*>(name_ptr);
+    leanclr::utils::Utf8StringBuilder sb;
+    sb.append_utf16_str(&s->first_char, static_cast<size_t>(s->length));
+    sb.sure_null_terminator_but_not_append();
+    std::string path(sb.get_const_chars(), sb.length());
+    for (char& ch : path) {
+        if (ch == '\\') ch = '/';
+    }
+    if (path.rfind("//?/", 0) == 0) {
+        path.erase(0, 4);
+    }
+    return path;
+}
+
+int32_t posix_k32_ec_to_win32(const std::error_code& ec) noexcept {
+    if (!ec) return 0;
+    const int v = ec.value();
+    if (v == ENOENT) return 2;   // ERROR_FILE_NOT_FOUND
+    if (v == ENOTDIR) return 3;  // ERROR_PATH_NOT_FOUND
+    if (v == EEXIST) return 80;  // ERROR_FILE_EXISTS
+    if (v == EACCES || v == EPERM) return 5; // ERROR_ACCESS_DENIED
+    return 5;
+}
+
+void posix_kernel32_copy_file_ex(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                 const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                 LeanclrException**) {
+    int32_t ok = 0;
+    if (args) {
+        size_t off = 0;
+        void* src_ptr = nullptr;
+        void* dst_ptr = nullptr;
+        void* prog_fn = nullptr;
+        void* prog_data = nullptr;
+        void* cancel_ptr = nullptr;
+        int32_t copy_flags = 0;
+        leanclr_get_argument(args, &off, &src_ptr, sizeof(src_ptr));
+        leanclr_get_argument(args, &off, &dst_ptr, sizeof(dst_ptr));
+        leanclr_get_argument(args, &off, &prog_fn, sizeof(prog_fn));
+        leanclr_get_argument(args, &off, &prog_data, sizeof(prog_data));
+        leanclr_get_argument(args, &off, &cancel_ptr, sizeof(cancel_ptr));
+        leanclr_get_argument(args, &off, &copy_flags, sizeof(copy_flags));
+        const std::string src = posix_k32_string_to_path(src_ptr);
+        const std::string dst = posix_k32_string_to_path(dst_ptr);
+        if (!src.empty() && !dst.empty()) {
+            const bool fail_if_exists = (copy_flags & 0x1) != 0; // COPY_FILE_FAIL_IF_EXISTS
+            std::error_code ec;
+            if (!fail_if_exists) {
+                (void)fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+            } else if (fs::exists(dst, ec)) {
+                ec = std::make_error_code(std::errc::file_exists);
+            } else {
+                ec.clear();
+                (void)fs::copy_file(src, dst, fs::copy_options::none, ec);
+            }
+            if (!ec) {
+                leanclr::vm::Marshal::set_last_win32_error(0);
+                ok = 1;
+            } else {
+                leanclr::vm::Marshal::set_last_win32_error(posix_k32_ec_to_win32(ec));
+            }
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
+void posix_kernel32_delete_file(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                LeanclrException**) {
+    int32_t ok = 0;
+    if (args) {
+        size_t off = 0;
+        void* path_ptr = nullptr;
+        leanclr_get_argument(args, &off, &path_ptr, sizeof(path_ptr));
+        const std::string path = posix_k32_string_to_path(path_ptr);
+        if (!path.empty()) {
+            std::error_code ec;
+            const bool removed = fs::remove(path, ec);
+            if (!ec && removed) {
+                leanclr::vm::Marshal::set_last_win32_error(0);
+                ok = 1;
+            } else if (!ec && !removed) {
+                leanclr::vm::Marshal::set_last_win32_error(2); // ERROR_FILE_NOT_FOUND
+            } else {
+                leanclr::vm::Marshal::set_last_win32_error(posix_k32_ec_to_win32(ec));
+            }
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
+void posix_kernel32_move_file_ex(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                 const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                 LeanclrException**) {
+    int32_t ok = 0;
+    if (args) {
+        size_t off = 0;
+        void* src_ptr = nullptr;
+        void* dst_ptr = nullptr;
+        uint32_t flags = 0;
+        leanclr_get_argument(args, &off, &src_ptr, sizeof(src_ptr));
+        leanclr_get_argument(args, &off, &dst_ptr, sizeof(dst_ptr));
+        leanclr_get_argument(args, &off, &flags, sizeof(flags));
+        const std::string src = posix_k32_string_to_path(src_ptr);
+        const std::string dst = posix_k32_string_to_path(dst_ptr);
+        if (!src.empty() && !dst.empty()) {
+            const bool replace_existing = (flags & 0x1u) != 0u; // MOVEFILE_REPLACE_EXISTING
+            std::error_code ec;
+            if (!replace_existing && fs::exists(dst, ec)) {
+                leanclr::vm::Marshal::set_last_win32_error(183); // ERROR_ALREADY_EXISTS
+            } else {
+                ec.clear();
+                fs::rename(src, dst, ec);
+                if (!ec) {
+                    leanclr::vm::Marshal::set_last_win32_error(0);
+                    ok = 1;
+                } else {
+                    leanclr::vm::Marshal::set_last_win32_error(posix_k32_ec_to_win32(ec));
+                }
+            }
+        }
+    }
+    if (ret) {
+        leanclr_set_return_value(ret, &ok, sizeof(ok));
+    }
+}
+
 void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodInfo*,
                                      const LeanclrStackObject* args, LeanclrStackObject* ret,
                                      LeanclrException**) {
@@ -891,6 +1024,21 @@ void register_posix_bcl_shims() {
         nullptr, posix_kernel32_create_directory);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::CreateDirectory", nullptr, posix_kernel32_create_directory);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CopyFileExPrivate(System.String,System.String,System.IntPtr,"
+        "System.IntPtr,System.Int32&,System.Int32)",
+        nullptr, posix_kernel32_copy_file_ex);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::CopyFileEx", nullptr, posix_kernel32_copy_file_ex);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::DeleteFilePrivate(System.String)", nullptr, posix_kernel32_delete_file);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::DeleteFile", nullptr, posix_kernel32_delete_file);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::MoveFileExPrivate(System.String,System.String,System.UInt32)", nullptr,
+        posix_kernel32_move_file_ex);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::MoveFileEx", nullptr, posix_kernel32_move_file_ex);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::SetThreadErrorMode(System.UInt32,System.UInt32&)", nullptr,
         posix_kernel32_set_thread_error_mode);
