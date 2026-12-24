@@ -14,6 +14,8 @@
 
 namespace proscenia {
 
+float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, float vh) noexcept;
+
 struct IcallBindingList {
     struct Entry {
         const char* sig;
@@ -158,19 +160,13 @@ struct UnityObjectBridge::RectTransformHelper {
         if (is_root_canvas && !tr->parent) {
             float rw = static_cast<float>(self->screen_width_);
             float rh = static_cast<float>(self->screen_height_);
-            for (const auto* c : tr->owner_go->components) {
-                if (c && c->class_id == 114 && c->enabled && c->canvas_scale_mode == 1 &&
-                    c->canvas_ref_resolution.x > 1.0f && c->canvas_ref_resolution.y > 1.0f) {
-                    const float lw = std::log2(rw / c->canvas_ref_resolution.x);
-                    const float lh = std::log2(rh / c->canvas_ref_resolution.y);
-                    const float sc = std::pow(2.0f, lw * (1.0f - c->canvas_match_wh) +
-                                                        lh * c->canvas_match_wh);
-                    if (sc > 0.01f) {
-                        rw /= sc;
-                        rh /= sc;
-                    }
-                    break;
-                }
+            // Reuse player renderer's canvas scale factor so root Canvases without a
+            // standard CanvasScaler (e.g. UguiLetterBoxCanvasScaler) report logical
+            // canvas coordinates matching rendering instead of raw physical pixels.
+            const float sc = compute_canvas_scale_factor(tr->owner_go, rw, rh);
+            if (sc > 0.01f) {
+                rw /= sc;
+                rh /= sc;
             }
             return Vec2{rw, rh};
         }
