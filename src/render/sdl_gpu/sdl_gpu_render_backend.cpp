@@ -98,8 +98,17 @@ fragment float4 fs_quad_ex(VertexOut in [[stage_in]],
 
 fragment float4 fs_mask_write(VertexOut in [[stage_in]],
                               texture2d<float> tex [[texture(0)]],
-                              sampler samp [[sampler(0)]]) {
+                              texture2d<float> mask_tex [[texture(1)]],
+                              sampler samp [[sampler(0)]],
+                              sampler mask_samp [[sampler(1)]],
+                              constant DrawUniforms& u [[buffer(0)]]) {
     float a = clamp(tex.sample(samp, in.uv).a * in.col.a, 0.0, 1.0);
+    if ((u.flags & 1) != 0) {
+        float2 suv = in.position.xy / max(u.viewport, float2(1.0));
+        float m = clamp(mask_tex.sample(mask_samp, suv).r, 0.0, 1.0);
+        if ((u.flags & 2) != 0) m = 1.0 - m;
+        a *= m;
+    }
     return float4(a, a, a, a);
 }
 )";
@@ -539,7 +548,7 @@ Result<void> SdlGpuRenderBackend::initialize(uint32_t width, uint32_t height) {
     impl_->vs_quad = create_msl_shader("vs_quad", SDL_GPU_SHADERSTAGE_VERTEX, 0u, 1u);
     impl_->fs_quad = create_msl_shader("fs_quad", SDL_GPU_SHADERSTAGE_FRAGMENT, 1u, 0u);
     impl_->fs_quad_ex = create_msl_shader("fs_quad_ex", SDL_GPU_SHADERSTAGE_FRAGMENT, 2u, 1u);
-    impl_->fs_mask = create_msl_shader("fs_mask_write", SDL_GPU_SHADERSTAGE_FRAGMENT, 1u, 0u);
+    impl_->fs_mask = create_msl_shader("fs_mask_write", SDL_GPU_SHADERSTAGE_FRAGMENT, 2u, 1u);
     if (!impl_->vs_quad || !impl_->fs_quad || !impl_->fs_quad_ex || !impl_->fs_mask) {
         const std::string msg = std::string("SDL_CreateGPUShader failed: ") + SDL_GetError();
         shutdown();
@@ -861,6 +870,7 @@ void SdlGpuRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     d.kind = impl_->target_is_r8 ? Impl::DrawKind::MaskR8 : Impl::DrawKind::Straight;
     d.blend = BlendMode::Alpha;
     d.tex = tex;
+    d.mask_tex = impl_->white_fallback;
     d.first_index = ibase;
     d.index_count = 6u;
     d.vertex_offset = vbase;
@@ -899,7 +909,7 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     }
     SDL_GPUTexture* mask_tex = impl_->white_fallback;
     bool has_mask = false;
-    if (!impl_->target_is_r8 && opts.mask_texture != kNullTextureHandle) {
+    if (opts.mask_texture != kNullTextureHandle) {
         if (auto mit = impl_->textures.find(opts.mask_texture); mit != impl_->textures.end()) {
             mask_tex = mit->second.tex;
             has_mask = true;
@@ -1081,7 +1091,7 @@ void SdlGpuRenderBackend::end_frame() {
                     last_had_custom_scissor = false;
                 }
 
-                if (d.kind == Impl::DrawKind::Ex && !pass_is_r8) {
+                if (d.kind == Impl::DrawKind::Ex || d.kind == Impl::DrawKind::MaskR8 || pass_is_r8) {
                     SDL_GPUTextureSamplerBinding bindings[2]{
                         {d.tex ? d.tex : impl_->white_fallback, impl_->sampler},
                         {d.mask_tex ? d.mask_tex : impl_->white_fallback, impl_->sampler},

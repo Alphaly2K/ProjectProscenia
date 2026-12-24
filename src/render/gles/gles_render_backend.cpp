@@ -101,11 +101,20 @@ in vec2 v_uv;
 in vec4 v_col;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_mask_tex;
+uniform vec2 u_viewport;
+uniform int u_flags; // bit0=has_mask, bit1=invert_mask
 
 out vec4 frag_color;
 
 void main() {
     float a = clamp(texture(u_tex, v_uv).a * v_col.a, 0.0, 1.0);
+    if ((u_flags & 1) != 0) {
+        vec2 suv = gl_FragCoord.xy / max(u_viewport, vec2(1.0));
+        float m = clamp(texture(u_mask_tex, suv).r, 0.0, 1.0);
+        if ((u_flags & 2) != 0) m = 1.0 - m;
+        a *= m;
+    }
     frag_color = vec4(a, a, a, a);
 }
 )";
@@ -236,6 +245,8 @@ struct EglGlesRenderBackend::Impl {
     GLuint prog_mask = 0;
     GLint u_mask_viewport = -1;
     GLint u_mask_tex = -1;
+    GLint u_mask_mask_tex = -1;
+    GLint u_mask_flags = -1;
 
     GLuint vao = 0;
     GLuint vbo = 0;
@@ -477,6 +488,8 @@ Result<void> EglGlesRenderBackend::initialize(uint32_t width, uint32_t height) {
     impl_->prog_mask = pm_r.value();
     impl_->u_mask_viewport = glGetUniformLocation(impl_->prog_mask, "u_viewport");
     impl_->u_mask_tex = glGetUniformLocation(impl_->prog_mask, "u_tex");
+    impl_->u_mask_mask_tex = glGetUniformLocation(impl_->prog_mask, "u_mask_tex");
+    impl_->u_mask_flags = glGetUniformLocation(impl_->prog_mask, "u_flags");
 
     glGenVertexArrays(1, &impl_->vao);
     glGenBuffers(1, &impl_->vbo);
@@ -747,7 +760,14 @@ void EglGlesRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(cmd.texture));
     glUniform1i(impl_->target_is_r8 ? impl_->u_mask_tex : impl_->u_quad_tex, 0);
-    apply_blend_mode(BlendMode::Alpha, false);
+    if (impl_->target_is_r8) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, impl_->white_tex);
+        glUniform1i(impl_->u_mask_mask_tex, 1);
+        glUniform1i(impl_->u_mask_flags, 0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+    apply_blend_mode(BlendMode::Alpha, impl_->target_is_r8);
     impl_->upload_and_draw(verts, idx);
 }
 
@@ -771,7 +791,14 @@ void EglGlesRenderBackend::draw_indexed_triangles(TextureHandle texture,
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(texture));
     glUniform1i(impl_->target_is_r8 ? impl_->u_mask_tex : impl_->u_quad_tex, 0);
-    apply_blend_mode(blend, false);
+    if (impl_->target_is_r8) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, impl_->white_tex);
+        glUniform1i(impl_->u_mask_mask_tex, 1);
+        glUniform1i(impl_->u_mask_flags, 0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+    apply_blend_mode(impl_->target_is_r8 ? BlendMode::Alpha : blend, impl_->target_is_r8);
     impl_->upload_and_draw(verts, indices);
 }
 
@@ -781,7 +808,29 @@ void EglGlesRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
                                                      const Draw2DOptions& opts) {
     if (!impl_->in_frame || impl_->scissor_empty || vertices.empty() || indices.empty()) return;
     if (impl_->target_is_r8) {
-        draw_indexed_triangles(texture, vertices, indices, opts.blend);
+        std::vector<QuadVertex> verts;
+        verts.reserve(vertices.size());
+        for (const auto& v : vertices) {
+            verts.push_back(
+                QuadVertex{v.x, v.y, v.u, v.v, v.color.r, v.color.g, v.color.b, v.color.a});
+        }
+        int32_t mflags = 0;
+        if (opts.mask_texture != kNullTextureHandle) mflags |= 1;
+        if (opts.invert_mask) mflags |= 2;
+        const float tw = static_cast<float>(std::max<uint32_t>(1u, impl_->target_width));
+        const float th = static_cast<float>(std::max<uint32_t>(1u, impl_->target_height));
+        glUseProgram(impl_->prog_mask);
+        glUniform2f(impl_->u_mask_viewport, tw, th);
+        glUniform1i(impl_->u_mask_flags, mflags);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(texture));
+        glUniform1i(impl_->u_mask_tex, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(opts.mask_texture));
+        glUniform1i(impl_->u_mask_mask_tex, 1);
+        glActiveTexture(GL_TEXTURE0);
+        apply_blend_mode(BlendMode::Alpha, true);
+        impl_->upload_and_draw(verts, indices);
         return;
     }
     std::vector<QuadVertex> verts;

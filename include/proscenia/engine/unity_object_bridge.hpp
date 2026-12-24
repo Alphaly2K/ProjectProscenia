@@ -168,6 +168,11 @@ struct NativeAssetObject {
     float ui_font_size = 0.0f; // 0 = unset (use live getter or sensible default)
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
     int32_t ui_text_alignment = -1; // -1 = unset (Center default for both UGUI Text & TMP)
+    bool ui_has_shadow = false;
+    bool ui_is_outline = false;
+    bool ui_use_graphic_alpha = true;
+    Color ui_effect_color{0.0f, 0.0f, 0.0f, 0.5f};
+    Vec2 ui_effect_distance{1.0f, -1.0f};
     bool is_button = false;
     bool is_toggle = false;
     bool is_dropdown = false;

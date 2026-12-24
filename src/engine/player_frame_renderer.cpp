@@ -625,28 +625,89 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                      });
     stats.world_meshes = world_meshes.size();
 
-    // 3. Pre-render unique offscreen R8 clipping mask sets (before scene/game RT binding).
+    // 3. Pre-render unique offscreen R8 clipping mask sets in post-order (supports nested masks).
+    struct MaskMember {
+        const NativeAssetObject* go = nullptr;
+        const NativeAssetObject* mesh = nullptr;
+        const NativeAssetObject* tex = nullptr;
+        float opacity = 1.0f;
+        bool invert_mask = false;
+        size_t sub_group_idx = static_cast<size_t>(-1);
+    };
     struct MaskGroup {
         const NativeAssetObject* cam_obj = nullptr;
         CamInfo cam{};
         std::vector<const NativeAssetObject*> mask_gos;
+        std::vector<MaskMember> members;
         TextureHandle rt = kNullTextureHandle;
     };
     std::vector<MaskGroup> mask_groups;
-    for (auto& wm : world_meshes) {
-        if (wm.mask_gos.empty()) continue;
-        size_t slot = mask_groups.size();
+    std::vector<const NativeAssetObject*> mask_stack;
+    auto resolve_mask_group = [&](auto&& self, const CamInfo& cam,
+                                  const std::vector<const NativeAssetObject*>& gos,
+                                  int depth) -> size_t {
+        if (gos.empty() || depth > 6) return static_cast<size_t>(-1);
         for (size_t gi = 0; gi < mask_groups.size(); ++gi) {
-            if (mask_groups[gi].cam_obj == wm.cam.cam &&
-                mask_groups[gi].mask_gos == wm.mask_gos) {
-                slot = gi;
-                break;
+            if (mask_groups[gi].cam_obj == cam.cam && mask_groups[gi].mask_gos == gos) {
+                return gi;
             }
         }
-        if (slot == mask_groups.size()) {
-            mask_groups.push_back(MaskGroup{wm.cam.cam, wm.cam, wm.mask_gos, kNullTextureHandle});
+        std::vector<MaskMember> members;
+        members.reserve(gos.size());
+        for (const auto* mgo : gos) {
+            if (!mgo) continue;
+            if (std::find(mask_stack.begin(), mask_stack.end(), mgo) != mask_stack.end()) {
+                continue;
+            }
+            const NativeAssetObject* mm_nat = bridge_.find_mesh_filter_mesh(mgo);
+            const NativeAssetObject* mtex = nullptr;
+            const NativeAssetObject* mmr = nullptr;
+            for (const auto* cc : mgo->components) {
+                if (cc && cc->class_id == 23) {
+                    mmr = cc;
+                    break;
+                }
+            }
+            if (mmr) mtex = bridge_.get_renderer_texture(mmr, "_MainTex");
+            std::optional<float> dop;
+            std::optional<Color> dcol;
+            Color dmc{1, 1, 1, 1}, dsc{0, 0, 0, 0};
+            std::optional<int32_t> dbm, dso;
+            bool dinv = false;
+            std::vector<const NativeAssetObject*> dm;
+            query_cubism_drawable(mgo, mm_nat, mtex, dop, dcol, dmc, dsc, dbm, dso, dinv, dm);
+            if (!mm_nat || !mtex || mtex->class_id != 28) continue;
+
+            MaskMember mem{};
+            mem.go = mgo;
+            mem.mesh = mm_nat;
+            mem.tex = mtex;
+            mem.opacity = std::clamp(dop.value_or(1.0f), 0.0f, 1.0f);
+            mem.invert_mask = dinv;
+            if (!dm.empty() && depth < 6) {
+                mask_stack.push_back(mgo);
+                mem.sub_group_idx = self(self, cam, dm, depth + 1);
+                mask_stack.pop_back();
+            }
+            members.push_back(mem);
         }
-        wm.mask_rt = static_cast<TextureHandle>(slot + 1u);
+        // Check again in case recursive calls populated an equivalent group.
+        for (size_t gi = 0; gi < mask_groups.size(); ++gi) {
+            if (mask_groups[gi].cam_obj == cam.cam && mask_groups[gi].mask_gos == gos) {
+                return gi;
+            }
+        }
+        const size_t slot = mask_groups.size();
+        mask_groups.push_back(MaskGroup{cam.cam, cam, gos, std::move(members), kNullTextureHandle});
+        return slot;
+    };
+
+    for (auto& wm : world_meshes) {
+        if (wm.mask_gos.empty()) continue;
+        const size_t slot = resolve_mask_group(resolve_mask_group, wm.cam, wm.mask_gos, 0);
+        if (slot != static_cast<size_t>(-1)) {
+            wm.mask_rt = static_cast<TextureHandle>(slot + 1u);
+        }
     }
     stats.mask_groups = mask_groups.size();
     if (!mask_groups.empty()) {
@@ -688,34 +749,13 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const double mvw = static_cast<double>(mt_w);
             const double mvh = static_cast<double>(mt_h);
             const double ppu = mvh / (2.0 * static_cast<double>(grp.cam.ortho_size));
-            for (const auto* mgo : grp.mask_gos) {
-                if (!mgo) continue;
-                const auto* mm_nat = bridge_.find_mesh_filter_mesh(mgo);
-                const NativeAssetObject* mtex = nullptr;
-                const NativeAssetObject* mmr = nullptr;
-                for (const auto* cc : mgo->components) {
-                    if (cc && cc->class_id == 23) {
-                        mmr = cc;
-                        break;
-                    }
-                }
-                if (mmr) mtex = bridge_.get_renderer_texture(mmr, "_MainTex");
-                if (!mm_nat || !mtex) {
-                    std::optional<float> dop;
-                    std::optional<Color> dcol;
-                    Color dmc{1, 1, 1, 1}, dsc{0, 0, 0, 0};
-                    std::optional<int32_t> dbm, dso;
-                    bool dinv = false;
-                    std::vector<const NativeAssetObject*> dm;
-                    query_cubism_drawable(mgo, mm_nat, mtex, dop, dcol, dmc, dsc, dbm, dso, dinv,
-                                          dm);
-                }
-                if (!mm_nat || !mtex || mtex->class_id != 28) continue;
-                const auto* mmd = bridge_.get_mesh_data(mm_nat);
+            for (const auto& mem : grp.members) {
+                if (!mem.go || !mem.mesh || !mem.tex) continue;
+                const auto* mmd = bridge_.get_mesh_data(mem.mesh);
                 if (!mmd || mmd->positions.empty() || mmd->indices.size() < 3u) continue;
-                const auto* mte = ensure_gpu_texture_obj(backend, mtex, -1, frame_idx);
+                const auto* mte = ensure_gpu_texture_obj(backend, mem.tex, -1, frame_idx);
                 if (!mte) continue;
-                const Mat4d mw = compute_world_mat4d(mgo);
+                const Mat4d mw = compute_world_mat4d(mem.go);
                 const size_t vc = mmd->positions.size();
                 const bool has_uv = (mmd->uvs.size() >= vc);
                 mesh_verts_.resize(vc);
@@ -727,10 +767,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     const float sy = static_cast<float>(mvh * 0.5 - (wy - grp.cam.cy) * ppu);
                     const float u = has_uv ? mmd->uvs[vi].x : 0.0f;
                     const float v = has_uv ? (1.0f - mmd->uvs[vi].y) : 0.0f;
-                    mesh_verts_[vi] = Vertex2D{sx, sy, u, v, Color{1.0f, 1.0f, 1.0f, 1.0f}};
+                    mesh_verts_[vi] = Vertex2D{sx, sy, u, v, Color{1.0f, 1.0f, 1.0f, mem.opacity}};
                 }
-                backend.draw_indexed_triangles_ex(mte->handle, mesh_verts_, mmd->indices,
-                                                  Draw2DOptions{});
+                Draw2DOptions mopts{};
+                if (mem.sub_group_idx < gi) {
+                    mopts.mask_texture = mask_groups[mem.sub_group_idx].rt;
+                    mopts.invert_mask = mem.invert_mask;
+                }
+                backend.draw_indexed_triangles_ex(mte->handle, mesh_verts_, mmd->indices, mopts);
             }
             backend.end_render_target();
         }
@@ -1642,6 +1686,29 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                             cr_color.r, cr_color.g, cr_color.b, align.horiz,
                                             align.vert, eff_alpha,
                                             font_nat ? font_nat->name_utf8.c_str() : "");
+                            }
+                            for (const auto* fx : go->components) {
+                                if (!fx || !fx->enabled || !fx->ui_has_shadow) continue;
+                                const float sdx = fx->ui_effect_distance.x * ui_scale;
+                                const float sdy = -fx->ui_effect_distance.y * ui_scale;
+                                Color scol = fx->ui_effect_color;
+                                scol.a *= fx->ui_use_graphic_alpha ? draw_txt_col.a
+                                                                   : (cr_color.a * cr_alpha);
+                                if (scol.a <= 0.01f) continue;
+                                if (fx->ui_is_outline) {
+                                    const float ox[4]{sdx, sdx, -sdx, -sdx};
+                                    const float oy[4]{sdy, -sdy, sdy, -sdy};
+                                    for (int oi = 0; oi < 4; ++oi) {
+                                        ui_quads.push_back(UiQuadItem{
+                                            te->handle, Rect{tx + ox[oi], ty + oy[oi], tw, th},
+                                            Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha,
+                                            eff_rot});
+                                    }
+                                } else {
+                                    ui_quads.push_back(UiQuadItem{
+                                        te->handle, Rect{tx + sdx, ty + sdy, tw, th},
+                                        Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha, eff_rot});
+                                }
                             }
                             ui_quads.push_back(UiQuadItem{te->handle, Rect{tx, ty, tw, th},
                                                           Rect{0.0f, 0.0f, 1.0f, 1.0f},

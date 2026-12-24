@@ -87,8 +87,16 @@ fragment float4 fs_quad_ex(VertexOut in [[stage_in]],
 
 fragment float4 fs_mask_write(VertexOut in [[stage_in]],
                               texture2d<float> tex [[texture(0)]],
-                              sampler samp [[sampler(0)]]) {
+                              texture2d<float> mask_tex [[texture(1)]],
+                              sampler samp [[sampler(0)]],
+                              constant DrawUniforms& u [[buffer(0)]]) {
     float a = clamp(tex.sample(samp, in.uv).a * in.col.a, 0.0, 1.0);
+    if ((u.flags & 1) != 0) {
+        float2 suv = in.position.xy / max(u.viewport, float2(1.0));
+        float m = clamp(mask_tex.sample(samp, suv).r, 0.0, 1.0);
+        if ((u.flags & 2) != 0) m = 1.0 - m;
+        a *= m;
+    }
     return float4(a, a, a, a);
 }
 
@@ -730,6 +738,13 @@ void MetalRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     }
     [impl_->active_enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
     [impl_->active_enc setFragmentTexture:tex atIndex:0];
+    if (impl_->target_is_r8) {
+        DrawUniformsCpu u{};
+        u.vp[0] = static_cast<float>(impl_->target_width);
+        u.vp[1] = static_cast<float>(impl_->target_height);
+        [impl_->active_enc setFragmentTexture:impl_->white_fallback atIndex:1];
+        [impl_->active_enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    }
     [impl_->active_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 }
 
@@ -759,7 +774,7 @@ void MetalRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     }
     id<MTLTexture> mask_tex = impl_->white_fallback;
     bool has_mask = false;
-    if (!impl_->target_is_r8 && opts.mask_texture != kNullTextureHandle) {
+    if (opts.mask_texture != kNullTextureHandle) {
         if (auto mit = impl_->textures.find(opts.mask_texture); mit != impl_->textures.end()) {
             mask_tex = mit->second;
             has_mask = true;
@@ -796,23 +811,21 @@ void MetalRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
                                                        options:MTLResourceStorageModeShared];
         if (!ibuf) return;
         [impl_->active_enc setFragmentTexture:tex atIndex:0];
-        if (!impl_->target_is_r8) {
-            DrawUniformsCpu u{};
-            u.mc[0] = opts.multiply_color.r;
-            u.mc[1] = opts.multiply_color.g;
-            u.mc[2] = opts.multiply_color.b;
-            u.mc[3] = opts.multiply_color.a;
-            u.sc[0] = opts.screen_color.r;
-            u.sc[1] = opts.screen_color.g;
-            u.sc[2] = opts.screen_color.b;
-            u.sc[3] = opts.screen_color.a;
-            u.vp[0] = static_cast<float>(impl_->target_width);
-            u.vp[1] = static_cast<float>(impl_->target_height);
-            u.flags = (has_mask ? 1 : 0) | (opts.invert_mask ? 2 : 0) |
-                      (opts.premultiplied_texture ? 4 : 0);
-            [impl_->active_enc setFragmentTexture:mask_tex atIndex:1];
-            [impl_->active_enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-        }
+        DrawUniformsCpu u{};
+        u.mc[0] = opts.multiply_color.r;
+        u.mc[1] = opts.multiply_color.g;
+        u.mc[2] = opts.multiply_color.b;
+        u.mc[3] = opts.multiply_color.a;
+        u.sc[0] = opts.screen_color.r;
+        u.sc[1] = opts.screen_color.g;
+        u.sc[2] = opts.screen_color.b;
+        u.sc[3] = opts.screen_color.a;
+        u.vp[0] = static_cast<float>(impl_->target_width);
+        u.vp[1] = static_cast<float>(impl_->target_height);
+        u.flags = (has_mask ? 1 : 0) | (opts.invert_mask ? 2 : 0) |
+                  (opts.premultiplied_texture ? 4 : 0);
+        [impl_->active_enc setFragmentTexture:mask_tex atIndex:1];
+        [impl_->active_enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [impl_->active_enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                       indexCount:tri_indices
                                        indexType:MTLIndexTypeUInt32

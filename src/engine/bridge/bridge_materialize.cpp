@@ -156,6 +156,12 @@ void UnityObjectBridge::deserialize_managed_fields(
     const bool track_mask = owner_nat && (type_label == "UnityEngine.UI.Mask");
     const bool track_rect_mask_2d = owner_nat && (type_label == "UnityEngine.UI.RectMask2D");
     const bool track_scroll_rect = owner_nat && (type_label == "UnityEngine.UI.ScrollRect");
+    const bool track_shadow = owner_nat && (type_label == "UnityEngine.UI.Shadow" ||
+                                            type_label == "UnityEngine.UI.Outline");
+    if (track_shadow) {
+        owner_nat->ui_has_shadow = true;
+        owner_nat->ui_is_outline = (type_label == "UnityEngine.UI.Outline");
+    }
     if (track_layout_elem) {
         owner_nat->layout_elem.has_element = true;
     }
@@ -589,7 +595,8 @@ void UnityObjectBridge::deserialize_managed_fields(
                     maybe_record_after_deserialize(f.value_class, nested);
                 }
                 const size_t consumed = r.position() - before_pos;
-                if (depth == 0 && f.name && consumed == 16u && (track_ui || track_text)) {
+                if (depth == 0 && f.name && consumed == 16u &&
+                    (track_ui || track_text || track_shadow)) {
                     const size_t abs_off = custom_data_offset + before_pos;
                     if (abs_off + 16u <= ref.payload.size()) {
                         BinaryReader cr(ref.payload.subspan(abs_off, 16u),
@@ -615,13 +622,16 @@ void UnityObjectBridge::deserialize_managed_fields(
                             } else if (std::strcmp(f.name, "m_UVRect") == 0 && track_ui) {
                                 owner_nat->ui_uv_rect = Rect{c0.value(), c1.value(), c2.value(),
                                                              c3.value()};
+                            } else if (std::strcmp(f.name, "m_EffectColor") == 0 && track_shadow) {
+                                owner_nat->ui_effect_color =
+                                    Color{c0.value(), c1.value(), c2.value(), c3.value()};
                             }
                         }
                     }
                 } else if (depth == 0 && f.name && consumed == 8u &&
                            ((track_layout &&
                              owner_nat->layout_group.kind == LayoutGroupKind::Grid) ||
-                            track_scaler)) {
+                            track_scaler || track_shadow)) {
                     const size_t abs_off = custom_data_offset + before_pos;
                     if (abs_off + 8u <= ref.payload.size()) {
                         BinaryReader vr(ref.payload.subspan(abs_off, 8u),
@@ -637,6 +647,9 @@ void UnityObjectBridge::deserialize_managed_fields(
                                        std::strcmp(f.name, "m_ReferenceResolution") == 0 &&
                                        v0.value() > 1.0f && v1.value() > 1.0f) {
                                 owner_nat->canvas_ref_resolution = Vec2{v0.value(), v1.value()};
+                            } else if (track_shadow &&
+                                       std::strcmp(f.name, "m_EffectDistance") == 0) {
+                                owner_nat->ui_effect_distance = Vec2{v0.value(), v1.value()};
                             }
                         }
                     }
@@ -828,6 +841,10 @@ void UnityObjectBridge::deserialize_managed_fields(
                     }
                     if (track_mask && depth == 0 && std::strcmp(f.name, "m_ShowMaskGraphic") == 0) {
                         owner_nat->ui_show_mask_graphic = (raw != 0);
+                    }
+                    if (track_shadow && depth == 0 &&
+                        std::strcmp(f.name, "m_UseGraphicAlpha") == 0) {
+                        owner_nat->ui_use_graphic_alpha = (raw != 0);
                     }
                     if (track_text) {
                         if (depth == 0 && std::strcmp(f.name, "m_fontSize") == 0) {
