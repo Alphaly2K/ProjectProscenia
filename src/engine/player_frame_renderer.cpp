@@ -1392,11 +1392,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             " d=" + std::to_string(bridge_.get_slider_direction(host, *c)) + "]";
                 }
                 if (c->layout_group.kind != LayoutGroupKind::None) {
-                    info += " [LG k=" + std::to_string(static_cast<int>(c->layout_group.kind)) +
+                    info += " [LG en=" + std::string(c->enabled ? "1" : "0") +
+                            " k=" + std::to_string(static_cast<int>(c->layout_group.kind)) +
                             " cw=" + (c->layout_group.control_width ? "1" : "0") +
                             " ch=" + (c->layout_group.control_height ? "1" : "0") +
                             " ew=" + (c->layout_group.force_expand_width ? "1" : "0") +
                             " eh=" + (c->layout_group.force_expand_height ? "1" : "0") + "]";
+                }
+                if (c->content_fit_h != 0 || c->content_fit_v != 0) {
+                    info += " [CSF_C en=" + std::string(c->enabled ? "1" : "0") + " " +
+                            std::to_string(c->content_fit_h) + "," +
+                            std::to_string(c->content_fit_v) + "]";
+                }
+                if (c->class_id == 114 && !c->ui_has_graphic && !c->ui_has_text &&
+                    c->layout_group.kind == LayoutGroupKind::None && c->content_fit_h == 0 &&
+                    c->content_fit_v == 0 && !c->script_full_name.empty()) {
+                    info += " [MB:" + c->script_full_name +
+                            (c->enabled ? "" : ":OFF") + "]";
                 }
                 if (c->is_button) info += " [Btn]";
                 if (c->is_toggle) info += " [Tgl]";
@@ -1635,9 +1647,18 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         }
                     }
                 }
-                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text && rect.width >= 8.0f &&
-                    rect.height >= 8.0f) {
+                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text) {
                     const bool is_tmp = is_tmp_text_component(*comp);
+                    const bool allow_overflow_h =
+                        is_tmp ? (comp->ui_text_overflow_h == 0 && !comp->ui_text_wrap)
+                               : (comp->ui_text_overflow_h == 1);
+                    const bool allow_overflow_v =
+                        is_tmp ? (comp->ui_text_overflow_h == 0)
+                               : (comp->ui_text_overflow_v == 1);
+                    if ((!allow_overflow_h && rect.width < 8.0f) ||
+                        (!allow_overflow_v && rect.height < 8.0f)) {
+                        continue;
+                    }
                     const Color live_txt_col =
                         bridge_.read_live_ui_color(host, *comp, true, is_tmp);
                     const Color draw_txt_col{
@@ -1651,21 +1672,33 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     if (!live.empty()) {
                         const float live_fs = bridge_.read_live_ui_font_size(host, *comp);
                         const int32_t live_al = bridge_.read_live_ui_alignment(host, *comp);
-                        const float px = std::clamp(live_fs * ui_scale, 10.0f,
-                                                    std::max(14.0f, rect.height * 0.85f));
+                        const float raw_px = live_fs * ui_scale;
+                        const float px =
+                            allow_overflow_v
+                                ? std::clamp(raw_px, 10.0f, 160.0f)
+                                : std::clamp(raw_px, 10.0f, std::max(14.0f, rect.height * 0.85f));
+                        const float box_w =
+                            allow_overflow_h ? std::max(rect.width, vw) : rect.width;
+                        const float box_h =
+                            allow_overflow_v ? std::max(rect.height, px * 2.5f) : rect.height;
                         const UiTextAlign align = map_text_alignment_full(live_al, is_tmp);
                         const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
                         if (const auto* te = get_or_create_text_tex(
-                                backend, live, px, static_cast<uint32_t>(rect.width),
-                                static_cast<uint32_t>(rect.height), align.horiz, font_nat)) {
+                                backend, live, px,
+                                static_cast<uint32_t>(std::clamp(box_w, 32.0f, 2048.0f)),
+                                static_cast<uint32_t>(std::clamp(box_h, 24.0f, 1024.0f)),
+                                align.horiz, font_nat)) {
                             float tw = static_cast<float>(te->width);
                             float th = static_cast<float>(te->height);
-                            if (tw > rect.width || th > rect.height) {
-                                const float s = std::min(rect.width / std::max(1.0f, tw),
-                                                         rect.height / std::max(1.0f, th));
-                                tw *= s;
-                                th *= s;
+                            float fit_s = 1.0f;
+                            if (!allow_overflow_h && rect.width >= 1.0f && tw > rect.width) {
+                                fit_s = std::min(fit_s, rect.width / std::max(1.0f, tw));
                             }
+                            if (!allow_overflow_v && rect.height >= 1.0f && th > rect.height) {
+                                fit_s = std::min(fit_s, rect.height / std::max(1.0f, th));
+                            }
+                            tw *= fit_s;
+                            th *= fit_s;
                             float tx = rect.x + (rect.width - tw) * 0.5f;
                             if (align.horiz == 0) tx = rect.x;
                             else if (align.horiz == 2) tx = rect.x + rect.width - tw;

@@ -168,6 +168,9 @@ struct NativeAssetObject {
     float ui_font_size = 0.0f; // 0 = unset (use live getter or sensible default)
     Color ui_text_color{1.0f, 1.0f, 1.0f, 1.0f};
     int32_t ui_text_alignment = -1; // -1 = unset (Center default for both UGUI Text & TMP)
+    bool ui_text_wrap = true;
+    int32_t ui_text_overflow_h = 0; // Text: 0=Wrap,1=Overflow; TMP: 0=Overflow,1+=Clip/Ellipsis
+    int32_t ui_text_overflow_v = 0; // Text: 0=Truncate,1=Overflow
     bool ui_has_shadow = false;
     bool ui_is_outline = false;
     bool ui_use_graphic_alpha = true;

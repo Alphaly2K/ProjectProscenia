@@ -874,6 +874,20 @@ void UnityObjectBridge::deserialize_managed_fields(
                             if (v > 0) owner_nat->ui_text_alignment = v | (prev_h ? prev_h : 2);
                         } else if (depth == 1 && std::strcmp(f.name, "m_Alignment") == 0) {
                             owner_nat->ui_text_alignment = static_cast<int32_t>(raw);
+                        } else if (depth == 0 && std::strcmp(f.name, "m_enableWordWrapping") == 0) {
+                            owner_nat->ui_is_tmp = true;
+                            owner_nat->ui_text_wrap = (raw != 0);
+                        } else if (depth == 0 && std::strcmp(f.name, "m_TextWrappingMode") == 0) {
+                            owner_nat->ui_is_tmp = true;
+                            owner_nat->ui_text_wrap = (raw != 0);
+                        } else if (depth == 0 && std::strcmp(f.name, "m_overflowMode") == 0) {
+                            owner_nat->ui_is_tmp = true;
+                            owner_nat->ui_text_overflow_h = static_cast<int32_t>(raw);
+                        } else if (depth == 1 && std::strcmp(f.name, "m_HorizontalOverflow") == 0) {
+                            owner_nat->ui_text_overflow_h = static_cast<int32_t>(raw);
+                            owner_nat->ui_text_wrap = (raw == 0);
+                        } else if (depth == 1 && std::strcmp(f.name, "m_VerticalOverflow") == 0) {
+                            owner_nat->ui_text_overflow_v = static_cast<int32_t>(raw);
                         }
                     }
                 }
