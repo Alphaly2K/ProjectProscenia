@@ -16,6 +16,7 @@ option(PROSCENIA_ENABLE_GLES "Build EGL/OpenGL ES 3.0 rendering backend on Andro
 option(PROSCENIA_ENABLE_AVAUDIO "Build AVAudioEngine audio backend on Apple platforms" ON)
 option(PROSCENIA_ENABLE_AAUDIO "Build AAudio audio backend on Android (API 26+)" ON)
 option(PROSCENIA_ENABLE_OPUS "Build optional Ogg Opus decoder when libopus is found" ON)
+option(PROSCENIA_ENABLE_SDL3 "Build optional SDL3 audio backend and unified SDL3 player when SDL3 is found" ON)
 option(PROSCENIA_ENABLE_TYRANOR_COMPAT "Build Tyranor-Next runtime module compatibility layer" ON)
 set(PROSCENIA_OPUS_DIR "" CACHE PATH "Optional prefix containing include/opus/opus.h and lib/libopus")
 set(PROSCENIA_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
@@ -278,6 +279,21 @@ if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
     proscenia_apply_warnings(proscenia_backend_leanclr)
 endif()
 
+if(PROSCENIA_ENABLE_SDL3 AND NOT ANDROID)
+    find_package(SDL3 CONFIG QUIET)
+    if(SDL3_FOUND)
+        add_library(proscenia_audio_sdl STATIC
+            src/audio/sdl/sdl_audio_backend.cpp
+        )
+        target_include_directories(proscenia_audio_sdl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(proscenia_audio_sdl PUBLIC proscenia_core PRIVATE SDL3::SDL3)
+        proscenia_apply_warnings(proscenia_audio_sdl)
+        message(STATUS "Proscenia: enabling optional SDL3 audio backend (${SDL3_VERSION})")
+    else()
+        message(STATUS "Proscenia: SDL3 not found; skipping optional SDL3 targets")
+    endif()
+endif()
+
 if(PROSCENIA_STB_DIR)
     add_library(proscenia_stb_vorbis STATIC ${PROSCENIA_STB_DIR}/stb_vorbis.c)
     target_compile_definitions(proscenia_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
@@ -368,6 +384,41 @@ if(PROSCENIA_BUILD_TOOLS)
         endif()
         target_compile_options(proscenia_player PRIVATE -fobjc-arc)
         proscenia_apply_warnings(proscenia_player)
+    endif()
+
+    if(TARGET proscenia_audio_sdl AND PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
+        add_executable(proscenia_player_sdl
+            tools/proscenia_player_sdl/main.cpp
+            tools/proscenia_player/steamworks_dylib_provider.cpp)
+        target_include_directories(proscenia_player_sdl PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player_sdl)
+        target_link_libraries(proscenia_player_sdl PRIVATE
+            proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl SDL3::SDL3)
+        if(APPLE AND PROSCENIA_ENABLE_METAL)
+            target_sources(proscenia_player_sdl PRIVATE
+                tools/proscenia_player_sdl/apple_platform_media.mm)
+            target_link_libraries(proscenia_player_sdl PRIVATE
+                proscenia_render_metal
+                "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
+                "-framework CoreText" "-framework Foundation")
+            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_METAL=1)
+            set_source_files_properties(
+                tools/proscenia_player_sdl/apple_platform_media.mm
+                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        endif()
+        if(PROSCENIA_STB_DIR)
+            target_include_directories(proscenia_player_sdl SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
+            target_link_libraries(proscenia_player_sdl PRIVATE proscenia_stb_vorbis)
+            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_STB_VORBIS=1)
+        endif()
+        if(PROSCENIA_ENABLE_OPUS AND PROSCENIA_OPUS_INCLUDE_DIR AND PROSCENIA_OPUS_LIBRARY)
+            target_sources(proscenia_player_sdl PRIVATE tools/proscenia_player/ogg_opus_decoder.cpp)
+            target_include_directories(proscenia_player_sdl SYSTEM PRIVATE ${PROSCENIA_OPUS_INCLUDE_DIR})
+            target_link_libraries(proscenia_player_sdl PRIVATE ${PROSCENIA_OPUS_LIBRARY})
+            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_OPUS=1)
+        endif()
+        proscenia_apply_warnings(proscenia_player_sdl)
     endif()
 endif()
 

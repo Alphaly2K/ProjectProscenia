@@ -1,0 +1,416 @@
+#include "apple_platform_media.hpp"
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
+
+#include "proscenia/assets/asset_database.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace proscenia {
+
+namespace {
+
+CTTextAlignment to_ct_alignment(int32_t horiz) noexcept {
+    if (horiz == 0) return kCTTextAlignmentLeft;
+    if (horiz == 2) return kCTTextAlignmentRight;
+    if (horiz == 3) return kCTTextAlignmentJustified;
+    return kCTTextAlignmentCenter;
+}
+
+} // namespace
+
+struct PlatformMediaAdapter::Impl {
+    std::vector<CTFontDescriptorRef> owned_descs;
+    std::unordered_map<std::string, CTFontDescriptorRef> by_key;
+
+    ~Impl() {
+        for (auto d : owned_descs) {
+            if (d) CFRelease(d);
+        }
+    }
+
+    void add_key(std::string_view raw, CTFontDescriptorRef desc) {
+        if (raw.empty() || !desc) return;
+        std::string k = normalize_font_key(raw);
+        if (!k.empty()) by_key.emplace(std::move(k), desc);
+    }
+
+    CTFontRef create_font(const std::string& preferred_name, CGFloat font_px) const {
+        CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, nullptr);
+        if (!sys) sys = CTFontCreateWithName(CFSTR("Helvetica"), font_px, nullptr);
+        if (preferred_name.empty()) return sys;
+        auto it = by_key.find(normalize_font_key(preferred_name));
+        if (it == by_key.end()) return sys;
+        CTFontDescriptorRef base_desc = it->second;
+        if (sys) {
+            CTFontDescriptorRef sys_desc = CTFontCopyFontDescriptor(sys);
+            if (sys_desc) {
+                CFArrayRef cascade = CFArrayCreate(
+                    kCFAllocatorDefault, reinterpret_cast<const void**>(&sys_desc), 1,
+                    &kCFTypeArrayCallBacks);
+                if (cascade) {
+                    NSDictionary* attrs = @{
+                        (__bridge NSString*)kCTFontCascadeListAttribute:
+                            (__bridge NSArray*)cascade,
+                    };
+                    CTFontDescriptorRef with_fb = CTFontDescriptorCreateCopyWithAttributes(
+                        base_desc, (__bridge CFDictionaryRef)attrs);
+                    CFRelease(cascade);
+                    CFRelease(sys_desc);
+                    if (with_fb) {
+                        CTFontRef out = CTFontCreateWithFontDescriptor(with_fb, font_px, nullptr);
+                        CFRelease(with_fb);
+                        if (out) {
+                            CFRelease(sys);
+                            return out;
+                        }
+                    }
+                } else {
+                    CFRelease(sys_desc);
+                }
+            }
+        }
+        CTFontRef out = CTFontCreateWithFontDescriptor(base_desc, font_px, nullptr);
+        if (out) {
+            if (sys) CFRelease(sys);
+            return out;
+        }
+        return sys;
+    }
+
+    Vec2 measure(const std::string& utf8, float px_size, float max_w,
+                 const std::string& font_name) const {
+        if (utf8.empty()) return Vec2{0.0f, 0.0f};
+        @autoreleasepool {
+            NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
+                                                    length:utf8.size()
+                                                  encoding:NSUTF8StringEncoding];
+            if (!ns || ns.length == 0) return Vec2{0.0f, 0.0f};
+            const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            CTFontRef font = create_font(font_name, font_px);
+            if (!font) return Vec2{0.0f, 0.0f};
+            NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName: (__bridge id)font};
+            NSAttributedString* attr_str =
+                [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+            CTFramesetterRef fs_ref =
+                CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+            const CGFloat lim_w = (max_w > 16.0f) ? static_cast<CGFloat>(max_w) : 2048.0;
+            CFRange fit = CFRangeMake(0, 0);
+            const CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(
+                fs_ref, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), nullptr,
+                CGSizeMake(lim_w, 4096.0), &fit);
+            const CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) +
+                                   std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+            CFRelease(fs_ref);
+            CFRelease(font);
+            return Vec2{
+                static_cast<float>(std::ceil(std::max<CGFloat>(sz.width, 1.0) + 8.0)),
+                static_cast<float>(std::ceil(std::max<CGFloat>(sz.height, line_h) + 8.0)),
+            };
+        }
+    }
+
+    bool rasterize(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
+                   int32_t horiz_align, const std::string& font_name,
+                   std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h) const {
+        if (utf8.empty()) return false;
+        @autoreleasepool {
+            NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
+                                                    length:utf8.size()
+                                                  encoding:NSUTF8StringEncoding];
+            if (!ns || ns.length == 0) return false;
+
+            constexpr CGFloat kPad = 4.0;
+            const CGFloat box_w = static_cast<CGFloat>(std::max<uint32_t>(16u, max_w));
+            const CGFloat box_h = static_cast<CGFloat>(std::max<uint32_t>(16u, max_h));
+            const CGFloat avail_w = std::max<CGFloat>(8.0, box_w - kPad * 2.0);
+            const CGFloat avail_h = std::max<CGFloat>(8.0, box_h - kPad * 2.0);
+
+            CTTextAlignment ct_align = to_ct_alignment(horiz_align);
+            CTParagraphStyleSetting ps_setting{
+                kCTParagraphStyleSpecifierAlignment, sizeof(ct_align), &ct_align};
+            CTParagraphStyleRef pstyle = CTParagraphStyleCreate(&ps_setting, 1);
+            const CGColorRef white = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
+
+            CGFloat cur_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            CTFontRef font = nullptr;
+            NSAttributedString* attr_str = nil;
+            CTFramesetterRef framesetter = nullptr;
+            CGSize suggested = CGSizeZero;
+            CGFloat min_line_h = 0.0;
+
+            for (int attempt = 0; attempt < 12; ++attempt) {
+                if (framesetter) CFRelease(framesetter);
+                if (font) CFRelease(font);
+                font = create_font(font_name, cur_px);
+                if (!font) break;
+                NSDictionary* attrs = @{
+                    (__bridge NSString*)kCTFontAttributeName: (__bridge id)font,
+                    (__bridge NSString*)kCTForegroundColorAttributeName: (__bridge id)white,
+                    (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
+                };
+                attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+                framesetter = CTFramesetterCreateWithAttributedString(
+                    (__bridge CFAttributedStringRef)attr_str);
+                const CFIndex total_len = static_cast<CFIndex>(attr_str.length);
+                CFRange fit_range = CFRangeMake(0, 0);
+                suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                    framesetter, CFRangeMake(0, total_len), nullptr, CGSizeMake(avail_w, avail_h),
+                    &fit_range);
+                min_line_h = CTFontGetAscent(font) + CTFontGetDescent(font) +
+                             std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+                const bool fits = (fit_range.length >= total_len) &&
+                                  (suggested.width <= avail_w + 0.5) &&
+                                  (std::max(suggested.height, min_line_h) <= avail_h + 0.5);
+                if (fits || cur_px <= 10.5) break;
+                cur_px = std::max<CGFloat>(10.0, cur_px * 0.88);
+            }
+
+            if (!font || !framesetter) {
+                if (framesetter) CFRelease(framesetter);
+                if (font) CFRelease(font);
+                CGColorRelease(white);
+                CFRelease(pstyle);
+                return false;
+            }
+
+            CFRange final_fit = CFRangeMake(0, 0);
+            const CGSize final_sz = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), nullptr,
+                CGSizeMake(avail_w, std::max(avail_h, min_line_h)), &final_fit);
+
+            const uint32_t w = static_cast<uint32_t>(std::clamp<CGFloat>(
+                std::ceil(std::max<CGFloat>(final_sz.width + kPad * 2.0, 12.0)), 12.0,
+                static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w))));
+            const uint32_t h = static_cast<uint32_t>(std::clamp<CGFloat>(
+                std::ceil(
+                    std::max<CGFloat>(std::max(final_sz.height, min_line_h) + kPad * 2.0, 16.0)),
+                16.0, static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h))));
+
+            out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                out_pixels.data(), w, h, 8u, static_cast<size_t>(w) * 4u, cs,
+                static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+                    static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+            if (ctx) {
+                CGContextSetAllowsAntialiasing(ctx, true);
+                CGContextSetShouldAntialias(ctx, true);
+                CGContextSetShouldSmoothFonts(ctx, false);
+                const CGFloat draw_w = std::max<CGFloat>(1.0, static_cast<CGFloat>(w) - kPad * 2.0);
+                const CGFloat draw_h = std::max<CGFloat>(1.0, static_cast<CGFloat>(h) - kPad * 2.0);
+                CGMutablePathRef path = CGPathCreateMutable();
+                CGPathAddRect(path, nullptr, CGRectMake(kPad, kPad, draw_w, draw_h));
+                CTFrameRef frame = CTFramesetterCreateFrame(
+                    framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), path,
+                    nullptr);
+                if (frame) {
+                    CTFrameDraw(frame, ctx);
+                    CFRelease(frame);
+                }
+                CGPathRelease(path);
+                CGContextRelease(ctx);
+            }
+            // Straight-alpha white RGBA8 with RGB=255 even at alpha=0 to avoid dark fringes.
+            for (size_t i = 0; i < out_pixels.size(); i += 4u) {
+                out_pixels[i + 0u] = 255u;
+                out_pixels[i + 1u] = 255u;
+                out_pixels[i + 2u] = 255u;
+            }
+            CGColorSpaceRelease(cs);
+            CFRelease(framesetter);
+            CGColorRelease(white);
+            CFRelease(pstyle);
+            CFRelease(font);
+            out_w = w;
+            out_h = h;
+            return true;
+        }
+    }
+};
+
+PlatformMediaAdapter::PlatformMediaAdapter() : impl_(std::make_unique<Impl>()) {}
+PlatformMediaAdapter::~PlatformMediaAdapter() = default;
+
+size_t PlatformMediaAdapter::load_embedded_fonts(AssetDatabase& assets) {
+    @autoreleasepool {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(assets.data_dir(), ec)) {
+            if (ec || !entry.is_regular_file()) continue;
+            const std::string fname = entry.path().filename().string();
+            if (!fname.ends_with(".assets")) continue;
+            auto sf_r = assets.load_file(fname);
+            if (!sf_r) continue;
+            const auto* sf = sf_r.value();
+            for (const auto& obj : sf->file.objects) {
+                if (obj.class_id != 128) continue;
+                auto pl_r = sf->file.object_payload(sf->raw_bytes, obj);
+                if (!pl_r) continue;
+                auto fr = decode_font(pl_r.value(), sf->file.header.big_endian);
+                if (!fr || fr.value().font_data.empty()) continue;
+                const auto& fa = fr.value();
+                CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, fa.font_data.data(),
+                                                 static_cast<CFIndex>(fa.font_data.size()));
+                if (!cf_data) continue;
+                CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(cf_data);
+                CFRelease(cf_data);
+                if (!descs || CFArrayGetCount(descs) <= 0) {
+                    if (descs) CFRelease(descs);
+                    continue;
+                }
+                auto desc = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, 0));
+                if (desc) {
+                    CFRetain(desc);
+                    impl_->owned_descs.push_back(desc);
+                    impl_->add_key(fa.name, desc);
+                    std::printf("[FONT] embedded font name=\"%s\"\n", fa.name.c_str());
+                    for (const auto& fn : fa.font_names) impl_->add_key(fn, desc);
+                    if (auto ps = static_cast<CFStringRef>(
+                            CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute))) {
+                        char buf[256] = {};
+                        if (CFStringGetCString(ps, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                            impl_->add_key(buf, desc);
+                        }
+                        CFRelease(ps);
+                    }
+                    if (auto fam = static_cast<CFStringRef>(
+                            CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute))) {
+                        char buf[256] = {};
+                        if (CFStringGetCString(fam, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                            impl_->add_key(buf, desc);
+                        }
+                        CFRelease(fam);
+                    }
+                }
+                CFRelease(descs);
+            }
+        }
+    }
+    return impl_->owned_descs.size();
+}
+
+size_t PlatformMediaAdapter::registered_font_key_count() const noexcept {
+    return impl_->by_key.size();
+}
+
+TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
+    TextRasterizerOps ops{};
+    const Impl* impl_ptr = impl_.get();
+    ops.has_embedded_font = [impl_ptr](std::string_view norm_key) -> bool {
+        return impl_ptr->by_key.contains(std::string(norm_key));
+    };
+    ops.measure = [impl_ptr](std::string_view clean_utf8, float px_size, float max_w,
+                             std::string_view font_name, Vec2& out_size) -> bool {
+        out_size = impl_ptr->measure(std::string(clean_utf8), px_size, max_w,
+                                     std::string(font_name));
+        return out_size.x > 0.0f && out_size.y > 0.0f;
+    };
+    ops.rasterize = [impl_ptr](std::string_view clean_utf8, float px_size, uint32_t max_w,
+                               uint32_t max_h, int32_t horiz_align, std::string_view font_name,
+                               std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                               uint32_t& out_h) -> bool {
+        return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
+                                   std::string(font_name), out_rgba, out_w, out_h);
+    };
+    return ops;
+}
+
+int PlatformMediaAdapter::decode_image_rgba8(const uint8_t* raw_data, size_t raw_len,
+                                             uint8_t* out_buf, int32_t out_len, int32_t stride,
+                                             int32_t* out_w, int32_t* out_h) {
+    if (!raw_data || raw_len == 0u) return 0;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(raw_data)
+                                            length:raw_len
+                                      freeWhenDone:NO];
+        NSImage* img = [[NSImage alloc] initWithData:data];
+        if (!img) return 0;
+        CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
+        if (!cg) return 0;
+        const size_t w = CGImageGetWidth(cg);
+        const size_t h = CGImageGetHeight(cg);
+        if (w == 0u || h == 0u || w > 8192u || h > 8192u) return 0;
+        if (out_w) *out_w = static_cast<int32_t>(w);
+        if (out_h) *out_h = static_cast<int32_t>(h);
+        if (!out_buf) return 1;
+        const int64_t row_bytes = static_cast<int64_t>(w) * 4;
+        const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
+        if (abs_stride < row_bytes || out_len <= 0) return 0;
+        std::vector<uint8_t> tmp(w * h * 4u, 0u);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            tmp.data(), w, h, 8, w * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return 0;
+        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)),
+                           cg);
+        CGContextRelease(ctx);
+        for (size_t i = 0; i < tmp.size(); i += 4u) {
+            const uint32_t a = tmp[i + 3u];
+            if (a > 0u && a < 255u) {
+                tmp[i + 0u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 0u] * 255u + a / 2u) / a));
+                tmp[i + 1u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 1u] * 255u + a / 2u) / a));
+                tmp[i + 2u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 2u] * 255u + a / 2u) / a));
+            }
+        }
+        for (size_t y = 0; y < h; ++y) {
+            uint8_t* dst = out_buf + static_cast<int64_t>(y) * stride;
+            std::memcpy(dst, tmp.data() + y * static_cast<size_t>(row_bytes),
+                        static_cast<size_t>(row_bytes));
+        }
+        return 1;
+    }
+}
+
+bool PlatformMediaAdapter::save_rgba8_png(const std::string& path, uint32_t w, uint32_t h,
+                                          const std::vector<uint8_t>& rgba) {
+    if (w == 0u || h == 0u || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+        return false;
+    }
+    @autoreleasepool {
+        const fs::path p(path);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(p.parent_path(), ec);
+        }
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:static_cast<NSInteger>(w)
+                          pixelsHigh:static_cast<NSInteger>(h)
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                         bytesPerRow:static_cast<NSInteger>(w * 4u)
+                        bitsPerPixel:32];
+        if (!rep || !rep.bitmapData) return false;
+        std::memcpy(rep.bitmapData, rgba.data(),
+                    static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png) return false;
+        NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
+        return [png writeToFile:ns_path atomically:YES] == YES;
+    }
+}
+
+} // namespace proscenia

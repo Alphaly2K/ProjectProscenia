@@ -1,0 +1,1237 @@
+#include <SDL3/SDL.h>
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+#include <SDL3/SDL_metal.h>
+#endif
+
+#include "leanclr_backend.h"
+#include "steamworks_dylib_provider.hpp"
+#include "proscenia/assets/asset_database.hpp"
+#include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/boot_manifests.hpp"
+#include "proscenia/assets/fsb5.hpp"
+#include "proscenia/assets/fsb5_vorbis_ogg.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/assets/player_probe.hpp"
+#include "proscenia/audio/sdl_audio_backend.hpp"
+#include "proscenia/engine/player_frame_renderer.hpp"
+#include "proscenia/engine/runtime.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
+#include "proscenia/engine/unity_object_bridge.hpp"
+
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+#include "apple_platform_media.hpp"
+#include "proscenia/render/metal_render_backend.hpp"
+#endif
+
+#if defined(PROSCENIA_HAS_OPUS)
+#include "ogg_opus_decoder.hpp"
+#endif
+
+#if defined(PROSCENIA_HAS_STB_VORBIS)
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+using proscenia::compute_slider_norm;
+using proscenia::resolve_ui_click_target;
+using proscenia::UiHitEntry;
+
+struct AppInfo {
+    std::string company;
+    std::string product;
+};
+
+int parse_int_flag(std::string_view arg, std::string_view prefix, int fallback) {
+    if (!arg.starts_with(prefix)) return fallback;
+    const std::string val(arg.substr(prefix.size()));
+    return std::max(0, std::atoi(val.c_str()));
+}
+
+std::string parse_str_flag(std::string_view arg, std::string_view prefix) {
+    if (!arg.starts_with(prefix)) return {};
+    return std::string(arg.substr(prefix.size()));
+}
+
+AppInfo read_app_info(const std::string& data_dir, const std::string& fallback_name) {
+    AppInfo info{};
+    info.product = fallback_name;
+    std::ifstream in(fs::path(data_dir) / "app.info");
+    if (!in.is_open()) return info;
+    std::string line1, line2;
+    if (std::getline(in, line1)) {
+        while (!line1.empty() && (line1.back() == '\r' || line1.back() == '\n')) line1.pop_back();
+        info.company = std::move(line1);
+    }
+    if (std::getline(in, line2)) {
+        while (!line2.empty() && (line2.back() == '\r' || line2.back() == '\n')) line2.pop_back();
+        if (!line2.empty()) info.product = std::move(line2);
+    }
+    return info;
+}
+
+// Maps SDL3 virtual keycodes into public UnityEngine.KeyCode integer values.
+int map_sdl_key_to_unity_keycode(SDL_Keycode key) noexcept {
+    switch (key) {
+        case SDLK_SPACE: return 32;
+        case SDLK_RETURN: return 13;
+        case SDLK_KP_ENTER: return 271;
+        case SDLK_ESCAPE: return 27;
+        case SDLK_TAB: return 9;
+        case SDLK_BACKSPACE: return 8;
+        case SDLK_LEFT: return 276;
+        case SDLK_RIGHT: return 275;
+        case SDLK_DOWN: return 274;
+        case SDLK_UP: return 273;
+        default: break;
+    }
+    if (key >= 'A' && key <= 'Z') return static_cast<int>(key - 'A' + 'a');
+    if (key >= 32 && key < 127) return static_cast<int>(key);
+    return 0;
+}
+
+#if defined(PROSCENIA_HAS_STB_VORBIS)
+std::unordered_map<uint32_t, std::vector<uint8_t>> load_vorbis_headers(const std::string& dir) {
+    std::unordered_map<uint32_t, std::vector<uint8_t>> out;
+    if (dir.empty()) return out;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return out;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (!ent.is_regular_file() || ent.path().extension() != ".bin") continue;
+        const std::string stem = ent.path().stem().string();
+        const uint32_t crc = static_cast<uint32_t>(std::strtoul(stem.c_str(), nullptr, 16));
+        if (auto hr = proscenia::read_file_bytes(ent.path().string(), 1024u * 1024u); hr) {
+            out.emplace(crc, std::move(hr.value()));
+        }
+    }
+    return out;
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr,
+                     "Usage: proscenia_player_sdl <unity-game-dir> <bcl_dir> "
+                     "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
+                     "[--vorbis-headers=<dir>] [--width=1280] [--height=720] "
+                     "[--diag-ui] [--diag-go=FRAME:NAME] [--invoke-beh=Type:Method] "
+                     "[--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
+                     "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
+                     "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>]\n");
+        return 2;
+    }
+
+    const std::string game_dir = argv[1];
+    const std::string bcl_dir = argv[2];
+    int max_frames = 0; // 0 = run until window closes
+    bool silent = false;
+    bool skip_splash = false;
+    bool diag_ui = false;
+    std::string diag_go_name;
+    int diag_go_frame = 25;
+    std::string invoke_beh_spec;
+    int min_loading_ms = 600;
+    bool explicit_min_loading = false;
+    std::string vorbis_dir;
+    std::string wire_dylib;
+    std::string wire_dll_dir;
+    struct WireMapArg {
+        std::string key;
+        std::string dll;
+        std::string exp;
+        std::string sig;
+    };
+    std::vector<WireMapArg> wire_maps;
+    uint32_t win_w = 1280u;
+    uint32_t win_h = 720u;
+    std::vector<std::tuple<int, float, float>> auto_clicks;
+    std::vector<std::pair<int, std::string>> dump_frames;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg.starts_with("--frames=")) {
+            max_frames = parse_int_flag(arg, "--frames=", 0);
+        } else if (arg == "--silent") {
+            silent = true;
+        } else if (arg == "--skip-splash") {
+            skip_splash = true;
+        } else if (arg == "--diag-ui") {
+            diag_ui = true;
+        } else if (arg.starts_with("--diag-go=")) {
+            const std::string s = parse_str_flag(arg, "--diag-go=");
+            const auto colon = s.find(':');
+            if (colon != std::string::npos && colon + 1u < s.size()) {
+                diag_go_frame = std::max(0, std::atoi(s.substr(0, colon).c_str()));
+                diag_go_name = s.substr(colon + 1u);
+            } else {
+                diag_go_name = s;
+            }
+        } else if (arg.starts_with("--invoke-beh=")) {
+            invoke_beh_spec = parse_str_flag(arg, "--invoke-beh=");
+        } else if (arg.starts_with("--dump-frame=")) {
+            const std::string s = parse_str_flag(arg, "--dump-frame=");
+            const auto colon = s.find(':');
+            if (colon != std::string::npos && colon + 1u < s.size()) {
+                const int df = std::max(0, std::atoi(s.substr(0, colon).c_str()));
+                dump_frames.emplace_back(df, s.substr(colon + 1u));
+            }
+        } else if (arg.starts_with("--click-norm=")) {
+            const std::string s = parse_str_flag(arg, "--click-norm=");
+            int cf = 0;
+            float nx = 0.5f, ny = 0.5f;
+            if (std::sscanf(s.c_str(), "%d:%f,%f", &cf, &nx, &ny) == 3) {
+                auto_clicks.emplace_back(cf, nx, ny);
+            }
+        } else if (arg.starts_with("--min-loading-ms=")) {
+            min_loading_ms = parse_int_flag(arg, "--min-loading-ms=", 600);
+            explicit_min_loading = true;
+        } else if (arg.starts_with("--vorbis-headers=")) {
+            vorbis_dir = parse_str_flag(arg, "--vorbis-headers=");
+        } else if (arg.starts_with("--wire-dllhost=")) {
+            wire_dylib = parse_str_flag(arg, "--wire-dllhost=");
+        } else if (arg.starts_with("--wire-dll-dir=")) {
+            wire_dll_dir = parse_str_flag(arg, "--wire-dll-dir=");
+        } else if (arg.starts_with("--wire-map=")) {
+            const std::string spec = parse_str_flag(arg, "--wire-map=");
+            const auto c3 = spec.rfind(':');
+            const auto c2 = (c3 != std::string::npos && c3 > 0u) ? spec.rfind(':', c3 - 1u)
+                                                                 : std::string::npos;
+            const auto c1 = (c2 != std::string::npos && c2 > 0u) ? spec.rfind(':', c2 - 1u)
+                                                                 : std::string::npos;
+            if (c1 != std::string::npos && c2 != std::string::npos && c3 != std::string::npos &&
+                c1 > 0u && c2 > c1 + 1u && c3 > c2 + 1u && c3 + 1u < spec.size()) {
+                wire_maps.push_back(WireMapArg{
+                    spec.substr(0u, c1),
+                    spec.substr(c1 + 1u, c2 - c1 - 1u),
+                    spec.substr(c2 + 1u, c3 - c2 - 1u),
+                    spec.substr(c3 + 1u),
+                });
+            } else {
+                std::fprintf(stderr, "warning: ignoring malformed --wire-map=%s\n", spec.c_str());
+            }
+        } else if (arg.starts_with("--width=")) {
+            win_w = static_cast<uint32_t>(std::max(320, parse_int_flag(arg, "--width=", 1280)));
+        } else if (arg.starts_with("--height=")) {
+            win_h = static_cast<uint32_t>(std::max(240, parse_int_flag(arg, "--height=", 720)));
+        }
+    }
+    if (skip_splash && !explicit_min_loading) {
+        min_loading_ms = 0;
+    }
+
+    auto probe_r = proscenia::probe_player_directory(game_dir);
+    if (!probe_r) {
+        std::fprintf(stderr, "error: probe failed: %s\n", probe_r.error().message.c_str());
+        return 1;
+    }
+    const std::string data_dir = probe_r.value().data_dir_path;
+    const std::string managed_dir = (fs::path(data_dir) / "Managed").string();
+    const AppInfo app_info = read_app_info(data_dir, fs::path(game_dir).filename().string());
+
+    // 1. Initialize optional Steamworks provider + script host (strict no-JIT).
+    proscenia::SteamworksDylibProvider steam_provider;
+    (void)steam_provider.try_load_from_env();
+    proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
+    struct SteamProviderDetachGuard {
+        ~SteamProviderDetachGuard() {
+            proscenia_leanclr_set_steamworks_provider(nullptr);
+            proscenia_leanclr_shutdown_wire_dllhost();
+        }
+    } steam_detach_guard;
+
+    proscenia_script_host_t* host = nullptr;
+    char err_buf[2048] = {};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    const auto* desc = proscenia_leanclr_backend_descriptor();
+    if (desc->create_host(&host, &err) != PROSCENIA_SCRIPT_OK) {
+        std::fprintf(stderr, "error: create_host failed: %s\n", err_buf);
+        return 1;
+    }
+    proscenia::Runtime runtime(host);
+    proscenia::RuntimeConfig cfg{};
+    cfg.forbid_jit = true;
+    cfg.managed_dir = managed_dir;
+    cfg.bcl_dir = bcl_dir;
+    cfg.game_data_dir = data_dir;
+    if (auto r = runtime.initialize(cfg); !r) {
+        std::fprintf(stderr, "error: runtime init failed: %s\n", r.error().message.c_str());
+        host->vtable->destroy(host);
+        return 1;
+    }
+    if (!wire_dylib.empty()) {
+        const std::string eff_dir = wire_dll_dir.empty()
+                                        ? (fs::path(data_dir) / "Plugins" / "x86_64").string()
+                                        : wire_dll_dir;
+        if (proscenia_leanclr_enable_wire_dllhost(wire_dylib.c_str(), eff_dir.c_str()) == 0) {
+            std::printf("[WIRE] enabled dllhost=%s dir=%s\n", wire_dylib.c_str(), eff_dir.c_str());
+            for (const auto& wm : wire_maps) {
+                const int rc = proscenia_leanclr_register_wire_dll_export(
+                    wm.key.c_str(), wm.dll.c_str(), wm.exp.c_str(), wm.sig.c_str());
+                std::printf("[WIRE] map %s -> %s!%s (%s) rc=%d\n", wm.key.c_str(), wm.dll.c_str(),
+                            wm.exp.c_str(), wm.sig.c_str(), rc);
+            }
+        } else {
+            std::fprintf(stderr, "warning: failed to enable --wire-dllhost=%s\n",
+                         wire_dylib.c_str());
+        }
+    }
+
+    // 2. Initialize AssetDatabase and core managed assemblies.
+    proscenia::AssetDatabase assets(data_dir);
+    if (auto gi = assets.load_global_indices(); gi) {
+        std::printf("[ASSETS] product=\"%s\" ResourceManager entries=%zu unity=%s\n",
+                    app_info.product.c_str(), assets.resource_entry_count(),
+                    probe_r.value().unity_version.raw.c_str());
+    } else {
+        std::printf("[ASSETS] load_global_indices skipped: %s\n", gi.error().message.c_str());
+    }
+
+    auto load_asm = [&](const std::string& name) -> proscenia_vm_assembly_t {
+        proscenia_vm_assembly_t h = PROSCENIA_VM_HANDLE_NULL;
+        err_buf[0] = '\0';
+        if (host->vtable->load_assembly_bytes(host, name.c_str(), nullptr, 0, &h, &err) ==
+            PROSCENIA_SCRIPT_OK) {
+            runtime.register_loaded_assembly(name, h);
+            return h;
+        }
+        return PROSCENIA_VM_HANDLE_NULL;
+    };
+    const proscenia_vm_assembly_t asm_core = load_asm("UnityEngine.CoreModule");
+    const proscenia_vm_assembly_t asm_mscorlib = load_asm("mscorlib");
+
+    proscenia::UnityObjectBridge obj_bridge;
+    obj_bridge.set_screen_size(static_cast<int32_t>(win_w), static_cast<int32_t>(win_h));
+    if (auto br = obj_bridge.register_icalls(host, &assets, asm_core); !br) {
+        std::fprintf(stderr, "error: UnityObjectBridge failed: %s\n", br.error().message.c_str());
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+
+    // 3. Initialize SDL3 window, input subsystem, and cross-platform RenderBackend.
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+    SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    win_flags |= SDL_WINDOW_METAL;
+#endif
+    const std::string title_str = app_info.product + " — Proscenia SDL3";
+    SDL_Window* window =
+        SDL_CreateWindow(title_str.c_str(), static_cast<int>(win_w), static_cast<int>(win_h),
+                         win_flags);
+    if (!window) {
+        std::fprintf(stderr, "error: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+    (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+
+    int init_fb_w = static_cast<int>(win_w);
+    int init_fb_h = static_cast<int>(win_h);
+    (void)SDL_GetWindowSizeInPixels(window, &init_fb_w, &init_fb_h);
+    const uint32_t fb_w = static_cast<uint32_t>(std::max(1, init_fb_w));
+    const uint32_t fb_h = static_cast<uint32_t>(std::max(1, init_fb_h));
+
+    int32_t last_applied_fs_mode = 3;
+    obj_bridge.set_screen_mode_callback([&](int32_t req_w, int32_t req_h, int32_t fs_mode) {
+        std::printf("[SCREEN] SetResolution %dx%d mode=%d\n", req_w, req_h, fs_mode);
+        if (max_frames > 0) return;
+        if (fs_mode != 3) {
+            (void)SDL_SetWindowFullscreen(window, true);
+        } else {
+            if (last_applied_fs_mode != 3) {
+                (void)SDL_SetWindowFullscreen(window, false);
+            }
+            const int target_w = std::max(320, req_w > 0 ? req_w : 1280);
+            const int target_h = std::max(240, req_h > 0 ? req_h : 720);
+            (void)SDL_SetWindowSize(window, target_w, target_h);
+            (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+        last_applied_fs_mode = fs_mode;
+    });
+
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    SDL_MetalView metal_view = SDL_Metal_CreateView(window);
+    if (!metal_view) {
+        std::fprintf(stderr, "error: SDL_Metal_CreateView failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+    proscenia::MetalRenderBackend render_backend;
+    if (auto r = render_backend.initialize(fb_w, fb_h); !r) {
+        std::fprintf(stderr, "error: Metal init failed: %s\n", r.error().message.c_str());
+        SDL_Metal_DestroyView(metal_view);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+    if (auto r = render_backend.attach_native_layer(SDL_Metal_GetLayer(metal_view)); !r) {
+        std::fprintf(stderr, "error: attach_native_layer failed: %s\n", r.error().message.c_str());
+        render_backend.shutdown();
+        SDL_Metal_DestroyView(metal_view);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+        return 1;
+    }
+#else
+    proscenia::NullRenderBackend render_backend;
+    (void)render_backend.initialize(fb_w, fb_h);
+#endif
+    proscenia::RenderBackend& renderer = render_backend;
+    std::printf("[SDL3] window=%dx%d pixels=%ux%u renderer=%s\n", static_cast<int>(win_w),
+                static_cast<int>(win_h), fb_w, fb_h, std::string(renderer.name()).c_str());
+
+    // 4. Initialize cross-platform SdlAudioBackend + optional Vorbis setup headers.
+    proscenia::SdlAudioBackend audio;
+    bool audio_ready = false;
+    if (auto ar = audio.initialize(); ar) {
+        audio_ready = true;
+        std::printf("[AUDIO] SDL3 AudioStream ready (silent=%d)\n", silent ? 1 : 0);
+    } else {
+        std::printf("[AUDIO] init skipped: %s\n", ar.error().message.c_str());
+    }
+#if defined(PROSCENIA_HAS_STB_VORBIS)
+    const auto setup_headers = load_vorbis_headers(vorbis_dir);
+    std::printf("[AUDIO] loaded vorbis setup headers=%zu\n", setup_headers.size());
+#endif
+
+    // 5. Wire platform image/font/texture/audio callbacks into PlayerFrameRenderer.
+    uint64_t tex_bound_events = 0;
+#if defined(PROSCENIA_HAS_OPUS)
+    const proscenia_opus_decoder_ops_t opus_ops{
+        proscenia::ogg_opus_load,
+        proscenia::ogg_opus_info,
+        proscenia::ogg_opus_read,
+        proscenia::ogg_opus_seek,
+        proscenia::ogg_opus_free,
+    };
+    proscenia_leanclr_set_opus_decoder(&opus_ops);
+    std::printf("[AUDIO] Ogg Opus decoder enabled\n");
+#endif
+
+    proscenia::PlayerRendererConfig render_cfg{};
+    render_cfg.max_texture_dim = 8192u;
+    render_cfg.max_rt_dim = 4096u;
+    render_cfg.flip_rt_v = false;
+    render_cfg.bg_cover_close_aspect = false;
+    render_cfg.min_loading_ms = min_loading_ms;
+
+    proscenia::TextRasterizerOps text_ops{};
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    proscenia_leanclr_set_image_decoder(proscenia::PlatformMediaAdapter::decode_image_rgba8);
+    obj_bridge.set_image_decode_callback(
+        [](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w, uint32_t& out_h,
+           std::vector<uint8_t>& out_rgba) -> bool {
+            int32_t w = 0, h = 0;
+            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
+                    raw_data, raw_len, nullptr, 0, 0, &w, &h) ||
+                w <= 0 || h <= 0) {
+                return false;
+            }
+            out_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            const int32_t stride = w * 4;
+            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
+                    raw_data, raw_len, out_rgba.data(), static_cast<int32_t>(out_rgba.size()),
+                    stride, &w, &h)) {
+                out_rgba.clear();
+                return false;
+            }
+            out_w = static_cast<uint32_t>(w);
+            out_h = static_cast<uint32_t>(h);
+            return true;
+        });
+    proscenia::PlatformMediaAdapter platform_media;
+    const size_t font_count = platform_media.load_embedded_fonts(assets);
+    std::printf("[FONT] registered %zu embedded font descriptors (%zu keys)\n", font_count,
+                platform_media.registered_font_key_count());
+    text_ops = platform_media.make_text_ops();
+#endif
+
+    proscenia::PlayerFrameRenderer frame_renderer(assets, obj_bridge, render_cfg,
+                                                  std::move(text_ops));
+    obj_bridge.set_texture_bound_callback(
+        [&](const proscenia::NativeAssetObject& mat, int32_t name_id,
+            const proscenia::NativeAssetObject& tex) {
+            ++tex_bound_events;
+            frame_renderer.enqueue_texture(proscenia::BoundTextureRequest{
+                tex.file_key, tex.path_id, name_id, (mat.instance_id != 0) ? &mat : nullptr,
+                tex.rt_width, tex.rt_height, tex.name_utf8});
+        });
+
+    uint64_t audio_play_events = 0;
+    uint64_t audio_voices_started = 0;
+    std::unordered_map<int32_t, uint64_t> source_voices;
+    struct ActiveAudioStream {
+        uint64_t voice_id = 0;
+        const proscenia::NativeAssetObject* clip = nullptr;
+        uint32_t channels = 2;
+    };
+    std::unordered_map<int32_t, ActiveAudioStream> active_streams;
+    std::vector<float> stream_scratch;
+
+    obj_bridge.set_audio_play_callback(
+        [&](const proscenia::NativeAssetObject& src, const proscenia::NativeAssetObject& clip,
+            bool loop, float volume, bool one_shot) {
+            ++audio_play_events;
+            std::printf("[AUDIO] play clip=\"%s\" (%s#%lld) len=%.2fs %dHz %dch "
+                        "loop=%d vol=%.2f one_shot=%d stream=%d\n",
+                        clip.name_utf8.c_str(), clip.file_key.c_str(),
+                        static_cast<long long>(clip.path_id), clip.audio_length,
+                        clip.audio_frequency, clip.audio_channels, loop ? 1 : 0, volume,
+                        one_shot ? 1 : 0, clip.audio_is_stream ? 1 : 0);
+            if (audio_ready && clip.file_key.empty() && clip.audio_is_stream &&
+                clip.audio_frequency > 0 && clip.audio_channels > 0) {
+                if (!one_shot) {
+                    if (auto prev = source_voices.find(src.instance_id);
+                        prev != source_voices.end()) {
+                        audio.stop_voice(prev->second);
+                        source_voices.erase(prev);
+                    }
+                    if (auto prev_s = active_streams.find(src.instance_id);
+                        prev_s != active_streams.end()) {
+                        audio.stop_voice(prev_s->second.voice_id);
+                        active_streams.erase(prev_s);
+                    }
+                }
+                const float eff_gain = silent ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
+                auto vr = audio.create_pcm_stream(static_cast<uint32_t>(clip.audio_frequency),
+                                                  static_cast<uint32_t>(clip.audio_channels),
+                                                  eff_gain);
+                if (vr && vr.value() != 0u) {
+                    const uint64_t vid = vr.value();
+                    uint32_t prefilled = 0;
+                    float peak = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        if (audio.stream_free_frames(vid) < 4096u) break;
+                        if (!obj_bridge.invoke_audio_pcm_reader(host, clip, 4096u,
+                                                                stream_scratch) ||
+                            stream_scratch.empty()) {
+                            break;
+                        }
+                        for (float sample_f : stream_scratch) {
+                            const float a = std::fabs(sample_f);
+                            if (a > peak) peak = a;
+                        }
+                        audio.push_pcm_stream_f32(vid, stream_scratch);
+                        prefilled += static_cast<uint32_t>(
+                            stream_scratch.size() / static_cast<size_t>(clip.audio_channels));
+                    }
+                    if (prefilled > 0u) {
+                        ++audio_voices_started;
+                        if (src.instance_id != 0) {
+                            active_streams[src.instance_id] = ActiveAudioStream{
+                                vid, &clip, static_cast<uint32_t>(clip.audio_channels)};
+                        }
+                        std::printf("[AUDIO] started stream voice=%llu %dHz %dch "
+                                    "prefilled=%u peak=%.3f gain=%.2f\n",
+                                    static_cast<unsigned long long>(vid), clip.audio_frequency,
+                                    clip.audio_channels, prefilled, peak, eff_gain);
+                    } else {
+                        audio.stop_voice(vid);
+                        std::printf("[AUDIO] stream prefill returned empty for \"%s\"\n",
+                                    clip.name_utf8.c_str());
+                    }
+                } else if (!vr) {
+                    std::printf("[AUDIO] create_pcm_stream failed: %s\n",
+                                vr.error().message.c_str());
+                }
+                return;
+            }
+#if defined(PROSCENIA_HAS_STB_VORBIS)
+            if (!audio_ready || clip.file_key.empty() || clip.path_id == 0) return;
+            auto sf_r = assets.load_file(clip.file_key);
+            if (!sf_r) return;
+            auto ref_r = assets.find_object(*sf_r.value(), clip.path_id);
+            if (!ref_r) return;
+            auto meta_r = proscenia::decode_audio_clip_meta(ref_r.value().payload,
+                                                            sf_r.value()->file.header.big_endian);
+            if (!meta_r) return;
+            const auto& meta = meta_r.value();
+            auto slice_r = assets.read_stream_slice(meta.resource_source, meta.resource_offset,
+                                                    meta.resource_size);
+            if (!slice_r) {
+                std::printf("[AUDIO] stream read failed: %s\n", slice_r.error().message.c_str());
+                return;
+            }
+            auto bank_r = proscenia::Fsb5Bank::parse(slice_r.value());
+            if (!bank_r || bank_r.value().samples.empty()) {
+                std::printf("[AUDIO] FSB5 parse failed for \"%s\"\n", meta.name.c_str());
+                return;
+            }
+            const auto& bank = bank_r.value();
+            const size_t sidx = (meta.subsound_index >= 0 &&
+                                 static_cast<size_t>(meta.subsound_index) < bank.samples.size())
+                                    ? static_cast<size_t>(meta.subsound_index)
+                                    : 0u;
+            const auto& sample = bank.samples[sidx];
+            auto hit = setup_headers.find(sample.vorbis_crc32);
+            if (!sample.has_vorbis_meta || hit == setup_headers.end() ||
+                bank.data_section_offset + sample.data_offset + sample.data_size >
+                    slice_r.value().size()) {
+                std::printf("[AUDIO] missing vorbis header crc=0x%08x for \"%s\"\n",
+                            sample.vorbis_crc32, meta.name.c_str());
+                return;
+            }
+            const std::span<const uint8_t> payload(
+                slice_r.value().data() + bank.data_section_offset + sample.data_offset,
+                sample.data_size);
+            auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, hit->second);
+            if (!ogg_r) {
+                std::printf("[AUDIO] ogg rebuild failed: %s\n", ogg_r.error().message.c_str());
+                return;
+            }
+            int ch = 0, rate = 0;
+            short* pcm = nullptr;
+            const int frames = stb_vorbis_decode_memory(
+                ogg_r.value().data(), static_cast<int>(ogg_r.value().size()), &ch, &rate, &pcm);
+            if (frames <= 0 || !pcm) {
+                std::printf("[AUDIO] stb_vorbis decode failed for \"%s\"\n", meta.name.c_str());
+                return;
+            }
+            if (!one_shot) {
+                if (auto prev = source_voices.find(src.instance_id); prev != source_voices.end()) {
+                    audio.stop_voice(prev->second);
+                    source_voices.erase(prev);
+                }
+            }
+            proscenia::PcmAudioBuffer buf{};
+            buf.sample_rate = static_cast<uint32_t>(rate);
+            buf.channels = static_cast<uint32_t>(ch);
+            buf.samples = std::span<const int16_t>(
+                pcm, static_cast<size_t>(frames) * static_cast<size_t>(ch));
+            buf.loop = loop;
+            buf.gain = silent ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
+            auto vr = audio.play_pcm_s16(buf);
+            std::free(pcm);
+            if (vr) {
+                ++audio_voices_started;
+                if (!one_shot && src.instance_id != 0) {
+                    source_voices[src.instance_id] = vr.value();
+                }
+                std::printf("[AUDIO] started voice=%llu rate=%d ch=%d frames=%d loop=%d "
+                            "gain=%.2f\n",
+                            static_cast<unsigned long long>(vr.value()), rate, ch, frames,
+                            loop ? 1 : 0, buf.gain);
+            } else {
+                std::printf("[AUDIO] play_pcm_s16 failed: %s\n", vr.error().message.c_str());
+            }
+#else
+            (void)src;
+            (void)one_shot;
+#endif
+        });
+
+    obj_bridge.set_audio_stop_callback([&](const proscenia::NativeAssetObject& src) {
+        if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
+            if (audio_ready) audio.stop_voice(it->second);
+            source_voices.erase(it);
+            std::printf("[AUDIO] stopped source=%d\n", src.instance_id);
+        }
+        if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
+            if (audio_ready) audio.stop_voice(it->second.voice_id);
+            active_streams.erase(it);
+            std::printf("[AUDIO] stopped stream source=%d\n", src.instance_id);
+        }
+    });
+    obj_bridge.set_audio_volume_callback(
+        [&](const proscenia::NativeAssetObject& src, float effective_volume) {
+            if (!audio_ready || silent) return;
+            const float g = std::clamp(effective_volume, 0.0f, 1.0f);
+            if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
+                audio.set_voice_gain(it->second, g);
+            }
+            if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
+                audio.set_voice_gain(it->second.voice_id, g);
+            }
+        });
+
+    // 6. Wire generic UnitySynchronizationContext, Awaitable, and Thread.Sleep.
+    proscenia_vm_class_t cls_sync = 0, cls_aw = 0, cls_thread = 0;
+    proscenia_vm_method_t m_sync_init = 0, m_sync_exec = 0;
+    proscenia_vm_method_t m_aw_upd = 0, m_aw_eof = 0;
+    proscenia_vm_method_t m_sleep = 0;
+
+    if (host->vtable->find_class(host, asm_core, "UnityEngine", "UnitySynchronizationContext",
+                                 &cls_sync) == PROSCENIA_SCRIPT_OK) {
+        if (host->vtable->find_method(host, cls_sync, "InitializeSynchronizationContext", 0u,
+                                      &m_sync_init) == PROSCENIA_SCRIPT_OK) {
+            (void)host->vtable->invoke_method(host, m_sync_init, PROSCENIA_VM_HANDLE_NULL, 0u,
+                                              nullptr, nullptr, &err);
+        }
+        (void)host->vtable->find_method(host, cls_sync, "ExecuteTasks", 0u, &m_sync_exec);
+    }
+    {
+        proscenia_vm_class_t cls_sc = 0;
+        proscenia_vm_method_t m_cur = 0, m_set_sc = 0;
+        if (host->vtable->find_class(host, asm_mscorlib, "System.Threading",
+                                     "SynchronizationContext", &cls_sc) == PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_sc, "get_Current", 0u, &m_cur) ==
+                PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_class(host, asm_core, "UnityEngine", "Awaitable", &cls_aw) ==
+                PROSCENIA_SCRIPT_OK) {
+            (void)host->vtable->find_method(host, cls_aw, "OnUpdate", 0u, &m_aw_upd);
+            (void)host->vtable->find_method(host, cls_aw, "OnEndOfFrame", 0u, &m_aw_eof);
+            if (host->vtable->find_method(host, cls_aw, "SetSynchronizationContext", 1u,
+                                          &m_set_sc) == PROSCENIA_SCRIPT_OK) {
+                proscenia_value_t cur_sc{};
+                if (host->vtable->invoke_method(host, m_cur, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr,
+                                                &cur_sc, &err) == PROSCENIA_SCRIPT_OK &&
+                    cur_sc.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                    (void)host->vtable->invoke_method(host, m_set_sc, PROSCENIA_VM_HANDLE_NULL, 1u,
+                                                      &cur_sc, nullptr, &err);
+                }
+            }
+        }
+    }
+    if (host->vtable->find_class(host, asm_mscorlib, "System.Threading", "Thread", &cls_thread) ==
+        PROSCENIA_SCRIPT_OK) {
+        (void)host->vtable->find_method(host, cls_thread, "Sleep", 1u, &m_sleep);
+    }
+
+    // 7. Generic manifest-driven Unity player boot (RuntimeInitializeOnLoads.json + level0).
+    std::vector<proscenia::RuntimeInitEntry> init_entries;
+    const std::string init_json_path =
+        (fs::path(data_dir) / "RuntimeInitializeOnLoads.json").string();
+    if (auto ri = proscenia::load_runtime_initialize_on_loads(init_json_path); ri) {
+        init_entries = std::move(ri.value());
+        std::unordered_set<std::string> seen_asms;
+        for (const auto& entry : init_entries) {
+            if (!entry.assembly_name.empty() && seen_asms.insert(entry.assembly_name).second) {
+                (void)load_asm(entry.assembly_name);
+            }
+        }
+        std::printf("[BOOT] RuntimeInitializeOnLoads.json entries=%zu assemblies=%zu\n",
+                    init_entries.size(), seen_asms.size());
+    } else {
+        std::printf("[BOOT] RuntimeInitializeOnLoads.json unavailable: %s\n",
+                    ri.error().message.c_str());
+    }
+
+    size_t init_invoked_total = 0;
+    auto run_init_phase = [&](proscenia::RuntimeInitLoadType phase) {
+        if (init_entries.empty()) return;
+        auto r = runtime.dispatch_runtime_init_phase(init_entries, phase, true);
+        if (r) {
+            init_invoked_total += r.value();
+            std::printf("[BOOT] phase=%s invoked=%zu\n",
+                        proscenia::runtime_init_load_type_name(static_cast<int32_t>(phase)),
+                        r.value());
+        }
+    };
+
+    run_init_phase(proscenia::RuntimeInitLoadType::SubsystemRegistration);
+    run_init_phase(proscenia::RuntimeInitLoadType::AfterAssembliesLoaded);
+    run_init_phase(proscenia::RuntimeInitLoadType::BeforeSplashScreen);
+    const size_t scene_gos = obj_bridge.materialize_scene(host, "level0");
+    std::printf("[BOOT] level0 materialized GameObjects=%zu\n", scene_gos);
+    run_init_phase(proscenia::RuntimeInitLoadType::BeforeSceneLoad);
+    (void)runtime.step_frame(1.0f / 60.0f);
+    obj_bridge.awaken_instantiated_behaviours(host);
+    run_init_phase(proscenia::RuntimeInitLoadType::AfterSceneLoad);
+    obj_bridge.awaken_instantiated_behaviours(host);
+
+    // 8. Unified cross-platform SDL3 event & render loop.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto last_frame_t = t0;
+    constexpr double kSplashDurationMs = 1200.0;
+    bool splash_active = !skip_splash;
+    double splash_elapsed_ms = 0.0;
+    int frame_idx = 0;
+    bool quit_requested = false;
+    std::vector<UiHitEntry> ui_hits;
+    const proscenia::NativeAssetObject* active_slider_comp = nullptr;
+    proscenia::Rect active_slider_rect{};
+    int32_t active_slider_dir = 0;
+    std::vector<const proscenia::NativeAssetObject*> active_pointer_comps;
+    std::vector<const proscenia::NativeAssetObject*> auto_pointer_comps;
+    int auto_release_frame = -1;
+    uint64_t button_clicks = 0;
+    size_t last_ui_quads = 0;
+    size_t last_ui_texts = 0;
+    size_t last_buttons = 0;
+    size_t last_nine_slices = 0;
+    bool invoke_beh_done = false;
+    int async_pump_errs = 0;
+
+    auto dispatch_pointer_down = [&](float mx, float my_top, bool is_auto,
+                                     std::vector<const proscenia::NativeAssetObject*>& out_comps) {
+        out_comps.clear();
+        const auto hit = resolve_ui_click_target(ui_hits, mx, my_top);
+        const char* tag = is_auto ? "auto " : "";
+        if (hit.blocked) {
+            std::printf("[UI] %sClick blocked by \"%s\"\n", tag, hit.blocked_name.c_str());
+            return;
+        }
+        if (!hit.hit) return;
+        if (hit.primary_comp) {
+            err_buf[0] = '\0';
+            bool ok = false;
+            if (hit.primary_slider) {
+                if (!is_auto) {
+                    active_slider_comp = hit.primary_comp;
+                    active_slider_rect = hit.primary_value_rect;
+                    active_slider_dir = hit.primary_slider_dir;
+                }
+                const bool has_span = (hit.primary_slider_dir == 2 || hit.primary_slider_dir == 3)
+                                          ? (hit.primary_value_rect.height > 1.0f)
+                                          : (hit.primary_value_rect.width > 1.0f);
+                if (has_span) {
+                    const float vnorm = compute_slider_norm(hit.primary_value_rect,
+                                                            hit.primary_slider_dir, mx, my_top);
+                    ok = obj_bridge.invoke_slider_set(host, hit.primary_comp, vnorm, &err);
+                }
+            } else {
+                ok = obj_bridge.invoke_button_click(host, hit.primary_comp, &err);
+            }
+            ++button_clicks;
+            std::printf("[UI] %s%s name=\"%s\" ok=%d %s\n", tag,
+                        hit.primary_slider ? "Slider.value" : "Button.onClick",
+                        hit.hit_name.c_str(), ok ? 1 : 0, err_buf);
+            for (const auto* sib : hit.pointer_comps) {
+                err_buf[0] = '\0';
+                (void)obj_bridge.invoke_pointer_handler(host, sib, &err, 0x3u);
+                out_comps.push_back(sib);
+            }
+        } else {
+            for (const auto* sib : hit.pointer_comps) {
+                err_buf[0] = '\0';
+                const bool ok = obj_bridge.invoke_pointer_handler(host, sib, &err, 0x3u);
+                out_comps.push_back(sib);
+                ++button_clicks;
+                std::printf("[UI] %sPointer.Down name=\"%s\" ok=%d %s\n", tag, hit.hit_name.c_str(),
+                            ok ? 1 : 0, err_buf);
+            }
+        }
+    };
+
+    auto dispatch_pointer_up = [&](std::vector<const proscenia::NativeAssetObject*>& comps,
+                                   bool log_auto) {
+        for (const auto* pc : comps) {
+            bool still_live = false;
+            for (const auto& h : ui_hits) {
+                if (h.comp == pc) {
+                    still_live = true;
+                    break;
+                }
+            }
+            if (!still_live) continue;
+            err_buf[0] = '\0';
+            const bool ok = obj_bridge.invoke_pointer_handler(host, pc, &err, 0xCu);
+            if (log_auto) {
+                std::printf("[UI] auto Pointer.UpClick ok=%d %s\n", ok ? 1 : 0, err_buf);
+            }
+        }
+        comps.clear();
+    };
+
+    while (!quit_requested && (max_frames == 0 || frame_idx < max_frames)) {
+        int cur_pt_w = 1, cur_pt_h = 1, cur_fb_w = 1, cur_fb_h = 1;
+        (void)SDL_GetWindowSize(window, &cur_pt_w, &cur_pt_h);
+        (void)SDL_GetWindowSizeInPixels(window, &cur_fb_w, &cur_fb_h);
+        const uint32_t cur_w = static_cast<uint32_t>(std::max(1, cur_fb_w));
+        const uint32_t cur_h = static_cast<uint32_t>(std::max(1, cur_fb_h));
+        const float scale_x = static_cast<float>(cur_w) / static_cast<float>(std::max(1, cur_pt_w));
+        const float scale_y = static_cast<float>(cur_h) / static_cast<float>(std::max(1, cur_pt_h));
+        obj_bridge.set_screen_size(static_cast<int32_t>(cur_w), static_cast<int32_t>(cur_h));
+
+        auto update_pointer_top = [&](float mx, float my_top) {
+            obj_bridge.set_pointer_pos(mx, static_cast<float>(cur_h) - my_top);
+        };
+
+        SDL_Event ev{};
+        while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+                case SDL_EVENT_QUIT:
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    quit_requested = true;
+                    break;
+                case SDL_EVENT_MOUSE_MOTION: {
+                    if (ev.motion.which == SDL_TOUCH_MOUSEID) break;
+                    const float mx = ev.motion.x * scale_x;
+                    const float my_top = ev.motion.y * scale_y;
+                    update_pointer_top(mx, my_top);
+                    if ((ev.motion.state & SDL_BUTTON_LMASK) != 0u && active_slider_comp &&
+                        ((active_slider_dir == 2 || active_slider_dir == 3)
+                             ? (active_slider_rect.height > 1.0f)
+                             : (active_slider_rect.width > 1.0f))) {
+                        const float norm =
+                            compute_slider_norm(active_slider_rect, active_slider_dir, mx, my_top);
+                        err_buf[0] = '\0';
+                        (void)obj_bridge.invoke_slider_set(host, active_slider_comp, norm, &err);
+                    }
+                    break;
+                }
+                case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+                    if (ev.button.which == SDL_TOUCH_MOUSEID) break;
+                    const float mx = ev.button.x * scale_x;
+                    const float my_top = ev.button.y * scale_y;
+                    update_pointer_top(mx, my_top);
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        obj_bridge.set_mouse_button(0, true);
+                        if (splash_active) {
+                            splash_active = false;
+                        } else {
+                            active_slider_comp = nullptr;
+                            dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                        }
+                    } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                        obj_bridge.set_mouse_button(1, true);
+                    }
+                    break;
+                }
+                case SDL_EVENT_MOUSE_BUTTON_UP: {
+                    if (ev.button.which == SDL_TOUCH_MOUSEID) break;
+                    const float mx = ev.button.x * scale_x;
+                    const float my_top = ev.button.y * scale_y;
+                    update_pointer_top(mx, my_top);
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        active_slider_comp = nullptr;
+                        obj_bridge.set_mouse_button(0, false);
+                        dispatch_pointer_up(active_pointer_comps, false);
+                    } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                        obj_bridge.set_mouse_button(1, false);
+                    }
+                    break;
+                }
+                case SDL_EVENT_MOUSE_WHEEL:
+                    obj_bridge.set_scroll_delta(ev.wheel.x, ev.wheel.y);
+                    break;
+                case SDL_EVENT_FINGER_DOWN: {
+                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
+                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    update_pointer_top(mx, my_top);
+                    obj_bridge.set_mouse_button(0, true);
+                    if (splash_active) {
+                        splash_active = false;
+                    } else {
+                        active_slider_comp = nullptr;
+                        dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                    }
+                    break;
+                }
+                case SDL_EVENT_FINGER_MOTION: {
+                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
+                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    update_pointer_top(mx, my_top);
+                    if (active_slider_comp &&
+                        ((active_slider_dir == 2 || active_slider_dir == 3)
+                             ? (active_slider_rect.height > 1.0f)
+                             : (active_slider_rect.width > 1.0f))) {
+                        const float norm =
+                            compute_slider_norm(active_slider_rect, active_slider_dir, mx, my_top);
+                        err_buf[0] = '\0';
+                        (void)obj_bridge.invoke_slider_set(host, active_slider_comp, norm, &err);
+                    }
+                    break;
+                }
+                case SDL_EVENT_FINGER_UP: {
+                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
+                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    update_pointer_top(mx, my_top);
+                    active_slider_comp = nullptr;
+                    obj_bridge.set_mouse_button(0, false);
+                    dispatch_pointer_up(active_pointer_comps, false);
+                    break;
+                }
+                case SDL_EVENT_KEY_DOWN:
+                    if (!ev.key.repeat) {
+                        if (ev.key.key == SDLK_ESCAPE) {
+                            quit_requested = true;
+                        } else {
+                            if (splash_active) splash_active = false;
+                            const int kc = map_sdl_key_to_unity_keycode(ev.key.key);
+                            if (kc != 0) obj_bridge.set_key(kc, true);
+                        }
+                    }
+                    break;
+                case SDL_EVENT_KEY_UP: {
+                    const int kc = map_sdl_key_to_unity_keycode(ev.key.key);
+                    if (kc != 0) obj_bridge.set_key(kc, false);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        if (quit_requested) break;
+
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - last_frame_t).count(),
+                                    1.0f / 240.0f, 0.1f);
+        last_frame_t = now;
+        const int64_t total_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
+
+        if (splash_active) {
+            splash_elapsed_ms += static_cast<double>(dt) * 1000.0;
+            if (splash_elapsed_ms >= kSplashDurationMs) splash_active = false;
+        }
+
+        if (auto_release_frame >= 0 && frame_idx == auto_release_frame) {
+            auto_release_frame = -1;
+            obj_bridge.set_mouse_button(0, false);
+            dispatch_pointer_up(auto_pointer_comps, true);
+        }
+        if (!auto_clicks.empty() && !splash_active) {
+            for (const auto& [cf, nx, ny] : auto_clicks) {
+                if (cf != frame_idx) continue;
+                const float cx = nx * static_cast<float>(cur_w);
+                const float cy = ny * static_cast<float>(cur_h);
+                update_pointer_top(cx, cy);
+                obj_bridge.set_mouse_button(0, true);
+                dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                auto_release_frame = frame_idx + 3;
+            }
+        }
+
+        if (m_sleep != 0 && (frame_idx < 30 || (frame_idx & 15) == 0)) {
+            proscenia_value_t ms_arg{};
+            ms_arg.kind = PROSCENIA_VAL_I32;
+            ms_arg.as.i32 = (frame_idx < 10) ? 5 : 2;
+            (void)host->vtable->invoke_method(host, m_sleep, PROSCENIA_VM_HANDLE_NULL, 1u, &ms_arg,
+                                              nullptr, &err);
+        }
+
+        (void)runtime.step_frame(dt);
+        obj_bridge.pump_async_operations(host);
+        obj_bridge.awaken_instantiated_behaviours(host);
+        obj_bridge.tick_behaviour_update(host);
+        obj_bridge.tick_coroutines(host, dt);
+        if (m_aw_upd != 0) {
+            err_buf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_aw_upd, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr,
+                                            nullptr, &err) != PROSCENIA_SCRIPT_OK &&
+                async_pump_errs++ < 5) {
+                std::printf("[AW_UPD] err=%s\n", err_buf);
+            }
+        }
+        if (m_aw_eof != 0) {
+            err_buf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_aw_eof, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr,
+                                            nullptr, &err) != PROSCENIA_SCRIPT_OK &&
+                async_pump_errs++ < 5) {
+                std::printf("[AW_EOF] err=%s\n", err_buf);
+            }
+        }
+        if (m_sync_exec != 0) {
+            err_buf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_sync_exec, PROSCENIA_VM_HANDLE_NULL, 0u,
+                                            nullptr, nullptr, &err) != PROSCENIA_SCRIPT_OK &&
+                async_pump_errs++ < 5) {
+                std::printf("[SYNC] err=%s\n", err_buf);
+            }
+        }
+        if (!invoke_beh_done && !invoke_beh_spec.empty() && frame_idx == 24) {
+            invoke_beh_done = true;
+            const auto colon = invoke_beh_spec.find(':');
+            if (colon != std::string::npos) {
+                const std::string tname = invoke_beh_spec.substr(0, colon);
+                const std::string mname = invoke_beh_spec.substr(colon + 1);
+                err_buf[0] = '\0';
+                const bool ok = obj_bridge.invoke_behaviour_method(host, tname, mname, &err);
+                std::printf("[INVOKE] %s.%s ok=%d %s\n", tname.c_str(), mname.c_str(), ok ? 1 : 0,
+                            err_buf);
+            }
+        }
+
+        frame_renderer.upload_queued_textures(renderer, frame_idx);
+
+        if (audio_ready) {
+            for (const auto& [src_id, st] : active_streams) {
+                (void)src_id;
+                if (!st.clip) continue;
+                for (int k = 0; k < 2; ++k) {
+                    if (audio.stream_free_frames(st.voice_id) < 4096u) break;
+                    if (!obj_bridge.invoke_audio_pcm_reader(host, *st.clip, 4096u,
+                                                            stream_scratch) ||
+                        stream_scratch.empty()) {
+                        break;
+                    }
+                    audio.push_pcm_stream_f32(st.voice_id, stream_scratch);
+                }
+            }
+            audio.update(dt);
+        }
+
+        renderer.resize(cur_w, cur_h);
+        bool capture_this_frame = false;
+        for (const auto& [df, dp] : dump_frames) {
+            (void)dp;
+            if (df == frame_idx) {
+                capture_this_frame = true;
+                break;
+            }
+        }
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+        if (capture_this_frame) {
+            render_backend.request_frame_capture();
+        }
+#endif
+        renderer.begin_frame(proscenia::FrameClearParams{{0.05f, 0.06f, 0.10f, 1.0f}, true, true});
+
+        ui_hits.clear();
+        const float vw = static_cast<float>(cur_w);
+        const float vh = static_cast<float>(cur_h);
+        if (splash_active) {
+            const double t = splash_elapsed_ms / kSplashDurationMs;
+            float alpha = 1.0f;
+            if (t < 0.25) alpha = static_cast<float>(t / 0.25);
+            else if (t > 0.75) alpha = static_cast<float>((1.0 - t) / 0.25);
+            alpha = std::clamp(alpha, 0.0f, 1.0f);
+
+            const float title_px = std::clamp(vh * 0.075f, 28.0f, 72.0f);
+            if (const auto* te = frame_renderer.get_or_create_text_tex(
+                    renderer, app_info.product, title_px, static_cast<uint32_t>(vw * 0.85f),
+                    static_cast<uint32_t>(vh * 0.25f), 1)) {
+                const float tw = static_cast<float>(te->width);
+                const float th = static_cast<float>(te->height);
+                renderer.draw_quad(proscenia::QuadDrawCmd{
+                    te->handle,
+                    proscenia::Rect{(vw - tw) * 0.5f, vh * 0.42f - th * 0.5f, tw, th},
+                    proscenia::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                    proscenia::Color{0.96f, 0.97f, 1.0f, alpha},
+                });
+            }
+            const float sub_px = std::clamp(vh * 0.032f, 14.0f, 28.0f);
+            if (const auto* se = frame_renderer.get_or_create_text_tex(
+                    renderer, "Powered by Proscenia", sub_px, static_cast<uint32_t>(vw * 0.6f),
+                    static_cast<uint32_t>(vh * 0.12f), 1)) {
+                const float sw = static_cast<float>(se->width);
+                const float sh = static_cast<float>(se->height);
+                renderer.draw_quad(proscenia::QuadDrawCmd{
+                    se->handle,
+                    proscenia::Rect{(vw - sw) * 0.5f, vh * 0.54f - sh * 0.5f, sw, sh},
+                    proscenia::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                    proscenia::Color{0.62f, 0.72f, 0.92f, alpha * 0.9f},
+                });
+            }
+        } else {
+            proscenia::PlayerFrameDiag frame_diag{};
+            frame_diag.diag_ui = diag_ui;
+            frame_diag.dump_diag_go = (!diag_go_name.empty() && frame_idx == diag_go_frame);
+            frame_diag.diag_go_name = diag_go_name;
+            const auto fstats = frame_renderer.render_frame(renderer, host, vw, vh, cur_w, cur_h,
+                                                            frame_idx, total_ms, ui_hits,
+                                                            frame_diag);
+            if (fstats.ui_quads != last_ui_quads || fstats.ui_texts != last_ui_texts ||
+                fstats.ui_buttons != last_buttons || fstats.ui_nine_slices != last_nine_slices) {
+                last_ui_quads = fstats.ui_quads;
+                last_ui_texts = fstats.ui_texts;
+                last_buttons = fstats.ui_buttons;
+                last_nine_slices = fstats.ui_nine_slices;
+                std::printf("[UI] quads=%zu nine_slices=%zu texts=%zu buttons=%zu "
+                            "canvases=%zu frame=%d\n",
+                            last_ui_quads, last_nine_slices, last_ui_texts, last_buttons,
+                            fstats.canvases, frame_idx);
+            }
+        }
+
+        renderer.end_frame();
+        if (capture_this_frame) {
+            auto px_r = renderer.readback_rgba8();
+            for (const auto& [df, dp] : dump_frames) {
+                if (df != frame_idx) continue;
+                if (px_r) {
+                    bool ok = false;
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+                    ok = proscenia::PlatformMediaAdapter::save_rgba8_png(dp, cur_w, cur_h,
+                                                                         px_r.value());
+#endif
+                    std::printf("[DUMP] frame=%d %ux%u -> %s (ok=%d)\n", frame_idx, cur_w, cur_h,
+                                dp.c_str(), ok ? 1 : 0);
+                } else {
+                    std::printf("[DUMP] frame=%d readback failed: %s\n", frame_idx,
+                                px_r.error().message.c_str());
+                }
+            }
+        }
+
+        obj_bridge.end_input_frame();
+        ++frame_idx;
+    }
+
+    obj_bridge.invoke_application_quit(host);
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    proscenia_script_stats_t stats{};
+    (void)host->vtable->get_stats(host, &stats);
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    const uint64_t drawables = render_backend.presented_drawables();
+#else
+    const uint64_t drawables = render_backend.frames_presented();
+#endif
+    std::printf("player_summary backend=sdl3 renderer=%s product=\"%s\" init_invoked=%zu frames=%d "
+                "drawables=%llu ui_quads=%zu ui_texts=%zu buttons=%zu clicks=%llu "
+                "tex_bound=%llu tex_uploaded=%llu active_bg=\"%s\" "
+                "audio_plays=%llu audio_voices=%llu assemblies=%llu "
+                "method_invokes=%llu icall_invokes=%llu elapsed_ms=%lld\n",
+                std::string(renderer.name()).c_str(), app_info.product.c_str(), init_invoked_total,
+                frame_idx, static_cast<unsigned long long>(drawables), last_ui_quads, last_ui_texts,
+                last_buttons, static_cast<unsigned long long>(button_clicks),
+                static_cast<unsigned long long>(tex_bound_events),
+                static_cast<unsigned long long>(frame_renderer.tex_uploaded_count()),
+                frame_renderer.active_bg_key().c_str(),
+                static_cast<unsigned long long>(audio_play_events),
+                static_cast<unsigned long long>(audio_voices_started),
+                static_cast<unsigned long long>(stats.loaded_assemblies),
+                static_cast<unsigned long long>(stats.method_invokes),
+                static_cast<unsigned long long>(stats.icall_invokes),
+                static_cast<long long>(elapsed_ms));
+
+    frame_renderer.destroy_gpu_resources(renderer);
+    renderer.shutdown();
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    SDL_Metal_DestroyView(metal_view);
+#endif
+    SDL_DestroyWindow(window);
+    if (audio_ready) {
+        audio.stop_all();
+        audio.shutdown();
+    }
+    SDL_Quit();
+    obj_bridge.release_all(host);
+    runtime.shutdown();
+    host->vtable->destroy(host);
+    return (drawables > 0) ? 0 : 1;
+}
