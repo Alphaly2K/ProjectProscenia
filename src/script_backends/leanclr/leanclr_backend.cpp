@@ -1084,8 +1084,20 @@ void register_posix_bcl_shims() {
     leanclr_register_pinvoke_func("user32::ClientToScreen", nullptr, posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32.dll::ClientToScreen", nullptr,
                                   posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::SetCursorPos", nullptr,
+                                  posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32::SetCursorPos", nullptr, posix_win32_return_zero_i32);
     leanclr_register_pinvoke_func("user32.dll::SetCursorPos", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::GetCursorPos", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::GetCursorPos", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::GetCursorPos", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("PlatformApi::SetWindowText", nullptr,
+                                  posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32::SetWindowText", nullptr, posix_win32_return_zero_i32);
+    leanclr_register_pinvoke_func("user32.dll::SetWindowText", nullptr,
                                   posix_win32_return_zero_i32);
     auto win32_ui_lang_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
                                 const LeanclrStackObject*, LeanclrStackObject* ret,
