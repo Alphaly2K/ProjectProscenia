@@ -3702,6 +3702,153 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct CpuComputeBuffer {
+        int32_t count = 0;
+        int32_t stride = 0;
+        std::vector<uint8_t> bytes;
+        static uintptr_t ptr_arg(const proscenia_value_t& v) {
+            if (v.kind == PROSCENIA_VAL_PTR) return reinterpret_cast<uintptr_t>(v.as.ptr);
+            if (v.kind == PROSCENIA_VAL_I64) return static_cast<uintptr_t>(v.as.i64);
+            return 0u;
+        }
+    };
+    static auto* s_compute_buffers = new std::unordered_map<uintptr_t, std::unique_ptr<CpuComputeBuffer>>();
+    auto cb_init = [](void*, proscenia_script_host_t*, uint32_t argc,
+                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const int32_t count = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32 : 0;
+        const int32_t stride = (argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+        void* ptr = nullptr;
+        if (count > 0 && stride > 0) {
+            const uint64_t total = static_cast<uint64_t>(count) * static_cast<uint64_t>(stride);
+            constexpr uint64_t kMaxComputeBufferBytes = 64ULL * 1024ULL * 1024ULL;
+            if (total <= kMaxComputeBufferBytes) {
+                auto rec = std::make_unique<CpuComputeBuffer>();
+                rec->count = count;
+                rec->stride = stride;
+                rec->bytes.resize(static_cast<size_t>(total), 0u);
+                ptr = rec.get();
+                s_compute_buffers->emplace(reinterpret_cast<uintptr_t>(ptr), std::move(rec));
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = ptr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cb_destroy = [](void*, proscenia_script_host_t*, uint32_t argc,
+                         const proscenia_value_t* argv, proscenia_value_t*,
+                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1) {
+            const uintptr_t key = CpuComputeBuffer::ptr_arg(argv[0]);
+            if (key != 0u) s_compute_buffers->erase(key);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cb_is_valid = [](void*, proscenia_script_host_t*, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        const bool valid = (argc >= 1) &&
+                           s_compute_buffers->find(CpuComputeBuffer::ptr_arg(argv[0])) !=
+                               s_compute_buffers->end();
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = valid ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cb_get_count = [](void*, proscenia_script_host_t*, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t val = 0;
+        if (argc >= 1) {
+            if (auto it = s_compute_buffers->find(CpuComputeBuffer::ptr_arg(argv[0]));
+                it != s_compute_buffers->end()) {
+                val = it->second->count;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = val;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cb_get_stride = [](void*, proscenia_script_host_t*, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t val = 0;
+        if (argc >= 1) {
+            if (auto it = s_compute_buffers->find(CpuComputeBuffer::ptr_arg(argv[0]));
+                it != s_compute_buffers->end()) {
+                val = it->second->stride;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = val;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    struct BurstSharedMemBlock {
+        std::unique_ptr<uint8_t[]> storage;
+        void* aligned = nullptr;
+        size_t size = 0u;
+    };
+    static auto* s_burst_shared_mem = new std::unordered_map<std::string, BurstSharedMemBlock>();
+    auto burst_get_shared_mem = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        void* ptr = nullptr;
+        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const std::string key(static_cast<const char*>(argv[0].as.ptr), 16u);
+            const uint32_t size = (argv[1].kind == PROSCENIA_VAL_I32 && argv[1].as.i32 > 0)
+                                      ? static_cast<uint32_t>(argv[1].as.i32)
+                                      : 0u;
+            uint32_t align = (argc >= 3 && argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 > 0)
+                                 ? static_cast<uint32_t>(argv[2].as.i32)
+                                 : 16u;
+            constexpr uint32_t kMaxShared = 16u * 1024u * 1024u;
+            if (size <= kMaxShared && align <= 4096u) {
+                uint32_t pad = 16u;
+                while (pad < align) pad <<= 1u;
+                auto it = s_burst_shared_mem->find(key);
+                if (it == s_burst_shared_mem->end() || it->second.size < size) {
+                    const size_t need = static_cast<size_t>(size) + static_cast<size_t>(pad);
+                    auto storage = std::make_unique<uint8_t[]>(need);
+                    std::memset(storage.get(), 0, need);
+                    const uintptr_t raw = reinterpret_cast<uintptr_t>(storage.get());
+                    const uintptr_t aligned =
+                        (raw + pad - 1u) & ~(static_cast<uintptr_t>(pad) - 1u);
+                    // Preserve old allocation so any earlier Burst pointer stays valid.
+                    if (it != s_burst_shared_mem->end()) {
+                        static auto* s_retired = new std::vector<std::unique_ptr<uint8_t[]>>();
+                        s_retired->push_back(std::move(it->second.storage));
+                    }
+                    (*s_burst_shared_mem)[key] =
+                        BurstSharedMemBlock{std::move(storage), reinterpret_cast<void*>(aligned),
+                                            static_cast<size_t>(size)};
+                    ptr = reinterpret_cast<void*>(aligned);
+                } else {
+                    ptr = it->second.aligned;
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = ptr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto burst_null_ptr = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                             proscenia_value_t* out_res,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     static auto* s_job_refl_set = new std::unordered_set<uintptr_t>();
     auto jobs_create_refl_data = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
@@ -4522,6 +4669,32 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::Schedule_Injected", jobs_schedule_inj},
         {"Unity.Jobs.JobHandle::ScheduleBatchedJobs", jobs_complete_noop},
         {"Unity.Jobs.JobHandle::ScheduleBatchedJobsAndComplete", jobs_complete_noop},
+        {"UnityEngine.ComputeBuffer::InitBuffer", cb_init},
+        {"UnityEngine.ComputeBuffer::InitBuffer_Injected", cb_init},
+        {"UnityEngine.ComputeBuffer::DestroyBuffer", cb_destroy},
+        {"UnityEngine.ComputeBuffer::DestroyBuffer_Injected", cb_destroy},
+        {"UnityEngine.ComputeBuffer::IsValidBuffer", cb_is_valid},
+        {"UnityEngine.ComputeBuffer::IsValidBuffer_Injected", cb_is_valid},
+        {"UnityEngine.ComputeBuffer::get_count", cb_get_count},
+        {"UnityEngine.ComputeBuffer::get_count_Injected", cb_get_count},
+        {"UnityEngine.ComputeBuffer::get_stride", cb_get_stride},
+        {"UnityEngine.ComputeBuffer::get_stride_Injected", cb_get_stride},
+        {"UnityEngine.Shader::SetGlobalBufferImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalBufferImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalConstantBufferImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalConstantBufferImpl_Injected", tr_noop},
+        {"UnityEngine.Shader::SetGlobalGraphicsBufferImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalGraphicsBufferImpl_Injected", tr_noop},
+        {"Unity.Burst.LowLevel.BurstCompilerService::CompileAsyncDelegateMethod", tr_noop},
+        {"Unity.Burst.LowLevel.BurstCompilerService::CompileAsyncDelegateMethod_Injected",
+         tr_noop},
+        {"Unity.Burst.LowLevel.BurstCompilerService::GetAsyncCompiledAsyncDelegateMethod",
+         burst_null_ptr},
+        {"Unity.Burst.LowLevel.BurstCompilerService::GetOrCreateSharedMemory",
+         burst_get_shared_mem},
+        {"Unity.Burst.LowLevel.BurstCompilerService::RuntimeLog", tr_noop},
+        {"Unity.Burst.LowLevel.BurstCompilerService::get_IsInitialized", rt_false},
+        {"Unity.Burst.LowLevel.BurstCompilerService::LoadAdditionalLibrary", rt_false},
         {"UnityEngine.MonoBehaviour::InvokeDelayed", tr_noop},
         {"UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected", tr_noop},
         {"UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll", resources_find_all},

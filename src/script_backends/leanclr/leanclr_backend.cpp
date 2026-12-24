@@ -1257,8 +1257,18 @@ void register_steamworks_pinvokes() {
                               const LeanclrStackObject*, LeanclrStackObject*,
                               LeanclrException**) {};
 
+    auto steam_init_ex_inv = [](LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                const LeanclrStackObject*, LeanclrStackObject* ret,
+                                LeanclrException**) {
+        // ESteamAPIInitResult: 0 = OK, 2 = NoSteamClient.
+        const int32_t rc =
+            (g_steam_provider.init && g_steam_provider.init(g_steam_provider.ctx) != 0) ? 0 : 2;
+        if (ret) leanclr_set_return_value(ret, &rc, sizeof(rc));
+    };
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_Init", nullptr,
                                   steam_init_inv);
+    leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamInternal_SteamAPI_Init", nullptr,
+                                  steam_init_ex_inv);
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_Shutdown", nullptr,
                                   steam_shutdown_inv);
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_RunCallbacks", nullptr,
@@ -1292,10 +1302,8 @@ void register_steamworks_pinvokes() {
             "Steamworks.NativeMethods::ISteamClient_SetWarningMessageHook", nullptr,
             steam_noop_void);
     }
-    if (g_steam_provider.restart_app_if_necessary) {
-        leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_RestartAppIfNecessary",
-                                      nullptr, steam_restart_inv);
-    }
+    leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_RestartAppIfNecessary",
+                                  nullptr, steam_restart_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_Init", nullptr, steam_init_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_Shutdown", nullptr, steam_shutdown_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_RunCallbacks", nullptr, steam_run_cb_inv);

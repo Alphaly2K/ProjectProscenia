@@ -105,7 +105,7 @@ Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeIni
             asm_h = it->second;
         } else if (!managed_dir_.empty() && host_->vtable->load_assembly_file) {
             const std::string dll_path = managed_dir_ + "/" + entry.assembly_name + ".dll";
-            char err_buf[256] = {};
+            char err_buf[1024] = {};
             proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
             if (host_->vtable->load_assembly_file(host_, dll_path.c_str(), &asm_h, &err) ==
                 PROSCENIA_SCRIPT_OK) {
@@ -134,7 +134,7 @@ Result<size_t> Runtime::dispatch_runtime_init_phase(const std::vector<RuntimeIni
             continue;
         }
 
-        char err_buf[256] = {};
+        char err_buf[1024] = {};
         proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
         proscenia_value_t res{};
         const auto st =
