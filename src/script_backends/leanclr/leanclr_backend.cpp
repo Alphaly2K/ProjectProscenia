@@ -364,7 +364,8 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                             break;
                         }
                         if (std::strcmp(vk->name, "Vector4") == 0 ||
-                            std::strcmp(vk->name, "Color") == 0) {
+                            std::strcmp(vk->name, "Color") == 0 ||
+                            std::strcmp(vk->name, "Rect") == 0) {
                             float v[4] = {};
                             leanclr_get_argument(args, &offset, v, sizeof(v));
                             dst.kind = PROSCENIA_VAL_VEC4;

@@ -665,6 +665,321 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto tex2d_read_pixels = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !self->screen_readback_cb_ || argc < 4) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            if (v.kind == PROSCENIA_VAL_I64 || v.kind == PROSCENIA_VAL_U64) {
+                return static_cast<int32_t>(v.as.i64);
+            }
+            return 0;
+        };
+        auto* tex = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        if (!tex || tex->rt_width <= 0 || tex->rt_height <= 0) return PROSCENIA_SCRIPT_OK;
+        float sr[4] = {};
+        if (argv[1].kind == PROSCENIA_VAL_VEC4) {
+            sr[0] = argv[1].as.v4.x;
+            sr[1] = argv[1].as.v4.y;
+            sr[2] = argv[1].as.v4.z;
+            sr[3] = argv[1].as.v4.w;
+        } else if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(sr, argv[1].as.ptr, sizeof(sr));
+        } else {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        if (!std::isfinite(sr[0]) || !std::isfinite(sr[1]) || !std::isfinite(sr[2]) ||
+            !std::isfinite(sr[3]) || sr[2] <= 0.0f || sr[3] <= 0.0f) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const int32_t dest_x = read_i32(argv[2]);
+        const int32_t dest_y = read_i32(argv[3]);
+        uint32_t fw = 0u, fh = 0u;
+        std::vector<uint8_t> frame_rgba;
+        if (!self->screen_readback_cb_(fw, fh, frame_rgba) || fw == 0u || fh == 0u ||
+            frame_rgba.size() < static_cast<size_t>(fw) * static_cast<size_t>(fh) * 4u) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const int32_t tw = tex->rt_width;
+        const int32_t th = tex->rt_height;
+        const size_t expected = static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u;
+        if (tex->runtime_rgba.size() != expected) {
+            tex->runtime_rgba.assign(expected, 0u);
+            tex->runtime_rgba_bottom_up = false;
+        }
+        const float sw = static_cast<float>(self->screen_width_ > 0 ? self->screen_width_ : int32_t(fw));
+        const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : int32_t(fh));
+        const float scale_x = static_cast<float>(fw) / sw;
+        const float scale_y = static_cast<float>(fh) / sh;
+        const int32_t copy_w = std::clamp(static_cast<int32_t>(std::lround(sr[2])), 0, tw - std::max(0, dest_x));
+        const int32_t copy_h = std::clamp(static_cast<int32_t>(std::lround(sr[3])), 0, th - std::max(0, dest_y));
+        const int32_t dst_x0 = std::max(0, dest_x);
+        const int32_t dst_y0 = std::max(0, dest_y);
+        for (int32_t dy = 0; dy < copy_h; ++dy) {
+            const int32_t unity_dst_y = dst_y0 + dy;
+            if (unity_dst_y < 0 || unity_dst_y >= th) continue;
+            const int32_t dst_row = tex->runtime_rgba_bottom_up ? unity_dst_y : (th - 1 - unity_dst_y);
+            // Map Unity bottom-up source Y (sr[1] + dy) to top-down framebuffer row.
+            const float unity_src_y = sr[1] + static_cast<float>(dy) + 0.5f;
+            const int32_t src_row = std::clamp(
+                static_cast<int32_t>(std::floor((sh - unity_src_y) * scale_y)), 0,
+                static_cast<int32_t>(fh) - 1);
+            for (int32_t dx = 0; dx < copy_w; ++dx) {
+                const int32_t unity_dst_x = dst_x0 + dx;
+                if (unity_dst_x < 0 || unity_dst_x >= tw) continue;
+                const float unity_src_x = sr[0] + static_cast<float>(dx) + 0.5f;
+                const int32_t src_col = std::clamp(
+                    static_cast<int32_t>(std::floor(unity_src_x * scale_x)), 0,
+                    static_cast<int32_t>(fw) - 1);
+                const size_t soff =
+                    (static_cast<size_t>(src_row) * static_cast<size_t>(fw) +
+                     static_cast<size_t>(src_col)) *
+                    4u;
+                const size_t doff =
+                    (static_cast<size_t>(dst_row) * static_cast<size_t>(tw) +
+                     static_cast<size_t>(unity_dst_x)) *
+                    4u;
+                std::memcpy(tex->runtime_rgba.data() + doff, frame_rgba.data() + soff, 4u);
+            }
+        }
+        ++tex->runtime_tex_gen;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tex2d_get_pixel = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        Color col{0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has_out_ptr = (argc >= 4 && argv[argc - 1].kind == PROSCENIA_VAL_PTR);
+        const uint32_t coord_end = has_out_ptr ? (argc - 1u) : argc;
+        auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            if (v.kind == PROSCENIA_VAL_I64 || v.kind == PROSCENIA_VAL_U64) {
+                return static_cast<int32_t>(v.as.i64);
+            }
+            return 0;
+        };
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && coord_end >= 3) {
+            const int32_t mip = (coord_end >= 4) ? read_i32(argv[coord_end - 3u]) : 0;
+            int32_t x = read_i32(argv[coord_end - 2u]);
+            int32_t y = read_i32(argv[coord_end - 1u]);
+            if (const auto* tex = self->find_native(extract_native_ptr(h, argv[0]));
+                mip == 0 && tex && tex->rt_width > 0 && tex->rt_height > 0) {
+                const int32_t w = tex->rt_width;
+                const int32_t ht = tex->rt_height;
+                const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(ht) * 4u;
+                if (tex->runtime_rgba.size() >= expected) {
+                    x = std::clamp(x, 0, w - 1);
+                    y = std::clamp(y, 0, ht - 1);
+                    const int32_t row = tex->runtime_rgba_bottom_up ? y : (ht - 1 - y);
+                    const size_t off =
+                        (static_cast<size_t>(row) * static_cast<size_t>(w) +
+                         static_cast<size_t>(x)) *
+                        4u;
+                    col = Color{static_cast<float>(tex->runtime_rgba[off + 0u]) / 255.0f,
+                                static_cast<float>(tex->runtime_rgba[off + 1u]) / 255.0f,
+                                static_cast<float>(tex->runtime_rgba[off + 2u]) / 255.0f,
+                                static_cast<float>(tex->runtime_rgba[off + 3u]) / 255.0f};
+                }
+            }
+        }
+        if (has_out_ptr && argv[argc - 1u].as.ptr) {
+            std::memcpy(argv[argc - 1u].as.ptr, &col, sizeof(Color));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC4;
+            out_res->as.v4 = {col.r, col.g, col.b, col.a};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tex2d_get_pixel_bilinear = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        Color col{0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has_out_ptr = (argc >= 4 && argv[argc - 1].kind == PROSCENIA_VAL_PTR);
+        const uint32_t coord_end = has_out_ptr ? (argc - 1u) : argc;
+        auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            return 0;
+        };
+        auto read_f32 = [](const proscenia_value_t& v) -> float {
+            float f = 0.0f;
+            if (v.kind == PROSCENIA_VAL_F32) {
+                f = v.as.f32;
+            } else if (v.kind == PROSCENIA_VAL_F64) {
+                f = static_cast<float>(v.as.f64);
+            }
+            return std::isfinite(f) ? f : 0.0f;
+        };
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && coord_end >= 3) {
+            const int32_t mip = (coord_end >= 4) ? read_i32(argv[coord_end - 3u]) : 0;
+            const float u = std::clamp(read_f32(argv[coord_end - 2u]), 0.0f, 1.0f);
+            const float v = std::clamp(read_f32(argv[coord_end - 1u]), 0.0f, 1.0f);
+            if (const auto* tex = self->find_native(extract_native_ptr(h, argv[0]));
+                mip == 0 && tex && tex->rt_width > 0 && tex->rt_height > 0) {
+                const int32_t w = tex->rt_width;
+                const int32_t ht = tex->rt_height;
+                const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(ht) * 4u;
+                if (tex->runtime_rgba.size() >= expected) {
+                    const float fx =
+                        std::clamp(u * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+                    const float fy = std::clamp(v * static_cast<float>(ht) - 0.5f, 0.0f,
+                                                static_cast<float>(ht - 1));
+                    const int32_t x0 = static_cast<int32_t>(std::floor(fx));
+                    const int32_t y0 = static_cast<int32_t>(std::floor(fy));
+                    const int32_t x1 = std::min(x0 + 1, w - 1);
+                    const int32_t y1 = std::min(y0 + 1, ht - 1);
+                    const float tx = fx - static_cast<float>(x0);
+                    const float ty = fy - static_cast<float>(y0);
+                    auto sample = [&](int32_t sx, int32_t sy) -> Color {
+                        const int32_t row = tex->runtime_rgba_bottom_up ? sy : (ht - 1 - sy);
+                        const size_t off =
+                            (static_cast<size_t>(row) * static_cast<size_t>(w) +
+                             static_cast<size_t>(sx)) *
+                            4u;
+                        return Color{static_cast<float>(tex->runtime_rgba[off + 0u]) / 255.0f,
+                                     static_cast<float>(tex->runtime_rgba[off + 1u]) / 255.0f,
+                                     static_cast<float>(tex->runtime_rgba[off + 2u]) / 255.0f,
+                                     static_cast<float>(tex->runtime_rgba[off + 3u]) / 255.0f};
+                    };
+                    const Color c00 = sample(x0, y0);
+                    const Color c10 = sample(x1, y0);
+                    const Color c01 = sample(x0, y1);
+                    const Color c11 = sample(x1, y1);
+                    const float w00 = (1.0f - tx) * (1.0f - ty);
+                    const float w10 = tx * (1.0f - ty);
+                    const float w01 = (1.0f - tx) * ty;
+                    const float w11 = tx * ty;
+                    col = Color{c00.r * w00 + c10.r * w10 + c01.r * w01 + c11.r * w11,
+                                c00.g * w00 + c10.g * w10 + c01.g * w01 + c11.g * w11,
+                                c00.b * w00 + c10.b * w10 + c01.b * w01 + c11.b * w11,
+                                c00.a * w00 + c10.a * w10 + c01.a * w01 + c11.a * w11};
+                }
+            }
+        }
+        if (has_out_ptr && argv[argc - 1u].as.ptr) {
+            std::memcpy(argv[argc - 1u].as.ptr, &col, sizeof(Color));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC4;
+            out_res->as.v4 = {col.r, col.g, col.b, col.a};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tex2d_set_pixel = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            if (v.kind == PROSCENIA_VAL_I64 || v.kind == PROSCENIA_VAL_U64) {
+                return static_cast<int32_t>(v.as.i64);
+            }
+            return 0;
+        };
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 4) return PROSCENIA_SCRIPT_OK;
+        Color col{0.0f, 0.0f, 0.0f, 1.0f};
+        const auto& carg = argv[argc - 1u];
+        if (carg.kind == PROSCENIA_VAL_VEC4) {
+            col = Color{carg.as.v4.x, carg.as.v4.y, carg.as.v4.z, carg.as.v4.w};
+        } else if (carg.kind == PROSCENIA_VAL_PTR && carg.as.ptr) {
+            std::memcpy(&col, carg.as.ptr, sizeof(Color));
+        } else {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const int32_t mip = (argc >= 5) ? read_i32(argv[argc - 4u]) : 0;
+        const int32_t x = read_i32(argv[argc - 3u]);
+        const int32_t y = read_i32(argv[argc - 2u]);
+        if (mip != 0) return PROSCENIA_SCRIPT_OK;
+        if (auto* tex = self->find_native_mut(extract_native_ptr(h, argv[0]));
+            tex && tex->rt_width > 0 && tex->rt_height > 0 && x >= 0 && x < tex->rt_width &&
+            y >= 0 && y < tex->rt_height) {
+            const size_t expected =
+                static_cast<size_t>(tex->rt_width) * static_cast<size_t>(tex->rt_height) * 4u;
+            if (tex->runtime_rgba.size() != expected) {
+                tex->runtime_rgba.assign(expected, 0u);
+                tex->runtime_rgba_bottom_up = true;
+            }
+            const int32_t row = tex->runtime_rgba_bottom_up ? y : (tex->rt_height - 1 - y);
+            const size_t off = (static_cast<size_t>(row) * static_cast<size_t>(tex->rt_width) +
+                                static_cast<size_t>(x)) *
+                               4u;
+            auto to_u8 = [](float f) -> uint8_t {
+                return static_cast<uint8_t>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f));
+            };
+            tex->runtime_rgba[off + 0u] = to_u8(col.r);
+            tex->runtime_rgba[off + 1u] = to_u8(col.g);
+            tex->runtime_rgba[off + 2u] = to_u8(col.b);
+            tex->runtime_rgba[off + 3u] = to_u8(col.a);
+            ++tex->runtime_tex_gen;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tex2d_set_pixels = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t*,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 6 || argv[5].kind != PROSCENIA_VAL_OBJECT ||
+            argv[5].as.obj == PROSCENIA_VM_HANDLE_NULL || !h->vtable->get_array_data) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            if (v.kind == PROSCENIA_VAL_I64 || v.kind == PROSCENIA_VAL_U64) {
+                return static_cast<int32_t>(v.as.i64);
+            }
+            return 0;
+        };
+        const int32_t rx = read_i32(argv[1]);
+        const int32_t ry = read_i32(argv[2]);
+        const int32_t rw = read_i32(argv[3]);
+        const int32_t rh = read_i32(argv[4]);
+        const int32_t mip = (argc >= 7) ? read_i32(argv[6]) : 0;
+        if (mip != 0 || rw <= 0 || rh <= 0) return PROSCENIA_SCRIPT_OK;
+        auto* tex = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        if (!tex || tex->rt_width <= 0 || tex->rt_height <= 0) return PROSCENIA_SCRIPT_OK;
+        const void* data = nullptr;
+        size_t len = 0, esz = 0;
+        if (h->vtable->get_array_data(h, argv[5].as.obj, &data, &len, &esz) != PROSCENIA_SCRIPT_OK ||
+            !data || esz != sizeof(Color) || len == 0) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const size_t expected =
+            static_cast<size_t>(tex->rt_width) * static_cast<size_t>(tex->rt_height) * 4u;
+        if (tex->runtime_rgba.size() != expected) {
+            tex->runtime_rgba.assign(expected, 0u);
+            tex->runtime_rgba_bottom_up = true;
+        }
+        const auto* src = static_cast<const Color*>(data);
+        auto to_u8 = [](float f) -> uint8_t {
+            if (!std::isfinite(f)) return 0u;
+            return static_cast<uint8_t>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f));
+        };
+        for (int32_t dy = 0; dy < rh; ++dy) {
+            const int32_t ty = ry + dy;
+            if (ty < 0 || ty >= tex->rt_height) continue;
+            const int32_t dst_row = tex->runtime_rgba_bottom_up ? ty : (tex->rt_height - 1 - ty);
+            for (int32_t dx = 0; dx < rw; ++dx) {
+                const int32_t tx = rx + dx;
+                if (tx < 0 || tx >= tex->rt_width) continue;
+                const size_t si = static_cast<size_t>(dy) * static_cast<size_t>(rw) +
+                                  static_cast<size_t>(dx);
+                if (si >= len) continue;
+                const size_t off = (static_cast<size_t>(dst_row) * static_cast<size_t>(tex->rt_width) +
+                                    static_cast<size_t>(tx)) *
+                                   4u;
+                tex->runtime_rgba[off + 0u] = to_u8(src[si].r);
+                tex->runtime_rgba[off + 1u] = to_u8(src[si].g);
+                tex->runtime_rgba[off + 2u] = to_u8(src[si].b);
+                tex->runtime_rgba[off + 3u] = to_u8(src[si].a);
+            }
+        }
+        ++tex->runtime_tex_gen;
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto tex2d_set_all_pixels32 = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                      const proscenia_value_t* argv, proscenia_value_t*,
                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -811,7 +1126,25 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                 std::memcpy(&sp->sprite_border, argv[6].as.ptr, sizeof(Vec4));
             }
         }
-        if (out_res) out_res->as.obj = sp_obj;
+        // Unity 6000.x CreateSprite_Injected takes IntPtr texture and returns IntPtr GCHandle
+        // decoded by UnmarshalUnityObject<Sprite>; older Unity takes/returns managed objects.
+        if (out_res) {
+            if (argv[0].kind == PROSCENIA_VAL_PTR && sp && sp->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+                h->vtable->get_gc_handle_intptr) {
+                void* gc_ptr = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, sp->gc_handle, &gc_ptr) ==
+                    PROSCENIA_SCRIPT_OK) {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = gc_ptr;
+                } else {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = nullptr;
+                }
+            } else {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = sp_obj;
+            }
+        }
         return PROSCENIA_SCRIPT_OK;
     };
     auto tex2d_get_writable_image_data = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -1967,13 +2300,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         return PROSCENIA_SCRIPT_OK;
     };
     auto cam_get_rect = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
-                           const proscenia_value_t* argv, proscenia_value_t*,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
                            proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
-            const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(argv[1].as.ptr, &r, sizeof(Rect));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC4;
+            out_res->as.v4 = {r.x, r.y, r.width, r.height};
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -1981,9 +2318,14 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                            const proscenia_value_t* argv, proscenia_value_t*,
                            proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+        if (self && argc >= 2) {
             if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
-                std::memcpy(&n->cam_rect, argv[1].as.ptr, sizeof(Rect));
+                if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                    std::memcpy(&n->cam_rect, argv[1].as.ptr, sizeof(Rect));
+                } else if (argv[1].kind == PROSCENIA_VAL_VEC4) {
+                    n->cam_rect = Rect{argv[1].as.v4.x, argv[1].as.v4.y, argv[1].as.v4.z,
+                                       argv[1].as.v4.w};
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -2712,11 +3054,22 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Texture2D::get_isReadable_Injected", rt_true},
         {"UnityEngine.Texture::get_isReadable", rt_true},
         {"UnityEngine.Texture::get_isReadable_Injected", rt_true},
+        {"UnityEngine.Texture::get_mipmapCount", rt_true},
+        {"UnityEngine.Texture::get_mipmapCount_Injected", rt_true},
         {"UnityEngine.Texture::get_graphicsFormat", tex_get_graphics_format},
         {"UnityEngine.Texture::get_graphicsFormat_Injected", tex_get_graphics_format},
-        {"UnityEngine.Texture2D::ReadPixelsImpl_Injected", tr_noop},
+        {"UnityEngine.Texture2D::ReadPixelsImpl_Injected", tex2d_read_pixels},
+        {"UnityEngine.Texture2D::ReadPixelsImpl", tex2d_read_pixels},
         {"UnityEngine.Texture2D::ResizeWithFormatImpl", tex2d_resize_impl},
         {"UnityEngine.Texture2D::Internal_CreateImpl", tex2d_internal_create},
+        {"UnityEngine.Texture2D::GetPixelImpl", tex2d_get_pixel},
+        {"UnityEngine.Texture2D::GetPixelImpl_Injected", tex2d_get_pixel},
+        {"UnityEngine.Texture2D::GetPixelBilinearImpl", tex2d_get_pixel_bilinear},
+        {"UnityEngine.Texture2D::GetPixelBilinearImpl_Injected", tex2d_get_pixel_bilinear},
+        {"UnityEngine.Texture2D::SetPixelImpl", tex2d_set_pixel},
+        {"UnityEngine.Texture2D::SetPixelImpl_Injected", tex2d_set_pixel},
+        {"UnityEngine.Texture2D::SetPixelsImpl", tex2d_set_pixels},
+        {"UnityEngine.Texture2D::SetPixelsImpl_Injected", tex2d_set_pixels},
         {"UnityEngine.Texture2D::SetAllPixels32", tex2d_set_all_pixels32},
         {"UnityEngine.Texture2D::ApplyImpl", tex2d_apply},
         {"UnityEngine.Texture2D::get_format", tex2d_get_format},

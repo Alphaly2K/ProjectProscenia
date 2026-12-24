@@ -46,6 +46,10 @@ public:
     // Requests that the next begin_frame()..end_frame() renders through the RGBA8 offscreen target
     // and downloads exact RGBA8 pixels so readback_rgba8() works even while presenting to a window.
     void request_frame_capture();
+    // Downloads the most recently completed offscreen RGBA8 frame on demand (headless mode or
+    // after a requested capture). Zero overhead on frames that never call it.
+    [[nodiscard]] bool capture_last_frame_rgba8(uint32_t& out_w, uint32_t& out_h,
+                                                std::vector<uint8_t>& out_rgba);
 
     // Optional native SDL3 presentation window (expects an SDL_Window* cast to void*).
     // Pass nullptr to return to headless offscreen RGBA8 rendering.

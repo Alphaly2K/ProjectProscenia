@@ -528,6 +528,13 @@ int main(int argc, char** argv) {
 
     proscenia::PlayerFrameRenderer frame_renderer(assets, obj_bridge, render_cfg,
                                                   std::move(text_ops));
+    if (sdl_gpu_ptr) {
+        obj_bridge.set_screen_readback_callback(
+            [sdl_gpu_ptr](uint32_t& out_w, uint32_t& out_h,
+                          std::vector<uint8_t>& out_rgba) -> bool {
+                return sdl_gpu_ptr->capture_last_frame_rgba8(out_w, out_h, out_rgba);
+            });
+    }
     obj_bridge.set_texture_bound_callback(
         [&](const proscenia::NativeAssetObject& mat, int32_t name_id,
             const proscenia::NativeAssetObject& tex) {

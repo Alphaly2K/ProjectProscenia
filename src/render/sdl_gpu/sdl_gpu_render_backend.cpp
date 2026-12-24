@@ -259,6 +259,7 @@ struct SdlGpuRenderBackend::Impl {
     std::vector<uint8_t> last_capture_rgba;
     uint32_t last_capture_w = 0;
     uint32_t last_capture_h = 0;
+    bool color_target_valid = false;
 
     uint32_t width = 0;
     uint32_t height = 0;
@@ -354,6 +355,7 @@ struct SdlGpuRenderBackend::Impl {
         if (!color_target) return false;
         color_target_w = w;
         color_target_h = h;
+        color_target_valid = false;
         return true;
     }
 
@@ -973,7 +975,9 @@ void SdlGpuRenderBackend::end_frame() {
         }
     }
 
-    const bool use_offscreen_main = (!impl_->window || impl_->capturing_frame);
+    // Always render main passes into the RGBA8 offscreen target so on-demand ReadPixels /
+    // capture_last_frame_rgba8() returns real pixels even while presenting to a window.
+    const bool use_offscreen_main = true;
     SDL_GPUTexture* main_tex = swap_tex;
     SDL_GPUTextureFormat main_fmt = impl_->swapchain_format;
     uint32_t main_w = sw_w;
@@ -1113,7 +1117,8 @@ void SdlGpuRenderBackend::end_frame() {
         SDL_EndGPURenderPass(rp);
     }
 
-    if (impl_->capturing_frame && impl_->color_target) {
+    if (use_offscreen_main && impl_->color_target) {
+        impl_->color_target_valid = true;
         if (impl_->window && swap_tex) {
             SDL_GPUBlitInfo blit{};
             blit.source.texture = impl_->color_target;
@@ -1126,7 +1131,9 @@ void SdlGpuRenderBackend::end_frame() {
             blit.filter = SDL_GPU_FILTER_LINEAR;
             SDL_BlitGPUTexture(cmd, &blit);
         }
+    }
 
+    if (impl_->capturing_frame && impl_->color_target) {
         const size_t nbytes = static_cast<size_t>(main_w) * static_cast<size_t>(main_h) * 4u;
         if (impl_->ensure_download_buffer(nbytes)) {
             SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
@@ -1182,6 +1189,56 @@ Result<std::vector<uint8_t>> SdlGpuRenderBackend::readback_rgba8() {
     return Result<std::vector<uint8_t>>::ok(impl_->last_capture_rgba);
 }
 
+bool SdlGpuRenderBackend::capture_last_frame_rgba8(uint32_t& out_w, uint32_t& out_h,
+                                                   std::vector<uint8_t>& out_rgba) {
+    if (!impl_ || !impl_->device) return false;
+    if (!impl_->in_frame && impl_->color_target && impl_->color_target_valid &&
+        impl_->color_target_w > 0u && impl_->color_target_h > 0u) {
+        const size_t nbytes =
+            static_cast<size_t>(impl_->color_target_w) * static_cast<size_t>(impl_->color_target_h) *
+            4u;
+        if (impl_->ensure_download_buffer(nbytes)) {
+            if (SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(impl_->device)) {
+                if (SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd)) {
+                    SDL_GPUTextureRegion src{};
+                    src.texture = impl_->color_target;
+                    src.w = impl_->color_target_w;
+                    src.h = impl_->color_target_h;
+                    src.d = 1;
+                    SDL_GPUTextureTransferInfo dst{};
+                    dst.transfer_buffer = impl_->download_buf;
+                    dst.offset = 0;
+                    dst.pixels_per_row = impl_->color_target_w;
+                    dst.rows_per_layer = impl_->color_target_h;
+                    SDL_DownloadFromGPUTexture(cp, &src, &dst);
+                    SDL_EndGPUCopyPass(cp);
+                }
+                if (SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) {
+                    (void)SDL_WaitForGPUFences(impl_->device, true, &fence, 1u);
+                    SDL_ReleaseGPUFence(impl_->device, fence);
+                    if (void* mapped =
+                            SDL_MapGPUTransferBuffer(impl_->device, impl_->download_buf, false)) {
+                        out_rgba.resize(nbytes);
+                        std::memcpy(out_rgba.data(), mapped, nbytes);
+                        out_w = impl_->color_target_w;
+                        out_h = impl_->color_target_h;
+                        SDL_UnmapGPUTransferBuffer(impl_->device, impl_->download_buf);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if (!impl_->last_capture_rgba.empty() && impl_->last_capture_w > 0u &&
+        impl_->last_capture_h > 0u) {
+        out_w = impl_->last_capture_w;
+        out_h = impl_->last_capture_h;
+        out_rgba = impl_->last_capture_rgba;
+        return true;
+    }
+    return false;
+}
+
 void SdlGpuRenderBackend::shutdown() {
     if (!impl_) return;
     if (impl_->device) {
@@ -1196,6 +1253,7 @@ void SdlGpuRenderBackend::shutdown() {
             SDL_ReleaseGPUTexture(impl_->device, impl_->color_target);
             impl_->color_target = nullptr;
         }
+        impl_->color_target_valid = false;
         if (impl_->white_fallback) {
             SDL_ReleaseGPUTexture(impl_->device, impl_->white_fallback);
             impl_->white_fallback = nullptr;

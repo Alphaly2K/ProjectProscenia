@@ -2328,6 +2328,116 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto image_conversion_encode_png = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                          proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->create_byte_array || argc < 1) return PROSCENIA_SCRIPT_OK;
+        const auto* tex = self->find_native(extract_native_ptr(h, argv[0]));
+        if (!tex || tex->rt_width <= 0 || tex->rt_height <= 0) return PROSCENIA_SCRIPT_OK;
+        const uint32_t w = static_cast<uint32_t>(std::min<int32_t>(tex->rt_width, 2048));
+        const uint32_t ht = static_cast<uint32_t>(std::min<int32_t>(tex->rt_height, 2048));
+        const size_t need = static_cast<size_t>(w) * static_cast<size_t>(ht) * 4u;
+        std::vector<uint8_t> fallback;
+        const uint8_t* rgba = nullptr;
+        bool bottom_up = false;
+        if (tex->rt_width == static_cast<int32_t>(w) &&
+            tex->rt_height == static_cast<int32_t>(ht) && tex->runtime_rgba.size() >= need) {
+            rgba = tex->runtime_rgba.data();
+            bottom_up = tex->runtime_rgba_bottom_up;
+        } else {
+            fallback.assign(need, 0u);
+            rgba = fallback.data();
+        }
+        std::vector<uint8_t> png;
+        auto write_be32 = [&](uint32_t v) {
+            png.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+            png.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+            png.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            png.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto crc32_update = [](uint32_t crc, const uint8_t* data, size_t len) -> uint32_t {
+            crc = ~crc;
+            for (size_t i = 0; i < len; ++i) {
+                crc ^= data[i];
+                for (int b = 0; b < 8; ++b) {
+                    crc = (crc >> 1u) ^ (0xEDB88320u & (0u - (crc & 1u)));
+                }
+            }
+            return ~crc;
+        };
+        auto write_chunk = [&](const char tag[4], const uint8_t* data, size_t len) {
+            write_be32(static_cast<uint32_t>(len));
+            const size_t tag_off = png.size();
+            png.insert(png.end(), tag, tag + 4);
+            if (len > 0u && data) png.insert(png.end(), data, data + len);
+            write_be32(crc32_update(0u, png.data() + tag_off, 4u + len));
+        };
+        const uint8_t sig[8]{0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        png.insert(png.end(), sig, sig + 8);
+        uint8_t ihdr[13]{};
+        ihdr[0] = static_cast<uint8_t>((w >> 24u) & 0xFFu);
+        ihdr[1] = static_cast<uint8_t>((w >> 16u) & 0xFFu);
+        ihdr[2] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+        ihdr[3] = static_cast<uint8_t>(w & 0xFFu);
+        ihdr[4] = static_cast<uint8_t>((ht >> 24u) & 0xFFu);
+        ihdr[5] = static_cast<uint8_t>((ht >> 16u) & 0xFFu);
+        ihdr[6] = static_cast<uint8_t>((ht >> 8u) & 0xFFu);
+        ihdr[7] = static_cast<uint8_t>(ht & 0xFFu);
+        ihdr[8] = 8u;
+        ihdr[9] = 6u;
+        write_chunk("IHDR", ihdr, sizeof(ihdr));
+        const size_t row_bytes = static_cast<size_t>(w) * 4u;
+        std::vector<uint8_t> raw(static_cast<size_t>(ht) * (row_bytes + 1u), 0u);
+        for (uint32_t y = 0; y < ht; ++y) {
+            const uint32_t src_y = bottom_up ? (ht - 1u - y) : y;
+            uint8_t* dst = raw.data() + static_cast<size_t>(y) * (row_bytes + 1u);
+            dst[0] = 0u;
+            std::memcpy(dst + 1u, rgba + static_cast<size_t>(src_y) * row_bytes, row_bytes);
+        }
+        std::vector<uint8_t> zbuf;
+        zbuf.reserve(raw.size() + (raw.size() / 65535u + 1u) * 5u + 6u);
+        zbuf.push_back(0x78u);
+        zbuf.push_back(0x01u);
+        size_t off = 0u;
+        while (off < raw.size()) {
+            const size_t chunk = std::min<size_t>(65535u, raw.size() - off);
+            const bool is_final = (off + chunk >= raw.size());
+            zbuf.push_back(is_final ? 0x01u : 0x00u);
+            zbuf.push_back(static_cast<uint8_t>(chunk & 0xFFu));
+            zbuf.push_back(static_cast<uint8_t>((chunk >> 8u) & 0xFFu));
+            const uint16_t nlen = static_cast<uint16_t>(~static_cast<uint16_t>(chunk));
+            zbuf.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+            zbuf.push_back(static_cast<uint8_t>((nlen >> 8u) & 0xFFu));
+            zbuf.insert(zbuf.end(), raw.begin() + static_cast<ptrdiff_t>(off),
+                        raw.begin() + static_cast<ptrdiff_t>(off + chunk));
+            off += chunk;
+        }
+        uint32_t s1 = 1u, s2 = 0u;
+        for (uint8_t b : raw) {
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        const uint32_t adler = (s2 << 16u) | s1;
+        zbuf.push_back(static_cast<uint8_t>((adler >> 24u) & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>((adler >> 16u) & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>((adler >> 8u) & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>(adler & 0xFFu));
+        write_chunk("IDAT", zbuf.data(), zbuf.size());
+        write_chunk("IEND", nullptr, 0u);
+        proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+        if (!png.empty() &&
+            h->vtable->create_byte_array(h, png.data(), png.size(), &arr, out_err) ==
+                PROSCENIA_SCRIPT_OK &&
+            out_res) {
+            out_res->as.obj = arr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto image_conversion_load_image = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                           const proscenia_value_t* argv, proscenia_value_t* out_res,
                                           proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -4618,6 +4728,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.SystemInfo::UsesReversedZBuffer", app_get_is_editor},
         {"UnityEngine.SystemInfo::HasHiddenSurfaceRemovalOnGPU", app_get_is_editor},
         {"UnityEngine.ImageConversion::LoadImage", image_conversion_load_image},
+        {"UnityEngine.ImageConversion::LoadImage_Injected", image_conversion_load_image},
+        {"UnityEngine.ImageConversion::EncodeToPNG", image_conversion_encode_png},
+        {"UnityEngine.ImageConversion::EncodeToPNG_Injected", image_conversion_encode_png},
         {"UnityEngine.DebugLogHandler::Internal_Log_Injected", debug_internal_log},
         {"UnityEngine.DebugLogHandler::Internal_LogException", debug_internal_log_exception},
         {"UnityEngine.DebugLogHandler::Internal_LogException_Injected",
@@ -4696,6 +4809,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Burst.LowLevel.BurstCompilerService::get_IsInitialized", rt_false},
         {"Unity.Burst.LowLevel.BurstCompilerService::LoadAdditionalLibrary", rt_false},
         {"UnityEngine.MonoBehaviour::InvokeDelayed", tr_noop},
+        {"UnityEngine.MonoBehaviour::Internal_CancelInvokeAll", tr_noop},
+        {"UnityEngine.MonoBehaviour::Internal_CancelInvokeAll_Injected", tr_noop},
+        {"UnityEngine.MonoBehaviour::CancelInvoke", tr_noop},
+        {"UnityEngine.MonoBehaviour::Internal_IsInvokingAll", rt_false},
+        {"UnityEngine.MonoBehaviour::IsInvoking", rt_false},
         {"UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected", tr_noop},
         {"UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll", resources_find_all},
         {"UnityEngine.JsonUtility::FromJsonInternal", json_from_internal},

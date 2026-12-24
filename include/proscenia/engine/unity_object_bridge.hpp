@@ -379,6 +379,8 @@ public:
     using ImageDecodeCallback = std::function<bool(const uint8_t* raw_data, size_t raw_len,
                                                    uint32_t& out_w, uint32_t& out_h,
                                                    std::vector<uint8_t>& out_rgba)>;
+    using ScreenReadbackCallback =
+        std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
@@ -390,6 +392,9 @@ public:
     [[nodiscard]] int32_t fullscreen_mode() const noexcept { return fullscreen_mode_; }
     void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
     void set_image_decode_callback(ImageDecodeCallback cb) { image_decode_cb_ = std::move(cb); }
+    void set_screen_readback_callback(ScreenReadbackCallback cb) {
+        screen_readback_cb_ = std::move(cb);
+    }
 
 private:
     struct RectTransformHelper;
@@ -654,6 +659,7 @@ private:
     ScreenModeCallback screen_mode_cb_;
     TextureBoundCallback texture_bound_cb_;
     ImageDecodeCallback image_decode_cb_;
+    ScreenReadbackCallback screen_readback_cb_;
     std::unordered_map<std::string, int32_t> prefs_int_;
     std::unordered_map<std::string, float> prefs_float_;
     std::unordered_map<std::string, std::string> prefs_str_;
