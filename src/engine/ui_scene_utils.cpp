@@ -416,6 +416,12 @@ float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, 
 float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept {
     if (canvas_go) {
         for (const auto* c : canvas_go->components) {
+            if (c && c->class_id == 223 && c->canvas_ref_ppu_set &&
+                c->canvas_ref_pixels_per_unit > 0.0f) {
+                return c->canvas_ref_pixels_per_unit;
+            }
+        }
+        for (const auto* c : canvas_go->components) {
             if (c && c->class_id == 114 && c->enabled && c->canvas_ref_pixels_per_unit > 0.0f) {
                 return c->canvas_ref_pixels_per_unit;
             }

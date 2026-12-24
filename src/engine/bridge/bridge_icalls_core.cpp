@@ -4123,11 +4123,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+#if defined(__ANDROID__)
             const bool active =
                 self && (self->input_.mouse_held[0] || self->input_.mouse_down[0] ||
                          self->input_.mouse_up[0]);
-            out_res->kind = PROSCENIA_VAL_I32;
             out_res->as.i32 = active ? 1 : 0;
+#else
+            (void)self;
+            out_res->as.i32 = 0;
+#endif
         }
         return PROSCENIA_SCRIPT_OK;
     };

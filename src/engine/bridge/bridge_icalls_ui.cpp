@@ -685,12 +685,32 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = 1.0f; }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto canvas_hundred_f32 = [](void*, proscenia_script_host_t*, uint32_t,
-                                 const proscenia_value_t*, proscenia_value_t* out_res,
+    auto canvas_get_ref_ppu = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        float ppu = 100.0f;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                ppu = nat->canvas_ref_ppu_set ? nat->canvas_ref_pixels_per_unit
+                                              : compute_canvas_ref_ppu(nat->owner_go);
+            }
+        }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_F32;
-            out_res->as.f32 = 100.0f;
+            out_res->as.f32 = ppu > 0.0f ? ppu : 100.0f;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_ref_ppu = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_F32 && argv[1].as.f32 > 0.0f) {
+            if (auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                nat->canvas_ref_pixels_per_unit = argv[1].as.f32;
+                nat->canvas_ref_ppu_set = true;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -988,10 +1008,10 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_one_f32},
         {"UnityEngine.Canvas::set_scaleFactor", tr_noop},
         {"UnityEngine.Canvas::set_scaleFactor_Injected", tr_noop},
-        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_hundred_f32},
-        {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_hundred_f32},
-        {"UnityEngine.Canvas::set_referencePixelsPerUnit", tr_noop},
-        {"UnityEngine.Canvas::set_referencePixelsPerUnit_Injected", tr_noop},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_get_ref_ppu},
+        {"UnityEngine.Canvas::get_referencePixelsPerUnit_Injected", canvas_get_ref_ppu},
+        {"UnityEngine.Canvas::set_referencePixelsPerUnit", canvas_set_ref_ppu},
+        {"UnityEngine.Canvas::set_referencePixelsPerUnit_Injected", canvas_set_ref_ppu},
         {"UnityEngine.Canvas::get_isRootCanvas", canvas_get_is_root},
         {"UnityEngine.Canvas::get_isRootCanvas_Injected", canvas_get_is_root},
         {"UnityEngine.Canvas::get_rootCanvas", canvas_get_root},

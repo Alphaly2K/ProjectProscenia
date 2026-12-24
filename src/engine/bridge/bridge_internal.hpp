@@ -15,6 +15,7 @@
 namespace proscenia {
 
 float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, float vh) noexcept;
+float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept;
 
 struct IcallBindingList {
     struct Entry {
