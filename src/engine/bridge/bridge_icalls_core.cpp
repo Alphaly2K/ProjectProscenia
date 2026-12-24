@@ -919,6 +919,81 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto app_get_console_log_path_str = [](void* ud, proscenia_script_host_t* h, uint32_t,
+                                           const proscenia_value_t*, proscenia_value_t* out_res,
+                                           proscenia_error_buf_t* out_err)
+        -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->console_log_path_utf16_ : std::u16string{},
+                                      out_res, out_err);
+    };
+    auto app_get_console_log_path = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t*,
+                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = self->console_log_path_utf16_.data();
+            span->length = static_cast<int32_t>(self->console_log_path_utf16_.size());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto app_get_company_name_str = [](void* ud, proscenia_script_host_t* h, uint32_t,
+                                       const proscenia_value_t*, proscenia_value_t* out_res,
+                                       proscenia_error_buf_t* out_err)
+        -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->app_company_utf16_ : std::u16string{},
+                                      out_res, out_err);
+    };
+    auto app_get_company_name = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t*,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = self->app_company_utf16_.data();
+            span->length = static_cast<int32_t>(self->app_company_utf16_.size());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto app_get_product_name_str = [](void* ud, proscenia_script_host_t* h, uint32_t,
+                                       const proscenia_value_t*, proscenia_value_t* out_res,
+                                       proscenia_error_buf_t* out_err)
+        -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->app_product_utf16_ : std::u16string{},
+                                      out_res, out_err);
+    };
+    auto app_get_product_name = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t*,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = self->app_product_utf16_.data();
+            span->length = static_cast<int32_t>(self->app_product_utf16_.size());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto app_get_version_str = [](void* ud, proscenia_script_host_t* h, uint32_t,
+                                  const proscenia_value_t*, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        return return_managed_u16_str(h, self ? self->app_version_utf16_ : std::u16string{},
+                                      out_res, out_err);
+    };
+    auto app_get_version = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            auto* span = static_cast<ManagedSpanWrapper*>(argv[0].as.ptr);
+            span->begin = self->app_version_utf16_.data();
+            span->length = static_cast<int32_t>(self->app_version_utf16_.size());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto app_get_system_language = [](void*, proscenia_script_host_t*, uint32_t,
                                       const proscenia_value_t*, proscenia_value_t* out_res,
                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -4834,6 +4909,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Application::get_persistentDataPath_Injected", app_get_persistent_path},
         {"UnityEngine.Application::get_temporaryCachePath", app_get_temp_path_str},
         {"UnityEngine.Application::get_temporaryCachePath_Injected", app_get_temp_path},
+        {"UnityEngine.Application::get_consoleLogPath", app_get_console_log_path_str},
+        {"UnityEngine.Application::get_consoleLogPath_Injected", app_get_console_log_path},
+        {"UnityEngine.Application::get_companyName", app_get_company_name_str},
+        {"UnityEngine.Application::get_companyName_Injected", app_get_company_name},
+        {"UnityEngine.Application::get_productName", app_get_product_name_str},
+        {"UnityEngine.Application::get_productName_Injected", app_get_product_name},
+        {"UnityEngine.Application::get_version", app_get_version_str},
+        {"UnityEngine.Application::get_version_Injected", app_get_version},
         {"UnityEngine.Bindings.BindingsAllocator::Free", bindings_free},
         {"UnityEngine.TextAsset::get_bytes_Injected", text_get_bytes},
         {"UnityEngine.TextAsset::GetDataPtr_Injected", text_data_ptr},

@@ -137,11 +137,12 @@ std::unordered_map<uint32_t, std::vector<uint8_t>> load_vorbis_headers(const std
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "Usage: proscenia_player_sdl <unity-game-dir> <bcl_dir> "
+                     "Usage: proscenia_player <unity-game-dir> <bcl_dir> "
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
-                     "[--vorbis-headers=<dir>] [--width=1280] [--height=720] [--renderer=sdl_gpu|metal] "
-                     "[--diag-ui] [--diag-go=FRAME:NAME] [--invoke-beh=Type:Method] "
-                     "[--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
+                     "[--vorbis-headers=<dir>] [--persistent-dir=<dir>] [--cache-dir=<dir>] "
+                     "[--log-path=<file>] [--width=1280] [--height=720] "
+                     "[--renderer=sdl_gpu|metal] [--diag-ui] [--diag-go=FRAME:NAME] "
+                     "[--invoke-beh=Type:Method] [--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
                      "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>]\n");
         return 2;
@@ -159,6 +160,9 @@ int main(int argc, char** argv) {
     int min_loading_ms = 600;
     bool explicit_min_loading = false;
     std::string vorbis_dir;
+    std::string persistent_dir_arg;
+    std::string cache_dir_arg;
+    std::string log_path_arg;
     std::string wire_dylib;
     std::string wire_dll_dir;
     struct WireMapArg {
@@ -214,6 +218,12 @@ int main(int argc, char** argv) {
             explicit_min_loading = true;
         } else if (arg.starts_with("--vorbis-headers=")) {
             vorbis_dir = parse_str_flag(arg, "--vorbis-headers=");
+        } else if (arg.starts_with("--persistent-dir=")) {
+            persistent_dir_arg = parse_str_flag(arg, "--persistent-dir=");
+        } else if (arg.starts_with("--cache-dir=")) {
+            cache_dir_arg = parse_str_flag(arg, "--cache-dir=");
+        } else if (arg.starts_with("--log-path=")) {
+            log_path_arg = parse_str_flag(arg, "--log-path=");
         } else if (arg.starts_with("--wire-dllhost=")) {
             wire_dylib = parse_str_flag(arg, "--wire-dllhost=");
         } else if (arg.starts_with("--wire-dll-dir=")) {
@@ -329,6 +339,10 @@ int main(int argc, char** argv) {
     const proscenia_vm_assembly_t asm_mscorlib = load_asm("mscorlib");
 
     proscenia::UnityObjectBridge obj_bridge;
+    obj_bridge.set_app_identity(app_info.company, app_info.product);
+    if (!persistent_dir_arg.empty() || !cache_dir_arg.empty() || !log_path_arg.empty()) {
+        obj_bridge.set_storage_dirs(persistent_dir_arg, cache_dir_arg, log_path_arg);
+    }
     obj_bridge.set_screen_size(static_cast<int32_t>(win_w), static_cast<int32_t>(win_h));
     if (auto br = obj_bridge.register_icalls(host, &assets, asm_core); !br) {
         std::fprintf(stderr, "error: UnityObjectBridge failed: %s\n", br.error().message.c_str());
@@ -336,6 +350,14 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
+    std::printf("[PATHS] company=\"%s\" product=\"%s\" data=\"%s\" streaming=\"%s\" "
+                "persistent=\"%s\" cache=\"%s\" log=\"%s\"\n",
+                obj_bridge.app_company_utf8().c_str(), obj_bridge.app_product_utf8().c_str(),
+                obj_bridge.data_path_utf8().c_str(),
+                obj_bridge.streaming_assets_path_utf8().c_str(),
+                obj_bridge.persistent_data_path_utf8().c_str(),
+                obj_bridge.temporary_cache_path_utf8().c_str(),
+                obj_bridge.console_log_path_utf8().c_str());
 
     // 3. Initialize SDL3 window, input subsystem, and cross-platform RenderBackend.
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {

@@ -293,11 +293,49 @@ public:
         screen_width_ = width > 0 ? width : 1280;
         screen_height_ = height > 0 ? height : 720;
     }
-    // Optional app-private paths for Application.persistentDataPath / temporaryCachePath.
-    // Must be called before register_icalls() to avoid falling back to temp_directory_path().
-    void set_storage_dirs(std::string persistent_dir_utf8, std::string cache_dir_utf8) {
+    // Optional app identity (from app.info) used for default Unity storage paths and
+    // Application.{companyName,productName,version}. Must be called before register_icalls().
+    void set_app_identity(std::string company_utf8, std::string product_utf8,
+                          std::string version_utf8 = {}) {
+        app_company_utf8_ = std::move(company_utf8);
+        app_product_utf8_ = std::move(product_utf8);
+        app_version_utf8_ = std::move(version_utf8);
+    }
+    // Optional app-private paths for Application.{persistentDataPath,temporaryCachePath,
+    // consoleLogPath}. Must be called before register_icalls().
+    void set_storage_dirs(std::string persistent_dir_utf8, std::string cache_dir_utf8,
+                          std::string log_path_utf8 = {}) {
         persistent_dir_override_ = std::move(persistent_dir_utf8);
         cache_dir_override_ = std::move(cache_dir_utf8);
+        log_path_override_ = std::move(log_path_utf8);
+    }
+    struct DefaultStoragePaths {
+        std::string persistent_dir;
+        std::string cache_dir;
+        std::string console_log_path;
+    };
+    // Resolves Unity-documented per-OS storage paths without creating directories on disk.
+    [[nodiscard]] static DefaultStoragePaths resolve_default_storage_paths(
+        std::string_view company_utf8, std::string_view product_utf8,
+        std::string_view data_dir_utf8);
+    [[nodiscard]] const std::string& data_path_utf8() const noexcept { return data_path_utf8_; }
+    [[nodiscard]] const std::string& streaming_assets_path_utf8() const noexcept {
+        return streaming_assets_path_utf8_;
+    }
+    [[nodiscard]] const std::string& persistent_data_path_utf8() const noexcept {
+        return persistent_data_path_utf8_;
+    }
+    [[nodiscard]] const std::string& temporary_cache_path_utf8() const noexcept {
+        return temp_cache_path_utf8_;
+    }
+    [[nodiscard]] const std::string& console_log_path_utf8() const noexcept {
+        return console_log_path_utf8_;
+    }
+    [[nodiscard]] const std::string& app_company_utf8() const noexcept {
+        return app_company_utf8_;
+    }
+    [[nodiscard]] const std::string& app_product_utf8() const noexcept {
+        return app_product_utf8_;
     }
     // Generic legacy UnityEngine.Input state (mouse coordinates in Unity bottom-left pixels).
     void set_pointer_pos(float unity_x, float unity_y) noexcept {
@@ -612,12 +650,25 @@ private:
         material_ints_;
     std::unordered_map<std::string, proscenia_vm_assembly_t> assemblies_;
     std::unordered_map<std::string, proscenia_vm_class_t> classes_;
+    std::string app_company_utf8_;
+    std::string app_product_utf8_;
+    std::string app_version_utf8_;
+    std::string data_path_utf8_;
+    std::string streaming_assets_path_utf8_;
+    std::string persistent_data_path_utf8_;
+    std::string temp_cache_path_utf8_;
+    std::string console_log_path_utf8_;
+    std::u16string app_company_utf16_;
+    std::u16string app_product_utf16_;
+    std::u16string app_version_utf16_;
     std::u16string data_path_utf16_;
     std::u16string streaming_assets_path_utf16_;
     std::u16string persistent_data_path_utf16_;
     std::u16string temp_cache_path_utf16_;
+    std::u16string console_log_path_utf16_;
     std::string persistent_dir_override_;
     std::string cache_dir_override_;
+    std::string log_path_override_;
     struct PendingAsyncOp {
         NativeAssetObject* native = nullptr;
         proscenia_vm_gc_handle_t op_gc_handle = PROSCENIA_VM_HANDLE_NULL;

@@ -358,18 +358,27 @@ if(PROSCENIA_BUILD_TOOLS)
         proscenia_apply_warnings(proscenia_audio_smoke)
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND PROSCENIA_ENABLE_METAL
-       AND PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
+    if(TARGET proscenia_audio_sdl AND PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
         add_executable(proscenia_player
-            tools/proscenia_player/main.mm
+            tools/proscenia_player/main.cpp
             tools/proscenia_player/steamworks_dylib_provider.cpp)
+        target_include_directories(proscenia_player PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player)
         target_link_libraries(proscenia_player PRIVATE
-            proscenia_engine proscenia_backend_leanclr proscenia_render_metal
-            "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
-            "-framework CoreText" "-framework Foundation")
-        if(PROSCENIA_ENABLE_AVAUDIO)
-            target_link_libraries(proscenia_player PRIVATE proscenia_audio_av)
-            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_AVAUDIO=1)
+            proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl
+            proscenia_render_sdl_gpu SDL3::SDL3)
+        target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_SDL_GPU=1)
+        if(APPLE AND PROSCENIA_ENABLE_METAL)
+            target_sources(proscenia_player PRIVATE
+                tools/proscenia_player/apple_platform_media.mm)
+            target_link_libraries(proscenia_player PRIVATE
+                proscenia_render_metal
+                "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
+                "-framework CoreText" "-framework Foundation")
+            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_METAL=1)
+            set_source_files_properties(
+                tools/proscenia_player/apple_platform_media.mm
+                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         endif()
         if(PROSCENIA_STB_DIR)
             target_include_directories(proscenia_player SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
@@ -390,45 +399,7 @@ if(PROSCENIA_BUILD_TOOLS)
                 message(STATUS "Proscenia: enabling optional Ogg Opus decoder (${PROSCENIA_OPUS_LIBRARY})")
             endif()
         endif()
-        target_compile_options(proscenia_player PRIVATE -fobjc-arc)
         proscenia_apply_warnings(proscenia_player)
-    endif()
-
-    if(TARGET proscenia_audio_sdl AND PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
-        add_executable(proscenia_player_sdl
-            tools/proscenia_player_sdl/main.cpp
-            tools/proscenia_player/steamworks_dylib_provider.cpp)
-        target_include_directories(proscenia_player_sdl PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player_sdl)
-        target_link_libraries(proscenia_player_sdl PRIVATE
-            proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl
-            proscenia_render_sdl_gpu SDL3::SDL3)
-        target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_SDL_GPU=1)
-        if(APPLE AND PROSCENIA_ENABLE_METAL)
-            target_sources(proscenia_player_sdl PRIVATE
-                tools/proscenia_player_sdl/apple_platform_media.mm)
-            target_link_libraries(proscenia_player_sdl PRIVATE
-                proscenia_render_metal
-                "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
-                "-framework CoreText" "-framework Foundation")
-            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_METAL=1)
-            set_source_files_properties(
-                tools/proscenia_player_sdl/apple_platform_media.mm
-                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        endif()
-        if(PROSCENIA_STB_DIR)
-            target_include_directories(proscenia_player_sdl SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
-            target_link_libraries(proscenia_player_sdl PRIVATE proscenia_stb_vorbis)
-            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_STB_VORBIS=1)
-        endif()
-        if(PROSCENIA_ENABLE_OPUS AND PROSCENIA_OPUS_INCLUDE_DIR AND PROSCENIA_OPUS_LIBRARY)
-            target_sources(proscenia_player_sdl PRIVATE tools/proscenia_player/ogg_opus_decoder.cpp)
-            target_include_directories(proscenia_player_sdl SYSTEM PRIVATE ${PROSCENIA_OPUS_INCLUDE_DIR})
-            target_link_libraries(proscenia_player_sdl PRIVATE ${PROSCENIA_OPUS_LIBRARY})
-            target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_OPUS=1)
-        endif()
-        proscenia_apply_warnings(proscenia_player_sdl)
     endif()
 endif()
 

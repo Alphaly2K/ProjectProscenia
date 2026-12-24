@@ -5,6 +5,7 @@
 #include "proscenia/engine/unity_object_bridge.hpp"
 
 #include <cstring>
+#include <filesystem>
 
 namespace {
 
@@ -187,9 +188,29 @@ void register_script_abi_tests() {
         proscenia::Runtime runtime(host);
         PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
 
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_app_paths";
+        const auto test_persist = (test_storage_root / "persistent").string();
+        const auto test_cache = (test_storage_root / "cache").string();
+        const auto test_log = (test_storage_root / "logs" / "Player.log").string();
         proscenia::AssetDatabase assets(".");
         proscenia::UnityObjectBridge bridge;
+        bridge.set_app_identity("ProsceniaTestCo", "PathTestApp", "1.2.3");
+        bridge.set_storage_dirs(test_persist, test_cache, test_log);
         PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, PROSCENIA_VM_HANDLE_NULL).has_value());
+
+        const auto defaults = proscenia::UnityObjectBridge::resolve_default_storage_paths(
+            "Test/Co:Inc", "My*Game", "/tmp/MyGame_Data");
+        PROSCENIA_EXPECT(!defaults.persistent_dir.empty());
+        PROSCENIA_EXPECT(!defaults.cache_dir.empty());
+        PROSCENIA_EXPECT(!defaults.console_log_path.empty());
+        PROSCENIA_EXPECT(defaults.persistent_dir.find('\\') == std::string::npos);
+        PROSCENIA_EXPECT(defaults.persistent_dir.find("Test_Co_Inc") != std::string::npos ||
+                         defaults.persistent_dir.find("persistent") != std::string::npos);
+        PROSCENIA_EXPECT(defaults.persistent_dir.find("My_Game") != std::string::npos ||
+                         defaults.persistent_dir.find("Documents") != std::string::npos ||
+                         defaults.persistent_dir.find("persistent") != std::string::npos);
+        PROSCENIA_EXPECT(defaults.console_log_path.find("Player.log") != std::string::npos);
 
         // Verify Object::GetOffsetOfInstanceIDInCPlusPlusObject matches NativeAssetObject layout.
         proscenia_value_t off_res{};
@@ -262,6 +283,14 @@ void register_script_abi_tests() {
             const void* begin = nullptr;
             int32_t length = 0;
         } span{};
+        auto span_to_ascii = [](const SpanOut& sp) {
+            std::string out;
+            const auto* u16 = static_cast<const char16_t*>(sp.begin);
+            if (!u16 || sp.length <= 0) return out;
+            out.reserve(static_cast<size_t>(sp.length));
+            for (int32_t i = 0; i < sp.length; ++i) out.push_back(static_cast<char>(u16[i]));
+            return out;
+        };
         proscenia_value_t span_arg{};
         span_arg.kind = PROSCENIA_VAL_PTR;
         span_arg.as.ptr = &span;
@@ -269,6 +298,34 @@ void register_script_abi_tests() {
                           host, "UnityEngine.Application::get_persistentDataPath_Injected", 1,
                           &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
         PROSCENIA_EXPECT(span.begin != nullptr && span.length > 0);
+        PROSCENIA_EXPECT(span_to_ascii(span) == bridge.persistent_data_path_utf8());
+        span = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_temporaryCachePath_Injected", 1,
+                          &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(span_to_ascii(span) == bridge.temporary_cache_path_utf8());
+        span = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_consoleLogPath_Injected", 1,
+                          &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(span_to_ascii(span) == bridge.console_log_path_utf8());
+        span = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_companyName_Injected", 1,
+                          &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(span_to_ascii(span) == "ProsceniaTestCo");
+        span = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_productName_Injected", 1,
+                          &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(span_to_ascii(span) == "PathTestApp");
+        span = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                          host, "UnityEngine.Application::get_version_Injected", 1,
+                          &span_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(span_to_ascii(span) == "1.2.3");
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
 
         PROSCENIA_EXPECT(host->vtable->invoke_icall(
                           host, "UnityEngine.Bindings.BindingsAllocator::Free", 1, &span_arg,
@@ -450,9 +507,16 @@ void register_script_abi_tests() {
         PROSCENIA_EXPECT(arr_len == 2u);
 
         // Drive UnityObjectBridge's JsonUtility::FromJsonInternal through the pure C11 ABI.
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_app_paths";
         proscenia::AssetDatabase assets(".");
         proscenia::UnityObjectBridge bridge;
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
         PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, PROSCENIA_VM_HANDLE_NULL).has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
 
         const char* json =
             R"({"name":"proscenia","enabled":true,"count":42,"gain":1.5,"tags":["a","b","c"]})";
@@ -585,9 +649,16 @@ void register_script_abi_tests() {
         };
         host->vtable = &vt_copy;
 
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_app_paths";
         proscenia::AssetDatabase assets(".");
         proscenia::UnityObjectBridge bridge;
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
         PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
 
         proscenia_vm_object_t go_obj = 0;
         PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
@@ -886,9 +957,16 @@ void register_script_abi_tests() {
         };
         host->vtable = &vt_copy;
 
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_app_paths";
         proscenia::AssetDatabase assets(".");
         proscenia::UnityObjectBridge bridge;
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
         PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
 
         proscenia_vm_object_t go_obj = 0;
         PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
@@ -1160,9 +1238,16 @@ void register_script_abi_tests() {
                              },
                              nullptr, &m_sb) == PROSCENIA_SCRIPT_OK);
 
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_app_paths";
         proscenia::AssetDatabase assets("/tmp");
         proscenia::UnityObjectBridge bridge;
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
         PROSCENIA_EXPECT(static_cast<bool>(bridge.register_icalls(host, &assets, asm_core)));
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
 
         // Register a 440 Hz synthetic sine sample reader callback.
         int cb_calls = 0;
