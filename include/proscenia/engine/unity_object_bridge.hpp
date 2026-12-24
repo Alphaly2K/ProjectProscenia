@@ -108,6 +108,7 @@ struct NativeAssetObject {
     NativeAssetObject* canvas_world_camera = nullptr;
     int32_t canvas_sorting_order = 0;
     int32_t canvas_sorting_layer_id = 0;
+    std::u16string canvas_sorting_layer_name_utf16 = u"Default";
     int32_t canvas_additional_shader_channels = 0;
     bool canvas_override_sorting = false;
     int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize

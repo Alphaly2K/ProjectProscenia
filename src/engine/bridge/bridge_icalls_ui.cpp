@@ -139,6 +139,60 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto canvas_get_sorting_layer_name_str =
+        [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t* out_res, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        std::u16string name = u"Default";
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                if (!nat->canvas_sorting_layer_name_utf16.empty()) {
+                    name = nat->canvas_sorting_layer_name_utf16;
+                }
+            }
+        }
+        return return_managed_u16_str(h, name, out_res, out_err);
+    };
+    auto canvas_get_sorting_layer_name_injected =
+        [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2 || argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
+        if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+            span->begin = nat->canvas_sorting_layer_name_utf16.data();
+            span->length = static_cast<int32_t>(nat->canvas_sorting_layer_name_utf16.size());
+        } else {
+            static const std::u16string kDefault = u"Default";
+            span->begin = kDefault.data();
+            span->length = static_cast<int32_t>(kDefault.size());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_set_sorting_layer_name =
+        [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2) return PROSCENIA_SCRIPT_OK;
+        auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0]);
+        if (!nat) return PROSCENIA_SCRIPT_OK;
+        if (argv[1].kind == PROSCENIA_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
+            nat->canvas_sorting_layer_name_utf16 = utf8_to_utf16_basic(
+                std::string_view(argv[1].as.utf8.data, argv[1].as.utf8.length));
+        } else if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                nat->canvas_sorting_layer_name_utf16.assign(
+                    u16, u16 + static_cast<size_t>(span->length));
+            } else {
+                nat->canvas_sorting_layer_name_utf16 = u"Default";
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto canvas_get_additional_shader_channels = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                                     const proscenia_value_t* argv,
                                                     proscenia_value_t* out_res,
@@ -909,6 +963,11 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::get_sortingLayerID_Injected", canvas_get_sorting_layer_id},
         {"UnityEngine.Canvas::set_sortingLayerID", canvas_set_sorting_layer_id},
         {"UnityEngine.Canvas::set_sortingLayerID_Injected", canvas_set_sorting_layer_id},
+        {"UnityEngine.Canvas::get_sortingLayerName", canvas_get_sorting_layer_name_str},
+        {"UnityEngine.Canvas::get_sortingLayerName_Injected",
+         canvas_get_sorting_layer_name_injected},
+        {"UnityEngine.Canvas::set_sortingLayerName", canvas_set_sorting_layer_name},
+        {"UnityEngine.Canvas::set_sortingLayerName_Injected", canvas_set_sorting_layer_name},
         {"UnityEngine.Canvas::get_additionalShaderChannels", canvas_get_additional_shader_channels},
         {"UnityEngine.Canvas::get_additionalShaderChannels_Injected",
          canvas_get_additional_shader_channels},
