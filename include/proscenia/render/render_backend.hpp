@@ -112,6 +112,20 @@ public:
                                                   "readback_rgba8 not supported by backend");
     }
 
+    // Optional isolated offscreen RGBA8 pass (e.g. Camera.Render() -> RenderTexture) that does
+    // not touch the swapchain or main framebuffer. Call only outside begin_frame()/end_frame().
+    [[nodiscard]] virtual bool begin_offscreen_frame(uint32_t width, uint32_t height,
+                                                     const Color& clear) {
+        (void)width;
+        (void)height;
+        (void)clear;
+        return false;
+    }
+    [[nodiscard]] virtual bool end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) {
+        (void)out_rgba;
+        return false;
+    }
+
     virtual void shutdown() = 0;
 };
 

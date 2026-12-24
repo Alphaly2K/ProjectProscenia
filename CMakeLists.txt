@@ -248,6 +248,7 @@ if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
     add_library(proscenia_backend_leanclr STATIC
         src/script_backends/leanclr/leanclr_backend.cpp
         src/script_backends/leanclr/game_quirks_pinvoke.cpp
+        src/script_backends/leanclr/gdiplus_shim.cpp
         src/script_backends/leanclr/wire_dllhost_provider.cpp
     )
     target_include_directories(proscenia_backend_leanclr PUBLIC

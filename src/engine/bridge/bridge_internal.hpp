@@ -194,6 +194,31 @@ struct UnityObjectBridge::RectTransformHelper {
                 psz.y,
         };
     }
+
+    // Walks from the RectTransform root to node accumulating scaled (anchorRef + anchoredPosition)
+    // in Unity Y-up space centered at the root pivot.
+    static void calc_world_pivot(const UnityObjectBridge* self, const NativeAssetObject* node,
+                                 Vec2& out_pos, Vec2& out_scale) {
+        const NativeAssetObject* chain[32]{};
+        int n = 0;
+        for (const auto* cur = node; cur && cur->class_id == 224 && n < 32; cur = cur->parent) {
+            chain[n++] = cur;
+        }
+        Vec2 pos{0.0f, 0.0f};
+        Vec2 scale{1.0f, 1.0f};
+        for (int i = n - 1; i >= 0; --i) {
+            const auto* cur = chain[i];
+            if (cur->parent && cur->parent->class_id == 224) {
+                const Vec2 aref = calc_anchor_ref(self, cur);
+                pos.x += (aref.x + cur->anchored_position.x) * scale.x;
+                pos.y += (aref.y + cur->anchored_position.y) * scale.y;
+            }
+            scale.x *= cur->local_scale.x;
+            scale.y *= cur->local_scale.y;
+        }
+        out_pos = pos;
+        out_scale = scale;
+    }
 };
 
 } // namespace proscenia

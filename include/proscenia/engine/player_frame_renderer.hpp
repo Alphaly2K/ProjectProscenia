@@ -137,6 +137,12 @@ public:
                                   const PlayerFrameDiag& diag = {},
                                   const std::function<void()>& on_begin_scene_pass = {});
 
+    // Renders what `cam` sees (culled by `cam.cam_culling_mask`) into `target_rt.runtime_rgba`
+    // via RenderBackend's isolated offscreen pass. Never draws overlay/other-camera UI canvases.
+    [[nodiscard]] bool render_camera_to_rt(RenderBackend& backend, proscenia_script_host_t* host,
+                                           const NativeAssetObject& cam,
+                                           NativeAssetObject& target_rt, int frame_idx);
+
     void clear_cubism_caches();
     void destroy_gpu_resources(RenderBackend& backend);
 

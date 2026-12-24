@@ -41,6 +41,9 @@ public:
     void set_scissor_rect(const Rect* rect) override;
     void end_frame() override;
     [[nodiscard]] Result<std::vector<uint8_t>> readback_rgba8() override;
+    [[nodiscard]] bool begin_offscreen_frame(uint32_t width, uint32_t height,
+                                             const Color& clear) override;
+    [[nodiscard]] bool end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) override;
     void shutdown() override;
 
     // Requests that the next begin_frame()..end_frame() renders through the RGBA8 offscreen target

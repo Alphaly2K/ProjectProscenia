@@ -1884,4 +1884,212 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     return stats;
 }
 
+bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_script_host_t*,
+                                              const NativeAssetObject& cam,
+                                              NativeAssetObject& target_rt, int frame_idx) {
+    if (cam.class_id != 20 || target_rt.class_id != 84 || target_rt.rt_width <= 0 ||
+        target_rt.rt_height <= 0) {
+        return false;
+    }
+    const uint32_t rw = static_cast<uint32_t>(
+        std::clamp<int32_t>(target_rt.rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
+    const uint32_t rh = static_cast<uint32_t>(
+        std::clamp<int32_t>(target_rt.rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+    const float vw = static_cast<float>(rw);
+    const float vh = static_cast<float>(rh);
+    const uint32_t mask = static_cast<uint32_t>(cam.cam_culling_mask);
+
+    auto is_hierarchy_active = [](const NativeAssetObject* go) -> bool {
+        for (int depth = 0; go && depth < 64; ++depth) {
+            if (!go->active_self || go->is_prefab_template) return false;
+            go = (go->transform && go->transform->parent) ? go->transform->parent->owner_go
+                                                          : nullptr;
+        }
+        return true;
+    };
+
+    float cam_x = 0.0f, cam_y = 0.0f, dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
+    if (cam.owner_go) {
+        compute_world_trs_2d(cam.owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
+    }
+    const float ortho_size =
+        (cam.cam_ortho && cam.cam_ortho_size > 0.01f) ? cam.cam_ortho_size : 5.0f;
+
+    struct RtMeshItem {
+        const NativeAssetObject* mr = nullptr;
+        const UnityObjectBridge::NativeMeshData* md = nullptr;
+        const NativeAssetObject* tex = nullptr;
+        const GpuTextureEntry* te = nullptr;
+        Mat4d world{};
+        float opacity = 1.0f;
+        int32_t sort_order = 0;
+        Color color{1.0f, 1.0f, 1.0f, 1.0f};
+        Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
+        Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
+        BlendMode blend = BlendMode::Alpha;
+    };
+    std::vector<RtMeshItem> meshes;
+    for (const auto& up : bridge_.objects()) {
+        const auto* mr = up.get();
+        if (!mr || mr->class_id != 23 || !mr->renderer_enabled || !mr->owner_go ||
+            !is_hierarchy_active(mr->owner_go)) {
+            continue;
+        }
+        const uint32_t layer_bit = 1u << (static_cast<uint32_t>(mr->owner_go->layer) & 31u);
+        if ((mask & layer_bit) == 0u) continue;
+        const auto* mesh_nat = bridge_.find_mesh_filter_mesh(mr->owner_go);
+        if (!mesh_nat) continue;
+        const auto* md = bridge_.get_mesh_data(mesh_nat);
+        if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
+        const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
+        if (!tex || tex->class_id != 28) continue;
+        const auto* mat = bridge_.get_renderer_material(mr);
+        const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
+        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
+        const float opacity = bridge_.get_renderer_float(mr, "_Opacity").value_or(1.0f);
+        if (opacity <= 0.005f) continue;
+        const auto* te = ensure_gpu_texture_obj(backend, tex, -1, frame_idx);
+        if (!te) continue;
+        BlendMode blend = BlendMode::Alpha;
+        if (mlow.find("additive") != std::string::npos) blend = BlendMode::Additive;
+        else if (mlow.find("multiply") != std::string::npos) blend = BlendMode::Multiply;
+        else if (mlow.find("screen") != std::string::npos) blend = BlendMode::Screen;
+        meshes.push_back(RtMeshItem{
+            mr,
+            md,
+            tex,
+            te,
+            compute_world_mat4d(mr->owner_go),
+            opacity,
+            mr->sorting_order,
+            bridge_.get_renderer_color(mr, "_Color").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f}),
+            bridge_.get_renderer_color(mr, "_MultiplyColor").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f}),
+            bridge_.get_renderer_color(mr, "_ScreenColor").value_or(Color{0.0f, 0.0f, 0.0f, 0.0f}),
+            blend,
+        });
+    }
+    std::stable_sort(meshes.begin(), meshes.end(),
+                     [](const RtMeshItem& a, const RtMeshItem& b) {
+                         if (a.mr->sorting_layer_id != b.mr->sorting_layer_id) {
+                             return a.mr->sorting_layer_id < b.mr->sorting_layer_id;
+                         }
+                         if (a.sort_order != b.sort_order) {
+                             return a.sort_order < b.sort_order;
+                         }
+                         const double az = a.world.wz();
+                         const double bz = b.world.wz();
+                         if (std::fabs(az - bz) > 1e-9) return az > bz;
+                         return a.mr->instance_id < b.mr->instance_id;
+                     });
+
+    struct WorldSpriteItem {
+        const NativeAssetObject* sr = nullptr;
+        const GpuTextureEntry* te = nullptr;
+        float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+        float sx = 1.0f, sy = 1.0f, rot = 0.0f;
+    };
+    std::vector<WorldSpriteItem> sprites;
+    for (const auto& up : bridge_.objects()) {
+        const auto* sr = up.get();
+        if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
+            !is_hierarchy_active(sr->owner_go) || !sr->sr_sprite ||
+            sr->sr_sprite->class_id != 213 || sr->sr_color.a <= 0.01f) {
+            continue;
+        }
+        const uint32_t layer_bit = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
+        if ((mask & layer_bit) == 0u) continue;
+        const auto* sp = sr->sr_sprite;
+        const auto* te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+        if (!te) {
+            te = ensure_gpu_texture(backend, sp->sprite_tex_file_key, sp->sprite_tex_path_id, -1,
+                                    frame_idx);
+        }
+        if (!te) continue;
+        WorldSpriteItem item{};
+        item.sr = sr;
+        item.te = te;
+        compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy, item.rot);
+        sprites.push_back(item);
+    }
+    std::stable_sort(sprites.begin(), sprites.end(),
+                     [](const WorldSpriteItem& a, const WorldSpriteItem& b) {
+                         if (a.sr->sorting_layer_id != b.sr->sorting_layer_id) {
+                             return a.sr->sorting_layer_id < b.sr->sorting_layer_id;
+                         }
+                         if (a.sr->sorting_order != b.sr->sorting_order) {
+                             return a.sr->sorting_order < b.sr->sorting_order;
+                         }
+                         return a.wz > b.wz;
+                     });
+
+    // Draw only renderers matching this camera's cullingMask — never ScreenSpaceOverlay or
+    // other-camera UI canvases (e.g. a Save menu canvas on a different camera).
+    const Color clear_col =
+        (cam.cam_clear_flags == 1 || cam.cam_clear_flags == 2) ? cam.cam_bg_color
+                                                               : Color{0.0f, 0.0f, 0.0f, 1.0f};
+    if (!backend.begin_offscreen_frame(rw, rh, clear_col)) {
+        return false;
+    }
+
+    const float px_per_unit = vh / (2.0f * ortho_size);
+    for (const auto& wm : meshes) {
+        const size_t vc = wm.md->positions.size();
+        const bool has_uv = (wm.md->uvs.size() >= vc);
+        const bool has_col = (wm.md->colors.size() >= vc);
+        mesh_verts_.resize(vc);
+        for (size_t vi = 0; vi < vc; ++vi) {
+            const auto& p = wm.md->positions[vi];
+            double wx = 0.0, wy = 0.0, wz = 0.0;
+            wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+            const float sx = static_cast<float>(vw * 0.5 + (wx - cam_x) * px_per_unit);
+            const float sy = static_cast<float>(vh * 0.5 - (wy - cam_y) * px_per_unit);
+            const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
+            const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
+            const Color vc_col = has_col ? wm.md->colors[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+            mesh_verts_[vi] = Vertex2D{
+                sx, sy, u, v,
+                Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g, wm.color.b * vc_col.b,
+                      wm.color.a * vc_col.a * wm.opacity}};
+        }
+        Draw2DOptions opts{};
+        opts.blend = wm.blend;
+        opts.multiply_color = wm.multiply_color;
+        opts.screen_color = wm.screen_color;
+        opts.premultiplied_texture = false;
+        backend.draw_indexed_triangles_ex(wm.te->handle, mesh_verts_, wm.md->indices, opts);
+    }
+    for (const auto& ws : sprites) {
+        const auto* sp = ws.sr->sr_sprite;
+        const float ppu = sp->sprite_pixels_to_units > 0.0f ? sp->sprite_pixels_to_units : 100.0f;
+        const float sw_px = (sp->sprite_rect.width / ppu) * std::fabs(ws.sx) * px_per_unit;
+        const float sh_px = (sp->sprite_rect.height / ppu) * std::fabs(ws.sy) * px_per_unit;
+        const float cx = vw * 0.5f + (ws.wx - cam_x) * px_per_unit;
+        const float cy = vh * 0.5f - (ws.wy - cam_y) * px_per_unit;
+        const float qx = cx - sw_px * sp->sprite_pivot.x;
+        const float qy = cy - sh_px * (1.0f - sp->sprite_pivot.y);
+        Rect uv = sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width, ws.te->height);
+        if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
+            uv.x += uv.width;
+            uv.width = -uv.width;
+        }
+        if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
+            uv.y += uv.height;
+            uv.height = -uv.height;
+        }
+        backend.draw_quad(
+            QuadDrawCmd{ws.te->handle, Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+    }
+
+    std::vector<uint8_t> rgba;
+    if (!backend.end_offscreen_frame_readback(rgba)) {
+        return false;
+    }
+    target_rt.runtime_rgba = std::move(rgba);
+    target_rt.rt_width = static_cast<int32_t>(rw);
+    target_rt.rt_height = static_cast<int32_t>(rh);
+    target_rt.runtime_rgba_bottom_up = false;
+    ++target_rt.runtime_tex_gen;
+    return true;
+}
+
 } // namespace proscenia

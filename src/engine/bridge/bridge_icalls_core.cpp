@@ -1604,7 +1604,20 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         };
         NativeAssetObject* child = get_nat(argv[0]);
         NativeAssetObject* new_parent = get_nat(argv[1]);
+        // Unity Transform.SetParent(parent, worldPositionStays) and set_parent default to true.
+        const bool world_pos_stays =
+            (argc < 3) || (argv[2].kind != PROSCENIA_VAL_BOOL) || (argv[2].as.b != 0);
         if (child && child != new_parent) {
+            NativeAssetObject* old_parent = child->parent;
+            const bool adjust_rt = world_pos_stays && old_parent != new_parent &&
+                                   child->class_id == 224 && old_parent &&
+                                   old_parent->class_id == 224 && new_parent &&
+                                   new_parent->class_id == 224;
+            Vec2 old_world_pos{0.0f, 0.0f};
+            Vec2 old_world_scale{1.0f, 1.0f};
+            if (adjust_rt) {
+                RectTransformHelper::calc_world_pivot(self, child, old_world_pos, old_world_scale);
+            }
             if (child->parent) {
                 auto& siblings = child->parent->children;
                 siblings.erase(std::remove(siblings.begin(), siblings.end(), child), siblings.end());
@@ -1612,6 +1625,25 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             child->parent = new_parent;
             if (new_parent) {
                 new_parent->children.push_back(child);
+            }
+            if (adjust_rt) {
+                Vec2 new_parent_pos{0.0f, 0.0f};
+                Vec2 new_parent_scale{1.0f, 1.0f};
+                RectTransformHelper::calc_world_pivot(self, new_parent, new_parent_pos,
+                                                      new_parent_scale);
+                const float inv_sx =
+                    (std::fabs(new_parent_scale.x) > 1e-6f) ? (1.0f / new_parent_scale.x) : 1.0f;
+                const float inv_sy =
+                    (std::fabs(new_parent_scale.y) > 1e-6f) ? (1.0f / new_parent_scale.y) : 1.0f;
+                const Vec2 new_local{(old_world_pos.x - new_parent_pos.x) * inv_sx,
+                                     (old_world_pos.y - new_parent_pos.y) * inv_sy};
+                const Vec2 new_aref = RectTransformHelper::calc_anchor_ref(self, child);
+                child->local_position.x = new_local.x;
+                child->local_position.y = new_local.y;
+                child->anchored_position.x = new_local.x - new_aref.x;
+                child->anchored_position.y = new_local.y - new_aref.y;
+                child->local_scale.x = old_world_scale.x * inv_sx;
+                child->local_scale.y = old_world_scale.y * inv_sy;
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -1738,19 +1770,54 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
-                std::memcpy(&nat->local_position, argv[1].as.ptr, sizeof(Vec3));
+                Vec3 pos{};
+                std::memcpy(&pos, argv[1].as.ptr, sizeof(Vec3));
+                nat->local_position = pos;
+                if (nat->class_id == 224) {
+                    Vec2 parent_pos{0.0f, 0.0f};
+                    Vec2 parent_scale{1.0f, 1.0f};
+                    if (nat->parent && nat->parent->class_id == 224) {
+                        RectTransformHelper::calc_world_pivot(self, nat->parent, parent_pos,
+                                                              parent_scale);
+                    }
+                    const float inv_sx =
+                        (std::fabs(parent_scale.x) > 1e-6f) ? (1.0f / parent_scale.x) : 1.0f;
+                    const float inv_sy =
+                        (std::fabs(parent_scale.y) > 1e-6f) ? (1.0f / parent_scale.y) : 1.0f;
+                    const Vec2 new_local{(pos.x - parent_pos.x) * inv_sx,
+                                         (pos.y - parent_pos.y) * inv_sy};
+                    const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, nat);
+                    nat->local_position.x = new_local.x;
+                    nat->local_position.y = new_local.y;
+                    nat->anchored_position.x = new_local.x - aref.x;
+                    nat->anchored_position.y = new_local.y - aref.y;
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
     };
     auto tr_get_vec3 = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
-                          const proscenia_value_t* argv, proscenia_value_t*,
+                          const proscenia_value_t* argv, proscenia_value_t* out_res,
                           proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
-            const Vec3 pos = nat ? nat->local_position : Vec3::zero();
+        Vec3 pos = Vec3::zero();
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                pos = nat->local_position;
+                if (nat->class_id == 224) {
+                    Vec2 wp{0.0f, 0.0f};
+                    Vec2 ws{1.0f, 1.0f};
+                    RectTransformHelper::calc_world_pivot(self, nat, wp, ws);
+                    pos.x = wp.x;
+                    pos.y = wp.y;
+                }
+            }
+        }
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC3;
+            out_res->as.v3 = {pos.x, pos.y, pos.z};
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -4662,7 +4729,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Transform::set_localPosition_Injected", tr_set_local_pos},
         {"UnityEngine.Transform::get_localPosition_Injected", tr_get_local_pos},
         {"UnityEngine.Transform::set_position_Injected", tr_set_vec3},
-        {"UnityEngine.Transform::get_position", tr_noop},
+        {"UnityEngine.Transform::get_position", tr_get_vec3},
         {"UnityEngine.Transform::get_position_Injected", tr_get_vec3},
         {"UnityEngine.Transform::set_rotation_Injected", tr_set_quat},
         {"UnityEngine.Transform::get_rotation_Injected", tr_get_quat},

@@ -1,5 +1,6 @@
 #include "leanclr_backend.h"
 #include "game_quirks_pinvoke.hpp"
+#include "gdiplus_shim.hpp"
 #include "wire_dllhost_provider.hpp"
 #if defined(PROSCENIA_HAS_PURISM)
 #include "purism_pinvoke_bridge.h"
@@ -240,6 +241,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     const uint32_t total_argc = param_cnt + (is_static ? 0u : 1u);
     std::vector<proscenia_value_t> argv(total_argc);
     std::vector<std::string> temp_strings;
+    std::vector<std::vector<uint8_t>> temp_structs;
 
     size_t offset = 0;
     uint32_t out_idx = 0;
@@ -397,11 +399,13 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                             dst.as.i32 = v;
                             break;
                         }
-                        if (sz > 0u && sz <= 64u) {
-                            uint8_t scratch[64] = {};
-                            leanclr_get_argument(args, &offset, scratch, sz);
+                        if (sz > 0u && sz <= 256u) {
+                            // Keep the copied value-type payload alive for the icall duration.
+                            // Inner vector heap storage stays at a stable address across pushes.
+                            temp_structs.emplace_back(sz, 0u);
+                            leanclr_get_argument(args, &offset, temp_structs.back().data(), sz);
                             dst.kind = PROSCENIA_VAL_PTR;
-                            dst.as.ptr = nullptr;
+                            dst.as.ptr = temp_structs.back().data();
                             break;
                         }
                     }
@@ -771,6 +775,51 @@ void posix_kernel32_get_tz_info(LeanclrMethodPointer, const LeanclrMethodInfo*,
     }
 }
 
+void posix_kernel32_get_dynamic_tz_info(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                        const LeanclrStackObject* args, LeanclrStackObject* ret,
+                                        LeanclrException**) {
+    if (args) {
+        size_t off = 0;
+        void* tz_ptr = nullptr;
+        leanclr_get_argument(args, &off, &tz_ptr, sizeof(tz_ptr));
+        if (tz_ptr) {
+            // sizeof(TIME_DYNAMIC_ZONE_INFORMATION) == 432 bytes (zeroed = UTC, no DST).
+            std::memset(tz_ptr, 0, 432u);
+        }
+    }
+    if (ret) {
+        uint32_t tz_id = 0; // TIME_ZONE_ID_UNKNOWN
+        leanclr_set_return_value(ret, &tz_id, sizeof(tz_id));
+    }
+}
+
+void posix_advapi32_reg_not_found(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                  const LeanclrStackObject*, LeanclrStackObject* ret,
+                                  LeanclrException**) {
+    if (ret) {
+        int32_t rc = 2; // ERROR_FILE_NOT_FOUND (no Windows registry on POSIX)
+        leanclr_set_return_value(ret, &rc, sizeof(rc));
+    }
+}
+
+void posix_advapi32_reg_no_more_items(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                                      const LeanclrStackObject*, LeanclrStackObject* ret,
+                                      LeanclrException**) {
+    if (ret) {
+        int32_t rc = 259; // ERROR_NO_MORE_ITEMS
+        leanclr_set_return_value(ret, &rc, sizeof(rc));
+    }
+}
+
+void posix_advapi32_reg_ok(LeanclrMethodPointer, const LeanclrMethodInfo*,
+                           const LeanclrStackObject*, LeanclrStackObject* ret,
+                           LeanclrException**) {
+    if (ret) {
+        int32_t rc = 0; // ERROR_SUCCESS
+        leanclr_set_return_value(ret, &rc, sizeof(rc));
+    }
+}
+
 void posix_ntdll_no_more_files(LeanclrMethodPointer, const LeanclrMethodInfo*,
                                const LeanclrStackObject*, LeanclrStackObject* ret,
                                LeanclrException**) {
@@ -1068,6 +1117,24 @@ void register_posix_bcl_shims() {
         nullptr, posix_kernel32_get_tz_info);
     leanclr_register_pinvoke_func(
         "Interop/Kernel32::GetTimeZoneInformation", nullptr, posix_kernel32_get_tz_info);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::GetDynamicTimeZoneInformation("
+        "Interop/Kernel32/TIME_DYNAMIC_ZONE_INFORMATION&)",
+        nullptr, posix_kernel32_get_dynamic_tz_info);
+    leanclr_register_pinvoke_func(
+        "Interop/Kernel32::GetDynamicTimeZoneInformation", nullptr,
+        posix_kernel32_get_dynamic_tz_info);
+    // Registry queries fall back cleanly to UTC / empty settings on POSIX targets.
+    leanclr_register_pinvoke_func("Interop/Advapi32::RegOpenKeyEx", nullptr,
+                                  posix_advapi32_reg_not_found);
+    leanclr_register_pinvoke_func("Interop/Advapi32::RegQueryValueEx", nullptr,
+                                  posix_advapi32_reg_not_found);
+    leanclr_register_pinvoke_func("Interop/Advapi32::RegQueryInfoKey", nullptr,
+                                  posix_advapi32_reg_not_found);
+    leanclr_register_pinvoke_func("Interop/Advapi32::RegEnumKeyEx", nullptr,
+                                  posix_advapi32_reg_no_more_items);
+    leanclr_register_pinvoke_func("Interop/Advapi32::RegCloseKey", nullptr,
+                                  posix_advapi32_reg_ok);
     // Common Win32 window-state queries used by Windows Unity players (e.g. minimized check).
     leanclr_register_pinvoke_func("PlatformApi::IsIconic(System.IntPtr)", nullptr,
                                   posix_win32_return_zero_i32);
@@ -1526,6 +1593,7 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
 #endif
     proscenia_leanclr_register_game_quirks(g_host_image_decoder, &g_host_opus_ops);
     register_steamworks_pinvokes();
+    proscenia_leanclr_register_gdiplus_shim();
 #if defined(PROSCENIA_HAS_PURISM)
     proscenia_leanclr_register_purism_pinvokes();
 #endif

@@ -374,6 +374,25 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto gfx_tex_format = [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+                             proscenia_value_t* out_res,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        // Public UnityEngine.TextureFormat -> GraphicsFormat subset:
+        //   RGB24=3 -> R8G8B8_SRGB(3)/R8G8B8_UNorm(7), RGBAHalf=17 -> R16G16B16A16_SFloat(48),
+        //   RGBA32=4/ARGB32=5/BGRA32=14/default -> R8G8B8A8_SRGB(4)/R8G8B8A8_UNorm(8).
+        const int32_t tex_fmt =
+            (argc >= 1 && (argv[0].kind == PROSCENIA_VAL_I32 || argv[0].kind == PROSCENIA_VAL_U32))
+                ? argv[0].as.i32
+                : 0;
+        const bool is_srgb = (argc >= 2 && argv[1].kind == PROSCENIA_VAL_BOOL && argv[1].as.b != 0);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            if (tex_fmt == 3) out_res->as.i32 = is_srgb ? 3 : 7;
+            else if (tex_fmt == 17) out_res->as.i32 = 48;
+            else out_res->as.i32 = is_srgb ? 4 : 8;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto gfx_depth_from_bits = [](void*, proscenia_script_host_t*, uint32_t argc,
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -698,11 +717,25 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         const int32_t dest_x = read_i32(argv[2]);
         const int32_t dest_y = read_i32(argv[3]);
+        const auto* active_rt =
+            self->active_rt_ptr_ ? self->find_native(self->active_rt_ptr_) : nullptr;
         uint32_t fw = 0u, fh = 0u;
         std::vector<uint8_t> frame_rgba;
-        if (!self->screen_readback_cb_(fw, fh, frame_rgba) || fw == 0u || fh == 0u ||
-            frame_rgba.size() < static_cast<size_t>(fw) * static_cast<size_t>(fh) * 4u) {
-            return PROSCENIA_SCRIPT_OK;
+        const uint8_t* src_rgba = nullptr;
+        if (active_rt && !active_rt->runtime_rgba.empty() && active_rt->rt_width > 0 &&
+            active_rt->rt_height > 0 &&
+            active_rt->runtime_rgba.size() >=
+                static_cast<size_t>(active_rt->rt_width) *
+                    static_cast<size_t>(active_rt->rt_height) * 4u) {
+            fw = static_cast<uint32_t>(active_rt->rt_width);
+            fh = static_cast<uint32_t>(active_rt->rt_height);
+            src_rgba = active_rt->runtime_rgba.data();
+        } else {
+            if (!self->screen_readback_cb_(fw, fh, frame_rgba) || fw == 0u || fh == 0u ||
+                frame_rgba.size() < static_cast<size_t>(fw) * static_cast<size_t>(fh) * 4u) {
+                return PROSCENIA_SCRIPT_OK;
+            }
+            src_rgba = frame_rgba.data();
         }
         const int32_t tw = tex->rt_width;
         const int32_t th = tex->rt_height;
@@ -711,8 +744,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             tex->runtime_rgba.assign(expected, 0u);
             tex->runtime_rgba_bottom_up = false;
         }
-        const float sw = static_cast<float>(self->screen_width_ > 0 ? self->screen_width_ : int32_t(fw));
-        const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : int32_t(fh));
+        // When reading back from an active RenderTexture, map its logical dimensions to the
+        // full framebuffer rather than cropping to the bottom-left corner on high-DPI displays.
+        const float sw = static_cast<float>(
+            (active_rt && active_rt->rt_width > 0)
+                ? active_rt->rt_width
+                : (self->screen_width_ > 0 ? self->screen_width_ : int32_t(fw)));
+        const float sh = static_cast<float>(
+            (active_rt && active_rt->rt_height > 0)
+                ? active_rt->rt_height
+                : (self->screen_height_ > 0 ? self->screen_height_ : int32_t(fh)));
         const float scale_x = static_cast<float>(fw) / sw;
         const float scale_y = static_cast<float>(fh) / sh;
         const int32_t copy_w = std::clamp(static_cast<int32_t>(std::lround(sr[2])), 0, tw - std::max(0, dest_x));
@@ -743,7 +784,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                     (static_cast<size_t>(dst_row) * static_cast<size_t>(tw) +
                      static_cast<size_t>(unity_dst_x)) *
                     4u;
-                std::memcpy(tex->runtime_rgba.data() + doff, frame_rgba.data() + soff, 4u);
+                std::memcpy(tex->runtime_rgba.data() + doff, src_rgba + soff, 4u);
             }
         }
         ++tex->runtime_tex_gen;
@@ -1187,6 +1228,59 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto tex2d_get_raw_texture_data = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                         proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->create_byte_array || argc < 1) return PROSCENIA_SCRIPT_OK;
+        auto* tex = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        if (!tex || tex->rt_width <= 0 || tex->rt_height <= 0) return PROSCENIA_SCRIPT_OK;
+        const size_t w = static_cast<size_t>(tex->rt_width);
+        const size_t ht = static_cast<size_t>(tex->rt_height);
+        const size_t row_bytes = w * 4u;
+        const size_t sz = row_bytes * ht;
+        if (tex->runtime_rgba.size() != sz) {
+            tex->runtime_rgba.assign(sz, 0u);
+        }
+        // Unity Texture2D.GetRawTextureData returns bottom-to-top rows matching the texture format.
+        std::vector<uint8_t> out_bytes;
+        const uint8_t* src = tex->runtime_rgba.data();
+        size_t out_sz = sz;
+        if (tex->runtime_rgb24) {
+            const size_t rgb_row = w * 3u;
+            out_sz = rgb_row * ht;
+            out_bytes.resize(out_sz);
+            for (size_t y = 0; y < ht; ++y) {
+                const size_t src_y = tex->runtime_rgba_bottom_up ? y : (ht - 1u - y);
+                const uint8_t* sr = tex->runtime_rgba.data() + src_y * row_bytes;
+                uint8_t* dr = out_bytes.data() + y * rgb_row;
+                for (size_t x = 0; x < w; ++x) {
+                    dr[x * 3u + 0u] = sr[x * 4u + 0u];
+                    dr[x * 3u + 1u] = sr[x * 4u + 1u];
+                    dr[x * 3u + 2u] = sr[x * 4u + 2u];
+                }
+            }
+            src = out_bytes.data();
+        } else if (!tex->runtime_rgba_bottom_up) {
+            out_bytes.resize(sz);
+            for (size_t y = 0; y < ht; ++y) {
+                std::memcpy(out_bytes.data() + y * row_bytes,
+                            tex->runtime_rgba.data() + (ht - 1u - y) * row_bytes, row_bytes);
+            }
+            src = out_bytes.data();
+        }
+        proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+        if (out_res &&
+            h->vtable->create_byte_array(h, src, out_sz, &arr, out_err) == PROSCENIA_SCRIPT_OK) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = arr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto tex2d_resize_impl = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -1221,6 +1315,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             if (nat) {
                 nat->rt_width = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 4;
                 nat->rt_height = (argv[2].kind == PROSCENIA_VAL_I32) ? argv[2].as.i32 : 4;
+                // Unity 2018.2 Internal_CreateImpl(mono, w, h, GraphicsFormat, flags, nativeTex);
+                // Unity 2019+ inserts mipCount at index 3.
+                const uint32_t fmt_idx = (argc >= 7u) ? 4u : 3u;
+                if (argc > fmt_idx &&
+                    (argv[fmt_idx].kind == PROSCENIA_VAL_I32 ||
+                     argv[fmt_idx].kind == PROSCENIA_VAL_U32)) {
+                    const int32_t gfx_fmt = argv[fmt_idx].as.i32;
+                    // Public GraphicsFormat values: R8G8B8_SRGB=3, R8G8B8_UNorm=7.
+                    nat->runtime_rgb24 = (gfx_fmt == 3 || gfx_fmt == 7);
+                }
             }
         }
         if (out_res) {
@@ -2812,6 +2916,57 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         return PROSCENIA_SCRIPT_OK;
     };
 
+    auto rt_get_active = [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+                            proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || !h->vtable->resolve_handle || !self->active_rt_ptr_ || !out_res) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        if (const auto* rt = self->find_native(self->active_rt_ptr_);
+            rt && rt->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, rt->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_set_active = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t*,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h) return PROSCENIA_SCRIPT_OK;
+        self->active_rt_ptr_ = (argc >= 1) ? extract_native_ptr(h, argv[0]) : nullptr;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_release_temp = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1 && self->active_rt_ptr_ &&
+            extract_native_ptr(h, argv[0]) == self->active_rt_ptr_) {
+            self->active_rt_ptr_ = nullptr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cam_render = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                         const proscenia_value_t* argv, proscenia_value_t*,
+                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        auto* cam = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        if (cam && cam->cam_target_texture && cam->cam_target_texture->class_id == 84 &&
+            cam->cam_target_texture->rt_width > 0 && cam->cam_target_texture->rt_height > 0 &&
+            self->camera_render_cb_) {
+            (void)self->camera_render_cb_(*cam, *cam->cam_target_texture);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.Camera::set_depth", cam_set_depth},
         {"UnityEngine.Camera::set_depth_Injected", cam_set_depth},
@@ -2851,7 +3006,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::set_allowMSAA_Injected", cam_set_f32},
         {"UnityEngine.Camera::set_useOcclusionCulling", cam_set_f32},
         {"UnityEngine.Camera::set_useOcclusionCulling_Injected", cam_set_f32},
-        {"UnityEngine.Camera::Render", tr_noop},
+        {"UnityEngine.Camera::Render", cam_render},
         {"UnityEngine.Camera::get_targetTexture", cam_get_target_tex_obj},
         {"UnityEngine.Camera::get_targetTexture_Injected", null_ptr},
         {"UnityEngine.Camera::set_targetTexture", cam_set_target_tex},
@@ -2921,7 +3076,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal",
          font_engine_unsupported},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_TextureFormat",
-         gfx_rt_format},
+         gfx_tex_format},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat",
          gfx_rt_format},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetDepthStencilFormatFromBitsLegacy_Native",
@@ -2944,8 +3099,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.RenderTexture::GetTemporary_Internal", rt_get_temporary_obj},
         {"UnityEngine.RenderTexture::INTERNAL_CALL_GetTemporary_Internal", rt_get_temporary_obj},
         {"UnityEngine.RenderTexture::GetTemporary_Internal_Injected", rt_get_temporary_inj},
-        {"UnityEngine.RenderTexture::ReleaseTemporary", rt_noop},
-        {"UnityEngine.RenderTexture::ReleaseTemporary_Injected", rt_noop},
+        {"UnityEngine.RenderTexture::ReleaseTemporary", rt_release_temp},
+        {"UnityEngine.RenderTexture::ReleaseTemporary_Injected", rt_release_temp},
         {"UnityEngine.RenderTexture::set_width", rt_set_width},
         {"UnityEngine.RenderTexture::set_width_Injected", rt_set_width},
         {"UnityEngine.RenderTexture::get_width", rt_get_width},
@@ -2985,8 +3140,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.RenderTexture::set_memorylessMode_Injected", rt_noop},
         {"UnityEngine.RenderTexture::set_vrUsage", rt_noop},
         {"UnityEngine.RenderTexture::set_vrUsage_Injected", rt_noop},
-        {"UnityEngine.RenderTexture::GetActive", null_obj},
-        {"UnityEngine.RenderTexture::SetActive", tr_noop},
+        {"UnityEngine.RenderTexture::GetActive", rt_get_active},
+        {"UnityEngine.RenderTexture::SetActive", rt_set_active},
         {"UnityEngine.RenderTexture::Create", rt_true},
         {"UnityEngine.RenderTexture::Create_Injected", rt_true},
         {"UnityEngine.RenderTexture::Release", rt_noop},
@@ -3049,6 +3204,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Texture::GetDataHeight_Injected", rt_get_height},
         {"UnityEngine.Texture2D::GetWritableImageData", tex2d_get_writable_image_data},
         {"UnityEngine.Texture2D::GetRawImageDataSize", tex2d_get_raw_image_data_size},
+        {"UnityEngine.Texture2D::GetRawTextureData", tex2d_get_raw_texture_data},
         {"UnityEngine.Texture2D::IsReadable", rt_true},
         {"UnityEngine.Texture2D::get_isReadable", rt_true},
         {"UnityEngine.Texture2D::get_isReadable_Injected", rt_true},

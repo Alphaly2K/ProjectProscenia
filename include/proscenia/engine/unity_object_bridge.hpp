@@ -57,6 +57,7 @@ struct NativeAssetObject {
     std::vector<uint8_t> runtime_rgba;
     uint32_t runtime_tex_gen = 0;
     bool runtime_rgba_bottom_up = false;
+    bool runtime_rgb24 = false;
     float cam_depth = 0.0f;
     float cam_fov = 60.0f;
     float cam_ortho_size = 5.0f;
@@ -383,6 +384,8 @@ public:
                                                    std::vector<uint8_t>& out_rgba)>;
     using ScreenReadbackCallback =
         std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba)>;
+    using CameraRenderCallback =
+        std::function<bool(const NativeAssetObject& camera, NativeAssetObject& target_rt)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
@@ -397,6 +400,7 @@ public:
     void set_screen_readback_callback(ScreenReadbackCallback cb) {
         screen_readback_cb_ = std::move(cb);
     }
+    void set_camera_render_callback(CameraRenderCallback cb) { camera_render_cb_ = std::move(cb); }
 
 private:
     struct RectTransformHelper;
@@ -662,11 +666,13 @@ private:
     TextureBoundCallback texture_bound_cb_;
     ImageDecodeCallback image_decode_cb_;
     ScreenReadbackCallback screen_readback_cb_;
+    CameraRenderCallback camera_render_cb_;
     std::unordered_map<std::string, int32_t> prefs_int_;
     std::unordered_map<std::string, float> prefs_float_;
     std::unordered_map<std::string, std::string> prefs_str_;
     int32_t screen_width_ = 1280;
     int32_t screen_height_ = 720;
+    void* active_rt_ptr_ = nullptr;
     int32_t fullscreen_mode_ = 3; // FullScreenMode.Windowed
     struct InputState {
         float mouse_x = 0.0f;

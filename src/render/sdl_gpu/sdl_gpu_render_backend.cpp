@@ -243,6 +243,11 @@ struct SdlGpuRenderBackend::Impl {
     SDL_GPUTexture* color_target = nullptr;
     uint32_t color_target_w = 0;
     uint32_t color_target_h = 0;
+    SDL_GPUTexture* offscreen_target = nullptr;
+    uint32_t offscreen_target_w = 0;
+    uint32_t offscreen_target_h = 0;
+    bool in_offscreen_frame = false;
+    std::vector<uint8_t>* offscreen_readback_out = nullptr;
 
     SDL_GPUBuffer* vtx_buf = nullptr;
     size_t vtx_cap_bytes = 0;
@@ -356,6 +361,29 @@ struct SdlGpuRenderBackend::Impl {
         color_target_w = w;
         color_target_h = h;
         color_target_valid = false;
+        return true;
+    }
+
+    bool ensure_offscreen_target(uint32_t w, uint32_t h) {
+        if (w == 0u || h == 0u) return false;
+        if (offscreen_target && offscreen_target_w == w && offscreen_target_h == h) return true;
+        if (offscreen_target) {
+            SDL_ReleaseGPUTexture(device, offscreen_target);
+            offscreen_target = nullptr;
+        }
+        SDL_GPUTextureCreateInfo ci{};
+        ci.type = SDL_GPU_TEXTURETYPE_2D;
+        ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ci.width = w;
+        ci.height = h;
+        ci.layer_count_or_depth = 1;
+        ci.num_levels = 1;
+        ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        offscreen_target = SDL_CreateGPUTexture(device, &ci);
+        if (!offscreen_target) return false;
+        offscreen_target_w = w;
+        offscreen_target_h = h;
         return true;
     }
 
@@ -748,6 +776,8 @@ void SdlGpuRenderBackend::begin_frame(const FrameClearParams& clear) {
     impl_->capturing_frame = impl_->capture_requested;
     impl_->capture_requested = false;
     impl_->in_frame = true;
+    impl_->in_offscreen_frame = false;
+    impl_->offscreen_readback_out = nullptr;
     impl_->in_render_target = false;
     impl_->target_is_r8 = false;
     impl_->target_w = impl_->width;
@@ -765,6 +795,50 @@ void SdlGpuRenderBackend::begin_frame(const FrameClearParams& clear) {
     main_pass.is_r8 = false;
     impl_->frame_passes.push_back(std::move(main_pass));
     impl_->active_pass_index = 0u;
+}
+
+bool SdlGpuRenderBackend::begin_offscreen_frame(uint32_t width, uint32_t height,
+                                                const Color& clear) {
+    if (!impl_ || !impl_->device || impl_->in_frame || width == 0u || height == 0u) return false;
+    if (!impl_->ensure_offscreen_target(width, height)) return false;
+    impl_->frame_verts.clear();
+    impl_->frame_indices.clear();
+    impl_->frame_passes.clear();
+    impl_->capturing_frame = false;
+    impl_->in_frame = true;
+    impl_->in_offscreen_frame = true;
+    impl_->offscreen_readback_out = nullptr;
+    impl_->in_render_target = false;
+    impl_->target_is_r8 = false;
+    impl_->target_w = width;
+    impl_->target_h = height;
+    impl_->has_custom_scissor = false;
+    impl_->scissor_empty = false;
+    impl_->cur_pass_has_scissor = false;
+
+    Impl::RecordedPass main_pass{};
+    main_pass.target_handle = kNullTextureHandle;
+    main_pass.clear_color = true;
+    main_pass.clear = clear;
+    main_pass.width = width;
+    main_pass.height = height;
+    main_pass.is_r8 = false;
+    impl_->frame_passes.push_back(std::move(main_pass));
+    impl_->active_pass_index = 0u;
+    return true;
+}
+
+bool SdlGpuRenderBackend::end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) {
+    out_rgba.clear();
+    if (!impl_ || !impl_->device || !impl_->in_frame || !impl_->in_offscreen_frame) return false;
+    impl_->offscreen_readback_out = &out_rgba;
+    end_frame();
+    impl_->offscreen_readback_out = nullptr;
+    impl_->in_offscreen_frame = false;
+    const size_t expected =
+        static_cast<size_t>(impl_->offscreen_target_w) *
+        static_cast<size_t>(impl_->offscreen_target_h) * 4u;
+    return expected > 0u && out_rgba.size() == expected;
 }
 
 bool SdlGpuRenderBackend::begin_render_target(TextureHandle target, bool clear_color,
@@ -959,10 +1033,11 @@ void SdlGpuRenderBackend::end_frame() {
         return;
     }
 
+    const bool is_offscreen = impl_->in_offscreen_frame;
     SDL_GPUTexture* swap_tex = nullptr;
-    Uint32 sw_w = impl_->width;
-    Uint32 sw_h = impl_->height;
-    if (impl_->window) {
+    Uint32 sw_w = is_offscreen ? impl_->offscreen_target_w : impl_->width;
+    Uint32 sw_h = is_offscreen ? impl_->offscreen_target_h : impl_->height;
+    if (!is_offscreen && impl_->window) {
         if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, impl_->window, &swap_tex, &sw_w, &sw_h)) {
             (void)SDL_CancelGPUCommandBuffer(cmd);
             impl_->flush_deferred_destroys();
@@ -975,14 +1050,21 @@ void SdlGpuRenderBackend::end_frame() {
         }
     }
 
-    // Always render main passes into the RGBA8 offscreen target so on-demand ReadPixels /
+    // Always render main passes into an RGBA8 offscreen target so on-demand ReadPixels /
     // capture_last_frame_rgba8() returns real pixels even while presenting to a window.
     const bool use_offscreen_main = true;
-    SDL_GPUTexture* main_tex = swap_tex;
+    SDL_GPUTexture* main_tex = is_offscreen ? impl_->offscreen_target : swap_tex;
     SDL_GPUTextureFormat main_fmt = impl_->swapchain_format;
     uint32_t main_w = sw_w;
     uint32_t main_h = sw_h;
-    if (use_offscreen_main) {
+    if (is_offscreen) {
+        if (!main_tex || main_w == 0u || main_h == 0u) {
+            (void)SDL_CancelGPUCommandBuffer(cmd);
+            impl_->flush_deferred_destroys();
+            return;
+        }
+        main_fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    } else if (use_offscreen_main) {
         if (!impl_->ensure_color_target(sw_w, sw_h)) {
             (void)SDL_CancelGPUCommandBuffer(cmd);
             impl_->flush_deferred_destroys();
@@ -1064,8 +1146,14 @@ void SdlGpuRenderBackend::end_frame() {
             SDL_BindGPUIndexBuffer(rp, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
 
             VsUniformsCpu vu{};
-            vu.viewport[0] = static_cast<float>(pass.target_handle == kNullTextureHandle ? impl_->width : pw);
-            vu.viewport[1] = static_cast<float>(pass.target_handle == kNullTextureHandle ? impl_->height : ph);
+            vu.viewport[0] =
+                static_cast<float>(pass.target_handle == kNullTextureHandle
+                                       ? (is_offscreen ? main_w : impl_->width)
+                                       : pw);
+            vu.viewport[1] =
+                static_cast<float>(pass.target_handle == kNullTextureHandle
+                                       ? (is_offscreen ? main_h : impl_->height)
+                                       : ph);
             SDL_PushGPUVertexUniformData(cmd, 0u, &vu, sizeof(vu));
 
             SDL_GPUGraphicsPipeline* active_pso = nullptr;
@@ -1117,7 +1205,7 @@ void SdlGpuRenderBackend::end_frame() {
         SDL_EndGPURenderPass(rp);
     }
 
-    if (use_offscreen_main && impl_->color_target) {
+    if (!is_offscreen && use_offscreen_main && impl_->color_target) {
         impl_->color_target_valid = true;
         if (impl_->window && swap_tex) {
             SDL_GPUBlitInfo blit{};
@@ -1133,13 +1221,17 @@ void SdlGpuRenderBackend::end_frame() {
         }
     }
 
-    if (impl_->capturing_frame && impl_->color_target) {
+    SDL_GPUTexture* readback_tex = is_offscreen ? impl_->offscreen_target : impl_->color_target;
+    const bool want_readback =
+        (is_offscreen && impl_->offscreen_readback_out && readback_tex) ||
+        (!is_offscreen && impl_->capturing_frame && readback_tex);
+    if (want_readback) {
         const size_t nbytes = static_cast<size_t>(main_w) * static_cast<size_t>(main_h) * 4u;
         if (impl_->ensure_download_buffer(nbytes)) {
             SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
             if (cp) {
                 SDL_GPUTextureRegion src{};
-                src.texture = impl_->color_target;
+                src.texture = readback_tex;
                 src.w = main_w;
                 src.h = main_h;
                 src.d = 1;
@@ -1157,10 +1249,15 @@ void SdlGpuRenderBackend::end_frame() {
                 SDL_ReleaseGPUFence(impl_->device, fence);
                 void* mapped = SDL_MapGPUTransferBuffer(impl_->device, impl_->download_buf, false);
                 if (mapped) {
-                    impl_->last_capture_rgba.resize(nbytes);
-                    std::memcpy(impl_->last_capture_rgba.data(), mapped, nbytes);
-                    impl_->last_capture_w = main_w;
-                    impl_->last_capture_h = main_h;
+                    if (is_offscreen && impl_->offscreen_readback_out) {
+                        impl_->offscreen_readback_out->resize(nbytes);
+                        std::memcpy(impl_->offscreen_readback_out->data(), mapped, nbytes);
+                    } else {
+                        impl_->last_capture_rgba.resize(nbytes);
+                        std::memcpy(impl_->last_capture_rgba.data(), mapped, nbytes);
+                        impl_->last_capture_w = main_w;
+                        impl_->last_capture_h = main_h;
+                    }
                     SDL_UnmapGPUTransferBuffer(impl_->device, impl_->download_buf);
                 }
             }
@@ -1171,7 +1268,7 @@ void SdlGpuRenderBackend::end_frame() {
         (void)SDL_SubmitGPUCommandBuffer(cmd);
     }
 
-    ++impl_->presented_frames;
+    if (!is_offscreen) ++impl_->presented_frames;
     impl_->flush_deferred_destroys();
 }
 
@@ -1252,6 +1349,10 @@ void SdlGpuRenderBackend::shutdown() {
         if (impl_->color_target) {
             SDL_ReleaseGPUTexture(impl_->device, impl_->color_target);
             impl_->color_target = nullptr;
+        }
+        if (impl_->offscreen_target) {
+            SDL_ReleaseGPUTexture(impl_->device, impl_->offscreen_target);
+            impl_->offscreen_target = nullptr;
         }
         impl_->color_target_valid = false;
         if (impl_->white_fallback) {

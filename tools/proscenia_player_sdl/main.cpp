@@ -528,11 +528,18 @@ int main(int argc, char** argv) {
 
     proscenia::PlayerFrameRenderer frame_renderer(assets, obj_bridge, render_cfg,
                                                   std::move(text_ops));
+    int frame_idx = 0;
     if (sdl_gpu_ptr) {
         obj_bridge.set_screen_readback_callback(
             [sdl_gpu_ptr](uint32_t& out_w, uint32_t& out_h,
                           std::vector<uint8_t>& out_rgba) -> bool {
                 return sdl_gpu_ptr->capture_last_frame_rgba8(out_w, out_h, out_rgba);
+            });
+        obj_bridge.set_camera_render_callback(
+            [&](const proscenia::NativeAssetObject& cam,
+                proscenia::NativeAssetObject& target_rt) -> bool {
+                return frame_renderer.render_camera_to_rt(renderer, host, cam, target_rt,
+                                                          frame_idx);
             });
     }
     obj_bridge.set_texture_bound_callback(
@@ -822,7 +829,6 @@ int main(int argc, char** argv) {
     constexpr double kSplashDurationMs = 1200.0;
     bool splash_active = !skip_splash;
     double splash_elapsed_ms = 0.0;
-    int frame_idx = 0;
     bool quit_requested = false;
     std::vector<UiHitEntry> ui_hits;
     const proscenia::NativeAssetObject* active_slider_comp = nullptr;
