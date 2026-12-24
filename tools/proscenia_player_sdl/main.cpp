@@ -18,6 +18,10 @@
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
 
+#if defined(PROSCENIA_HAS_SDL_GPU)
+#include "proscenia/render/sdl_gpu_render_backend.hpp"
+#endif
+
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
 #include "apple_platform_media.hpp"
 #include "proscenia/render/metal_render_backend.hpp"
@@ -40,6 +44,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -134,7 +139,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "Usage: proscenia_player_sdl <unity-game-dir> <bcl_dir> "
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
-                     "[--vorbis-headers=<dir>] [--width=1280] [--height=720] "
+                     "[--vorbis-headers=<dir>] [--width=1280] [--height=720] [--renderer=sdl_gpu|metal] "
                      "[--diag-ui] [--diag-go=FRAME:NAME] [--invoke-beh=Type:Method] "
                      "[--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
@@ -165,6 +170,7 @@ int main(int argc, char** argv) {
     std::vector<WireMapArg> wire_maps;
     uint32_t win_w = 1280u;
     uint32_t win_h = 720u;
+    std::string renderer_choice = "sdl_gpu";
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::pair<int, std::string>> dump_frames;
 
@@ -234,6 +240,8 @@ int main(int argc, char** argv) {
             win_w = static_cast<uint32_t>(std::max(320, parse_int_flag(arg, "--width=", 1280)));
         } else if (arg.starts_with("--height=")) {
             win_h = static_cast<uint32_t>(std::max(240, parse_int_flag(arg, "--height=", 720)));
+        } else if (arg.starts_with("--renderer=")) {
+            renderer_choice = parse_str_flag(arg, "--renderer=");
         }
     }
     if (skip_splash && !explicit_min_loading) {
@@ -337,9 +345,10 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
+    const bool want_metal = (renderer_choice == "metal");
     SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    win_flags |= SDL_WINDOW_METAL;
+    if (want_metal) win_flags |= SDL_WINDOW_METAL;
 #endif
     const std::string title_str = app_info.product + " — Proscenia SDL3";
     SDL_Window* window =
@@ -379,44 +388,75 @@ int main(int argc, char** argv) {
         last_applied_fs_mode = fs_mode;
     });
 
+    std::unique_ptr<proscenia::RenderBackend> renderer_owner;
+    proscenia::SdlGpuRenderBackend* sdl_gpu_ptr = nullptr;
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    SDL_MetalView metal_view = SDL_Metal_CreateView(window);
-    if (!metal_view) {
-        std::fprintf(stderr, "error: SDL_Metal_CreateView failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        obj_bridge.release_all(host);
-        runtime.shutdown();
-        host->vtable->destroy(host);
-        return 1;
-    }
-    proscenia::MetalRenderBackend render_backend;
-    if (auto r = render_backend.initialize(fb_w, fb_h); !r) {
-        std::fprintf(stderr, "error: Metal init failed: %s\n", r.error().message.c_str());
-        SDL_Metal_DestroyView(metal_view);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        obj_bridge.release_all(host);
-        runtime.shutdown();
-        host->vtable->destroy(host);
-        return 1;
-    }
-    if (auto r = render_backend.attach_native_layer(SDL_Metal_GetLayer(metal_view)); !r) {
-        std::fprintf(stderr, "error: attach_native_layer failed: %s\n", r.error().message.c_str());
-        render_backend.shutdown();
-        SDL_Metal_DestroyView(metal_view);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        obj_bridge.release_all(host);
-        runtime.shutdown();
-        host->vtable->destroy(host);
-        return 1;
-    }
-#else
-    proscenia::NullRenderBackend render_backend;
-    (void)render_backend.initialize(fb_w, fb_h);
+    SDL_MetalView metal_view = nullptr;
+    proscenia::MetalRenderBackend* metal_ptr = nullptr;
 #endif
-    proscenia::RenderBackend& renderer = render_backend;
+    auto cleanup_window = [&]() {
+        renderer_owner.reset();
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+        if (metal_view) {
+            SDL_Metal_DestroyView(metal_view);
+            metal_view = nullptr;
+        }
+#endif
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        obj_bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    };
+
+#if defined(PROSCENIA_HAS_SDL_GPU)
+    if (!want_metal) {
+        auto gpu = std::make_unique<proscenia::SdlGpuRenderBackend>();
+        if (auto r = gpu->initialize(fb_w, fb_h); !r) {
+            std::fprintf(stderr, "error: SDL_gpu init failed: %s\n", r.error().message.c_str());
+            cleanup_window();
+            return 1;
+        }
+        if (auto r = gpu->attach_window(window); !r) {
+            std::fprintf(stderr, "error: SDL_gpu attach_window failed: %s\n",
+                         r.error().message.c_str());
+            cleanup_window();
+            return 1;
+        }
+        sdl_gpu_ptr = gpu.get();
+        renderer_owner = std::move(gpu);
+    }
+#endif
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    if (!renderer_owner && want_metal) {
+        metal_view = SDL_Metal_CreateView(window);
+        if (!metal_view) {
+            std::fprintf(stderr, "error: SDL_Metal_CreateView failed: %s\n", SDL_GetError());
+            cleanup_window();
+            return 1;
+        }
+        auto metal = std::make_unique<proscenia::MetalRenderBackend>();
+        if (auto r = metal->initialize(fb_w, fb_h); !r) {
+            std::fprintf(stderr, "error: Metal init failed: %s\n", r.error().message.c_str());
+            cleanup_window();
+            return 1;
+        }
+        if (auto r = metal->attach_native_layer(SDL_Metal_GetLayer(metal_view)); !r) {
+            std::fprintf(stderr, "error: attach_native_layer failed: %s\n",
+                         r.error().message.c_str());
+            cleanup_window();
+            return 1;
+        }
+        metal_ptr = metal.get();
+        renderer_owner = std::move(metal);
+    }
+#endif
+    if (!renderer_owner) {
+        auto null_r = std::make_unique<proscenia::NullRenderBackend>();
+        (void)null_r->initialize(fb_w, fb_h);
+        renderer_owner = std::move(null_r);
+    }
+    proscenia::RenderBackend& renderer = *renderer_owner;
     std::printf("[SDL3] window=%dx%d pixels=%ux%u renderer=%s\n", static_cast<int>(win_w),
                 static_cast<int>(win_h), fb_w, fb_h, std::string(renderer.name()).c_str());
 
@@ -1101,11 +1141,12 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
         if (capture_this_frame) {
-            render_backend.request_frame_capture();
-        }
+            if (sdl_gpu_ptr) sdl_gpu_ptr->request_frame_capture();
+#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+            else if (metal_ptr) metal_ptr->request_frame_capture();
 #endif
+        }
         renderer.begin_frame(proscenia::FrameClearParams{{0.05f, 0.06f, 0.10f, 1.0f}, true, true});
 
         ui_hits.clear();
@@ -1196,10 +1237,14 @@ int main(int argc, char** argv) {
                                 .count();
     proscenia_script_stats_t stats{};
     (void)host->vtable->get_stats(host, &stats);
+    uint64_t drawables = static_cast<uint64_t>(frame_idx);
+    if (sdl_gpu_ptr) {
+        drawables = sdl_gpu_ptr->presented_frames();
+    }
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    const uint64_t drawables = render_backend.presented_drawables();
-#else
-    const uint64_t drawables = render_backend.frames_presented();
+    else if (metal_ptr) {
+        drawables = metal_ptr->presented_drawables();
+    }
 #endif
     std::printf("player_summary backend=sdl3 renderer=%s product=\"%s\" init_invoked=%zu frames=%d "
                 "drawables=%llu ui_quads=%zu ui_texts=%zu buttons=%zu clicks=%llu "
@@ -1221,8 +1266,9 @@ int main(int argc, char** argv) {
 
     frame_renderer.destroy_gpu_resources(renderer);
     renderer.shutdown();
+    renderer_owner.reset();
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    SDL_Metal_DestroyView(metal_view);
+    if (metal_view) SDL_Metal_DestroyView(metal_view);
 #endif
     SDL_DestroyWindow(window);
     if (audio_ready) {

@@ -289,6 +289,13 @@ if(PROSCENIA_ENABLE_SDL3 AND NOT ANDROID)
         target_link_libraries(proscenia_audio_sdl PUBLIC proscenia_core PRIVATE SDL3::SDL3)
         proscenia_apply_warnings(proscenia_audio_sdl)
         message(STATUS "Proscenia: enabling optional SDL3 audio backend (${SDL3_VERSION})")
+
+        add_library(proscenia_render_sdl_gpu STATIC
+            src/render/sdl_gpu/sdl_gpu_render_backend.cpp
+        )
+        target_include_directories(proscenia_render_sdl_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(proscenia_render_sdl_gpu PUBLIC proscenia_core PRIVATE SDL3::SDL3)
+        proscenia_apply_warnings(proscenia_render_sdl_gpu)
     else()
         message(STATUS "Proscenia: SDL3 not found; skipping optional SDL3 targets")
     endif()
@@ -394,7 +401,9 @@ if(PROSCENIA_BUILD_TOOLS)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player_sdl)
         target_link_libraries(proscenia_player_sdl PRIVATE
-            proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl SDL3::SDL3)
+            proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl
+            proscenia_render_sdl_gpu SDL3::SDL3)
+        target_compile_definitions(proscenia_player_sdl PRIVATE PROSCENIA_HAS_SDL_GPU=1)
         if(APPLE AND PROSCENIA_ENABLE_METAL)
             target_sources(proscenia_player_sdl PRIVATE
                 tools/proscenia_player_sdl/apple_platform_media.mm)
