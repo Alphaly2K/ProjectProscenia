@@ -413,6 +413,30 @@ float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, 
     return std::max(0.1f, ui_scale);
 }
 
+float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept {
+    if (canvas_go) {
+        for (const auto* c : canvas_go->components) {
+            if (c && c->class_id == 114 && c->enabled && c->canvas_ref_pixels_per_unit > 0.0f) {
+                return c->canvas_ref_pixels_per_unit;
+            }
+        }
+    }
+    return 100.0f;
+}
+
+Vec2 compute_image_preferred_size(const NativeAssetObject* sprite, float ref_ppu,
+                                  float ui_scale) noexcept {
+    if (!sprite || sprite->class_id != 213 || sprite->sprite_rect.width <= 0.5f ||
+        sprite->sprite_rect.height <= 0.5f) {
+        return Vec2{0.0f, 0.0f};
+    }
+    const float sp_ppu =
+        (sprite->sprite_pixels_to_units > 0.0f) ? sprite->sprite_pixels_to_units : 100.0f;
+    const float eff_ref = (ref_ppu > 0.0f) ? ref_ppu : 100.0f;
+    const float factor = (eff_ref / sp_ppu) * ui_scale;
+    return Vec2{sprite->sprite_rect.width * factor, sprite->sprite_rect.height * factor};
+}
+
 Rect compute_rect_transform_scaled(const NativeAssetObject* tr, const Rect& parent_rect, float sx,
                                    float sy) noexcept {
     UiRectInput ri{};

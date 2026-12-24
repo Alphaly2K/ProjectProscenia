@@ -108,7 +108,9 @@ struct TextTextureEntry {
     uint32_t height = 0;
 };
 
+using proscenia::compute_canvas_ref_ppu;
 using proscenia::compute_canvas_scale_factor;
+using proscenia::compute_image_preferred_size;
 using proscenia::compute_rect_transform_scaled;
 using proscenia::compute_slider_norm;
 using proscenia::compute_world_mat4d;
@@ -261,6 +263,7 @@ struct EmbeddedFontRegistry {
                     CFRetain(desc);
                     owned_descs.push_back(desc);
                     add_key(fa.name, desc);
+                    std::printf("[FONT] embedded font name=\"%s\"\n", fa.name.c_str());
                     for (const auto& fn : fa.font_names) add_key(fn, desc);
                     if (auto ps = static_cast<CFStringRef>(
                             CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute))) {
@@ -466,6 +469,13 @@ bool rasterize_text_rgba8(const std::string& utf8, float px_size, uint32_t max_w
         CGPathRelease(path);
         CGContextRelease(ctx);
     }
+    // Convert CoreGraphics premultiplied white glyphs to straight white RGBA8 (keeping RGB=255 even
+    // on alpha=0 texels so bilinear filtering never bleeds black fringes onto glyph edges).
+    for (size_t i = 0; i < out_pixels.size(); i += 4u) {
+        out_pixels[i + 0u] = 255u;
+        out_pixels[i + 1u] = 255u;
+        out_pixels[i + 2u] = 255u;
+    }
 
     CGColorSpaceRelease(cs);
     CFRelease(framesetter);
@@ -540,6 +550,7 @@ int main(int argc, char** argv) {
         bool skip_splash = false;
         bool diag_ui = false;
         std::string diag_go_name;
+        int diag_go_frame = 25;
         std::string invoke_beh_spec;
         int min_loading_ms = 600;
         bool explicit_min_loading = false;
@@ -569,7 +580,14 @@ int main(int argc, char** argv) {
             } else if (arg == "--diag-ui") {
                 diag_ui = true;
             } else if (arg.starts_with("--diag-go=")) {
-                diag_go_name = parse_str_flag(arg, "--diag-go=");
+                const std::string s = parse_str_flag(arg, "--diag-go=");
+                const auto colon = s.find(':');
+                if (colon != std::string::npos && colon + 1u < s.size()) {
+                    diag_go_frame = std::max(0, std::atoi(s.substr(0, colon).c_str()));
+                    diag_go_name = s.substr(colon + 1u);
+                } else {
+                    diag_go_name = s;
+                }
             } else if (arg.starts_with("--invoke-beh=")) {
                 invoke_beh_spec = parse_str_flag(arg, "--invoke-beh=");
             } else if (arg.starts_with("--dump-frame=")) {
@@ -2571,6 +2589,7 @@ int main(int argc, char** argv) {
                     size_t ui_nine_slice_count = 0;
                     const proscenia::Rect root_rect{0.0f, 0.0f, vw, vh};
                     float ui_scale = vh / 1080.0f;
+                    float canvas_ref_ppu = 100.0f;
 
                     auto current_scissor = [&]() -> const proscenia::Rect& {
                         return scissor_stack.empty() ? root_rect : scissor_stack.back();
@@ -2637,7 +2656,8 @@ int main(int argc, char** argv) {
                     auto measure_preferred = [&](auto&& fn, const proscenia::NativeAssetObject* go,
                                                  const proscenia::Rect& fallback_rect,
                                                  int depth,
-                                                 bool allow_child_fallback = true) -> proscenia::Vec2 {
+                                                 bool allow_child_fallback = true,
+                                                 bool allow_image_pref = true) -> proscenia::Vec2 {
                         if (!go || !go->active_self || depth > 20 || !go->transform ||
                             go->transform->class_id != 224) {
                             return proscenia::Vec2{0.0f, 0.0f};
@@ -2651,12 +2671,16 @@ int main(int argc, char** argv) {
                         const proscenia::LayoutElementSpec le = get_layout_elem(go);
                         const proscenia::LayoutGroupSpec* lg = nullptr;
                         const proscenia::NativeAssetObject* txt_comp = nullptr;
+                        const proscenia::NativeAssetObject* img_comp = nullptr;
                         for (const auto* c : go->components) {
                             if (!c || !c->enabled) continue;
                             if (c->layout_group.kind != proscenia::LayoutGroupKind::None) {
                                 lg = &c->layout_group;
                             }
                             if (c->ui_has_text && !txt_comp) txt_comp = c;
+                            if (c->ui_has_graphic && !c->ui_is_raw_image && !img_comp) {
+                                img_comp = c;
+                            }
                         }
                         const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
                         const bool stretched_y = std::fabs(tr->anchor_max.y - tr->anchor_min.y) > 1e-4f;
@@ -2747,6 +2771,14 @@ int main(int argc, char** argv) {
                             ph = (!stretched_y && tr->size_delta.y > 1.0f)
                                      ? std::max(nat.height, tsz.y)
                                      : tsz.y;
+                        } else if (allow_image_pref && img_comp) {
+                            const auto* sp = obj_bridge.read_live_ui_sprite(host, *img_comp);
+                            const proscenia::Vec2 isz =
+                                compute_image_preferred_size(sp, canvas_ref_ppu, ui_scale);
+                            if (isz.x > 0.5f && isz.y > 0.5f) {
+                                pw = isz.x;
+                                ph = isz.y;
+                            }
                         } else if (allow_child_fallback) {
                             float max_cw = 0.0f, max_ch = 0.0f;
                             bool has_child = false;
@@ -2786,7 +2818,7 @@ int main(int argc, char** argv) {
 
                     std::vector<DeferredOverlayCanvas> deferred_overlays;
                     size_t canvas_hits_start = 0;
-                    const bool dump_diag_go = !diag_go_name.empty() && frame_idx == 25;
+                    const bool dump_diag_go = !diag_go_name.empty() && frame_idx == diag_go_frame;
                     auto walk_ui = [&](auto&& fn, const proscenia::NativeAssetObject* go,
                                        const proscenia::Rect& parent_rect, float parent_alpha,
                                        bool parent_interactable, bool parent_blocks,
@@ -2882,9 +2914,11 @@ int main(int argc, char** argv) {
                         // In Unity UGUI, ContentSizeFitter queries enabled ILayoutElements on the
                         // same GameObject only (never recursing into children without a LayoutGroup).
                         if (active_layout || fit_h != 0 || fit_v != 0) {
-                            const proscenia::Vec2 pref =
-                                measure_preferred(measure_preferred, go, parent_rect, depth,
-                                                  /*allow_child_fallback=*/false);
+                            const proscenia::Vec2 pref = measure_preferred(
+                                measure_preferred, go, parent_rect, depth,
+                                /*allow_child_fallback=*/false,
+                                /*allow_image_pref=*/(fit_h == 2 || fit_v == 2 ||
+                                                      active_layout != nullptr));
                             if ((fit_h != 0 || (active_layout && rect.width < 1.0f)) &&
                                 pref.x > 0.5f) {
                                 const float dw = pref.x - rect.width;
@@ -2948,10 +2982,51 @@ int main(int argc, char** argv) {
                                             " t=" + (c->canvas_alpha_touched ? "1" : "0") + "]";
                                 }
                                 if (c->ui_has_graphic) {
+                                    const auto* dsp =
+                                        c->ui_is_raw_image
+                                            ? obj_bridge.read_live_ui_texture(host, *c)
+                                            : obj_bridge.read_live_ui_sprite(host, *c);
+                                    const auto dc =
+                                        obj_bridge.read_live_ui_color(host, *c, false, false);
                                     info += " [Img t=" + std::to_string(c->ui_image_type) +
+                                            " en=" + (c->enabled ? "1" : "0") +
+                                            " raw=" + (c->ui_is_raw_image ? "1" : "0") +
                                             " pa=" + (c->ui_preserve_aspect ? "1" : "0") +
                                             " rt=" + (c->ui_raycast_target ? "1" : "0") +
-                                            " a=" + std::to_string(c->ui_color.a) + "]";
+                                            " a=" + std::to_string(dc.a) +
+                                            " sp=\"" + (dsp ? dsp->name_utf8 : "") + "\"";
+                                    if (dsp && !c->ui_is_raw_image && dsp->class_id == 213) {
+                                        info += " sr=(" +
+                                                std::to_string(static_cast<int>(
+                                                    dsp->sprite_rect.width)) +
+                                                "x" +
+                                                std::to_string(static_cast<int>(
+                                                    dsp->sprite_rect.height)) +
+                                                "@" +
+                                                std::to_string(static_cast<int>(
+                                                    dsp->sprite_pixels_to_units)) +
+                                                ")";
+                                    }
+                                    info += "]";
+                                }
+                                if (c->is_slider) {
+                                    float sv = -1.0f;
+                                    if (host && host->vtable && host->vtable->resolve_handle &&
+                                        host->vtable->get_field_bytes &&
+                                        c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                                        proscenia_vm_object_t so = PROSCENIA_VM_HANDLE_NULL;
+                                        size_t sg = 0;
+                                        if (host->vtable->resolve_handle(host, c->gc_handle, &so) ==
+                                                PROSCENIA_SCRIPT_OK &&
+                                            so) {
+                                            (void)host->vtable->get_field_bytes(
+                                                host, so, "m_Value", &sv, sizeof(sv), &sg);
+                                        }
+                                    }
+                                    info += " [Sld v=" + std::to_string(sv) +
+                                            " d=" + std::to_string(
+                                                        obj_bridge.get_slider_direction(host, *c)) +
+                                            "]";
                                 }
                                 if (c->layout_group.kind != proscenia::LayoutGroupKind::None) {
                                     info += " [LG k=" +
@@ -2968,14 +3043,27 @@ int main(int argc, char** argv) {
                                 if (c->is_toggle) info += " [Tgl]";
                                 if (c->is_dropdown) info += " [Drp]";
                                 if (c->ui_has_text) {
-                                    info += " [Txt=\"" + c->ui_text + "\"]";
+                                    const bool dt = is_tmp_text_component(*c);
+                                    const auto* df = obj_bridge.read_live_ui_font(host, *c);
+                                    const float dfs = obj_bridge.read_live_ui_font_size(host, *c);
+                                    const auto dcol =
+                                        obj_bridge.read_live_ui_color(host, *c, true, dt);
+                                    info += " [Txt=\"" + obj_bridge.read_live_ui_text(host, *c) +
+                                            "\" tmp=" + (dt ? "1" : "0") +
+                                            " fs=" + std::to_string(dfs) +
+                                            " f=\"" + (df ? df->name_utf8 : "") +
+                                            "\" c=(" + std::to_string(dcol.r) + "," +
+                                            std::to_string(dcol.g) + "," + std::to_string(dcol.b) +
+                                            "," + std::to_string(dcol.a) + ")]";
                                 }
                             }
                             std::printf("[GO-DUMP] %s\"%s\" r=(%.0f,%.0f,%.0f,%.0f) "
-                                        "sd=(%.0f,%.0f)%s\n",
+                                        "sd=(%.0f,%.0f) ls=(%.2f,%.2f) ea=%.2f ca=%.2f "
+                                        "cc=%.2f cull=%d%s\n",
                                         indent.c_str(), go->name_utf8.c_str(), rect.x, rect.y,
                                         rect.width, rect.height, tr->size_delta.x, tr->size_delta.y,
-                                        info.c_str());
+                                        tr->local_scale.x, tr->local_scale.y, eff_alpha, cr_alpha,
+                                        cr_color.a, cr_cull ? 1 : 0, info.c_str());
                         }
 
                         const bool push_scissor = (has_mask || has_rect_mask_2d) && !dump_tree;
@@ -3189,7 +3277,7 @@ int main(int argc, char** argv) {
                                                 draw_rect.width = nw;
                                             }
                                         }
-                                        if (diag_ui && frame_idx == 25) {
+                                        if (diag_ui && (frame_idx == 25 || dump_diag_go)) {
                                             std::string root_nm =
                                                 (go->transform && go->transform->parent &&
                                                  go->transform->parent->owner_go)
@@ -3284,22 +3372,27 @@ int main(int argc, char** argv) {
                                             else if (align.vert == 2) {
                                                 ty = rect.y + rect.height - th;
                                             }
-                                            if (diag_ui && frame_idx == 35) {
+                                            if (diag_ui && (frame_idx == 35 || dump_diag_go)) {
                                                 std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" "
                                                             "raw_al=%d tmp=%d px=%.1f "
+                                                            "te=(%u,%u) box=(%.0f,%.0f) "
                                                             "r=(%.0f,%.0f,%.0f,%.0f) "
                                                             "col=(%.2f,%.2f,%.2f,%.2f) "
                                                             "l=(%.2f,%.2f,%.2f) cr=(%.2f,%.2f,%.2f) "
-                                                            "al=(%d,%d) a=%.2f\n",
+                                                            "al=(%d,%d) a=%.2f f=\"%s\"\n",
                                                             go->name_utf8.c_str(), live.c_str(),
-                                                            live_al, is_tmp ? 1 : 0, px, tx, ty, tw,
+                                                            live_al, is_tmp ? 1 : 0, px,
+                                                            te->width, te->height, rect.width,
+                                                            rect.height, tx, ty, tw,
                                                             th, draw_txt_col.r, draw_txt_col.g,
                                                             draw_txt_col.b, draw_txt_col.a,
                                                             live_txt_col.r, live_txt_col.g,
                                                             live_txt_col.b, cr_color.r, cr_color.g,
                                                             cr_color.b,
                                                             static_cast<int>(align.horiz),
-                                                            align.vert, eff_alpha);
+                                                            align.vert, eff_alpha,
+                                                            font_nat ? font_nat->name_utf8.c_str()
+                                                                     : "");
                                             }
                                             ui_quads.push_back(proscenia::UiQuadItem{
                                                 te->handle, proscenia::Rect{tx, ty, tw, th},
@@ -3406,6 +3499,7 @@ int main(int argc, char** argv) {
                             ++next_world_mesh;
                         }
                         ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
+                        canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
                         pref_memo.clear();
                         canvas_hits_start = ui_hits.size();
                         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
@@ -3494,20 +3588,17 @@ int main(int argc, char** argv) {
                                     n_lg, n_btn, n_txt, sample_txt.c_str());
                     }
                     if (dump_diag_go) {
-                        if (const auto* target = obj_bridge.find_go_by_name(diag_go_name)) {
-                            ui_scale = vh / 1080.0f;
-                            for (const auto* c : target->components) {
-                                if (c && c->class_id == 114 && c->enabled &&
-                                    c->canvas_scale_mode == 1 &&
-                                    c->canvas_ref_resolution.x > 1.0f &&
-                                    c->canvas_ref_resolution.y > 1.0f) {
-                                    const float lw = std::log2(vw / c->canvas_ref_resolution.x);
-                                    const float lh = std::log2(vh / c->canvas_ref_resolution.y);
-                                    ui_scale = std::pow(2.0f, lw * (1.0f - c->canvas_match_wh) +
-                                                                  lh * c->canvas_match_wh);
-                                    break;
-                                }
+                        if (diag_go_name == "*") {
+                            for (const auto& rc : root_canvases) {
+                                ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
+                                pref_memo.clear();
+                                walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact,
+                                        rc.anc_blocks, &root_rect, 0.0f, 0, /*dump_tree=*/true,
+                                        false, true, ui_scale, ui_scale);
                             }
+                        } else if (const auto* target = obj_bridge.find_go_by_name(diag_go_name)) {
+                            ui_scale = compute_canvas_scale_factor(target, vw, vh);
+                            canvas_ref_ppu = compute_canvas_ref_ppu(target);
                             pref_memo.clear();
                             walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f,
                                     0, /*dump_tree=*/true, false, true, ui_scale, ui_scale);

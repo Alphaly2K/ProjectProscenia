@@ -194,6 +194,13 @@ bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t 
     out_w = w;
     out_h = h;
     out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+    // Keep transparent texels white RGB=(255,255,255,0) so bilinear filtering never pulls black
+    // fringes into straight-alpha glyph edges.
+    for (size_t i = 0; i < out_pixels.size(); i += 4u) {
+        out_pixels[i + 0] = 255u;
+        out_pixels[i + 1] = 255u;
+        out_pixels[i + 2] = 255u;
+    }
 
     const float pad_px = static_cast<float>(atlas_pad) * sc;
     const float aa = std::clamp(0.45f / std::max(1.0f, pad_px), 0.03f, 0.16f);

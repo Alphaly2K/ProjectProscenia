@@ -784,6 +784,9 @@ void UnityObjectBridge::deserialize_managed_fields(
                             owner_nat->canvas_scale_mode = static_cast<int32_t>(raw);
                         } else if (std::strcmp(f.name, "m_MatchWidthOrHeight") == 0) {
                             owner_nat->canvas_match_wh = std::clamp(read_f32(), 0.0f, 1.0f);
+                        } else if (std::strcmp(f.name, "m_ReferencePixelsPerUnit") == 0) {
+                            const float rppu = read_f32();
+                            if (rppu > 0.0f) owner_nat->canvas_ref_pixels_per_unit = rppu;
                         }
                     }
                     if (track_fitter && depth == 0) {

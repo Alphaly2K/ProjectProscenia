@@ -66,7 +66,9 @@ namespace {
 
 constexpr const char* kLogTag = "ProsceniaTyranor";
 
+using proscenia::compute_canvas_ref_ppu;
 using proscenia::compute_canvas_scale_factor;
+using proscenia::compute_image_preferred_size;
 using proscenia::compute_rect_transform_scaled;
 using proscenia::compute_slider_norm;
 using proscenia::compute_world_mat4d;
@@ -3022,26 +3024,34 @@ void NativePlatformHost::run_loop() {
                 canvas_count_last = root_canvases.size();
 
                 float ui_scale = vh / 1080.0f;
+                float canvas_ref_ppu = 100.0f;
 
                 std::unordered_map<const proscenia::NativeAssetObject*, proscenia::Vec2> pref_memo;
                 auto measure_preferred = [&](auto&& fn, const proscenia::NativeAssetObject* go,
                                              const proscenia::Rect& fallback_rect,
-                                             int depth) -> proscenia::Vec2 {
+                                             int depth,
+                                             bool allow_child_fallback = true,
+                                             bool allow_image_pref = true) -> proscenia::Vec2 {
                     if (!go || !go->active_self || depth > 20 || !go->transform ||
                         go->transform->class_id != 224) {
                         return proscenia::Vec2{0.0f, 0.0f};
                     }
-                    if (auto it = pref_memo.find(go); it != pref_memo.end()) {
-                        return it->second;
+                    if (allow_child_fallback) {
+                        if (auto it = pref_memo.find(go); it != pref_memo.end()) {
+                            return it->second;
+                        }
                     }
                     const auto* tr = go->transform;
                     const proscenia::LayoutElementSpec le = get_game_object_layout_element(go);
                     const proscenia::LayoutGroupSpec* lg = nullptr;
+                    const proscenia::NativeAssetObject* img_comp = nullptr;
                     for (const auto* c : go->components) {
-                        if (c && c->enabled &&
-                            c->layout_group.kind != proscenia::LayoutGroupKind::None) {
+                        if (!c || !c->enabled) continue;
+                        if (c->layout_group.kind != proscenia::LayoutGroupKind::None && !lg) {
                             lg = &c->layout_group;
-                            break;
+                        }
+                        if (c->ui_has_graphic && !c->ui_is_raw_image && !img_comp) {
+                            img_comp = c;
                         }
                     }
                     const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
@@ -3114,7 +3124,15 @@ void NativePlatformHost::run_loop() {
                                 ph = pt + pb;
                             }
                         }
-                    } else {
+                    } else if (allow_image_pref && img_comp) {
+                        const auto* sp = obj_bridge->read_live_ui_sprite(script_host, *img_comp);
+                        const proscenia::Vec2 isz =
+                            compute_image_preferred_size(sp, canvas_ref_ppu, ui_scale);
+                        if (isz.x > 0.5f && isz.y > 0.5f) {
+                            pw = isz.x;
+                            ph = isz.y;
+                        }
+                    } else if (allow_child_fallback) {
                         pw = (!stretched_x && tr->size_delta.x > 1.0f) ? nat.width
                              : (tr->size_delta.x > 1.0f ? tr->size_delta.x * ui_scale : 0.0f);
                         ph = (!stretched_y && tr->size_delta.y > 1.0f) ? nat.height
@@ -3125,7 +3143,7 @@ void NativePlatformHost::run_loop() {
                                 ch_tr->class_id != 224) {
                                 continue;
                             }
-                            const auto cs = fn(fn, ch_tr->owner_go, fallback_rect, depth + 1);
+                            const auto cs = fn(fn, ch_tr->owner_go, fallback_rect, depth + 1, true);
                             max_cw = std::max(max_cw, cs.x);
                             max_ch = std::max(max_ch, cs.y);
                         }
@@ -3139,7 +3157,9 @@ void NativePlatformHost::run_loop() {
                         if (le.min_height >= 0.0f) ph = std::max(ph, le.min_height * ui_scale);
                     }
                     const proscenia::Vec2 out{std::max(0.0f, pw), std::max(0.0f, ph)};
-                    pref_memo.emplace(go, out);
+                    if (allow_child_fallback) {
+                        pref_memo.emplace(go, out);
+                    }
                     return out;
                 };
 
@@ -3228,8 +3248,10 @@ void NativePlatformHost::run_loop() {
                                                                                parent_sx,
                                                                                parent_sy);
                     if (fit_h > 0 || fit_v > 0) {
-                        const proscenia::Vec2 pref =
-                            measure_preferred(measure_preferred, go, rect, depth);
+                        const proscenia::Vec2 pref = measure_preferred(
+                            measure_preferred, go, rect, depth,
+                            /*allow_child_fallback=*/false,
+                            /*allow_image_pref=*/(fit_h == 2 || fit_v == 2));
                         if (fit_h > 0 && pref.x > 1.0f) {
                             rect.x += (rect.width - pref.x) * tr->pivot.x;
                             rect.width = pref.x;
@@ -3646,6 +3668,7 @@ void NativePlatformHost::run_loop() {
                     }
                     // Look up CanvasScaler (MonoBehaviour cid=114), NOT Canvas (cid=223).
                     ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
+                    canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
                     pref_memo.clear();
                     canvas_hits_start = ui_hits.size();
                     visit_ui(rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,

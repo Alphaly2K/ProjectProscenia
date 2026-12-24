@@ -132,6 +132,14 @@ std::vector<RootCanvasItem> collect_sorted_root_canvases(
 // falling back to vh / 1080.0f, clamped to >= 0.1f.
 float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, float vh) noexcept;
 
+// Returns CanvasScaler.referencePixelsPerUnit (default 100.0f) for Sprite/Image layout sizing.
+float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept;
+
+// Computes UnityEngine.UI.Image preferred size in screen pixels for ContentSizeFitter/LayoutGroup:
+// sprite.rect.size * (referencePixelsPerUnit / sprite.pixelsPerUnit) * ui_scale.
+Vec2 compute_image_preferred_size(const NativeAssetObject* sprite, float ref_ppu,
+                                  float ui_scale) noexcept;
+
 Rect compute_rect_transform_scaled(const NativeAssetObject* tr, const Rect& parent_rect, float sx,
                                    float sy) noexcept;
 
