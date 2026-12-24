@@ -1721,7 +1721,7 @@ int main(int argc, char** argv) {
                         ref_r.value().payload, sf_r.value()->file.unity_version,
                         sf_r.value()->file.header.big_endian);
                     if (!meta_r || meta_r.value().width < 1 || meta_r.value().height < 1 ||
-                        meta_r.value().width > 4096 || meta_r.value().height > 4096) {
+                        meta_r.value().width > 8192 || meta_r.value().height > 8192) {
                         std::printf("[TEX-FAIL] %s meta: %s\n", key.c_str(),
                                     meta_r ? ("dim=" + std::to_string(meta_r.value().width) + "x" +
                                               std::to_string(meta_r.value().height))

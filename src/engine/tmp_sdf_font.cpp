@@ -361,7 +361,7 @@ std::unique_ptr<TmpSdfFont> try_load_tmp_sdf_font(AssetDatabase& assets,
         const uint32_t et = read_u32(ct_pos - 16u);
         const uint32_t uni = read_u32(ct_pos - 12u);
         const float sc = read_f32(ct_pos - 4u);
-        if (et == 1u && uni > 0u && uni <= 0x10FFFFu && sc >= 0.1f && sc <= 10.0f) {
+        if (et == 1u && uni <= 0x10FFFFu && sc >= 0.1f && sc <= 10.0f) {
             ct_pos -= 16u;
             ++chars_walked;
         } else {
@@ -469,7 +469,9 @@ std::unique_ptr<TmpSdfFont> try_load_tmp_sdf_font(AssetDatabase& assets,
         const size_t q = ct_pos + i * 16u;
         const uint32_t uni = read_u32(q + 4u);
         const uint32_t gidx = read_u32(q + 8u);
-        font->char_to_glyph.emplace(static_cast<char32_t>(uni), gidx);
+        if (uni > 0u) {
+            font->char_to_glyph.emplace(static_cast<char32_t>(uni), gidx);
+        }
     }
     log_message(LogLevel::Info, "[FONT] loaded TMP SDF \"" + font->name + "\" (" +
                                     std::to_string(glyphs_walked) + " glyphs, " +
