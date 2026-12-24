@@ -1,0 +1,1785 @@
+#include "proscenia/engine/player_frame_renderer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+
+#include "proscenia/assets/asset_database.hpp"
+#include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/core/log.hpp"
+#include "proscenia/engine/tmp_sdf_font.hpp"
+#include "proscenia/engine/ui_layout.hpp"
+#include "proscenia/engine/unity_object_bridge.hpp"
+
+namespace proscenia {
+
+PlayerFrameRenderer::PlayerFrameRenderer(AssetDatabase& assets, UnityObjectBridge& bridge,
+                                         PlayerRendererConfig config, TextRasterizerOps text_ops)
+    : assets_(assets), bridge_(bridge), config_(config), text_ops_(std::move(text_ops)) {}
+
+PlayerFrameRenderer::~PlayerFrameRenderer() = default;
+
+void PlayerFrameRenderer::enqueue_texture(BoundTextureRequest req) {
+    tex_queue_.push_back(std::move(req));
+}
+
+void PlayerFrameRenderer::clear_cubism_caches() {
+    cubism_mcache_.clear();
+    cubism_dcache_.clear();
+}
+
+void PlayerFrameRenderer::destroy_gpu_resources(RenderBackend& backend) {
+    for (auto& [k, e] : gpu_textures_) {
+        (void)k;
+        if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
+    }
+    gpu_textures_.clear();
+    failed_textures_.clear();
+    for (auto& [k, e] : cam_rt_gpu_) {
+        (void)k;
+        if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
+    }
+    cam_rt_gpu_.clear();
+    cam_rt_views_.clear();
+    for (auto h : mask_rt_pool_) {
+        if (h != kNullTextureHandle) backend.destroy_texture(h);
+    }
+    mask_rt_pool_.clear();
+    mask_rt_sizes_.clear();
+    for (auto& [k, e] : text_textures_) {
+        (void)k;
+        if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
+    }
+    text_textures_.clear();
+    text_size_cache_.clear();
+    bg_materials_.clear();
+    active_bg_key_.clear();
+    loading_hold_until_ms_ = 0;
+}
+
+const TmpSdfFont* PlayerFrameRenderer::get_tmp_sdf_font(const NativeAssetObject* font_nat) {
+    if (!font_nat || font_nat->class_id != 114 || font_nat->file_key.empty() ||
+        font_nat->path_id == 0) {
+        return nullptr;
+    }
+    const std::string fkey = font_nat->file_key + "#" + std::to_string(font_nat->path_id);
+    if (auto it = sdf_fonts_.find(fkey); it != sdf_fonts_.end()) {
+        return it->second.get();
+    }
+    auto loaded = try_load_tmp_sdf_font(assets_, font_nat->file_key, font_nat->path_id);
+    const TmpSdfFont* raw = loaded.get();
+    sdf_fonts_.emplace(fkey, std::move(loaded));
+    return raw;
+}
+
+const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& backend,
+                                                               const std::string& file_key,
+                                                               int64_t path_id, int32_t name_id,
+                                                               int frame_idx) {
+    if (file_key.empty() || path_id == 0) return nullptr;
+    const std::string key = file_key + "#" + std::to_string(path_id);
+    if (auto it = gpu_textures_.find(key); it != gpu_textures_.end()) {
+        it->second.last_frame = frame_idx;
+        return &it->second;
+    }
+    if (failed_textures_.contains(key)) return nullptr;
+    auto sf_r = assets_.load_file(file_key);
+    if (!sf_r) {
+        if (config_.log_texture_failures) {
+            std::printf("[TEX-FAIL] %s load_file: %s\n", key.c_str(),
+                        sf_r.error().message.c_str());
+        }
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    auto ref_r = assets_.find_object(*sf_r.value(), path_id);
+    if (!ref_r) {
+        if (config_.log_texture_failures) {
+            std::printf("[TEX-FAIL] %s find_object: %s\n", key.c_str(),
+                        ref_r.error().message.c_str());
+        }
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    if (ref_r.value().object && ref_r.value().object->class_id != 28) {
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    auto meta_r = decode_texture2d_meta(ref_r.value().payload, sf_r.value()->file.unity_version,
+                                        sf_r.value()->file.header.big_endian);
+    const int32_t max_dim = static_cast<int32_t>(std::max<uint32_t>(64u, config_.max_texture_dim));
+    if (!meta_r || meta_r.value().width < 1 || meta_r.value().height < 1 ||
+        meta_r.value().width > max_dim || meta_r.value().height > max_dim) {
+        if (config_.log_texture_failures) {
+            std::printf("[TEX-FAIL] %s meta: %s\n", key.c_str(),
+                        meta_r ? ("dim=" + std::to_string(meta_r.value().width) + "x" +
+                                  std::to_string(meta_r.value().height))
+                                     .c_str()
+                               : meta_r.error().message.c_str());
+        }
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    auto dec_r =
+        assets_.decode_texture_rgba8(*sf_r.value(), meta_r.value(), ref_r.value().payload);
+    if (!dec_r) {
+        if (config_.log_texture_failures) {
+            std::printf("[TEX-FAIL] %s name=\"%s\" %dx%d fmt=%s(%d): %s\n", key.c_str(),
+                        meta_r.value().name.c_str(), meta_r.value().width, meta_r.value().height,
+                        texture_format_name(meta_r.value().texture_format),
+                        meta_r.value().texture_format, dec_r.error().message.c_str());
+        }
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    auto th_r = backend.create_texture_rgba8(dec_r.value().width, dec_r.value().height,
+                                             dec_r.value().pixels);
+    if (!th_r) {
+        failed_textures_.insert(key);
+        return nullptr;
+    }
+    ++tex_uploaded_;
+    auto [it, _] = gpu_textures_.emplace(
+        key, GpuTextureEntry{th_r.value(), dec_r.value().width, dec_r.value().height,
+                             meta_r.value().name, frame_idx});
+    if (config_.log_texture_uploads) {
+        std::printf("[TEX] uploaded \"%s\" (%s) %ux%u fmt=%s name_id=%d frame=%d\n",
+                    meta_r.value().name.c_str(), key.c_str(), dec_r.value().width,
+                    dec_r.value().height, texture_format_name(meta_r.value().texture_format),
+                    name_id, frame_idx);
+    }
+    return &it->second;
+}
+
+const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend& backend,
+                                                                   const NativeAssetObject* tex_nat,
+                                                                   int32_t name_id,
+                                                                   int frame_idx) {
+    if (!tex_nat) return nullptr;
+    if (tex_nat->class_id == 84) {
+        if (auto it = cam_rt_gpu_.find(tex_nat);
+            it != cam_rt_gpu_.end() && it->second.handle != kNullTextureHandle) {
+            it->second.last_frame = frame_idx;
+            auto& slot = cam_rt_views_[tex_nat];
+            slot = GpuTextureEntry{it->second.handle, it->second.width, it->second.height,
+                                   tex_nat->name_utf8, frame_idx};
+            return &slot;
+        }
+        return nullptr;
+    }
+    if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 && tex_nat->rt_height > 0) {
+        const std::string key = "rt#" + std::to_string(tex_nat->instance_id) + "#" +
+                                std::to_string(tex_nat->runtime_tex_gen);
+        if (auto it = gpu_textures_.find(key); it != gpu_textures_.end()) {
+            it->second.last_frame = frame_idx;
+            return &it->second;
+        }
+        std::vector<uint8_t> flipped;
+        std::span<const uint8_t> upload_pixels = tex_nat->runtime_rgba;
+        if (tex_nat->runtime_rgba_bottom_up) {
+            const size_t w = static_cast<size_t>(tex_nat->rt_width);
+            const size_t h = static_cast<size_t>(tex_nat->rt_height);
+            const size_t rb = w * 4u;
+            if (tex_nat->runtime_rgba.size() >= rb * h) {
+                flipped.resize(rb * h);
+                for (size_t y = 0; y < h; ++y) {
+                    std::memcpy(flipped.data() + (h - 1u - y) * rb,
+                                tex_nat->runtime_rgba.data() + y * rb, rb);
+                }
+                upload_pixels = flipped;
+            }
+        }
+        const uint32_t w = static_cast<uint32_t>(tex_nat->rt_width);
+        const uint32_t h = static_cast<uint32_t>(tex_nat->rt_height);
+        auto th_r = backend.create_texture_rgba8(w, h, upload_pixels);
+        if (!th_r) return nullptr;
+        ++tex_uploaded_;
+        auto [it, _] = gpu_textures_.emplace(
+            key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx});
+        return &it->second;
+    }
+    if (!tex_nat->file_key.empty() && tex_nat->path_id != 0) {
+        return ensure_gpu_texture(backend, tex_nat->file_key, tex_nat->path_id, name_id, frame_idx);
+    }
+    return nullptr;
+}
+
+void PlayerFrameRenderer::upload_queued_textures(RenderBackend& backend, int frame_idx) {
+    for (const auto& req : tex_queue_) {
+        const auto* entry =
+            req.tex_ptr ? ensure_gpu_texture_obj(backend, req.tex_ptr, req.name_id, frame_idx)
+                        : ensure_gpu_texture(backend, req.file_key, req.path_id, req.name_id,
+                                             frame_idx);
+        const std::string_view pname = bridge_.shader_prop_name(req.name_id);
+        const bool is_bg_slot =
+            (pname == "_MainTex" || pname == "_TransitionTex" || pname.empty());
+        if (entry && is_bg_slot && entry->width >= 256u && entry->height >= 256u) {
+            if (entry->width >= 640u || active_bg_key_.empty()) {
+                active_bg_key_ =
+                    req.file_key.empty()
+                        ? ("rt#" + std::to_string(req.tex_ptr ? req.tex_ptr->instance_id : 0) +
+                           "#" +
+                           std::to_string(req.tex_ptr ? req.tex_ptr->runtime_tex_gen : 0))
+                        : (req.file_key + "#" + std::to_string(req.path_id));
+                if (req.mat_ptr &&
+                    std::find(bg_materials_.begin(), bg_materials_.end(), req.mat_ptr) ==
+                        bg_materials_.end()) {
+                    bg_materials_.push_back(req.mat_ptr);
+                }
+            }
+        }
+    }
+    tex_queue_.clear();
+}
+
+Vec2 PlayerFrameRenderer::measure_text(const std::string& raw_text, float px_size, float max_w,
+                                       const NativeAssetObject* font_nat) {
+    const std::string clean = strip_rich_text_tags(raw_text);
+    if (clean.empty()) return Vec2{0.0f, 0.0f};
+    const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
+    const std::string norm_font = normalize_font_key(font_name);
+    const bool has_ttf = !norm_font.empty() && text_ops_.has_embedded_font &&
+                         text_ops_.has_embedded_font(norm_font);
+    const TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
+    const uint32_t bpx = static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+    const uint32_t bmw = (max_w > 16.0f) ? ((static_cast<uint32_t>(max_w) + 31u) & ~31u) : 0u;
+    const std::string key = (sdf ? ("sdf:" + sdf->name) : ("pf:" + norm_font)) + ":" +
+                            std::to_string(bpx) + ":" + std::to_string(bmw) + ":" + clean;
+    if (auto it = text_size_cache_.find(key); it != text_size_cache_.end()) {
+        return it->second;
+    }
+    if (text_size_cache_.size() > 512u) text_size_cache_.clear();
+    Vec2 measured{};
+    bool ok = false;
+    if (sdf) {
+        ok = sdf->measure(clean, static_cast<float>(bpx), static_cast<float>(bmw), measured);
+    }
+    if (!ok && text_ops_.measure) {
+        ok = text_ops_.measure(clean, static_cast<float>(bpx), static_cast<float>(bmw), font_name,
+                               measured);
+    }
+    if (!ok) {
+        measured = Vec2{static_cast<float>(clean.size()) * static_cast<float>(bpx) * 0.55f + 8.0f,
+                        static_cast<float>(bpx) * 1.25f + 8.0f};
+    }
+    text_size_cache_.emplace(key, measured);
+    return measured;
+}
+
+const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
+    RenderBackend& backend, const std::string& raw_text, float px_size, uint32_t max_w,
+    uint32_t max_h, int32_t horiz_align, const NativeAssetObject* font_nat) {
+    const std::string clean = strip_rich_text_tags(raw_text);
+    if (clean.empty()) return nullptr;
+    const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
+    const std::string norm_font = normalize_font_key(font_name);
+    const bool has_ttf = !norm_font.empty() && text_ops_.has_embedded_font &&
+                         text_ops_.has_embedded_font(norm_font);
+    const TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
+    const uint32_t bucket_px =
+        static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+    const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
+    const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
+    const std::string key = (sdf ? ("sdf:" + sdf->name) : ("pf:" + norm_font)) + ":" +
+                            std::to_string(bucket_px) + ":" + std::to_string(horiz_align) + ":" +
+                            std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" + clean;
+    if (auto it = text_textures_.find(key); it != text_textures_.end()) {
+        return &it->second;
+    }
+    if (text_textures_.size() > 512u) {
+        for (auto& [k, e] : text_textures_) {
+            (void)k;
+            backend.destroy_texture(e.handle);
+        }
+        text_textures_.clear();
+    }
+    std::vector<uint8_t> pixels;
+    uint32_t tw = 0, th = 0;
+    bool ok = false;
+    if (sdf) {
+        ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                  horiz_align, pixels, tw, th);
+    }
+    if (!ok && text_ops_.rasterize) {
+        ok = text_ops_.rasterize(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                 horiz_align, font_name, pixels, tw, th);
+    }
+    if (!ok || tw == 0u || th == 0u) return nullptr;
+    auto th_r = backend.create_texture_rgba8(tw, th, pixels);
+    if (!th_r) return nullptr;
+    auto [it, _] = text_textures_.emplace(key, TextTextureEntry{th_r.value(), tw, th});
+    return &it->second;
+}
+
+const PlayerFrameRenderer::CubismMethodCache& PlayerFrameRenderer::lookup_cubism_methods(
+    proscenia_script_host_t* host, proscenia_vm_class_t ccls) {
+    if (auto it = cubism_mcache_.find(ccls); it != cubism_mcache_.end()) {
+        return it->second;
+    }
+    CubismMethodCache mc{};
+    mc.probed = true;
+    auto fm = [&](const char* name, proscenia_vm_method_t& out_m) {
+        proscenia_vm_method_t mm = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, ccls, name, 0u, &mm) == PROSCENIA_SCRIPT_OK) {
+            out_m = mm;
+        }
+    };
+    fm("get_Mesh", mc.get_mesh);
+    fm("get_MainTexture", mc.get_main_tex);
+    fm("get_Opacity", mc.get_opacity);
+    fm("get_Color", mc.get_color);
+    fm("get_MultiplyColor", mc.get_mult_color);
+    fm("get_ScreenColor", mc.get_screen_color);
+    fm("get_SortingOrder", mc.get_sorting_order);
+    fm("get_BlendAdditive", mc.get_blend_add);
+    fm("get_MultiplyBlend", mc.get_blend_mult);
+    fm("get_IsInverted", mc.get_is_inverted);
+    fm("get_Masks", mc.get_masks);
+    auto [ins, _] = cubism_mcache_.emplace(ccls, mc);
+    return ins->second;
+}
+
+PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
+                                                   proscenia_script_host_t* host, float vw,
+                                                   float vh, uint32_t rt_w, uint32_t rt_h,
+                                                   int frame_idx, int64_t total_ms,
+                                                   std::vector<UiHitEntry>& out_ui_hits,
+                                                   const PlayerFrameDiag& diag,
+                                                   const std::function<void()>& on_begin_scene_pass) {
+    PlayerFrameStats stats{};
+    out_ui_hits.clear();
+
+    // 1. Collect active cameras (for world-space MeshRenderer & Camera.targetTexture passes).
+    struct CamInfo {
+        const NativeAssetObject* cam = nullptr;
+        float depth = 0.0f;
+        int32_t culling_mask = -1;
+        bool ortho = true;
+        float ortho_size = 5.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+    };
+    std::vector<CamInfo> active_cams;
+    for (const auto& up : bridge_.objects()) {
+        const auto* c = up.get();
+        if (!c || c->class_id != 20 || !c->enabled || !is_hierarchy_active(c->owner_go)) continue;
+        CamInfo ci{};
+        ci.cam = c;
+        ci.depth = c->cam_depth;
+        ci.culling_mask = c->cam_culling_mask;
+        ci.ortho = c->cam_ortho;
+        ci.ortho_size = c->cam_ortho_size > 0.01f ? c->cam_ortho_size : 5.0f;
+        float cz = 0.0f, sx = 1.0f, sy = 1.0f, rot = 0.0f;
+        compute_world_trs_2d(c->owner_go, ci.cx, ci.cy, cz, sx, sy, rot);
+        active_cams.push_back(ci);
+    }
+
+    // 2. Collect world-space 2D MeshRenderers (Live2D Cubism / Spine).
+    struct WorldMeshItem {
+        const NativeAssetObject* mr = nullptr;
+        const UnityObjectBridge::NativeMeshData* md = nullptr;
+        const NativeAssetObject* mat = nullptr;
+        const NativeAssetObject* tex = nullptr;
+        CamInfo cam{};
+        Mat4d world{};
+        float opacity = 1.0f;
+        int32_t sort_order = 0;
+        Color color{1.0f, 1.0f, 1.0f, 1.0f};
+        Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
+        Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
+        BlendMode blend = BlendMode::Alpha;
+        bool invert_mask = false;
+        std::vector<const NativeAssetObject*> mask_gos;
+        TextureHandle mask_rt = kNullTextureHandle;
+    };
+
+    auto query_cubism_drawable = [&](const NativeAssetObject* go,
+                                     const NativeAssetObject*& out_mesh,
+                                     const NativeAssetObject*& out_tex,
+                                     std::optional<float>& out_opacity,
+                                     std::optional<Color>& out_color, Color& out_multiply,
+                                     Color& out_screen, std::optional<int32_t>& out_blend,
+                                     std::optional<int32_t>& out_sort, bool& out_invert_mask,
+                                     std::vector<const NativeAssetObject*>& out_masks) {
+        if (!go || !host || !host->vtable || !host->vtable->resolve_handle ||
+            !host->vtable->get_object_class || !host->vtable->find_method ||
+            !host->vtable->invoke_method || !host->vtable->get_field_ptr) {
+            return;
+        }
+        char eb[128] = {};
+        proscenia_error_buf_t e{eb, sizeof(eb)};
+        for (const auto* cc : go->components) {
+            if (!cc || cc->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+            const bool is_rend =
+                (cc->script_full_name.find("CubismRenderer") != std::string::npos);
+            const bool is_draw =
+                (cc->script_full_name.find("CubismDrawable") != std::string::npos);
+            if (!is_rend && !is_draw) continue;
+            proscenia_vm_object_t co = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t ccls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, cc->gc_handle, &co) != PROSCENIA_SCRIPT_OK ||
+                !co ||
+                host->vtable->get_object_class(host, co, &ccls) != PROSCENIA_SCRIPT_OK || !ccls) {
+                continue;
+            }
+            const auto& cm = lookup_cubism_methods(host, ccls);
+            auto call_obj_nat = [&](proscenia_vm_method_t mm) -> const NativeAssetObject* {
+                if (!mm) return nullptr;
+                proscenia_value_t rv{};
+                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) !=
+                        PROSCENIA_SCRIPT_OK ||
+                    rv.kind != PROSCENIA_VAL_OBJECT || !rv.as.obj) {
+                    return nullptr;
+                }
+                void* cp = nullptr;
+                if (host->vtable->get_field_ptr(host, rv.as.obj, "m_CachedPtr", &cp) !=
+                        PROSCENIA_SCRIPT_OK ||
+                    !cp) {
+                    return nullptr;
+                }
+                return bridge_.find_native(cp);
+            };
+            auto call_bool = [&](proscenia_vm_method_t mm) -> std::optional<bool> {
+                if (!mm) return std::nullopt;
+                proscenia_value_t rv{};
+                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    rv.kind == PROSCENIA_VAL_BOOL) {
+                    return rv.as.b != 0;
+                }
+                return std::nullopt;
+            };
+            auto call_i32 = [&](proscenia_vm_method_t mm) -> std::optional<int32_t> {
+                if (!mm) return std::nullopt;
+                proscenia_value_t rv{};
+                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    rv.kind == PROSCENIA_VAL_I32) {
+                    return rv.as.i32;
+                }
+                return std::nullopt;
+            };
+            auto call_f32 = [&](proscenia_vm_method_t mm) -> std::optional<float> {
+                if (!mm) return std::nullopt;
+                proscenia_value_t rv{};
+                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    rv.kind == PROSCENIA_VAL_F32) {
+                    return rv.as.f32;
+                }
+                return std::nullopt;
+            };
+            auto call_col = [&](proscenia_vm_method_t mm) -> std::optional<Color> {
+                if (!mm) return std::nullopt;
+                proscenia_value_t rv{};
+                if (host->vtable->invoke_method(host, mm, co, 0u, nullptr, &rv, &e) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    rv.kind == PROSCENIA_VAL_VEC4) {
+                    return Color{rv.as.v4.x, rv.as.v4.y, rv.as.v4.z, rv.as.v4.w};
+                }
+                return std::nullopt;
+            };
+            if (is_rend) {
+                if (!out_mesh) out_mesh = call_obj_nat(cm.get_mesh);
+                if (!out_tex) out_tex = call_obj_nat(cm.get_main_tex);
+                if (!out_opacity) out_opacity = call_f32(cm.get_opacity);
+                if (!out_color) out_color = call_col(cm.get_color);
+                if (auto mc = call_col(cm.get_mult_color)) out_multiply = *mc;
+                if (auto sc = call_col(cm.get_screen_color)) out_screen = *sc;
+                if (!out_sort) {
+                    if (auto so = call_i32(cm.get_sorting_order); so && *so != 0) {
+                        out_sort = *so;
+                    }
+                }
+            } else if (is_draw) {
+                if (auto dit = cubism_dcache_.find(cc); dit != cubism_dcache_.end()) {
+                    if (!out_blend && dit->second.blend > 0) out_blend = dit->second.blend;
+                    out_invert_mask = dit->second.invert_mask;
+                    out_masks = dit->second.masks;
+                } else {
+                    CubismDrawStaticCache dc{};
+                    if (call_bool(cm.get_blend_add).value_or(false)) dc.blend = 1;
+                    else if (call_bool(cm.get_blend_mult).value_or(false)) dc.blend = 2;
+                    dc.invert_mask = call_bool(cm.get_is_inverted).value_or(false);
+                    if (host->vtable->get_array_data && cm.get_masks) {
+                        proscenia_value_t rv{};
+                        if (host->vtable->invoke_method(host, cm.get_masks, co, 0u, nullptr, &rv,
+                                                        &e) == PROSCENIA_SCRIPT_OK &&
+                            rv.kind == PROSCENIA_VAL_OBJECT && rv.as.obj) {
+                            const void* adata = nullptr;
+                            size_t alen = 0, esz = 0;
+                            if (host->vtable->get_array_data(host, rv.as.obj, &adata, &alen,
+                                                             &esz) == PROSCENIA_SCRIPT_OK &&
+                                adata && alen > 0 && esz == sizeof(uint64_t)) {
+                                const auto* objs =
+                                    static_cast<const proscenia_vm_object_t*>(adata);
+                                for (size_t k = 0; k < alen; ++k) {
+                                    if (!objs[k]) continue;
+                                    void* cp = nullptr;
+                                    if (host->vtable->get_field_ptr(host, objs[k], "m_CachedPtr",
+                                                                    &cp) == PROSCENIA_SCRIPT_OK &&
+                                        cp) {
+                                        if (const auto* dnat = bridge_.find_native(cp)) {
+                                            if (dnat->owner_go) dc.masks.push_back(dnat->owner_go);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!out_blend && dc.blend > 0) out_blend = dc.blend;
+                    out_invert_mask = dc.invert_mask;
+                    out_masks = dc.masks;
+                    cubism_dcache_.emplace(cc, std::move(dc));
+                }
+            }
+        }
+    };
+
+    std::vector<WorldMeshItem> world_meshes;
+    for (const auto& up : bridge_.objects()) {
+        const auto* mr = up.get();
+        if (!mr || mr->class_id != 23 || !mr->renderer_enabled ||
+            !is_hierarchy_active(mr->owner_go)) {
+            continue;
+        }
+        const auto* mesh_nat = bridge_.find_mesh_filter_mesh(mr->owner_go);
+        const auto* mat = bridge_.get_renderer_material(mr);
+        const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
+        std::optional<float> opt_op = bridge_.get_renderer_float(mr, "_Opacity");
+        std::optional<Color> opt_col = bridge_.get_renderer_color(mr, "_Color");
+        Color mult_col =
+            bridge_.get_renderer_color(mr, "_MultiplyColor").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        Color scr_col =
+            bridge_.get_renderer_color(mr, "_ScreenColor").value_or(Color{0.0f, 0.0f, 0.0f, 0.0f});
+        std::optional<int32_t> opt_blend;
+        std::optional<int32_t> opt_sort;
+        bool invert_mask = false;
+        std::vector<const NativeAssetObject*> mask_gos;
+        query_cubism_drawable(mr->owner_go, mesh_nat, tex, opt_op, opt_col, mult_col, scr_col,
+                              opt_blend, opt_sort, invert_mask, mask_gos);
+        if (!mesh_nat) continue;
+        const auto* md = bridge_.get_mesh_data(mesh_nat);
+        if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
+        const float opacity = opt_op.value_or(1.0f);
+        if (opacity <= 0.005f) continue;
+        if (!tex || tex->class_id != 28) continue;
+        const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
+        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
+        BlendMode blend = BlendMode::Alpha;
+        if (opt_blend.has_value()) {
+            if (opt_blend.value() == 1) blend = BlendMode::Additive;
+            else if (opt_blend.value() == 2) blend = BlendMode::Multiply;
+            else if (opt_blend.value() == 3) blend = BlendMode::Screen;
+        } else if (mlow.find("additive") != std::string::npos) {
+            blend = BlendMode::Additive;
+        } else if (mlow.find("multiply") != std::string::npos) {
+            blend = BlendMode::Multiply;
+        } else if (mlow.find("screen") != std::string::npos) {
+            blend = BlendMode::Screen;
+        }
+        const uint32_t layer_bit = 1u << (mr->owner_go->layer & 31u);
+        CamInfo chosen{};
+        bool found = false;
+        for (const auto& ci : active_cams) {
+            if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) == 0u) continue;
+            if (!found || ci.depth < chosen.depth) {
+                chosen = ci;
+                found = true;
+            }
+        }
+        if (!found) {
+            for (const auto& ci : active_cams) {
+                if (ci.ortho && (!found || ci.depth > chosen.depth)) {
+                    chosen = ci;
+                    found = true;
+                }
+            }
+        }
+        if (!found) continue;
+        const Color col = opt_col.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        std::sort(mask_gos.begin(), mask_gos.end());
+        mask_gos.erase(std::unique(mask_gos.begin(), mask_gos.end()), mask_gos.end());
+        world_meshes.push_back(WorldMeshItem{
+            mr, md, mat, tex, chosen, compute_world_mat4d(mr->owner_go), opacity,
+            opt_sort.value_or(mr->sorting_order), col, mult_col, scr_col, blend, invert_mask,
+            std::move(mask_gos), kNullTextureHandle});
+    }
+    std::stable_sort(world_meshes.begin(), world_meshes.end(),
+                     [](const WorldMeshItem& a, const WorldMeshItem& b) {
+                         if (std::fabs(a.cam.depth - b.cam.depth) > 1e-4f) {
+                             return a.cam.depth < b.cam.depth;
+                         }
+                         if (a.mr->sorting_layer_id != b.mr->sorting_layer_id) {
+                             return a.mr->sorting_layer_id < b.mr->sorting_layer_id;
+                         }
+                         if (a.sort_order != b.sort_order) {
+                             return a.sort_order < b.sort_order;
+                         }
+                         const double az = a.world.wz();
+                         const double bz = b.world.wz();
+                         if (std::fabs(az - bz) > 1e-9) return az > bz;
+                         return a.mr->instance_id < b.mr->instance_id;
+                     });
+    stats.world_meshes = world_meshes.size();
+
+    // 3. Pre-render unique offscreen R8 clipping mask sets (before scene/game RT binding).
+    struct MaskGroup {
+        const NativeAssetObject* cam_obj = nullptr;
+        CamInfo cam{};
+        std::vector<const NativeAssetObject*> mask_gos;
+        TextureHandle rt = kNullTextureHandle;
+    };
+    std::vector<MaskGroup> mask_groups;
+    for (auto& wm : world_meshes) {
+        if (wm.mask_gos.empty()) continue;
+        size_t slot = mask_groups.size();
+        for (size_t gi = 0; gi < mask_groups.size(); ++gi) {
+            if (mask_groups[gi].cam_obj == wm.cam.cam &&
+                mask_groups[gi].mask_gos == wm.mask_gos) {
+                slot = gi;
+                break;
+            }
+        }
+        if (slot == mask_groups.size()) {
+            mask_groups.push_back(MaskGroup{wm.cam.cam, wm.cam, wm.mask_gos, kNullTextureHandle});
+        }
+        wm.mask_rt = static_cast<TextureHandle>(slot + 1u);
+    }
+    stats.mask_groups = mask_groups.size();
+    if (!mask_groups.empty()) {
+        while (mask_rt_pool_.size() < mask_groups.size()) {
+            mask_rt_pool_.push_back(kNullTextureHandle);
+            mask_rt_sizes_.emplace_back(0u, 0u);
+        }
+        for (size_t gi = 0; gi < mask_groups.size(); ++gi) {
+            auto& grp = mask_groups[gi];
+            uint32_t mt_w = rt_w;
+            uint32_t mt_h = rt_h;
+            if (grp.cam.cam && grp.cam.cam->cam_target_texture &&
+                grp.cam.cam->cam_target_texture->rt_width > 0 &&
+                grp.cam.cam->cam_target_texture->rt_height > 0) {
+                mt_w = static_cast<uint32_t>(
+                    std::min<int32_t>(grp.cam.cam->cam_target_texture->rt_width,
+                                      static_cast<int32_t>(config_.max_rt_dim)));
+                mt_h = static_cast<uint32_t>(
+                    std::min<int32_t>(grp.cam.cam->cam_target_texture->rt_height,
+                                      static_cast<int32_t>(config_.max_rt_dim)));
+            }
+            if (mask_rt_pool_[gi] == kNullTextureHandle || mask_rt_sizes_[gi].first != mt_w ||
+                mask_rt_sizes_[gi].second != mt_h) {
+                if (mask_rt_pool_[gi] != kNullTextureHandle) {
+                    backend.destroy_texture(mask_rt_pool_[gi]);
+                    mask_rt_pool_[gi] = kNullTextureHandle;
+                }
+                if (auto rtr = backend.create_render_target(mt_w, mt_h, true); rtr) {
+                    mask_rt_pool_[gi] = rtr.value();
+                    mask_rt_sizes_[gi] = {mt_w, mt_h};
+                }
+            }
+            grp.rt = mask_rt_pool_[gi];
+            if (grp.rt == kNullTextureHandle) continue;
+            if (!backend.begin_render_target(grp.rt, true, Color{0.0f, 0.0f, 0.0f, 0.0f})) {
+                grp.rt = kNullTextureHandle;
+                continue;
+            }
+            const double mvw = static_cast<double>(mt_w);
+            const double mvh = static_cast<double>(mt_h);
+            const double ppu = mvh / (2.0 * static_cast<double>(grp.cam.ortho_size));
+            for (const auto* mgo : grp.mask_gos) {
+                if (!mgo) continue;
+                const auto* mm_nat = bridge_.find_mesh_filter_mesh(mgo);
+                const NativeAssetObject* mtex = nullptr;
+                const NativeAssetObject* mmr = nullptr;
+                for (const auto* cc : mgo->components) {
+                    if (cc && cc->class_id == 23) {
+                        mmr = cc;
+                        break;
+                    }
+                }
+                if (mmr) mtex = bridge_.get_renderer_texture(mmr, "_MainTex");
+                if (!mm_nat || !mtex) {
+                    std::optional<float> dop;
+                    std::optional<Color> dcol;
+                    Color dmc{1, 1, 1, 1}, dsc{0, 0, 0, 0};
+                    std::optional<int32_t> dbm, dso;
+                    bool dinv = false;
+                    std::vector<const NativeAssetObject*> dm;
+                    query_cubism_drawable(mgo, mm_nat, mtex, dop, dcol, dmc, dsc, dbm, dso, dinv,
+                                          dm);
+                }
+                if (!mm_nat || !mtex || mtex->class_id != 28) continue;
+                const auto* mmd = bridge_.get_mesh_data(mm_nat);
+                if (!mmd || mmd->positions.empty() || mmd->indices.size() < 3u) continue;
+                const auto* mte = ensure_gpu_texture_obj(backend, mtex, -1, frame_idx);
+                if (!mte) continue;
+                const Mat4d mw = compute_world_mat4d(mgo);
+                const size_t vc = mmd->positions.size();
+                const bool has_uv = (mmd->uvs.size() >= vc);
+                mesh_verts_.resize(vc);
+                for (size_t vi = 0; vi < vc; ++vi) {
+                    const auto& p = mmd->positions[vi];
+                    double wx = 0.0, wy = 0.0, wz = 0.0;
+                    mw.transform_point(p.x, p.y, p.z, wx, wy, wz);
+                    const float sx = static_cast<float>(mvw * 0.5 + (wx - grp.cam.cx) * ppu);
+                    const float sy = static_cast<float>(mvh * 0.5 - (wy - grp.cam.cy) * ppu);
+                    const float u = has_uv ? mmd->uvs[vi].x : 0.0f;
+                    const float v = has_uv ? (1.0f - mmd->uvs[vi].y) : 0.0f;
+                    mesh_verts_[vi] = Vertex2D{sx, sy, u, v, Color{1.0f, 1.0f, 1.0f, 1.0f}};
+                }
+                backend.draw_indexed_triangles_ex(mte->handle, mesh_verts_, mmd->indices,
+                                                  Draw2DOptions{});
+            }
+            backend.end_render_target();
+        }
+        for (auto& wm : world_meshes) {
+            if (wm.mask_rt != kNullTextureHandle) {
+                const size_t gi = static_cast<size_t>(wm.mask_rt - 1u);
+                wm.mask_rt = (gi < mask_groups.size()) ? mask_groups[gi].rt : kNullTextureHandle;
+            }
+        }
+    }
+
+    auto draw_world_mesh_to = [&](const WorldMeshItem& wm, float target_w, float target_h) {
+        const auto* te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
+        if (!te) return;
+        const double ppu =
+            static_cast<double>(target_h) / (2.0 * static_cast<double>(wm.cam.ortho_size));
+        const size_t vc = wm.md->positions.size();
+        const bool has_uv = (wm.md->uvs.size() >= vc);
+        const bool has_col = (wm.md->colors.size() >= vc);
+        mesh_verts_.resize(vc);
+        for (size_t vi = 0; vi < vc; ++vi) {
+            const auto& p = wm.md->positions[vi];
+            double wx = 0.0, wy = 0.0, wz = 0.0;
+            wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+            const float sx = static_cast<float>(target_w * 0.5 + (wx - wm.cam.cx) * ppu);
+            const float sy = static_cast<float>(target_h * 0.5 - (wy - wm.cam.cy) * ppu);
+            const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
+            const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
+            const Color vc_col =
+                has_col ? wm.md->colors[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+            mesh_verts_[vi] =
+                Vertex2D{sx, sy, u, v,
+                         Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
+                               wm.color.b * vc_col.b, wm.color.a * vc_col.a * wm.opacity}};
+        }
+        Draw2DOptions opts{};
+        opts.blend = wm.blend;
+        opts.multiply_color = wm.multiply_color;
+        opts.screen_color = wm.screen_color;
+        opts.premultiplied_texture = false;
+        opts.mask_texture = wm.mask_rt;
+        opts.invert_mask = wm.invert_mask;
+        backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, wm.md->indices, opts);
+        ++stats.mesh_draws;
+    };
+
+    // 4. Render active Cameras with assigned RenderTexture (targetTexture).
+    std::vector<WorldMeshItem> screen_world_meshes;
+    screen_world_meshes.reserve(world_meshes.size());
+    {
+        std::vector<CamInfo> rt_cams;
+        for (const auto& ci : active_cams) {
+            if (ci.cam && ci.cam->cam_target_texture &&
+                ci.cam->cam_target_texture->class_id == 84 &&
+                ci.cam->cam_target_texture->rt_width > 0 &&
+                ci.cam->cam_target_texture->rt_height > 0) {
+                rt_cams.push_back(ci);
+            }
+        }
+        std::stable_sort(rt_cams.begin(), rt_cams.end(),
+                         [](const CamInfo& a, const CamInfo& b) { return a.depth < b.depth; });
+        std::unordered_set<const NativeAssetObject*> cleared_rts;
+        for (const auto& ci : rt_cams) {
+            const auto* rt = ci.cam->cam_target_texture;
+            const uint32_t rw = static_cast<uint32_t>(
+                std::clamp<int32_t>(rt->rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            const uint32_t rh = static_cast<uint32_t>(
+                std::clamp<int32_t>(rt->rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            auto& slot = cam_rt_gpu_[rt];
+            if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
+                if (slot.handle != kNullTextureHandle) backend.destroy_texture(slot.handle);
+                auto rtr = backend.create_render_target(rw, rh, false);
+                if (!rtr) {
+                    slot = CamRtEntry{};
+                    continue;
+                }
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx};
+            }
+            slot.last_frame = frame_idx;
+            const bool first_pass = cleared_rts.insert(rt).second;
+            const bool do_clear =
+                first_pass && (ci.cam->cam_clear_flags == 1 || ci.cam->cam_clear_flags == 2);
+            for (const auto& wm : world_meshes) {
+                if (wm.cam.cam == ci.cam) {
+                    (void)ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
+                }
+            }
+            if (!backend.begin_render_target(slot.handle, do_clear, ci.cam->cam_bg_color)) {
+                continue;
+            }
+            for (const auto& wm : world_meshes) {
+                if (wm.cam.cam == ci.cam) {
+                    draw_world_mesh_to(wm, static_cast<float>(rw), static_cast<float>(rh));
+                }
+            }
+            backend.end_render_target();
+        }
+        for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end();) {
+            if (frame_idx > it->second.last_frame + 600) {
+                if (it->second.handle != kNullTextureHandle) {
+                    backend.destroy_texture(it->second.handle);
+                }
+                cam_rt_views_.erase(it->first);
+                it = cam_rt_gpu_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto& wm : world_meshes) {
+            if (!wm.cam.cam || !wm.cam.cam->cam_target_texture) {
+                screen_world_meshes.push_back(std::move(wm));
+            }
+        }
+        world_meshes = std::move(screen_world_meshes);
+    }
+
+    if (on_begin_scene_pass) {
+        on_begin_scene_pass();
+    }
+
+    // 5. Background material / transition cross-fade.
+    auto draw_bg_tex = [&](const GpuTextureEntry& tex, const Color& col) {
+        if (col.a <= 0.002f || tex.width == 0u || tex.height == 0u) return;
+        const float src_aspect = static_cast<float>(tex.width) / static_cast<float>(tex.height);
+        const float dst_aspect = vw / vh;
+        float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
+        const float ratio =
+            std::max(src_aspect, dst_aspect) / std::max(0.01f, std::min(src_aspect, dst_aspect));
+        const bool use_cover = config_.bg_cover_close_aspect && ratio <= 1.6f;
+        if (use_cover ? (src_aspect < dst_aspect) : (src_aspect > dst_aspect)) {
+            qh = vw / src_aspect;
+            qy = (vh - qh) * 0.5f;
+        } else {
+            qw = vh * src_aspect;
+            qx = (vw - qw) * 0.5f;
+        }
+        backend.draw_quad(QuadDrawCmd{tex.handle, Rect{qx, qy, qw, qh},
+                                      Rect{0.0f, 0.0f, 1.0f, 1.0f}, col});
+    };
+    if (!bg_materials_.empty()) {
+        for (const auto* mat : bg_materials_) {
+            const auto* main_nat = bridge_.get_material_texture(mat, "_MainTex");
+            const auto* trans_nat = bridge_.get_material_texture(mat, "_TransitionTex");
+            const float progress = std::clamp(
+                bridge_.get_material_float(mat, "_TransitionProgress").value_or(0.0f), 0.0f, 1.0f);
+            auto tint_opt = bridge_.get_material_color(mat, "_TintColor");
+            if (!tint_opt) tint_opt = bridge_.get_material_color(mat, "_Color");
+            Color tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+            if (!tint_opt) {
+                if (auto op = bridge_.get_material_float(mat, "_Opacity")) {
+                    tint.a = std::clamp(op.value(), 0.0f, 1.0f);
+                }
+            }
+            tint.a = std::clamp(tint.a, 0.0f, 1.0f);
+            if (tint.a <= 0.002f) continue;
+            auto lookup_tex = [&](const NativeAssetObject* tn) -> const GpuTextureEntry* {
+                if (!tn || tn->file_key.empty() || tn->path_id == 0) return nullptr;
+                const auto* e = ensure_gpu_texture(backend, tn->file_key, tn->path_id, -1,
+                                                   frame_idx);
+                return (e && e->width >= 256u && e->height >= 256u) ? e : nullptr;
+            };
+            const auto* main_e = lookup_tex(main_nat);
+            const auto* trans_e = lookup_tex(trans_nat);
+            if (trans_e && progress >= 0.999f) {
+                draw_bg_tex(*trans_e, tint);
+            } else if (trans_e && progress > 0.001f) {
+                if (main_e) {
+                    draw_bg_tex(*main_e, Color{tint.r, tint.g, tint.b, tint.a * (1.0f - progress)});
+                }
+                draw_bg_tex(*trans_e, Color{tint.r, tint.g, tint.b, tint.a * progress});
+            } else if (main_e) {
+                draw_bg_tex(*main_e, tint);
+            }
+        }
+    } else if (!active_bg_key_.empty()) {
+        if (auto it = gpu_textures_.find(active_bg_key_); it != gpu_textures_.end()) {
+            draw_bg_tex(it->second, Color{1.0f, 1.0f, 1.0f, 1.0f});
+        }
+    }
+
+    // 6. World-space 2D SpriteRenderer pass (class_id == 212).
+    {
+        float cam_x = 0.0f, cam_y = 0.0f, ortho_size = 5.0f;
+        bool found_cam = false;
+        float best_depth = -1e9f;
+        for (const auto& up : bridge_.objects()) {
+            const auto* c = up.get();
+            if (!c || c->class_id != 20 || !c->enabled || !c->owner_go ||
+                !c->owner_go->active_self || c->owner_go->is_prefab_template) {
+                continue;
+            }
+            if (!found_cam || c->cam_depth > best_depth) {
+                found_cam = true;
+                best_depth = c->cam_depth;
+                if (c->cam_ortho && c->cam_ortho_size > 0.01f) ortho_size = c->cam_ortho_size;
+                float dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
+                compute_world_trs_2d(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
+            }
+        }
+        struct WorldSpriteItem {
+            const NativeAssetObject* sr = nullptr;
+            float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+            float sx = 1.0f, sy = 1.0f, rot = 0.0f;
+        };
+        std::vector<WorldSpriteItem> world_sprites;
+        for (const auto& up : bridge_.objects()) {
+            const auto* sr = up.get();
+            if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
+                !sr->owner_go->active_self || sr->owner_go->is_prefab_template || !sr->sr_sprite ||
+                sr->sr_sprite->class_id != 213 || sr->sr_color.a <= 0.01f) {
+                continue;
+            }
+            WorldSpriteItem item{};
+            item.sr = sr;
+            compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
+                                 item.rot);
+            world_sprites.push_back(item);
+        }
+        if (!world_sprites.empty()) {
+            std::stable_sort(world_sprites.begin(), world_sprites.end(),
+                             [](const WorldSpriteItem& a, const WorldSpriteItem& b) {
+                                 if (a.sr->sorting_layer_id != b.sr->sorting_layer_id) {
+                                     return a.sr->sorting_layer_id < b.sr->sorting_layer_id;
+                                 }
+                                 if (a.sr->sorting_order != b.sr->sorting_order) {
+                                     return a.sr->sorting_order < b.sr->sorting_order;
+                                 }
+                                 return a.wz > b.wz;
+                             });
+            const float px_per_unit = vh / (2.0f * ortho_size);
+            for (const auto& ws : world_sprites) {
+                const auto* sp = ws.sr->sr_sprite;
+                const auto* te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+                if (!te) {
+                    te = ensure_gpu_texture(backend, sp->sprite_tex_file_key,
+                                            sp->sprite_tex_path_id, -1, frame_idx);
+                }
+                if (!te) continue;
+                const float ppu =
+                    sp->sprite_pixels_to_units > 0.0f ? sp->sprite_pixels_to_units : 100.0f;
+                const float sw_px =
+                    (sp->sprite_rect.width / ppu) * std::fabs(ws.sx) * px_per_unit;
+                const float sh_px =
+                    (sp->sprite_rect.height / ppu) * std::fabs(ws.sy) * px_per_unit;
+                const float cx = vw * 0.5f + (ws.wx - cam_x) * px_per_unit;
+                const float cy = vh * 0.5f - (ws.wy - cam_y) * px_per_unit;
+                const float qx = cx - sw_px * sp->sprite_pivot.x;
+                const float qy = cy - sh_px * (1.0f - sp->sprite_pivot.y);
+                Rect uv = sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height);
+                if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
+                    uv.x += uv.width;
+                    uv.width = -uv.width;
+                }
+                if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
+                    uv.y += uv.height;
+                    uv.height = -uv.height;
+                }
+                backend.draw_quad(QuadDrawCmd{te->handle, Rect{qx, qy, sw_px, sh_px}, uv,
+                                              ws.sr->sr_color, ws.rot});
+                ++stats.sprite_draws;
+            }
+        }
+    }
+
+    // 7. Collect & sort active root Canvases and interleave with screen world meshes.
+    std::vector<RootCanvasItem> root_canvases = collect_sorted_root_canvases(bridge_.objects());
+    stats.canvases = root_canvases.size();
+    if (config_.min_loading_ms > 0) {
+        for (auto& rc : root_canvases) {
+            if (to_lower_ascii(rc.go->name_utf8).find("loading") != std::string::npos) {
+                if (loading_hold_until_ms_ == 0) {
+                    loading_hold_until_ms_ = total_ms + config_.min_loading_ms;
+                }
+                if (total_ms < loading_hold_until_ms_) {
+                    rc.anc_alpha = 1.0f;
+                }
+            }
+        }
+    }
+
+    std::vector<UiQuadItem> ui_quads;
+    std::vector<Rect> scissor_stack;
+    const Rect root_rect{0.0f, 0.0f, vw, vh};
+    float ui_scale = vh / 1080.0f;
+    float canvas_ref_ppu = 100.0f;
+
+    auto current_scissor = [&]() -> const Rect& {
+        return scissor_stack.empty() ? root_rect : scissor_stack.back();
+    };
+    auto flush_ui_quads = [&]() {
+        if (!ui_quads.empty()) {
+            stats.ui_quads += ui_quads.size();
+            submit_ui_quads(backend, ui_quads);
+            ui_quads.clear();
+        }
+    };
+
+    std::unordered_map<const NativeAssetObject*, Vec2> pref_memo;
+    auto measure_preferred = [&](auto&& fn, const NativeAssetObject* go, const Rect& fallback_rect,
+                                 int depth, bool allow_child_fallback = true,
+                                 bool allow_image_pref = true) -> Vec2 {
+        if (!go || !go->active_self || depth > 20 || !go->transform ||
+            go->transform->class_id != 224) {
+            return Vec2{0.0f, 0.0f};
+        }
+        if (allow_child_fallback) {
+            if (auto it = pref_memo.find(go); it != pref_memo.end()) return it->second;
+        }
+        const auto* tr = go->transform;
+        const LayoutElementSpec le = get_game_object_layout_element(go);
+        const LayoutGroupSpec* lg = nullptr;
+        const NativeAssetObject* txt_comp = nullptr;
+        const NativeAssetObject* img_comp = nullptr;
+        for (const auto* c : go->components) {
+            if (!c || !c->enabled) continue;
+            if (c->layout_group.kind != LayoutGroupKind::None) lg = &c->layout_group;
+            if (c->ui_has_text && !txt_comp) txt_comp = c;
+            if (c->ui_has_graphic && !c->ui_is_raw_image && !img_comp) img_comp = c;
+        }
+        const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
+        const bool stretched_y = std::fabs(tr->anchor_max.y - tr->anchor_min.y) > 1e-4f;
+        const Rect nat = compute_rect_transform_scaled(tr, fallback_rect, ui_scale, ui_scale);
+
+        float pw = 0.0f;
+        float ph = 0.0f;
+        if (lg) {
+            std::vector<Vec2> c_sizes;
+            for (const auto* ch_tr : tr->children) {
+                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                    ch_tr->class_id != 224) {
+                    continue;
+                }
+                if (get_game_object_layout_element(ch_tr->owner_go).ignore_layout) continue;
+                c_sizes.push_back(fn(fn, ch_tr->owner_go, fallback_rect, depth + 1));
+            }
+            const float pl = lg->padding_left * ui_scale;
+            const float pr = lg->padding_right * ui_scale;
+            const float pt = lg->padding_top * ui_scale;
+            const float pb = lg->padding_bottom * ui_scale;
+            const float sp = lg->spacing * ui_scale;
+            if (lg->kind == LayoutGroupKind::Vertical) {
+                float max_w = 0.0f, sum_h = 0.0f;
+                for (const auto& cs : c_sizes) {
+                    max_w = std::max(max_w, cs.x);
+                    sum_h += cs.y;
+                }
+                const float gaps =
+                    c_sizes.size() > 1u ? sp * static_cast<float>(c_sizes.size() - 1u) : 0.0f;
+                pw = pl + pr + max_w;
+                ph = pt + pb + sum_h + gaps;
+            } else if (lg->kind == LayoutGroupKind::Horizontal) {
+                float sum_w = 0.0f, max_h = 0.0f;
+                for (const auto& cs : c_sizes) {
+                    sum_w += cs.x;
+                    max_h = std::max(max_h, cs.y);
+                }
+                const float gaps =
+                    c_sizes.size() > 1u ? sp * static_cast<float>(c_sizes.size() - 1u) : 0.0f;
+                pw = pl + pr + sum_w + gaps;
+                ph = pt + pb + max_h;
+            } else if (lg->kind == LayoutGroupKind::Grid) {
+                const float cw = std::max(1.0f, lg->cell_size.x * ui_scale);
+                const float ch = std::max(1.0f, lg->cell_size.y * ui_scale);
+                const float sx = lg->grid_spacing.x * ui_scale;
+                const float sy = lg->grid_spacing.y * ui_scale;
+                const size_t n = c_sizes.size();
+                if (n > 0) {
+                    size_t cols = 1;
+                    if (lg->constraint == 1 && lg->constraint_count > 0) {
+                        cols = static_cast<size_t>(lg->constraint_count);
+                    } else if (lg->constraint == 2 && lg->constraint_count > 0) {
+                        const size_t rows = static_cast<size_t>(lg->constraint_count);
+                        cols = (n + rows - 1u) / rows;
+                    } else {
+                        const float avail_w = std::max(cw, fallback_rect.width - pl - pr);
+                        cols = static_cast<size_t>(
+                            std::max(1.0f, std::floor((avail_w + sx) / (cw + sx))));
+                    }
+                    const size_t rows = (n + cols - 1u) / cols;
+                    pw = pl + pr + static_cast<float>(cols) * cw +
+                         static_cast<float>(cols - 1u) * sx;
+                    ph = pt + pb + static_cast<float>(rows) * ch +
+                         static_cast<float>(rows - 1u) * sy;
+                } else {
+                    pw = pl + pr;
+                    ph = pt + pb;
+                }
+            }
+        } else if (txt_comp) {
+            const std::string live = bridge_.read_live_ui_text(host, *txt_comp);
+            const float live_fs = bridge_.read_live_ui_font_size(host, *txt_comp);
+            const float max_tw =
+                (!stretched_x && tr->size_delta.x > 16.0f)
+                    ? (tr->size_delta.x * ui_scale)
+                    : (fallback_rect.width > 32.0f ? fallback_rect.width : 0.0f);
+            const Vec2 tsz = measure_text(live, live_fs * ui_scale, max_tw,
+                                          bridge_.read_live_ui_font(host, *txt_comp));
+            pw = (!stretched_x && tr->size_delta.x > 1.0f) ? std::max(nat.width, tsz.x) : tsz.x;
+            ph = (!stretched_y && tr->size_delta.y > 1.0f) ? std::max(nat.height, tsz.y) : tsz.y;
+        } else if (allow_image_pref && img_comp) {
+            const auto* sp = bridge_.read_live_ui_sprite(host, *img_comp);
+            const Vec2 isz = compute_image_preferred_size(sp, canvas_ref_ppu, ui_scale);
+            if (isz.x > 0.5f && isz.y > 0.5f) {
+                pw = isz.x;
+                ph = isz.y;
+            }
+        } else if (allow_child_fallback) {
+            float max_cw = 0.0f, max_ch = 0.0f;
+            bool has_child = false;
+            for (const auto* ch_tr : tr->children) {
+                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                    ch_tr->class_id != 224) {
+                    continue;
+                }
+                has_child = true;
+                const Vec2 cs = fn(fn, ch_tr->owner_go, fallback_rect, depth + 1, true);
+                max_cw = std::max(max_cw, cs.x);
+                max_ch = std::max(max_ch, cs.y);
+            }
+            pw = (!stretched_x && tr->size_delta.x > 1.0f)
+                     ? nat.width
+                     : (tr->size_delta.x > 1.0f ? tr->size_delta.x * ui_scale : 0.0f);
+            ph = (!stretched_y && tr->size_delta.y > 1.0f)
+                     ? nat.height
+                     : (tr->size_delta.y > 1.0f ? tr->size_delta.y * ui_scale : 0.0f);
+            if (pw < 1.0f && has_child) pw = max_cw;
+            if (ph < 1.0f && has_child) ph = max_ch;
+        }
+
+        if (le.has_element) {
+            if (le.preferred_width >= 0.0f) pw = le.preferred_width * ui_scale;
+            if (le.preferred_height >= 0.0f) ph = le.preferred_height * ui_scale;
+            if (le.min_width >= 0.0f) pw = std::max(pw, le.min_width * ui_scale);
+            if (le.min_height >= 0.0f) ph = std::max(ph, le.min_height * ui_scale);
+        }
+        const Vec2 result{std::max(0.0f, pw), std::max(0.0f, ph)};
+        if (allow_child_fallback) pref_memo.emplace(go, result);
+        return result;
+    };
+
+    std::vector<DeferredOverlayCanvas> deferred_overlays;
+    size_t canvas_hits_start = 0;
+
+    auto walk_ui = [&](auto&& fn, const NativeAssetObject* go, const Rect& parent_rect,
+                       float parent_alpha, bool parent_interactable, bool parent_blocks,
+                       const Rect* override_rect, float accum_rot, int depth, bool dump_tree,
+                       bool inside_interactive, bool allow_override_canvas, float parent_sx,
+                       float parent_sy) -> void {
+        if (!go || !go->active_self || depth > 24) return;
+        const NativeAssetObject* tr = go->transform;
+        if (!tr || tr->class_id != 224) return;
+        if (depth > 0 && (std::fabs(tr->local_scale.x) < 1e-4f ||
+                          std::fabs(tr->local_scale.y) < 1e-4f)) {
+            return;
+        }
+
+        if (depth > 0 && !dump_tree && !allow_override_canvas) {
+            for (const auto* comp : go->components) {
+                if (comp && comp->class_id == 223 && comp->enabled &&
+                    comp->canvas_override_sorting) {
+                    const Rect ov_rect =
+                        override_rect
+                            ? *override_rect
+                            : compute_rect_transform_scaled(tr, parent_rect, parent_sx, parent_sy);
+                    deferred_overlays.push_back(DeferredOverlayCanvas{
+                        go, ov_rect, comp->canvas_sorting_order, parent_alpha,
+                        parent_interactable, parent_blocks, accum_rot, parent_sx, parent_sy});
+                    return;
+                }
+            }
+        }
+
+        float eff_alpha = parent_alpha;
+        bool eff_interact = parent_interactable;
+        bool eff_blocks = parent_blocks;
+        bool has_mask = false;
+        bool show_mask_graphic = true;
+        bool has_rect_mask_2d = false;
+        bool go_has_button = false;
+        bool go_has_canvas = false;
+        bool cr_cull = false;
+        float cr_alpha = 1.0f;
+        Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
+        const LayoutGroupSpec* active_layout = nullptr;
+        int32_t fit_h = 0, fit_v = 0;
+
+        for (const auto* comp : go->components) {
+            if (!comp || !comp->enabled) continue;
+            if (comp->class_id == 223) go_has_canvas = true;
+            if (comp->class_id == 222) {
+                cr_cull = comp->cr_cull;
+                cr_alpha = comp->cr_alpha;
+                cr_color = comp->cr_color;
+            }
+            if (comp->class_id == 225) {
+                eff_alpha = combine_canvas_group_alpha(eff_alpha, comp->canvas_alpha,
+                                                       comp->canvas_ignore_parent_groups);
+                eff_interact = comp->canvas_ignore_parent_groups
+                                   ? comp->canvas_interactable
+                                   : (eff_interact && comp->canvas_interactable);
+                eff_blocks = comp->canvas_ignore_parent_groups
+                                 ? comp->canvas_blocks_raycasts
+                                 : (eff_blocks && comp->canvas_blocks_raycasts);
+            }
+            if (comp->ui_has_mask) {
+                has_mask = true;
+                show_mask_graphic = show_mask_graphic && comp->ui_show_mask_graphic;
+            }
+            if (comp->ui_has_rect_mask_2d) has_rect_mask_2d = true;
+            if (comp->content_fit_h != 0) fit_h = comp->content_fit_h;
+            if (comp->content_fit_v != 0) fit_v = comp->content_fit_v;
+            if (comp->layout_group.kind != LayoutGroupKind::None) {
+                active_layout = &comp->layout_group;
+            }
+            if (comp->is_button || comp->is_toggle || comp->is_dropdown || comp->is_slider ||
+                comp->is_pointer_handler) {
+                go_has_button = true;
+            }
+        }
+        if (eff_alpha <= 0.01f && !dump_tree) return;
+
+        Rect rect = override_rect
+                        ? *override_rect
+                        : compute_rect_transform_scaled(tr, parent_rect, parent_sx, parent_sy);
+        if (active_layout || fit_h != 0 || fit_v != 0) {
+            const Vec2 pref = measure_preferred(
+                measure_preferred, go, parent_rect, depth, /*allow_child_fallback=*/false,
+                /*allow_image_pref=*/(fit_h == 2 || fit_v == 2 || active_layout != nullptr));
+            if ((fit_h != 0 || (active_layout && rect.width < 1.0f)) && pref.x > 0.5f) {
+                const float dw = pref.x - rect.width;
+                rect.x -= dw * tr->pivot.x;
+                rect.width = pref.x;
+            }
+            if ((fit_v != 0 || (active_layout && rect.height < 1.0f)) && pref.y > 0.5f) {
+                const float dh = pref.y - rect.height;
+                rect.y -= dh * (1.0f - tr->pivot.y);
+                rect.height = pref.y;
+            }
+        }
+        float eff_sx = parent_sx;
+        float eff_sy = parent_sy;
+        if (depth > 0 && (std::fabs(tr->local_scale.x - 1.0f) > 1e-3f ||
+                          std::fabs(tr->local_scale.y - 1.0f) > 1e-3f)) {
+            const float sx = std::fabs(tr->local_scale.x);
+            const float sy = std::fabs(tr->local_scale.y);
+            const float px = rect.x + rect.width * tr->pivot.x;
+            const float py = rect.y + rect.height * (1.0f - tr->pivot.y);
+            rect.width *= sx;
+            rect.height *= sy;
+            rect.x = px - rect.width * tr->pivot.x;
+            rect.y = py - rect.height * (1.0f - tr->pivot.y);
+            eff_sx *= sx;
+            eff_sy *= sy;
+        }
+        const float eff_rot = accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
+
+        if (dump_tree && depth <= 9) {
+            std::string indent(static_cast<size_t>(depth * 2), ' ');
+            std::string info;
+            const auto le = get_game_object_layout_element(go);
+            if (le.has_element) {
+                info += " [LE ign=" + std::to_string(le.ignore_layout ? 1 : 0) +
+                        " p=" + std::to_string(static_cast<int>(le.preferred_width)) + "x" +
+                        std::to_string(static_cast<int>(le.preferred_height)) +
+                        " f=" + std::to_string(le.flexible_width) + "," +
+                        std::to_string(le.flexible_height) + "]";
+            }
+            if (fit_h || fit_v) {
+                info += " [CSF " + std::to_string(fit_h) + "," + std::to_string(fit_v) + "]";
+            }
+            if (has_mask) {
+                info += " [Mask show=" + std::to_string(show_mask_graphic ? 1 : 0) + "]";
+            }
+            if (has_rect_mask_2d) info += " [RM2D]";
+            for (const auto* c : go->components) {
+                if (!c) continue;
+                if (c->class_id == 223) info += " [Canvas]";
+                if (c->class_id == 225) {
+                    info += " [CG a=" + std::to_string(c->canvas_alpha) +
+                            " t=" + (c->canvas_alpha_touched ? "1" : "0") + "]";
+                }
+                if (c->ui_has_graphic) {
+                    const auto* dsp = c->ui_is_raw_image ? bridge_.read_live_ui_texture(host, *c)
+                                                         : bridge_.read_live_ui_sprite(host, *c);
+                    const auto dc = bridge_.read_live_ui_color(host, *c, false, false);
+                    info += " [Img t=" + std::to_string(c->ui_image_type) +
+                            " en=" + (c->enabled ? "1" : "0") +
+                            " raw=" + (c->ui_is_raw_image ? "1" : "0") +
+                            " pa=" + (c->ui_preserve_aspect ? "1" : "0") +
+                            " rt=" + (c->ui_raycast_target ? "1" : "0") +
+                            " a=" + std::to_string(dc.a) +
+                            " sp=\"" + (dsp ? dsp->name_utf8 : "") + "\"";
+                    if (dsp && !c->ui_is_raw_image && dsp->class_id == 213) {
+                        info += " sr=(" + std::to_string(static_cast<int>(dsp->sprite_rect.width)) +
+                                "x" + std::to_string(static_cast<int>(dsp->sprite_rect.height)) +
+                                "@" + std::to_string(static_cast<int>(dsp->sprite_pixels_to_units)) +
+                                ")";
+                    }
+                    info += "]";
+                }
+                if (c->is_slider) {
+                    float sv = -1.0f;
+                    if (host && host->vtable && host->vtable->resolve_handle &&
+                        host->vtable->get_field_bytes && c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                        proscenia_vm_object_t so = PROSCENIA_VM_HANDLE_NULL;
+                        size_t sg = 0;
+                        if (host->vtable->resolve_handle(host, c->gc_handle, &so) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            so) {
+                            (void)host->vtable->get_field_bytes(host, so, "m_Value", &sv,
+                                                                sizeof(sv), &sg);
+                        }
+                    }
+                    info += " [Sld v=" + std::to_string(sv) +
+                            " d=" + std::to_string(bridge_.get_slider_direction(host, *c)) + "]";
+                }
+                if (c->layout_group.kind != LayoutGroupKind::None) {
+                    info += " [LG k=" + std::to_string(static_cast<int>(c->layout_group.kind)) +
+                            " cw=" + (c->layout_group.control_width ? "1" : "0") +
+                            " ch=" + (c->layout_group.control_height ? "1" : "0") +
+                            " ew=" + (c->layout_group.force_expand_width ? "1" : "0") +
+                            " eh=" + (c->layout_group.force_expand_height ? "1" : "0") + "]";
+                }
+                if (c->is_button) info += " [Btn]";
+                if (c->is_toggle) info += " [Tgl]";
+                if (c->is_dropdown) info += " [Drp]";
+                if (c->ui_has_text) {
+                    const bool dt = is_tmp_text_component(*c);
+                    const auto* df = bridge_.read_live_ui_font(host, *c);
+                    const float dfs = bridge_.read_live_ui_font_size(host, *c);
+                    const auto dcol = bridge_.read_live_ui_color(host, *c, true, dt);
+                    info += " [Txt=\"" + bridge_.read_live_ui_text(host, *c) +
+                            "\" tmp=" + (dt ? "1" : "0") + " fs=" + std::to_string(dfs) +
+                            " f=\"" + (df ? df->name_utf8 : "") + "\" c=(" +
+                            std::to_string(dcol.r) + "," + std::to_string(dcol.g) + "," +
+                            std::to_string(dcol.b) + "," + std::to_string(dcol.a) + ")]";
+                }
+            }
+            std::printf("[GO-DUMP] %s\"%s\" r=(%.0f,%.0f,%.0f,%.0f) sd=(%.0f,%.0f) "
+                        "ls=(%.2f,%.2f) ea=%.2f ca=%.2f cc=%.2f cull=%d%s\n",
+                        indent.c_str(), go->name_utf8.c_str(), rect.x, rect.y, rect.width,
+                        rect.height, tr->size_delta.x, tr->size_delta.y, tr->local_scale.x,
+                        tr->local_scale.y, eff_alpha, cr_alpha, cr_color.a, cr_cull ? 1 : 0,
+                        info.c_str());
+        }
+
+        const bool push_scissor = (has_mask || has_rect_mask_2d) && !dump_tree;
+        if (push_scissor) {
+            const Rect clipped = intersect_rect(current_scissor(), rect);
+            if (clipped.width < 1.0f || clipped.height < 1.0f) return;
+            flush_ui_quads();
+            scissor_stack.push_back(clipped);
+            backend.set_scissor_rect(&clipped);
+        }
+
+        const bool next_inside_interactive = inside_interactive || go_has_button;
+        if (!dump_tree) {
+            const Rect hit_rect = intersect_rect(current_scissor(), rect);
+            if (!next_inside_interactive && !cr_cull && cr_alpha > 0.01f && eff_blocks &&
+                hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                for (const auto* comp : go->components) {
+                    if (!comp || !comp->enabled || !comp->ui_has_graphic ||
+                        !comp->ui_raycast_target) {
+                        continue;
+                    }
+                    if (has_mask && !show_mask_graphic) continue;
+                    const Color hit_col = bridge_.read_live_ui_color(host, *comp, false, false);
+                    if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
+                        out_ui_hits.push_back(
+                            UiHitEntry{nullptr, false, false, 0, hit_rect, hit_rect, go->name_utf8});
+                        break;
+                    }
+                }
+            }
+
+            for (const auto* comp : go->components) {
+                if (!comp || !comp->enabled) continue;
+                if (comp->is_slider && eff_interact && eff_blocks) {
+                    Rect track = rect;
+                    Rect s_hit = rect;
+                    if (const auto* handle_tr = bridge_.get_slider_handle_transform(host, *comp)) {
+                        const auto* cont = handle_tr->parent;
+                        if (cont && cont != tr) {
+                            std::vector<const NativeAssetObject*> chain;
+                            const auto* cur = cont;
+                            for (int g = 0; cur && cur != tr && g < 8; ++g) {
+                                chain.push_back(cur);
+                                cur = cur->parent;
+                            }
+                            if (cur == tr) {
+                                Rect cr = rect;
+                                float csx = eff_sx, csy = eff_sy;
+                                for (auto ci = chain.rbegin(); ci != chain.rend(); ++ci) {
+                                    cr = compute_rect_transform_scaled(*ci, cr, csx, csy);
+                                    csx *= std::fabs((*ci)->local_scale.x);
+                                    csy *= std::fabs((*ci)->local_scale.y);
+                                }
+                                track = cr;
+                                const float hh = std::max(
+                                    {track.height,
+                                     std::fabs(handle_tr->size_delta.y) * csy *
+                                         std::fabs(handle_tr->local_scale.y),
+                                     40.0f * ui_scale});
+                                const float pad = 16.0f * ui_scale;
+                                s_hit = Rect{track.x - pad,
+                                             track.y + track.height * 0.5f - hh * 0.5f,
+                                             track.width + pad * 2.0f, hh};
+                            }
+                        }
+                    }
+                    s_hit = intersect_rect(current_scissor(), s_hit);
+                    if (s_hit.width > 1.0f && s_hit.height > 1.0f) {
+                        const int32_t sdir = bridge_.get_slider_direction(host, *comp);
+                        out_ui_hits.push_back(
+                            UiHitEntry{comp, false, true, sdir, s_hit, track, go->name_utf8});
+                        ++stats.ui_buttons;
+                    }
+                } else if ((comp->is_button || comp->is_toggle || comp->is_dropdown) &&
+                           eff_interact && eff_blocks && hit_rect.width > 1.0f &&
+                           hit_rect.height > 1.0f) {
+                    out_ui_hits.push_back(
+                        UiHitEntry{comp, false, false, 0, hit_rect, hit_rect, go->name_utf8});
+                    ++stats.ui_buttons;
+                } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
+                           hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                    insert_ui_pointer_hit(out_ui_hits, canvas_hits_start, comp, go_has_canvas,
+                                          hit_rect, go->name_utf8);
+                }
+
+                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
+                    !(has_mask && !show_mask_graphic)) {
+                    Color live_col = bridge_.read_live_ui_color(host, *comp, false, false);
+                    const NativeAssetObject* raw_live_tex = nullptr;
+                    if (comp->ui_is_raw_image) {
+                        raw_live_tex = bridge_.read_live_ui_texture(host, *comp);
+                        if (raw_live_tex && raw_live_tex->class_id == 84 &&
+                            host->vtable->resolve_handle && host->vtable->get_field_ptr) {
+                            proscenia_vm_object_t ro = PROSCENIA_VM_HANDLE_NULL;
+                            void* mp = nullptr;
+                            if (host->vtable->resolve_handle(host, comp->gc_handle, &ro) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                ro &&
+                                host->vtable->get_field_ptr(host, ro, "m_Material", &mp) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                mp) {
+                                live_col.r = 1.0f;
+                                live_col.g = 1.0f;
+                                live_col.b = 1.0f;
+                            }
+                        }
+                    }
+                    const Color draw_col{
+                        std::clamp(live_col.r * cr_color.r, 0.0f, 1.0f),
+                        std::clamp(live_col.g * cr_color.g, 0.0f, 1.0f),
+                        std::clamp(live_col.b * cr_color.b, 0.0f, 1.0f),
+                        std::clamp(live_col.a * cr_color.a, 0.0f, 1.0f) * cr_alpha,
+                    };
+                    if (draw_col.a <= 0.01f) continue;
+                    TextureHandle th = kNullTextureHandle;
+                    Rect uv{0.0f, 0.0f, 1.0f, 1.0f};
+                    Rect draw_rect = rect;
+                    const NativeAssetObject* sp = nullptr;
+                    uint32_t tex_w = 0, tex_h = 0;
+                    if (!comp->ui_is_raw_image) {
+                        const auto* live_sp = bridge_.read_live_ui_sprite(host, *comp);
+                        if (live_sp && live_sp->class_id == 213) {
+                            sp = live_sp;
+                            const auto* te =
+                                ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+                            if (!te) {
+                                te = ensure_gpu_texture(backend, sp->sprite_tex_file_key,
+                                                        sp->sprite_tex_path_id, -1, frame_idx);
+                            }
+                            if (te) {
+                                th = te->handle;
+                                tex_w = te->width;
+                                tex_h = te->height;
+                                uv = sprite_rect_to_top_down_uv(sp->sprite_rect, te->width,
+                                                                te->height);
+                            }
+                        }
+                    } else {
+                        const auto* live_tex =
+                            raw_live_tex ? raw_live_tex : bridge_.read_live_ui_texture(host, *comp);
+                        if (live_tex && (live_tex->class_id == 28 || live_tex->class_id == 84)) {
+                            const auto* te =
+                                ensure_gpu_texture_obj(backend, live_tex, -1, frame_idx);
+                            if (te) {
+                                th = te->handle;
+                                tex_w = te->width;
+                                tex_h = te->height;
+                                uv = bridge_.read_live_ui_uv_rect(host, *comp);
+                                if (live_tex->class_id == 84 && config_.flip_rt_v) {
+                                    uv.y = uv.y + uv.height;
+                                    uv.height = -uv.height;
+                                }
+                            }
+                        }
+                    }
+                    if (th != kNullTextureHandle) {
+                        Vec2 st_scale{1.0f, 1.0f};
+                        Vec2 st_offset{0.0f, 0.0f};
+                        if (bridge_.read_live_ui_material_st(host, *comp, st_scale, st_offset)) {
+                            const float v_bu_min = 1.0f - (uv.y + uv.height) + uv.height * st_offset.y;
+                            const float new_h = uv.height * st_scale.y;
+                            uv.x = uv.x + uv.width * st_offset.x;
+                            uv.width = uv.width * st_scale.x;
+                            uv.y = 1.0f - (v_bu_min + new_h);
+                            uv.height = new_h;
+                        }
+                    }
+                    if (draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
+                        if (th != kNullTextureHandle && comp->ui_preserve_aspect && sp &&
+                            sp->sprite_rect.width > 0.5f && sp->sprite_rect.height > 0.5f) {
+                            const float sa = sp->sprite_rect.width / sp->sprite_rect.height;
+                            const float da = draw_rect.width / draw_rect.height;
+                            if (sa > da) {
+                                const float nh = draw_rect.width / sa;
+                                draw_rect.y += (draw_rect.height - nh) * 0.5f;
+                                draw_rect.height = nh;
+                            } else {
+                                const float nw = draw_rect.height * sa;
+                                draw_rect.x += (draw_rect.width - nw) * 0.5f;
+                                draw_rect.width = nw;
+                            }
+                        }
+                        if (diag.diag_ui && (frame_idx == 25 || diag.dump_diag_go)) {
+                            std::string root_nm =
+                                (go->transform && go->transform->parent &&
+                                 go->transform->parent->owner_go)
+                                    ? go->transform->parent->owner_go->name_utf8
+                                    : "";
+                            std::printf("[UI-DRAW] go=\"%s\" p=\"%s\" rect=(%.0f,%.0f,%.0f,%.0f) "
+                                        "type=%d tex=%llu col=(%.2f,%.2f,%.2f) alpha=%.2f "
+                                        "cr_a=%.2f cr_ca=%.2f\n",
+                                        go->name_utf8.c_str(), root_nm.c_str(), draw_rect.x,
+                                        draw_rect.y, draw_rect.width, draw_rect.height,
+                                        comp->ui_image_type, static_cast<unsigned long long>(th),
+                                        draw_col.r, draw_col.g, draw_col.b,
+                                        eff_alpha * draw_col.a, cr_alpha, cr_color.a);
+                        }
+                        if (th != kNullTextureHandle && !comp->ui_is_raw_image &&
+                            comp->ui_image_type == 1 && sp) {
+                            const size_t before = ui_quads.size();
+                            append_nine_slice_quads(ui_quads, th, draw_rect, sp->sprite_rect,
+                                                    sp->sprite_border, tex_w, tex_h, ui_scale,
+                                                    draw_col, eff_alpha, eff_rot);
+                            if (ui_quads.size() > before + 1u) ++stats.ui_nine_slices;
+                        } else {
+                            if (!comp->ui_is_raw_image && comp->ui_image_type == 3 &&
+                                comp->ui_fill_amount < 0.999f) {
+                                const float f = std::clamp(comp->ui_fill_amount, 0.0f, 1.0f);
+                                draw_rect.width *= f;
+                                uv.width *= f;
+                            }
+                            ui_quads.push_back(
+                                UiQuadItem{th, draw_rect, uv, draw_col, eff_alpha, eff_rot});
+                        }
+                    }
+                }
+                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text && rect.width >= 8.0f &&
+                    rect.height >= 8.0f) {
+                    const bool is_tmp = is_tmp_text_component(*comp);
+                    const Color live_txt_col =
+                        bridge_.read_live_ui_color(host, *comp, true, is_tmp);
+                    const Color draw_txt_col{
+                        live_txt_col.r * cr_color.r,
+                        live_txt_col.g * cr_color.g,
+                        live_txt_col.b * cr_color.b,
+                        live_txt_col.a * cr_color.a * cr_alpha,
+                    };
+                    if (draw_txt_col.a <= 0.01f) continue;
+                    const std::string live = bridge_.read_live_ui_text(host, *comp);
+                    if (!live.empty()) {
+                        const float live_fs = bridge_.read_live_ui_font_size(host, *comp);
+                        const int32_t live_al = bridge_.read_live_ui_alignment(host, *comp);
+                        const float px = std::clamp(live_fs * ui_scale, 10.0f,
+                                                    std::max(14.0f, rect.height * 0.85f));
+                        const UiTextAlign align = map_text_alignment_full(live_al, is_tmp);
+                        const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
+                        if (const auto* te = get_or_create_text_tex(
+                                backend, live, px, static_cast<uint32_t>(rect.width),
+                                static_cast<uint32_t>(rect.height), align.horiz, font_nat)) {
+                            float tw = static_cast<float>(te->width);
+                            float th = static_cast<float>(te->height);
+                            if (tw > rect.width || th > rect.height) {
+                                const float s = std::min(rect.width / std::max(1.0f, tw),
+                                                         rect.height / std::max(1.0f, th));
+                                tw *= s;
+                                th *= s;
+                            }
+                            float tx = rect.x + (rect.width - tw) * 0.5f;
+                            if (align.horiz == 0) tx = rect.x;
+                            else if (align.horiz == 2) tx = rect.x + rect.width - tw;
+                            float ty = rect.y + (rect.height - th) * 0.5f;
+                            if (align.vert == 0) ty = rect.y;
+                            else if (align.vert == 2) ty = rect.y + rect.height - th;
+                            if (diag.diag_ui && (frame_idx == 35 || diag.dump_diag_go)) {
+                                std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" raw_al=%d tmp=%d "
+                                            "px=%.1f te=(%u,%u) box=(%.0f,%.0f) "
+                                            "r=(%.0f,%.0f,%.0f,%.0f) col=(%.2f,%.2f,%.2f,%.2f) "
+                                            "l=(%.2f,%.2f,%.2f) cr=(%.2f,%.2f,%.2f) al=(%d,%d) "
+                                            "a=%.2f f=\"%s\"\n",
+                                            go->name_utf8.c_str(), live.c_str(), live_al,
+                                            is_tmp ? 1 : 0, px, te->width, te->height, rect.width,
+                                            rect.height, tx, ty, tw, th, draw_txt_col.r,
+                                            draw_txt_col.g, draw_txt_col.b, draw_txt_col.a,
+                                            live_txt_col.r, live_txt_col.g, live_txt_col.b,
+                                            cr_color.r, cr_color.g, cr_color.b, align.horiz,
+                                            align.vert, eff_alpha,
+                                            font_nat ? font_nat->name_utf8.c_str() : "");
+                            }
+                            ui_quads.push_back(UiQuadItem{te->handle, Rect{tx, ty, tw, th},
+                                                          Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                                                          draw_txt_col, eff_alpha, eff_rot});
+                            ++stats.ui_texts;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (active_layout) {
+            std::vector<const NativeAssetObject*> layout_children;
+            std::vector<const NativeAssetObject*> free_children;
+            std::vector<Vec2> child_sizes;
+            std::vector<Vec2> child_flex;
+            for (const auto* ch_tr : tr->children) {
+                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                    ch_tr->class_id != 224) {
+                    continue;
+                }
+                const auto le = get_game_object_layout_element(ch_tr->owner_go);
+                if (le.ignore_layout) {
+                    free_children.push_back(ch_tr->owner_go);
+                    continue;
+                }
+                layout_children.push_back(ch_tr->owner_go);
+                const Rect nat_r = compute_rect_transform_scaled(ch_tr, rect, ui_scale, ui_scale);
+                const Vec2 pref =
+                    measure_preferred(measure_preferred, ch_tr->owner_go, rect, depth + 1);
+                const float cw =
+                    (active_layout->control_width || nat_r.width < 1.0f) ? pref.x : nat_r.width;
+                const float ch =
+                    (active_layout->control_height || nat_r.height < 1.0f) ? pref.y : nat_r.height;
+                child_sizes.push_back(Vec2{std::max(0.0f, cw), std::max(0.0f, ch)});
+                child_flex.push_back(
+                    Vec2{std::max(0.0f, le.flexible_width), std::max(0.0f, le.flexible_height)});
+            }
+            LayoutGroupSpec scaled_spec = *active_layout;
+            scaled_spec.padding_left *= ui_scale;
+            scaled_spec.padding_right *= ui_scale;
+            scaled_spec.padding_top *= ui_scale;
+            scaled_spec.padding_bottom *= ui_scale;
+            scaled_spec.spacing *= ui_scale;
+            scaled_spec.cell_size.x *= ui_scale;
+            scaled_spec.cell_size.y *= ui_scale;
+            scaled_spec.grid_spacing.x *= ui_scale;
+            scaled_spec.grid_spacing.y *= ui_scale;
+            const auto solved =
+                solve_layout_group_children(rect, scaled_spec, child_sizes, child_flex);
+            for (const auto* fgo : free_children) {
+                fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr, eff_rot, depth + 1,
+                   dump_tree, next_inside_interactive, false, eff_sx, eff_sy);
+            }
+            for (size_t ci = 0; ci < layout_children.size(); ++ci) {
+                fn(fn, layout_children[ci], rect, eff_alpha, eff_interact, eff_blocks, &solved[ci],
+                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx, eff_sy);
+            }
+        } else {
+            for (const auto* ch_tr : tr->children) {
+                if (ch_tr && ch_tr->owner_go) {
+                    fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
+                       eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx,
+                       eff_sy);
+                }
+            }
+        }
+
+        if (push_scissor) {
+            flush_ui_quads();
+            scissor_stack.pop_back();
+            backend.set_scissor_rect(scissor_stack.empty() ? nullptr : &scissor_stack.back());
+        }
+    };
+
+    size_t next_world_mesh = 0;
+    for (const auto& rc : root_canvases) {
+        while (next_world_mesh < world_meshes.size()) {
+            const auto& wm = world_meshes[next_world_mesh];
+            bool before = false;
+            if (std::fabs(wm.cam.depth - rc.cam_depth) > 1e-4f) {
+                before = (wm.cam.depth < rc.cam_depth);
+            } else if (wm.mr->sorting_layer_id != rc.sorting_layer_id) {
+                before = (wm.mr->sorting_layer_id < rc.sorting_layer_id);
+            } else if (wm.sort_order != rc.sorting_order) {
+                before = (wm.sort_order < rc.sorting_order);
+            }
+            if (!before) break;
+            flush_ui_quads();
+            draw_world_mesh_to(wm, vw, vh);
+            ++next_world_mesh;
+        }
+        ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
+        canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
+        pref_memo.clear();
+        canvas_hits_start = out_ui_hits.size();
+        walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
+                &root_rect, 0.0f, 0, /*dump_tree=*/false, false, true, ui_scale, ui_scale);
+    }
+    while (next_world_mesh < world_meshes.size()) {
+        flush_ui_quads();
+        draw_world_mesh_to(world_meshes[next_world_mesh], vw, vh);
+        ++next_world_mesh;
+    }
+    if (!deferred_overlays.empty()) {
+        std::stable_sort(deferred_overlays.begin(), deferred_overlays.end(),
+                         [](const DeferredOverlayCanvas& a, const DeferredOverlayCanvas& b) {
+                             return a.sorting_order < b.sorting_order;
+                         });
+        for (const auto& ov : deferred_overlays) {
+            ui_scale = ov.scale_x;
+            pref_memo.clear();
+            canvas_hits_start = out_ui_hits.size();
+            walk_ui(walk_ui, ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks, &ov.rect, ov.rot,
+                    1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y);
+        }
+    }
+    flush_ui_quads();
+
+    if (diag.dump_diag_go && !diag.diag_go_name.empty()) {
+        if (diag.diag_go_name == "*") {
+            for (const auto& rc : root_canvases) {
+                ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
+                canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
+                pref_memo.clear();
+                walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
+                        &root_rect, 0.0f, 0, /*dump_tree=*/true, false, true, ui_scale, ui_scale);
+            }
+        } else if (const auto* target = bridge_.find_go_by_name(std::string(diag.diag_go_name))) {
+            ui_scale = compute_canvas_scale_factor(target, vw, vh);
+            canvas_ref_ppu = compute_canvas_ref_ppu(target);
+            pref_memo.clear();
+            walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f, 0,
+                    /*dump_tree=*/true, false, true, ui_scale, ui_scale);
+        }
+    }
+
+    return stats;
+}
+
+} // namespace proscenia
