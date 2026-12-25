@@ -63,6 +63,48 @@ inline bool win64_param_uses_xmm(Win64ParamKind pk) noexcept {
     return pk == Win64ParamKind::F32 || pk == Win64ParamKind::F64;
 }
 
+// Returns the element byte stride (and whether the buffer may be mutated in place by the engine)
+// for UnityEngine.Bindings.ManagedSpanWrapper icall parameters.
+inline size_t win64_span_elem_size(std::string_view signature, size_t param_idx,
+                                   bool* out_in_place = nullptr) noexcept {
+    if (out_in_place) *out_in_place = false;
+    if (signature.find("FontEngine::TryAddGlyphsToTexture_Internal") != std::string_view::npos) {
+        if (param_idx == 0u) return 4u; // uint32_t[] glyphIndexes
+        if (param_idx == 9u) {
+            if (out_in_place) *out_in_place = true;
+            return 52u; // GlyphMarshallingStruct[]
+        }
+    }
+    if (signature.find("Mesh::SetVertexBufferParamsFromArray") != std::string_view::npos &&
+        param_idx == 2u) {
+        return 16u; // VertexAttributeDescriptor[]
+    }
+    if (signature.find("AnimationCurve::SetKeysWithSpan") != std::string_view::npos &&
+        param_idx == 1u) {
+        return 32u; // Keyframe[]
+    }
+    return 2u; // Default: UTF-16 char16_t string span
+}
+
+// Returns the element byte stride (and whether the buffer may be mutated in place by the engine)
+// for UnityEngine.Bindings.BlittableArrayWrapper icall parameters.
+inline size_t win64_blit_array_elem_size(std::string_view signature,
+                                         bool* out_in_place = nullptr) noexcept {
+    if (out_in_place) *out_in_place = false;
+    if (signature.find("Screen::get_resolutions") != std::string_view::npos) {
+        return 16u; // UnityEngine.Resolution
+    }
+    if (signature.find("AnimationCurve::GetKeys") != std::string_view::npos) {
+        return 32u; // UnityEngine.Keyframe
+    }
+    if (signature.find("AudioSource::GetOutputDataHelper") != std::string_view::npos ||
+        signature.find("AudioSource::GetSpectrumDataHelper") != std::string_view::npos) {
+        if (out_in_place) *out_in_place = true;
+        return 4u; // float[]
+    }
+    return 1u; // Default: byte[]
+}
+
 // Reads positional Win64 argument slot `slot_idx` (0-based, where slot 0 is RCX/XMM0,
 // slots 0..3 are in registers, and slot >= 4 is at [rsp + 0x28 + (slot - 4) * 8]).
 inline bool win64_read_slot(const wire_dllhost_call_frame_t& frame, size_t slot_idx, bool is_fp,

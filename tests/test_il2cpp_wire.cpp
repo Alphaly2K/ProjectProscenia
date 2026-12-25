@@ -221,6 +221,38 @@ void test_win64_marshaling() {
     EXPECT(from_wire_guest_windows_path(base, "/already/posix/path").empty());
     fs::remove_all(base, ec);
 
+    // 6. ManagedSpanWrapper and BlittableArrayWrapper element stride / in-place writeback rules.
+    bool in_place = false;
+    EXPECT(win64_span_elem_size("UnityEngine.Object::GetName_Injected", 1u, &in_place) == 2u &&
+           !in_place);
+    EXPECT(win64_span_elem_size(
+               "UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal_Injected",
+               0u, &in_place) == 4u &&
+           !in_place);
+    EXPECT(win64_span_elem_size(
+               "UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal_Injected",
+               9u, &in_place) == 52u &&
+           in_place);
+    EXPECT(win64_span_elem_size("UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected", 2u,
+                                &in_place) == 16u &&
+           !in_place);
+    EXPECT(win64_span_elem_size("UnityEngine.AnimationCurve::SetKeysWithSpan_Injected", 1u,
+                                &in_place) == 32u &&
+           !in_place);
+
+    EXPECT(win64_blit_array_elem_size("UnityEngine.TextAsset::get_bytes_Injected", &in_place) ==
+               1u &&
+           !in_place);
+    EXPECT(win64_blit_array_elem_size("UnityEngine.Screen::get_resolutions_Injected", &in_place) ==
+               16u &&
+           !in_place);
+    EXPECT(win64_blit_array_elem_size("UnityEngine.AnimationCurve::GetKeys_Injected", &in_place) ==
+               32u &&
+           !in_place);
+    EXPECT(win64_blit_array_elem_size("UnityEngine.AudioSource::GetOutputDataHelper_Injected",
+                                      &in_place) == 4u &&
+           in_place);
+
     std::printf("[PASS] il2cpp_wire.win64_marshaling\n");
 }
 
@@ -512,6 +544,61 @@ void test_live_manosaba_if_available() {
                         rctx.icall_hit, offset_hit, rctx.nested_string_ok ? 1 : 0,
                         rctx.nested_invoke_ok ? 1 : 0, res.as.b);
         }
+
+        // Verify metadata caching & direct header reads across repeated lookups.
+        proscenia_vm_class_t cls_obj_cached = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->find_class(host, asm_mscorlib, "System", "Object", &cls_obj_cached) ==
+               PROSCENIA_SCRIPT_OK);
+        EXPECT(cls_obj_cached == cls_obj);
+        proscenia_vm_class_t cls_from_obj = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->get_object_class(host, sys_obj, &cls_from_obj) ==
+               PROSCENIA_SCRIPT_OK);
+        EXPECT(cls_from_obj == cls_obj);
+        proscenia_vm_method_t m_missing = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->find_method(host, cls_obj, "__DefinitelyMissingMethod__", 0u,
+                                         &m_missing) == PROSCENIA_SCRIPT_ERR_NOT_FOUND);
+        EXPECT(host->vtable->find_method(host, cls_obj, "__DefinitelyMissingMethod__", 0u,
+                                         &m_missing) == PROSCENIA_SCRIPT_ERR_NOT_FOUND);
+
+        // Verify Exception.ToString() formatting reports full managed exception type + message.
+        proscenia_vm_class_t cls_int32 = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_parse = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_class(host, asm_mscorlib, "System", "Int32", &cls_int32) ==
+                PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_int32, "Parse", 1u, &m_parse) ==
+                PROSCENIA_SCRIPT_OK) {
+            proscenia_value_t arg{};
+            const char* bad_num = "not_a_number";
+            arg.kind = PROSCENIA_VAL_UTF8_VIEW;
+            arg.as.utf8 = {bad_num, std::strlen(bad_num)};
+            proscenia_value_t parse_res{};
+            err_buf[0] = '\0';
+            const auto pst = host->vtable->invoke_method(host, m_parse, PROSCENIA_VM_HANDLE_NULL,
+                                                         1u, &arg, &parse_res, &err);
+            EXPECT(pst == PROSCENIA_SCRIPT_ERR_EXCEPTION);
+            EXPECT(std::strstr(err_buf, "FormatException") != nullptr);
+            std::printf("  [LIVE] formatted exception ok: %.120s\n", err_buf);
+        }
+
+        // Verify guest-side GC root ring keeps unpinned host-held objects alive across GC.
+        std::vector<proscenia_vm_object_t> recent_objs;
+        recent_objs.reserve(128u);
+        for (int i = 0; i < 128; ++i) {
+            proscenia_vm_object_t o = PROSCENIA_VM_HANDLE_NULL;
+            EXPECT(host->vtable->create_object(host, cls_obj, &o, &err) == PROSCENIA_SCRIPT_OK);
+            recent_objs.push_back(o);
+            proscenia_vm_object_t s = PROSCENIA_VM_HANDLE_NULL;
+            const std::string txt = "gc-root-ring-probe-" + std::to_string(i);
+            EXPECT(host->vtable->create_string(host, {txt.data(), txt.size()}, &s, &err) ==
+                   PROSCENIA_SCRIPT_OK);
+        }
+        EXPECT(host->vtable->collect_garbage(host, 1) == PROSCENIA_SCRIPT_OK);
+        for (proscenia_vm_object_t o : recent_objs) {
+            proscenia_vm_class_t c = PROSCENIA_VM_HANDLE_NULL;
+            EXPECT(host->vtable->get_object_class(host, o, &c) == PROSCENIA_SCRIPT_OK);
+            EXPECT(c == cls_obj);
+        }
+        std::printf("  [LIVE] guest GC root ring survival ok (128 objects + 128 strings)\n");
 
         EXPECT(host->vtable->shutdown(host) == PROSCENIA_SCRIPT_OK);
     }
