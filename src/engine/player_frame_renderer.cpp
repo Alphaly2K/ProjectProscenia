@@ -1327,7 +1327,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
 
         if (depth > 0 && !dump_tree && !allow_override_canvas) {
-            for (const auto* comp : go->components) {
+            const auto comps_snapshot = go->components;
+            for (const auto* comp : comps_snapshot) {
                 if (comp && comp->class_id == 223 && comp->enabled &&
                     comp->canvas_override_sorting) {
                     const Rect ov_rect =
@@ -1544,7 +1545,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const Rect hit_rect = intersect_rect(current_scissor(), rect);
             if (!next_inside_interactive && !cr_cull && cr_alpha > 0.01f && eff_blocks &&
                 hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                for (const auto* comp : go->components) {
+                const auto comps_snapshot = go->components;
+            for (const auto* comp : comps_snapshot) {
                     if (!comp || !comp->enabled || !comp->ui_has_graphic ||
                         !comp->ui_raycast_target) {
                         continue;
@@ -1559,7 +1561,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 }
             }
 
-            for (const auto* comp : go->components) {
+            const auto comps_snapshot = go->components;
+            for (const auto* comp : comps_snapshot) {
                 if (!comp || !comp->enabled) continue;
                 if (comp->is_slider && eff_interact && eff_blocks) {
                     Rect track = rect;
@@ -1862,12 +1865,13 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             }
         }
 
+        const auto children_snapshot = tr->children;
         if (active_layout) {
             std::vector<const NativeAssetObject*> layout_children;
             std::vector<const NativeAssetObject*> free_children;
             std::vector<Vec2> child_sizes;
             std::vector<Vec2> child_flex;
-            for (const auto* ch_tr : tr->children) {
+            for (const auto* ch_tr : children_snapshot) {
                 if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
                     ch_tr->class_id != 224) {
                     continue;
@@ -1910,7 +1914,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                    eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx, eff_sy);
             }
         } else {
-            for (const auto* ch_tr : tr->children) {
+            for (const auto* ch_tr : children_snapshot) {
                 if (ch_tr && ch_tr->owner_go) {
                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
                        eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx,

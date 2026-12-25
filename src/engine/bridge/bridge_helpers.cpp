@@ -551,19 +551,96 @@ public:
             const char c = peek();
             const proscenia_field_desc_t* fd = find_field(key);
             if (c == '[') {
-                std::vector<std::string> items;
-                if (!parse_string_array(items)) return false;
-                if (host_->vtable->create_string_array && host_->vtable->set_field_object) {
-                    std::vector<proscenia_utf8_view_t> views;
-                    views.reserve(items.size());
-                    for (const auto& s : items) {
-                        views.push_back({s.data(), s.size()});
+                if (fd && (fd->kind == PROSCENIA_FIELD_ARRAY || fd->kind == PROSCENIA_FIELD_LIST) &&
+                    (fd->elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS ||
+                     fd->elem_kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) &&
+                    fd->value_class != PROSCENIA_VM_HANDLE_NULL && host_->vtable->create_object &&
+                    host_->vtable->set_field_list_or_array) {
+                    if (!consume('[')) return false;
+                    std::vector<proscenia_value_t> elems;
+                    skip_ws();
+                    if (!consume(']')) {
+                        while (pos_ < src_.size()) {
+                            skip_ws();
+                            if (peek() == '{') {
+                                proscenia_vm_object_t elem_obj = PROSCENIA_VM_HANDLE_NULL;
+                                if (host_->vtable->create_object(host_, fd->value_class, &elem_obj,
+                                                                 out_err) == PROSCENIA_SCRIPT_OK &&
+                                    elem_obj != PROSCENIA_VM_HANDLE_NULL) {
+                                    SimpleJsonPopulator sub(src_.substr(pos_), host_, elem_obj);
+                                    if (!sub.populate_object(out_err)) return false;
+                                    pos_ += sub.pos_;
+                                    proscenia_value_t ev{};
+                                    ev.kind = PROSCENIA_VAL_OBJECT;
+                                    ev.as.obj = elem_obj;
+                                    elems.push_back(ev);
+                                } else {
+                                    if (!skip_value()) return false;
+                                }
+                            } else {
+                                if (!skip_value()) return false;
+                            }
+                            skip_ws();
+                            if (consume(',')) continue;
+                            if (!consume(']')) return false;
+                            break;
+                        }
                     }
-                    proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
-                    if (host_->vtable->create_string_array(host_, views.data(), views.size(), &arr,
-                                                           out_err) == PROSCENIA_SCRIPT_OK) {
-                        (void)host_->vtable->set_field_object(host_, target_, key.c_str(), arr);
+                    (void)host_->vtable->set_field_list_or_array(
+                        host_, target_, fd->field_id, fd->kind, fd->value_class, fd->elem_kind,
+                        elems.data(), elems.size());
+                } else {
+                    std::vector<std::string> items;
+                    if (!parse_string_array(items)) return false;
+                    if (fd && fd->kind == PROSCENIA_FIELD_LIST &&
+                        fd->elem_kind == PROSCENIA_FIELD_STRING &&
+                        host_->vtable->set_field_list_or_array) {
+                        std::vector<proscenia_value_t> elems;
+                        elems.reserve(items.size());
+                        for (const auto& s : items) {
+                            proscenia_value_t ev{};
+                            ev.kind = PROSCENIA_VAL_UTF8_VIEW;
+                            ev.as.utf8 = {s.data(), s.size()};
+                            elems.push_back(ev);
+                        }
+                        (void)host_->vtable->set_field_list_or_array(
+                            host_, target_, fd->field_id, fd->kind, fd->value_class, fd->elem_kind,
+                            elems.data(), elems.size());
+                    } else if (host_->vtable->create_string_array &&
+                               host_->vtable->set_field_object) {
+                        std::vector<proscenia_utf8_view_t> views;
+                        views.reserve(items.size());
+                        for (const auto& s : items) {
+                            views.push_back({s.data(), s.size()});
+                        }
+                        proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                        if (host_->vtable->create_string_array(host_, views.data(), views.size(),
+                                                               &arr, out_err) ==
+                            PROSCENIA_SCRIPT_OK) {
+                            (void)host_->vtable->set_field_object(host_, target_, key.c_str(), arr);
+                        }
                     }
+                }
+            } else if (c == '{') {
+                if (fd &&
+                    (fd->kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS ||
+                     fd->kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) &&
+                    fd->value_class != PROSCENIA_VM_HANDLE_NULL && host_->vtable->create_object &&
+                    host_->vtable->set_field_data) {
+                    proscenia_vm_object_t sub_obj = PROSCENIA_VM_HANDLE_NULL;
+                    if (host_->vtable->create_object(host_, fd->value_class, &sub_obj, out_err) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        sub_obj != PROSCENIA_VM_HANDLE_NULL) {
+                        SimpleJsonPopulator sub(src_.substr(pos_), host_, sub_obj);
+                        if (!sub.populate_object(out_err)) return false;
+                        pos_ += sub.pos_;
+                        (void)host_->vtable->set_field_data(host_, target_, fd->field_id, fd->kind,
+                                                            &sub_obj, sizeof(sub_obj));
+                    } else {
+                        if (!skip_value()) return false;
+                    }
+                } else {
+                    if (!skip_value()) return false;
                 }
             } else if (c == '"') {
                 std::string val;

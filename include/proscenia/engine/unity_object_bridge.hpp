@@ -632,6 +632,7 @@ private:
     std::unordered_map<uint64_t, CachedAnimField> anim_field_cache_;
     std::unordered_map<const NativeAssetObject*, std::vector<float>> clip_pcm_samples_;
     std::vector<PlayerLoopCallback> player_loop_callbacks_;
+    proscenia_vm_gc_handle_t current_player_loop_gc_ = PROSCENIA_VM_HANDLE_NULL;
     float last_delta_time_ = 1.0f / 60.0f;
     void step_audio_sources(float dt) noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);

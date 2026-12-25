@@ -373,9 +373,12 @@ Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload, bool big_end
         return Result<SpriteAsset>::fail(a.error().code, a.error().message);
     }
     // RenderDataKey: GUID (16 bytes) + int64 (8 bytes).
-    if (auto s = r.skip(24u); !s) {
-        return Result<SpriteAsset>::fail(s.error().code, s.error().message);
+    std::array<uint8_t, 24> render_data_key{};
+    auto rdk_r = r.read_bytes(24u);
+    if (!rdk_r) {
+        return Result<SpriteAsset>::fail(rdk_r.error().code, rdk_r.error().message);
     }
+    std::memcpy(render_data_key.data(), rdk_r.value().data(), 24u);
     auto tag_count_r = r.read_u32();
     if (!tag_count_r || tag_count_r.value() > 10000u) {
         return Result<SpriteAsset>::fail(ErrorCode::FormatError, "Invalid Sprite atlas tag count");
@@ -399,10 +402,109 @@ Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload, bool big_end
         border_r.value(),
         ppu_r.value(),
         pivot_r.value(),
+        render_data_key,
         atlas_r.value(),
         tex_r.value(),
         alpha_tex_r.value(),
     });
+}
+
+Result<SpriteAtlasAsset> decode_sprite_atlas(std::span<const uint8_t> payload,
+                                             const UnityVersion& version, bool big_endian) {
+    // Public Unity SpriteAtlas (class_id 687078895) layout verified black-box on Unity 6000.0.48f1:
+    //   m_Name(string), m_PackedSprites(vec<PPtr>), m_PackedSpriteNamesToIndex(vec<string>),
+    //   m_RenderDataMap(map<pair<GUID(16B), i64(8B)>, SpriteAtlasData>),
+    //   m_Tag(string), m_IsVariant(bool, aligned 4).
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto name_r = r.read_aligned_string();
+    auto ps_cnt_r = r.read_u32();
+    if (!name_r || !ps_cnt_r || ps_cnt_r.value() > 100000u) {
+        return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid SpriteAtlas header");
+    }
+    SpriteAtlasAsset out{};
+    out.name = std::move(name_r.value());
+    out.packed_sprites.reserve(ps_cnt_r.value());
+    for (uint32_t i = 0; i < ps_cnt_r.value(); ++i) {
+        auto pp = read_pptr(r);
+        if (!pp) {
+            return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated SpriteAtlas packed sprites");
+        }
+        out.packed_sprites.push_back(pp.value());
+    }
+    auto nm_cnt_r = r.read_u32();
+    if (!nm_cnt_r || nm_cnt_r.value() > 100000u) {
+        return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid SpriteAtlas name list");
+    }
+    out.packed_sprite_names.reserve(nm_cnt_r.value());
+    for (uint32_t i = 0; i < nm_cnt_r.value(); ++i) {
+        auto s = r.read_aligned_string();
+        if (!s) {
+            return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated SpriteAtlas name entry");
+        }
+        out.packed_sprite_names.push_back(std::move(s.value()));
+    }
+    auto map_cnt_r = r.read_u32();
+    if (!map_cnt_r || map_cnt_r.value() > 100000u) {
+        return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid SpriteAtlas render data map");
+    }
+    const bool has_atlas_rect_offset = version_at_least(version, 2018, 2);
+    const bool has_secondary_textures = version_at_least(version, 2020, 2);
+    out.render_data_map.reserve(map_cnt_r.value());
+    for (uint32_t i = 0; i < map_cnt_r.value(); ++i) {
+        auto key_r = r.read_bytes(24u);
+        auto tex_r = read_pptr(r);
+        auto alpha_r = read_pptr(r);
+        auto rect_r = read_rect(r);
+        auto off_r = read_vec2(r);
+        Vec2 atlas_off{};
+        if (has_atlas_rect_offset) {
+            auto ao_r = read_vec2(r);
+            if (!ao_r) {
+                return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                                      "Truncated SpriteAtlas atlasRectOffset");
+            }
+            atlas_off = ao_r.value();
+        }
+        auto uvt_r = read_vec4(r);
+        auto ds_r = r.read_f32();
+        auto sr_r = r.read_u32();
+        if (!key_r || !tex_r || !alpha_r || !rect_r || !off_r || !uvt_r || !ds_r || !sr_r) {
+            return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated SpriteAtlasData entry");
+        }
+        if (has_secondary_textures) {
+            auto sec_cnt_r = r.read_u32();
+            if (!sec_cnt_r || sec_cnt_r.value() > 1024u) {
+                return Result<SpriteAtlasAsset>::fail(ErrorCode::FormatError,
+                                                      "Invalid SpriteAtlas secondaryTextures");
+            }
+            for (uint32_t si = 0; si < sec_cnt_r.value(); ++si) {
+                auto stex = read_pptr(r);
+                auto sname = r.read_aligned_string();
+                if (!stex || !sname) {
+                    return Result<SpriteAtlasAsset>::fail(
+                        ErrorCode::FormatError, "Truncated SpriteAtlas secondaryTexture");
+                }
+            }
+        }
+        std::array<uint8_t, 24> key{};
+        std::memcpy(key.data(), key_r.value().data(), 24u);
+        out.render_data_map.emplace_back(
+            key, SpriteAtlasData{tex_r.value(), alpha_r.value(), rect_r.value(), off_r.value(),
+                                 atlas_off, uvt_r.value(), ds_r.value(), sr_r.value()});
+    }
+    if (auto tag_r = r.read_aligned_string(); tag_r) {
+        out.tag = std::move(tag_r.value());
+    }
+    if (auto iv_r = read_bool(r); iv_r) {
+        out.is_variant = iv_r.value();
+    }
+    return Result<SpriteAtlasAsset>::ok(std::move(out));
 }
 
 Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payload,

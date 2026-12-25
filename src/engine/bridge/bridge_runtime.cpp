@@ -69,6 +69,10 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
                 host->vtable->release_handle(host, plc.delegate_gc);
             }
         }
+        if (current_player_loop_gc_ != PROSCENIA_VM_HANDLE_NULL) {
+            host->vtable->release_handle(host, current_player_loop_gc_);
+            current_player_loop_gc_ = PROSCENIA_VM_HANDLE_NULL;
+        }
         for (auto& [rn, vec] : ab_request_assets_) {
             (void)rn;
             for (auto gh : vec) {

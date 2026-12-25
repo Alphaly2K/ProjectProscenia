@@ -4,6 +4,9 @@
 #endif
 
 #include "leanclr_backend.h"
+#if defined(PROSCENIA_HAS_IL2CPP)
+#include "il2cpp_backend.h"
+#endif
 #include "steamworks_dylib_provider.hpp"
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/binary_reader.hpp"
@@ -135,9 +138,9 @@ std::unordered_map<uint32_t, std::vector<uint8_t>> load_vorbis_headers(const std
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: proscenia_player <unity-game-dir> <bcl_dir> "
+                     "Usage: proscenia_player <unity-game-dir> [<bcl_dir>] "
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
                      "[--vorbis-headers=<dir>] [--persistent-dir=<dir>] [--cache-dir=<dir>] "
                      "[--log-path=<file>] [--width=1280] [--height=720] "
@@ -149,7 +152,12 @@ int main(int argc, char** argv) {
     }
 
     const std::string game_dir = argv[1];
-    const std::string bcl_dir = argv[2];
+    std::string bcl_dir;
+    int first_opt_idx = 2;
+    if (argc >= 3 && argv[2][0] != '-') {
+        bcl_dir = argv[2];
+        first_opt_idx = 3;
+    }
     int max_frames = 0; // 0 = run until window closes
     bool silent = false;
     bool skip_splash = false;
@@ -178,7 +186,7 @@ int main(int argc, char** argv) {
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::pair<int, std::string>> dump_frames;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = first_opt_idx; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg.starts_with("--frames=")) {
             max_frames = parse_int_flag(arg, "--frames=", 0);
@@ -267,21 +275,45 @@ int main(int argc, char** argv) {
     const std::string managed_dir = (fs::path(data_dir) / "Managed").string();
     const AppInfo app_info = read_app_info(data_dir, fs::path(game_dir).filename().string());
 
+    const bool use_il2cpp =
+        (probe_r.value().scripting_backend == proscenia::DetectedScriptingBackend::Il2Cpp);
+    if (!use_il2cpp && bcl_dir.empty()) {
+        std::fprintf(stderr, "error: Mono backend requires <bcl_dir> argument\n");
+        return 2;
+    }
+
     // 1. Initialize optional Steamworks provider + script host (strict no-JIT).
     proscenia::SteamworksDylibProvider steam_provider;
-    (void)steam_provider.try_load_from_env();
-    proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
+    if (!use_il2cpp) {
+        (void)steam_provider.try_load_from_env();
+        proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
+    }
     struct SteamProviderDetachGuard {
+        bool active = false;
         ~SteamProviderDetachGuard() {
-            proscenia_leanclr_set_steamworks_provider(nullptr);
-            proscenia_leanclr_shutdown_wire_dllhost();
+            if (active) {
+                proscenia_leanclr_set_steamworks_provider(nullptr);
+                proscenia_leanclr_shutdown_wire_dllhost();
+            }
         }
-    } steam_detach_guard;
+    } steam_detach_guard{!use_il2cpp};
 
     proscenia_script_host_t* host = nullptr;
     char err_buf[2048] = {};
     proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
-    const auto* desc = proscenia_leanclr_backend_descriptor();
+    const proscenia_script_backend_descriptor_t* desc = nullptr;
+    if (use_il2cpp) {
+#if defined(PROSCENIA_HAS_IL2CPP)
+        desc = proscenia_il2cpp_backend_descriptor();
+        std::printf("[BACKEND] Selected %s (%s)\n", desc->backend_name,
+                    probe_r.value().game_assembly_path.c_str());
+#else
+        std::fprintf(stderr, "error: IL2CPP backend not compiled into this build\n");
+        return 1;
+#endif
+    } else {
+        desc = proscenia_leanclr_backend_descriptor();
+    }
     if (desc->create_host(&host, &err) != PROSCENIA_SCRIPT_OK) {
         std::fprintf(stderr, "error: create_host failed: %s\n", err_buf);
         return 1;
@@ -290,7 +322,7 @@ int main(int argc, char** argv) {
     proscenia::RuntimeConfig cfg{};
     cfg.forbid_jit = true;
     cfg.managed_dir = managed_dir;
-    cfg.bcl_dir = bcl_dir;
+    cfg.bcl_dir = use_il2cpp ? probe_r.value().game_assembly_path : bcl_dir;
     cfg.game_data_dir = data_dir;
     if (auto r = runtime.initialize(cfg); !r) {
         std::fprintf(stderr, "error: runtime init failed: %s\n", r.error().message.c_str());

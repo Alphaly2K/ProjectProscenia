@@ -25,7 +25,7 @@ namespace proscenia {
 using namespace bridge_detail;
 
 void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
-    auto graphics_current_rp = [](void* ud, proscenia_script_host_t* h, uint32_t,
+    static const proscenia_icall_fn graphics_current_rp = [](void* ud, proscenia_script_host_t* h, uint32_t,
                                   const proscenia_value_t*, proscenia_value_t* out_res,
                                   proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         if (out_res) {
@@ -86,6 +86,27 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                     ms_r.value().class_name + " (" + mb_r.value().name + ")");
                 }
                 break;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto graphics_current_rp_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        proscenia_value_t obj_res{};
+        const auto st = graphics_current_rp(ud, h, argc, argv, &obj_res, out_err);
+        if (st != PROSCENIA_SCRIPT_OK) return st;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res && self && self->cached_rp_gc_handle_ != PROSCENIA_VM_HANDLE_NULL && h &&
+            h->vtable->get_gc_handle_intptr) {
+            void* p = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, self->cached_rp_gc_handle_, &p) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = p;
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -3045,6 +3066,39 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::ViewportToWorldPoint_Injected", cam_viewport_to_world},
         {"UnityEngine.Camera::GetAllCamerasCount", cam_zero_i32},
         {"UnityEngine.Camera::GetAllCamerasImpl", cam_zero_i32},
+        {"UnityEngine.Camera::get_main_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_PTR;
+                 out_res->as.ptr = nullptr;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || !h->vtable->get_gc_handle_intptr) return PROSCENIA_SCRIPT_OK;
+             const NativeAssetObject* best = nullptr;
+             for (const auto& up : self->objects_) {
+                 const auto* c = up.get();
+                 if (!c || c->class_id != 20 || !c->enabled || !c->owner_go ||
+                     !c->owner_go->active_self || c->owner_go->is_prefab_template ||
+                     c->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                     continue;
+                 }
+                 if (c->owner_go->tag == 5u ||
+                     c->owner_go->name_utf8.find("Main") != std::string::npos) {
+                     best = c;
+                     break;
+                 }
+                 if (!best) best = c;
+             }
+             if (best && out_res) {
+                 void* p = nullptr;
+                 if (h->vtable->get_gc_handle_intptr(h, best->gc_handle, &p) ==
+                     PROSCENIA_SCRIPT_OK) {
+                     out_res->as.ptr = p;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Camera::get_currentInternal", canvas_null_ptr},
         {"UnityEngine.Camera::get_currentInternal_Injected", canvas_null_ptr},
         {"UnityEngine.Camera::SetupCurrent", tr_noop},
@@ -3073,7 +3127,19 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.QualitySettings::set_antiAliasing", tr_noop},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal",
          font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal_Injected",
+         font_engine_unsupported},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal_Injected",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal_Injected",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal",
+         font_engine_unsupported},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal_Injected",
          font_engine_unsupported},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_TextureFormat",
          gfx_tex_format},
@@ -3238,8 +3304,12 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Texture2D::get_grayTexture_Injected", tex2d_builtin},
         {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_currentRenderPipeline",
          graphics_current_rp},
+        {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_currentRenderPipeline_Injected",
+         graphics_current_rp_inj},
         {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_defaultRenderPipeline",
          graphics_current_rp},
+        {"UnityEngine.Rendering.GraphicsSettings::get_INTERNAL_defaultRenderPipeline_Injected",
+         graphics_current_rp_inj},
         {"UnityEngine.Rendering.GraphicsSettings::Internal_GetSettingsForRenderPipeline_Injected",
          graphics_global_settings},
         {"UnityEngine.Rendering.GraphicsSettings::HasShaderDefine", app_get_is_editor},

@@ -186,6 +186,32 @@ Result<void> UnityObjectBridge::register_icalls(proscenia_script_host_t* host,
     core_module_ = core_module_assembly;
 
     populate_identity_from_app_info(assets_->data_dir(), app_company_utf8_, app_product_utf8_);
+    if (app_version_utf8_.empty()) {
+        // Read CFBundleShortVersionString from macOS .app Info.plist when available;
+        // otherwise default to semantic version "1.0.0" so version parsers never hit empty string.
+        const std::filesystem::path plist =
+            std::filesystem::path(assets_->data_dir()).parent_path().parent_path() / "Info.plist";
+        std::ifstream pin(plist);
+        if (pin.is_open()) {
+            std::string line;
+            bool next_str = false;
+            while (std::getline(pin, line)) {
+                if (line.find("<key>CFBundleShortVersionString</key>") != std::string::npos) {
+                    next_str = true;
+                } else if (next_str) {
+                    const auto s0 = line.find("<string>");
+                    const auto s1 = line.find("</string>");
+                    if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 8u) {
+                        app_version_utf8_ = line.substr(s0 + 8u, s1 - (s0 + 8u));
+                    }
+                    break;
+                }
+            }
+        }
+        if (app_version_utf8_.empty()) {
+            app_version_utf8_ = "1.0.0";
+        }
+    }
     app_company_utf16_ = utf8_to_utf16_basic(app_company_utf8_);
     app_product_utf16_ = utf8_to_utf16_basic(app_product_utf8_);
     app_version_utf16_ = utf8_to_utf16_basic(app_version_utf8_);

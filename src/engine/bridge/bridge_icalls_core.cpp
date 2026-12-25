@@ -139,7 +139,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto resources_load = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+    static const proscenia_icall_fn resources_load = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                              const proscenia_value_t* argv, proscenia_value_t* out_res,
                              proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
@@ -147,12 +147,34 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             out_res->kind = PROSCENIA_VAL_OBJECT;
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
-        if (!self || !self->assets_ || argc < 1 || argv[0].kind != PROSCENIA_VAL_UTF8_VIEW ||
-            !argv[0].as.utf8.data) {
+        if (!self || !self->assets_ || argc < 1) {
             return PROSCENIA_SCRIPT_OK;
         }
-        const std::string key =
-            to_lower_ascii(std::string_view(argv[0].as.utf8.data, argv[0].as.utf8.length));
+        std::string raw_path;
+        if (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+            raw_path.assign(argv[0].as.utf8.data, argv[0].as.utf8.length);
+        } else if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                for (int32_t i = 0; i < span->length; ++i) {
+                    const uint32_t ch = u16[i];
+                    if (ch < 0x80u) raw_path.push_back(static_cast<char>(ch));
+                    else if (ch < 0x800u) {
+                        raw_path.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
+                        raw_path.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    } else {
+                        raw_path.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
+                        raw_path.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
+                        raw_path.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    }
+                }
+            }
+        }
+        if (raw_path.empty()) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const std::string key = to_lower_ascii(raw_path);
         const proscenia_vm_object_t req_type =
             (argc >= 2 && argv[1].kind == PROSCENIA_VAL_OBJECT) ? argv[1].as.obj
                                                              : PROSCENIA_VM_HANDLE_NULL;
@@ -237,7 +259,35 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             out_res->kind = PROSCENIA_VAL_OBJECT;
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
-        if (!h || argc < 3 || argv[0].kind != PROSCENIA_VAL_UTF8_VIEW || !argv[0].as.utf8.data) {
+        if (!h || argc < 3) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        std::string json_storage;
+        std::string_view json;
+        if (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+            json = std::string_view(argv[0].as.utf8.data, argv[0].as.utf8.length);
+        } else if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                json_storage.reserve(static_cast<size_t>(span->length));
+                for (int32_t i = 0; i < span->length; ++i) {
+                    const uint32_t ch = u16[i];
+                    if (ch < 0x80u) {
+                        json_storage.push_back(static_cast<char>(ch));
+                    } else if (ch < 0x800u) {
+                        json_storage.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
+                        json_storage.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    } else {
+                        json_storage.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
+                        json_storage.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
+                        json_storage.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    }
+                }
+                json = json_storage;
+            }
+        }
+        if (json.empty()) {
             return PROSCENIA_SCRIPT_OK;
         }
         proscenia_vm_object_t target =
@@ -251,7 +301,6 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             }
         }
         if (target != PROSCENIA_VM_HANDLE_NULL) {
-            const std::string_view json(argv[0].as.utf8.data, argv[0].as.utf8.length);
             (void)populate_json_object(json, h, target, out_err);
             log_message(LogLevel::Info, "JsonUtility.FromJsonInternal ok (" +
                                             std::to_string(json.size()) + " bytes)");
@@ -270,6 +319,29 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             auto* span = static_cast<ManagedSpanWrapper*>(argv[2].as.ptr);
             span->begin = kEmptyObj;
             span->length = 2;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto resources_load_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        proscenia_value_t obj_res{};
+        const auto st = resources_load(ud, h, argc, argv, &obj_res, out_err);
+        if (st != PROSCENIA_SCRIPT_OK) return st;
+        if (out_res && obj_res.kind == PROSCENIA_VAL_OBJECT &&
+            obj_res.as.obj != PROSCENIA_VM_HANDLE_NULL && h && h->vtable->get_gc_handle_intptr) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const auto* nat = self ? self->find_native(extract_native_ptr(h, obj_res)) : nullptr;
+            if (nat && nat->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                void* p = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &p) == PROSCENIA_SCRIPT_OK) {
+                    out_res->as.ptr = p;
+                }
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -294,6 +366,33 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         (void)nat;
         if (out_res) {
             out_res->as.obj = vm_obj;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto so_create_from_type_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_OBJECT ||
+            argv[0].as.obj == PROSCENIA_VM_HANDLE_NULL || !h->vtable->create_object_from_type) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        proscenia_vm_object_t vm_obj = PROSCENIA_VM_HANDLE_NULL;
+        const auto st = h->vtable->create_object_from_type(h, argv[0].as.obj, &vm_obj, out_err);
+        if (st != PROSCENIA_SCRIPT_OK) {
+            return st;
+        }
+        NativeAssetObject* nat = self->attach_native(h, vm_obj, 114, {});
+        if (out_res && nat && nat->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+            h->vtable->get_gc_handle_intptr) {
+            void* p = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &p) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = p;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -359,9 +458,13 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 h->vtable->find_method(h, cls, "ToString", 0u, &m_ts) == PROSCENIA_SCRIPT_OK && m_ts) {
                 proscenia_value_t sv{};
                 if (h->vtable->invoke_method(h, m_ts, argv[0].as.obj, 0u, nullptr, &sv, nullptr) ==
-                        PROSCENIA_SCRIPT_OK &&
-                    sv.kind == PROSCENIA_VAL_UTF8_VIEW && sv.as.utf8.data) {
-                    msg.assign(sv.as.utf8.data, sv.as.utf8.length);
+                    PROSCENIA_SCRIPT_OK) {
+                    if (sv.kind == PROSCENIA_VAL_UTF8_VIEW && sv.as.utf8.data) {
+                        msg.assign(sv.as.utf8.data, sv.as.utf8.length);
+                    } else if (sv.kind == PROSCENIA_VAL_OBJECT &&
+                               sv.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                        msg = read_managed_string_utf8(h, sv.as.obj, 2048u);
+                    }
                 }
             }
         }
@@ -1014,6 +1117,24 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         std::string name;
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
             name.assign(argv[1].as.utf8.data, argv[1].as.utf8.length);
+        } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
+            if (span->begin && span->length > 0) {
+                const auto* u16 = static_cast<const char16_t*>(span->begin);
+                name.reserve(static_cast<size_t>(span->length));
+                for (int32_t i = 0; i < span->length; ++i) {
+                    const uint32_t ch = u16[i];
+                    if (ch < 0x80u) name.push_back(static_cast<char>(ch));
+                    else if (ch < 0x800u) {
+                        name.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
+                        name.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    } else {
+                        name.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
+                        name.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
+                        name.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                    }
+                }
+            }
         }
         NativeAssetObject* go_nat = self->attach_native(h, argv[0].as.obj, 1, name);
         if (self->cls_transform_ != PROSCENIA_VM_HANDLE_NULL && h->vtable->create_object) {
@@ -1185,6 +1306,42 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                         self->attach_native(h, cr_obj, 222, go_nat->name_utf8);
                     cr_nat->owner_go = go_nat;
                     go_nat->components.push_back(cr_nat);
+                }
+            }
+        }
+        // Per Unity GameObject.AddComponent docs, Awake() and OnEnable() execute synchronously
+        // when adding a MonoBehaviour to an active GameObject.
+        if (comp_nat->class_id == 114 && !go_nat->is_prefab_template &&
+            is_go_hierarchy_active(go_nat) && comp_nat->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+            h->vtable->resolve_handle && h->vtable->get_object_class && h->vtable->find_method &&
+            h->vtable->invoke_method) {
+            proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t ccls = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, comp_nat->gc_handle, &cobj) == PROSCENIA_SCRIPT_OK &&
+                cobj != PROSCENIA_VM_HANDLE_NULL &&
+                h->vtable->get_object_class(h, cobj, &ccls) == PROSCENIA_SCRIPT_OK &&
+                ccls != PROSCENIA_VM_HANDLE_NULL) {
+                auto invoke_lc = [&](const char* mname) {
+                    proscenia_vm_method_t lm = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->find_method(h, ccls, mname, 0u, &lm) == PROSCENIA_SCRIPT_OK &&
+                        lm != PROSCENIA_VM_HANDLE_NULL) {
+                        char ebuf[256] = {};
+                        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                        if (h->vtable->invoke_method(h, lm, cobj, 0u, nullptr, nullptr, &eb) !=
+                            PROSCENIA_SCRIPT_OK) {
+                            log_message(LogLevel::Warning,
+                                        std::string("AddComponent.") + mname + " warning: " + ebuf);
+                        }
+                    }
+                };
+                if (!comp_nat->awake_called) {
+                    comp_nat->awake_called = true;
+                    invoke_lc("Awake");
+                }
+                if (comp_nat->enabled && !comp_nat->on_enable_called &&
+                    is_go_hierarchy_active(go_nat)) {
+                    comp_nat->on_enable_called = true;
+                    invoke_lc("OnEnable");
                 }
             }
         }
@@ -2844,12 +3001,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         if (argc < 2) return PROSCENIA_SCRIPT_OK;
         const int64_t size = (argv[0].kind == PROSCENIA_VAL_I64) ? argv[0].as.i64
+                             : (argv[0].kind == PROSCENIA_VAL_U64) ? static_cast<int64_t>(argv[0].as.u64)
                              : (argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32
-                                                                : 0;
+                             : (argv[0].kind == PROSCENIA_VAL_U32) ? static_cast<int64_t>(argv[0].as.u32)
+                                                                   : 0;
         if (size <= 0) return PROSCENIA_SCRIPT_OK;
-        size_t align = static_cast<size_t>((argv[1].kind == PROSCENIA_VAL_I32 && argv[1].as.i32 > 0)
-                                               ? argv[1].as.i32
-                                               : 16);
+        const int32_t raw_align =
+            (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32
+            : (argv[1].kind == PROSCENIA_VAL_U32) ? static_cast<int32_t>(argv[1].as.u32)
+                                                  : 16;
+        size_t align = static_cast<size_t>(raw_align > 0 ? raw_align : 16);
         if (align < sizeof(void*)) align = sizeof(void*);
         // Round up to next power of two for posix_memalign.
         size_t p2 = sizeof(void*);
@@ -4054,12 +4215,18 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         void* ptr = nullptr;
         if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
             const std::string key(static_cast<const char*>(argv[0].as.ptr), 16u);
-            const uint32_t size = (argv[1].kind == PROSCENIA_VAL_I32 && argv[1].as.i32 > 0)
-                                      ? static_cast<uint32_t>(argv[1].as.i32)
-                                      : 0u;
-            uint32_t align = (argc >= 3 && argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 > 0)
-                                 ? static_cast<uint32_t>(argv[2].as.i32)
-                                 : 16u;
+            const uint32_t size =
+                (argv[1].kind == PROSCENIA_VAL_U32)
+                    ? argv[1].as.u32
+                    : ((argv[1].kind == PROSCENIA_VAL_I32 && argv[1].as.i32 > 0)
+                           ? static_cast<uint32_t>(argv[1].as.i32)
+                           : 0u);
+            uint32_t align =
+                (argc >= 3 && argv[2].kind == PROSCENIA_VAL_U32 && argv[2].as.u32 > 0u)
+                    ? argv[2].as.u32
+                    : ((argc >= 3 && argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 > 0)
+                           ? static_cast<uint32_t>(argv[2].as.i32)
+                           : 16u);
             constexpr uint32_t kMaxShared = 16u * 1024u * 1024u;
             if (size <= kMaxShared && align <= 4096u) {
                 uint32_t pad = 16u;
@@ -4198,6 +4365,117 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     }
                 }
             }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto jobs_schedule_parallel_for_inj =
+        [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        struct NativeJobReflData {
+            uint64_t magic;
+            proscenia_vm_gc_handle_t exec_delegate_gc;
+        };
+        if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+            std::memset(argv[3].as.ptr, 0, 16u); // Completed JobHandle.
+        }
+        const int32_t array_len = (argc >= 2) ? argv[1].as.i32 : 0;
+        const int32_t batch_cnt = (argc >= 3 && argv[2].as.i32 > 0) ? argv[2].as.i32 : 1;
+        if (array_len <= 0) return PROSCENIA_SCRIPT_OK;
+        if (h && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+            h->vtable->resolve_handle && h->vtable->get_object_class && h->vtable->find_method &&
+            h->vtable->invoke_method) {
+            const auto* words = static_cast<const uintptr_t*>(argv[0].as.ptr);
+            void* job_data_ptr = reinterpret_cast<void*>(words[0]);
+            const NativeJobReflData* rec = nullptr;
+            if (s_job_refl_set->contains(words[3])) {
+                rec = reinterpret_cast<const NativeJobReflData*>(words[3]);
+                job_data_ptr = reinterpret_cast<void*>(words[4]);
+            } else if (s_job_refl_set->contains(words[1])) {
+                rec = reinterpret_cast<const NativeJobReflData*>(words[1]);
+                job_data_ptr = reinterpret_cast<void*>(words[0]);
+            }
+            if (rec && rec->exec_delegate_gc != PROSCENIA_VM_HANDLE_NULL && job_data_ptr) {
+                proscenia_vm_object_t del_obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, rec->exec_delegate_gc, &del_obj) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    del_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_vm_class_t del_cls = PROSCENIA_VM_HANDLE_NULL;
+                    proscenia_vm_method_t m_invoke = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->get_object_class(h, del_obj, &del_cls) == PROSCENIA_SCRIPT_OK &&
+                        h->vtable->find_method(h, del_cls, "Invoke", 5u, &m_invoke) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        m_invoke != PROSCENIA_VM_HANDLE_NULL) {
+                        struct JobRanges {
+                            int32_t batch_size = 1;
+                            int32_t num_jobs = 1;
+                            int32_t total_iteration_count = 1;
+                            int32_t num_phases = 1;
+                            int32_t indices_per_phase = 1;
+                            int32_t start_index = 0;
+                            int32_t phase = 0;
+                            int32_t pad = 0;
+                            void* phase_data = nullptr;
+                        } ranges{};
+                        ranges.batch_size = batch_cnt;
+                        ranges.total_iteration_count = array_len;
+                        ranges.indices_per_phase = array_len;
+                        ranges.start_index = 0;
+                        proscenia_value_t jargs[5]{};
+                        jargs[0].kind = PROSCENIA_VAL_PTR;
+                        jargs[0].as.ptr = job_data_ptr;
+                        jargs[1].kind = PROSCENIA_VAL_PTR;
+                        jargs[1].as.ptr = nullptr;
+                        jargs[2].kind = PROSCENIA_VAL_PTR;
+                        jargs[2].as.ptr = nullptr;
+                        jargs[3].kind = PROSCENIA_VAL_PTR;
+                        jargs[3].as.ptr = &ranges;
+                        jargs[4].kind = PROSCENIA_VAL_I32;
+                        jargs[4].as.i32 = 0;
+                        char eb[256] = {};
+                        proscenia_error_buf_t err{eb, sizeof(eb)};
+                        if (h->vtable->invoke_method(h, m_invoke, del_obj, 5u, jargs, nullptr,
+                                                     &err) != PROSCENIA_SCRIPT_OK) {
+                            log_message(LogLevel::Warning,
+                                        std::string("JobsUtility.ScheduleParallelFor warning: ") +
+                                            eb);
+                        }
+                    }
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto jobs_get_work_stealing_range =
+        [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        if (argc < 4 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
+            argv[2].kind != PROSCENIA_VAL_PTR || !argv[2].as.ptr ||
+            argv[3].kind != PROSCENIA_VAL_PTR || !argv[3].as.ptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        struct JobRanges {
+            int32_t batch_size;
+            int32_t num_jobs;
+            int32_t total_iteration_count;
+            int32_t num_phases;
+            int32_t indices_per_phase;
+            int32_t start_index;
+            int32_t phase;
+            int32_t pad;
+            void* phase_data;
+        };
+        auto* r = static_cast<JobRanges*>(argv[0].as.ptr);
+        if (r->start_index < r->total_iteration_count) {
+            const int32_t b = r->start_index;
+            const int32_t e = r->total_iteration_count;
+            r->start_index = e;
+            std::memcpy(argv[2].as.ptr, &b, sizeof(b));
+            std::memcpy(argv[3].as.ptr, &e, sizeof(e));
+            if (out_res) out_res->as.b = 1;
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -4423,7 +4701,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
     };
     // Generic UnityEngine.LowLevel.PlayerLoop internal callbacks (Wait: Unity 6000.x uses
     // GetDefaultPlayerLoopInternal / GetCurrentPlayerLoopInternal / SetPlayerLoopInternal).
-    auto player_loop_get_current = [](void* ud, proscenia_script_host_t* h, uint32_t,
+    static const proscenia_icall_fn player_loop_get_default = [](void* ud, proscenia_script_host_t* h, uint32_t,
                                       const proscenia_value_t*, proscenia_value_t* out_res,
                                       proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
@@ -4460,18 +4738,27 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             }
             return PROSCENIA_VM_HANDLE_NULL;
         };
-        // Include one dummy child under PreLateUpdate so callers indexing its subSystemList
-        // never see a null array.
+        // Include all 8 standard Unity 6 PlayerLoop phases (including TimeUpdate) with one real
+        // UnityEngine.PlayerLoop child type under each so UniTask/Naninovel/LitMotion never hit
+        // null subSystemList or null subSystem.type (e.g. SynchronizationContext lookup).
         static const char* kPhases[] = {
             nullptr,
+            "UnityEngine.PlayerLoop.TimeUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.TimeUpdate+WaitForLastPresentationAndUpdateTime, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.Initialization, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.Initialization+SynchronizeState, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.EarlyUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.EarlyUpdate+ScriptRunDelayedStartupFrame, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.FixedUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.FixedUpdate+ScriptRunBehaviourFixedUpdate, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.PreUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.PreUpdate+SendMouseEvents, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.Update, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.Update+ScriptRunBehaviourUpdate, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.PreLateUpdate, UnityEngine.CoreModule",
-            nullptr,
+            "UnityEngine.PlayerLoop.PreLateUpdate+ScriptRunBehaviourLateUpdate, UnityEngine.CoreModule",
             "UnityEngine.PlayerLoop.PostLateUpdate, UnityEngine.CoreModule",
+            "UnityEngine.PlayerLoop.PostLateUpdate+PlayerSendFrameComplete, UnityEngine.CoreModule",
         };
         constexpr size_t kCount = sizeof(kPhases) / sizeof(kPhases[0]);
         std::vector<proscenia_vm_object_t> types(kCount, PROSCENIA_VM_HANDLE_NULL);
@@ -4499,8 +4786,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 void* tptr = reinterpret_cast<void*>(static_cast<uintptr_t>(types[i]));
                 std::memcpy(elem, &tptr, sizeof(void*));
                 int32_t num_sub = 0;
-                if (i == 0) num_sub = 7;
-                else if (i == 6) num_sub = 1;
+                if (i == 0) num_sub = static_cast<int32_t>(kCount - 1u);
+                else if (i % 2u == 1u) num_sub = 1;
                 std::memcpy(elem + 32u, &num_sub, sizeof(int32_t));
             }
         }
@@ -4509,6 +4796,25 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             out_res->as.obj = arr;
         }
         return PROSCENIA_SCRIPT_OK;
+    };
+    auto player_loop_get_current = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && self->current_player_loop_gc_ != PROSCENIA_VM_HANDLE_NULL &&
+            h->vtable->resolve_handle) {
+            proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, self->current_player_loop_gc_, &resolved) ==
+                    PROSCENIA_SCRIPT_OK &&
+                resolved != PROSCENIA_VM_HANDLE_NULL) {
+                if (out_res) {
+                    out_res->kind = PROSCENIA_VAL_OBJECT;
+                    out_res->as.obj = resolved;
+                }
+                return PROSCENIA_SCRIPT_OK;
+            }
+        }
+        return player_loop_get_default(ud, h, argc, argv, out_res, out_err);
     };
     auto player_loop_set_current = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                       const proscenia_value_t* argv, proscenia_value_t*,
@@ -4525,6 +4831,12 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             !raw || len == 0 || esz < sizeof(void*) * 2u) {
             return PROSCENIA_SCRIPT_OK;
         }
+        if (self->current_player_loop_gc_ != PROSCENIA_VM_HANDLE_NULL &&
+            h->vtable->release_handle) {
+            h->vtable->release_handle(h, self->current_player_loop_gc_);
+            self->current_player_loop_gc_ = PROSCENIA_VM_HANDLE_NULL;
+        }
+        (void)h->vtable->retain_handle(h, argv[0].as.obj, 0, &self->current_player_loop_gc_);
         // Release old retained delegates before installing the new loop.
         if (h->vtable->release_handle) {
             for (auto& plc : self->player_loop_callbacks_) {
@@ -4550,6 +4862,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 self->player_loop_callbacks_.push_back({gh, "loop#" + std::to_string(i)});
             }
         }
+        log_message(LogLevel::Info, "PlayerLoop.SetPlayerLoopInternal installed " +
+                                        std::to_string(self->player_loop_callbacks_.size()) +
+                                        " delegates (nodes=" + std::to_string(len) + ")");
         return PROSCENIA_SCRIPT_OK;
     };
     auto time_fixed_delta = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
@@ -4666,6 +4981,18 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy", unsafe_memcpy},
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet", unsafe_memset},
         {"UnityEngine.GameObject::Internal_CreateGameObject", go_internal_create},
+        {"UnityEngine.GameObject::Internal_CreateGameObject_Injected", go_internal_create},
+        {"UnityEngine.GameObject::get_scene_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 const int32_t scene_handle = 1;
+                 std::memcpy(argv[1].as.ptr, &scene_handle, sizeof(scene_handle));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Application::IsPlaying", rt_true},
+        {"UnityEngine.Application::IsPlaying_Injected", rt_true},
         {"UnityEngine.GameObject::Internal_AddComponentWithType", go_add_component},
         {"UnityEngine.GameObject::Internal_AddComponentWithType_Injected", go_add_component},
         {"UnityEngine.GameObject::get_transform", go_get_transform},
@@ -4923,18 +5250,81 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.TextAsset::GetDataSize_Injected", text_data_size},
         {"UnityEngine.Resources::Load", resources_load},
         {"UnityEngine.ResourcesAPIInternal::Load", resources_load},
+        {"UnityEngine.ResourcesAPIInternal::Load_Injected", resources_load_inj},
         {"UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected",
          resources_load_async_inj},
         {"UnityEngine.ResourcesAPIInternal::FindShaderByName_Injected", resources_find_shader},
         {"UnityEngine.Time::get_fixedDeltaTime", time_fixed_delta},
         {"UnityEngine.LowLevel.PlayerLoop::GetCurrentPlayerLoopInternal", player_loop_get_current},
-        {"UnityEngine.LowLevel.PlayerLoop::GetDefaultPlayerLoopInternal", player_loop_get_current},
+        {"UnityEngine.LowLevel.PlayerLoop::GetDefaultPlayerLoopInternal", player_loop_get_default},
         {"UnityEngine.LowLevel.PlayerLoop::SetPlayerLoopInternal", player_loop_set_current},
         {"UnityEngine.Motion::get_isLooping", motion_is_looping},
         {"UnityEngine.Motion::get_isLooping_Injected", motion_is_looping},
         {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::CreateJobReflectionData",
          jobs_create_refl_data},
         {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::Schedule_Injected", jobs_schedule_inj},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::ScheduleParallelFor_Injected",
+         jobs_schedule_parallel_for_inj},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::GetWorkStealingRange",
+         jobs_get_work_stealing_range},
+        {"Unity.Jobs.JobHandle::Complete", jobs_complete_noop},
+        {"Unity.Jobs.JobHandle::ScheduleBatchedJobsAndIsCompleted", rt_true},
+        {"Unity.Jobs.JobHandle::CombineDependenciesInternal2_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memset(argv[2].as.ptr, 0, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"Unity.Jobs.JobHandle::CombineDependenciesInternalPtr_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memset(argv[2].as.ptr, 0, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::set_JobCompilerEnabled", tr_noop},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_JobCompilerEnabled", rt_false},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_ThreadIndexCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_JobWorkerCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_JobWorkerMaximumCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_ThreadIndex", zero_i32},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_IsExecutingJob", rt_false},
+        {"Unity.Jobs.LowLevel.Unsafe.JobsUtility::get_CacheLineSize",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 64;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"Unity.Jobs.JobHandle::ScheduleBatchedJobs", jobs_complete_noop},
         {"Unity.Jobs.JobHandle::ScheduleBatchedJobsAndComplete", jobs_complete_noop},
         {"UnityEngine.ComputeBuffer::InitBuffer", cb_init},
@@ -4964,6 +5354,85 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Burst.LowLevel.BurstCompilerService::get_IsInitialized", rt_false},
         {"Unity.Burst.LowLevel.BurstCompilerService::LoadAdditionalLibrary", rt_false},
         {"UnityEngine.MonoBehaviour::InvokeDelayed", tr_noop},
+        {"UnityEngine.MonoBehaviour::OnCancellationTokenCreated", tr_noop},
+        {"UnityEngine.MonoBehaviour::OnCancellationTokenCreated_Injected", tr_noop},
+        {"UnityEngine.SubsystemManager::StaticConstructScriptingClassMap", tr_noop},
+        {"UnityEngine.Profiling.Profiler::get_enabled", rt_false},
+        {"UnityEngine.Profiling.Profiler::get_supported", rt_false},
+        {"UnityEngine.Hash128::Parse_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc < 2 || argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             uint8_t bytes[16] = {};
+             std::string hex;
+             if (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+                 hex.assign(argv[0].as.utf8.data, argv[0].as.utf8.length);
+             } else if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+                 if (span->begin && span->length > 0) {
+                     const auto* u16 = static_cast<const char16_t*>(span->begin);
+                     for (int32_t i = 0; i < span->length && i < 32; ++i) {
+                         if (u16[i] < 0x80u) hex.push_back(static_cast<char>(u16[i]));
+                     }
+                 }
+             }
+             auto hval = [](char c) noexcept -> int {
+                 if (c >= '0' && c <= '9') return c - '0';
+                 if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                 if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                 return -1;
+             };
+             for (size_t i = 0; i < 16u && i * 2u + 1u < hex.size(); ++i) {
+                 const int hi = hval(hex[i * 2u]);
+                 const int lo = hval(hex[i * 2u + 1u]);
+                 if (hi >= 0 && lo >= 0) {
+                     bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+                 }
+             }
+             std::memcpy(argv[1].as.ptr, bytes, 16u);
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Hash128::Hash128ToStringImpl_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc < 2 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
+                 argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             thread_local char16_t s_hex[33] = {};
+             static constexpr char16_t kHex[] = u"0123456789abcdef";
+             const auto* bytes = static_cast<const uint8_t*>(argv[0].as.ptr);
+             for (size_t i = 0; i < 16u; ++i) {
+                 s_hex[i * 2u] = kHex[bytes[i] >> 4u];
+                 s_hex[i * 2u + 1u] = kHex[bytes[i] & 0xFu];
+             }
+             s_hex[32] = 0;
+             auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
+             span->begin = s_hex;
+             span->length = 32;
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Object::ToString_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (argc < 2 || argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
+             const auto* nat = self ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (nat && !nat->name_utf16.empty()) {
+                 span->begin = nat->name_utf16.data();
+                 span->length = static_cast<int32_t>(nat->name_utf16.size());
+             } else {
+                 static const char16_t kFallback[] = u"UnityEngine.Object";
+                 span->begin = kFallback;
+                 span->length = 18;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.MonoBehaviour::Internal_CancelInvokeAll", tr_noop},
         {"UnityEngine.MonoBehaviour::Internal_CancelInvokeAll_Injected", tr_noop},
         {"UnityEngine.MonoBehaviour::CancelInvoke", tr_noop},
@@ -4972,8 +5441,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected", tr_noop},
         {"UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll", resources_find_all},
         {"UnityEngine.JsonUtility::FromJsonInternal", json_from_internal},
+        {"UnityEngine.JsonUtility::FromJsonInternal_Injected", json_from_internal},
         {"UnityEngine.JsonUtility::ToJsonInternal_Injected", json_to_internal},
         {"UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType", so_create_from_type},
+        {"UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType_Injected",
+         so_create_from_type_inj},
         {"UnityEngine.ScriptableObject::CreateScriptableObject", so_attach_native},
         {"UnityEngine.Random::InitState",
          [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*, proscenia_value_t*,

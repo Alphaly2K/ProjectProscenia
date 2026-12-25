@@ -198,6 +198,17 @@ target_include_directories(proscenia_backend_mock PUBLIC
 target_link_libraries(proscenia_backend_mock PRIVATE proscenia_script_abi)
 proscenia_apply_warnings(proscenia_backend_mock)
 
+if(NOT WIN32)
+    add_library(proscenia_backend_il2cpp STATIC
+        src/script_backends/il2cpp/il2cpp_backend.cpp
+    )
+    target_include_directories(proscenia_backend_il2cpp PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/il2cpp
+    )
+    target_link_libraries(proscenia_backend_il2cpp PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
+    proscenia_apply_warnings(proscenia_backend_il2cpp)
+endif()
+
 if(APPLE AND PROSCENIA_ENABLE_METAL)
     enable_language(OBJCXX)
     add_library(proscenia_render_metal STATIC
@@ -367,6 +378,10 @@ if(PROSCENIA_BUILD_TOOLS)
         target_link_libraries(proscenia_player PRIVATE
             proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl
             proscenia_render_sdl_gpu SDL3::SDL3)
+        if(TARGET proscenia_backend_il2cpp)
+            target_link_libraries(proscenia_player PRIVATE proscenia_backend_il2cpp)
+            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP=1)
+        endif()
         target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_SDL_GPU=1)
         if(APPLE AND PROSCENIA_ENABLE_METAL)
             target_sources(proscenia_player PRIVATE

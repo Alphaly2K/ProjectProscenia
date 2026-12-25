@@ -58,14 +58,70 @@ bool ends_with_ci(const std::string& text, const std::string& suffix) {
     return true;
 }
 
+uint32_t probe_macho_bits(const fs::path& bin_path) {
+    auto bytes_r = read_file_prefix(bin_path.string(), 64u);
+    if (!bytes_r || bytes_r.value().size() < 4u) {
+        return 0;
+    }
+    const auto& b = bytes_r.value();
+    const uint32_t magic = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                           (static_cast<uint32_t>(b[2]) << 16) |
+                           (static_cast<uint32_t>(b[3]) << 24);
+    // 64-bit Mach-O (LE/BE) or universal fat binary (CAFEBABE/BEBAFECA).
+    if (magic == 0xFEEDFACFu || magic == 0xCFFAEDFEu || magic == 0xBEBAFECAu ||
+        magic == 0xCAFEBABEu || magic == 0xBFBAFECAu || magic == 0xCAFEBABFu) {
+        return 64;
+    }
+    if (magic == 0xFEEDFACEu || magic == 0xCEFAEDFEu) {
+        return 32;
+    }
+    return 0;
+}
+
+bool equals_ci(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+bool is_valid_data_dir_name(const std::string& name) {
+    return ends_with_ci(name, "_Data") && !equals_ci(name, "il2cpp_data");
+}
+
+fs::path find_macos_app_root(const fs::path& input) {
+    std::error_code ec;
+    if (fs::is_directory(input / "Contents" / "Resources" / "Data", ec)) {
+        return input;
+    }
+    if (equals_ci(input.filename().string(), "Data") &&
+        equals_ci(input.parent_path().filename().string(), "Resources") &&
+        equals_ci(input.parent_path().parent_path().filename().string(), "Contents")) {
+        return input.parent_path().parent_path().parent_path();
+    }
+    for (const auto& entry : fs::directory_iterator(input, ec)) {
+        if (ec) break;
+        if (entry.is_directory() && ends_with_ci(entry.path().filename().string(), ".app") &&
+            fs::is_directory(entry.path() / "Contents" / "Resources" / "Data", ec)) {
+            return entry.path();
+        }
+    }
+    return {};
+}
+
 fs::path find_data_dir(const fs::path& root) {
-    if (ends_with_ci(root.filename().string(), "_Data") && fs::is_directory(root)) {
+    if (is_valid_data_dir_name(root.filename().string()) && fs::is_directory(root)) {
         return root;
     }
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
         if (ec) break;
-        if (entry.is_directory() && ends_with_ci(entry.path().filename().string(), "_Data")) {
+        if (entry.is_directory() && is_valid_data_dir_name(entry.path().filename().string())) {
             return entry.path();
         }
     }
@@ -104,21 +160,52 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
         return Result<PlayerProbeReport>::ok(std::move(report));
     }
 
-    const fs::path data_dir = find_data_dir(input);
-    const fs::path game_root = data_dir.empty() ? input : data_dir.parent_path();
+    // Detect macOS .app bundle layout (Contents/Resources/Data + Contents/Frameworks/GameAssembly.dylib).
+    const fs::path mac_app_root = find_macos_app_root(input);
+    const fs::path data_dir =
+        !mac_app_root.empty() ? (mac_app_root / "Contents" / "Resources" / "Data")
+                              : find_data_dir(input);
+    const fs::path game_root =
+        !mac_app_root.empty() ? mac_app_root : (data_dir.empty() ? input : data_dir.parent_path());
 
     if (!data_dir.empty()) {
         report.data_dir_path = data_dir.string();
     }
 
+    if (!mac_app_root.empty()) {
+        report.platform = DetectedPlatform::MacOS;
+        const fs::path ga_dylib = mac_app_root / "Contents" / "Frameworks" / "GameAssembly.dylib";
+        if (fs::is_regular_file(ga_dylib, ec)) {
+            report.game_assembly_path = ga_dylib.string();
+            report.scripting_backend = DetectedScriptingBackend::Il2Cpp;
+            report.pointer_bits = probe_macho_bits(ga_dylib);
+        }
+        if (report.pointer_bits == 0) {
+            const fs::path macos_dir = mac_app_root / "Contents" / "MacOS";
+            for (const auto& entry : fs::directory_iterator(macos_dir, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file()) {
+                    const uint32_t bits = probe_macho_bits(entry.path());
+                    if (bits != 0) {
+                        report.pointer_bits = bits;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Check Windows indicators.
-    if (fs::exists(game_root / "UnityPlayer.dll", ec)) {
+    if (report.platform == DetectedPlatform::Unknown &&
+        fs::exists(game_root / "UnityPlayer.dll", ec)) {
         report.platform = DetectedPlatform::Windows;
         report.pointer_bits = probe_pe_bits(game_root / "UnityPlayer.dll");
     }
-    if (fs::exists(game_root / "GameAssembly.dll", ec)) {
+    if (report.platform != DetectedPlatform::MacOS &&
+        fs::exists(game_root / "GameAssembly.dll", ec)) {
         report.platform = DetectedPlatform::Windows;
         report.scripting_backend = DetectedScriptingBackend::Il2Cpp;
+        report.game_assembly_path = (game_root / "GameAssembly.dll").string();
         if (report.pointer_bits == 0) {
             report.pointer_bits = probe_pe_bits(game_root / "GameAssembly.dll");
         }
@@ -180,18 +267,22 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
             }
         }
 
-        // Enumerate native plugins under Plugins/.
-        const fs::path plugins_dir = data_dir / "Plugins";
+        // Enumerate native plugins under Data/Plugins/ (Windows/Linux) or Contents/PlugIns/ (macOS).
+        const fs::path plugins_dir =
+            (report.platform == DetectedPlatform::MacOS) ? (game_root / "Contents" / "PlugIns")
+                                                         : (data_dir / "Plugins");
         if (fs::is_directory(plugins_dir, ec)) {
             for (const auto& entry : fs::recursive_directory_iterator(plugins_dir, ec)) {
                 if (ec) break;
-                if (entry.is_regular_file()) {
-                    const std::string name = entry.path().filename().string();
-                    if (ends_with_ci(name, ".dll") || ends_with_ci(name, ".so") ||
-                        ends_with_ci(name, ".dylib")) {
-                        report.native_plugin_names.push_back(
-                            fs::relative(entry.path(), plugins_dir, ec).generic_string());
-                    }
+                const std::string name = entry.path().filename().string();
+                if (entry.is_regular_file() &&
+                    (ends_with_ci(name, ".dll") || ends_with_ci(name, ".so") ||
+                     ends_with_ci(name, ".dylib"))) {
+                    report.native_plugin_names.push_back(
+                        fs::relative(entry.path(), plugins_dir, ec).generic_string());
+                } else if (entry.is_directory() && ends_with_ci(name, ".bundle")) {
+                    report.native_plugin_names.push_back(
+                        fs::relative(entry.path(), plugins_dir, ec).generic_string());
                 }
             }
             std::sort(report.native_plugin_names.begin(), report.native_plugin_names.end());
@@ -239,6 +330,19 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
     if (report.platform == DetectedPlatform::Unknown || report.data_dir_path.empty()) {
         report.support = PlayerSupportStatus::IncompleteLayout;
         report.summary = "Incomplete or unrecognized Unity player layout.";
+    } else if (report.platform == DetectedPlatform::MacOS) {
+        if (report.scripting_backend == DetectedScriptingBackend::Il2Cpp &&
+            !report.game_assembly_path.empty() && report.has_global_metadata &&
+            report.pointer_bits == 64u) {
+            report.support = PlayerSupportStatus::SupportedTarget;
+            report.summary = "macOS 64-bit native IL2CPP target detected (GameAssembly.dylib).";
+        } else if (report.scripting_backend == DetectedScriptingBackend::Mono) {
+            report.support = PlayerSupportStatus::SupportedTarget;
+            report.summary = "macOS Mono target detected.";
+        } else {
+            report.support = PlayerSupportStatus::IncompleteLayout;
+            report.summary = "macOS Unity bundle detected, but scripting runtime is incomplete.";
+        }
     } else if (report.platform != DetectedPlatform::Windows) {
         report.support = PlayerSupportStatus::UnsupportedPlatform;
         report.summary = "Only Windows 64-bit Unity builds are targeted initially.";

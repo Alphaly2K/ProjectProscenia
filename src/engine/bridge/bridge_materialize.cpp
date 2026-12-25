@@ -1300,6 +1300,10 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     else if (cid == 21) fallback_cls = cls_material_;
     else if (cid == 48) fallback_cls = cls_shader_;
     else if (cid == 128) fallback_cls = cls_font_;
+    else if (cid == 687078895) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine.U2D", "SpriteAtlas");
+    }
     else if (cid == 95 && cls_animator_ != PROSCENIA_VM_HANDLE_NULL) fallback_cls = cls_animator_;
     else if (cid == 91 && cls_runtime_anim_ctrl_ != PROSCENIA_VM_HANDLE_NULL) {
         fallback_cls = cls_runtime_anim_ctrl_;
@@ -1376,8 +1380,10 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->sprite_pivot = sp.pivot;
                     nat->sprite_pixels_to_units =
                         sp.pixels_to_units > 0.0f ? sp.pixels_to_units : 100.0f;
-                    if (sp.texture.path_id != 0) {
-                        if (auto tref = assets_->resolve_pptr(*ref.file, sp.texture);
+                    auto attach_sprite_tex = [&](const LoadedSerializedFile& owner_sf,
+                                                 const PPtr& tex_pptr) {
+                        if (tex_pptr.path_id == 0) return;
+                        if (auto tref = assets_->resolve_pptr(owner_sf, tex_pptr);
                             tref && tref.value().file && tref.value().object &&
                             tref.value().object->class_id == 28) {
                             nat->sprite_tex_file_key = tref.value().file->key;
@@ -1395,6 +1401,41 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                                                depth + 1);
                                 tnat && tnat.value()) {
                                 nat->sprite_texture = tnat.value();
+                            }
+                        }
+                    };
+                    if (sp.texture.path_id != 0) {
+                        attach_sprite_tex(*ref.file, sp.texture);
+                    } else if (sp.sprite_atlas.path_id != 0) {
+                        if (auto aref = assets_->resolve_pptr(*ref.file, sp.sprite_atlas);
+                            aref && aref.value().file && aref.value().object &&
+                            aref.value().object->class_id == 687078895) {
+                            if (auto atlas_r = decode_sprite_atlas(
+                                    aref.value().payload, aref.value().file->file.unity_version,
+                                    aref.value().file->file.header.big_endian);
+                                atlas_r) {
+                                const auto& atlas = atlas_r.value();
+                                const SpriteAtlasData* matched = nullptr;
+                                for (const auto& [rdk, sdata] : atlas.render_data_map) {
+                                    if (rdk == sp.render_data_key) {
+                                        matched = &sdata;
+                                        break;
+                                    }
+                                }
+                                if (!matched) {
+                                    for (size_t i = 0; i < atlas.packed_sprite_names.size() &&
+                                                       i < atlas.render_data_map.size();
+                                         ++i) {
+                                        if (atlas.packed_sprite_names[i] == sp.name) {
+                                            matched = &atlas.render_data_map[i].second;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (matched && matched->texture.path_id != 0) {
+                                    nat->sprite_rect = matched->texture_rect;
+                                    attach_sprite_tex(*aref.value().file, matched->texture);
+                                }
                             }
                         }
                     }
@@ -2614,60 +2655,22 @@ proscenia_vm_object_t UnityObjectBridge::load_asset_from_bundle_by_id(
                         }
                     }
                 } else if (o.class_id == 114) { // MonoBehaviour / ScriptableObject
-                    const bool be = sf.header.big_endian;
-                    auto mb_r = decode_mono_behaviour_header(pl, be);
-                    if (mb_r && mb_r.value().script.file_id == 0) {
-                        if (auto sit = sf_ref.object_index.find(mb_r.value().script.path_id);
-                            sit != sf_ref.object_index.end()) {
-                            const auto& s_obj = sf.objects[sit->second];
-                            if (auto spl_r = sf.object_payload(sf_ref.raw_bytes, s_obj); spl_r) {
-                                if (auto ms_r = decode_mono_script(spl_r.value(), be); ms_r) {
-                                    const auto& ms = ms_r.value();
-                                    const std::string asm_n = ms.assembly_name.empty()
-                                                                  ? std::string("Assembly-CSharp")
-                                                                  : ms.assembly_name;
-                                    auto cls =
-                                        resolve_class(h, asm_n, ms.namespace_name, ms.class_name);
-                                    if (cls != PROSCENIA_VM_HANDLE_NULL &&
-                                        h->vtable->create_object &&
-                                        h->vtable->create_object(h, cls, &created, out_err) ==
-                                            PROSCENIA_SCRIPT_OK &&
-                                        created != PROSCENIA_VM_HANDLE_NULL) {
-                                        if (h->vtable->find_method && h->vtable->invoke_method) {
-                                            proscenia_vm_method_t ctor = PROSCENIA_VM_HANDLE_NULL;
-                                            if (h->vtable->find_method(h, cls, ".ctor", 0u,
-                                                                       &ctor) ==
-                                                    PROSCENIA_SCRIPT_OK &&
-                                                ctor != PROSCENIA_VM_HANDLE_NULL) {
-                                                (void)h->vtable->invoke_method(
-                                                    h, ctor, created, 0u, nullptr, nullptr,
-                                                    out_err);
-                                            }
-                                        }
-                                        std::string oname = mb_r.value().name.empty()
-                                                                ? ms.name
-                                                                : mb_r.value().name;
-                                        NativeAssetObject* nat =
-                                            attach_native(h, created, 114, std::move(oname));
-                                        nat->enabled = mb_r.value().enabled;
-                                        nat->script_full_name =
-                                            ms.namespace_name.empty()
-                                                ? ms.class_name
-                                                : (ms.namespace_name + "." + ms.class_name);
-                                        if (mb_r.value().custom_data_offset < pl.size()) {
-                                            ResolvedAssetRef ref{&sf_ref, &o, pl};
-                                            deserialize_managed_fields(
-                                                h, created, ref, mb_r.value().custom_data_offset,
-                                                nat->script_full_name, out_err, nat);
-                                        }
-                                        log_message(LogLevel::Info,
-                                                    "[AB] Loaded ScriptableObject " +
-                                                        nat->script_full_name + " (" +
-                                                        nat->name_utf8 + ")");
-                                    }
-                                }
-                            }
-                        }
+                    // Delegate to materialize_object so cross-bundle MonoScript externals
+                    // (e.g. Unity Addressables *_monoscripts.bundle) resolve via AssetDatabase.
+                    ResolvedAssetRef ref{&sf_ref, &o, pl};
+                    if (auto mat_r = materialize_object(h, ref, out_err);
+                        mat_r && mat_r.value() &&
+                        mat_r.value()->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+                        h->vtable->resolve_handle) {
+                        (void)h->vtable->resolve_handle(h, mat_r.value()->gc_handle, &created);
+                        log_message(LogLevel::Info,
+                                    "[AB] Loaded ScriptableObject " +
+                                        mat_r.value()->script_full_name + " (" +
+                                        mat_r.value()->name_utf8 + ")");
+                    } else if (!mat_r) {
+                        log_message(LogLevel::Warning,
+                                    "[AB] Failed to load ScriptableObject \"" +
+                                        std::string(req_name) + "\": " + mat_r.error().message);
                     }
                 } else if (o.class_id == 49 && cls_text_asset_ != PROSCENIA_VM_HANDLE_NULL) {
                     auto ta_r = decode_text_asset(pl, sf.header.big_endian);
@@ -2683,7 +2686,7 @@ proscenia_vm_object_t UnityObjectBridge::load_asset_from_bundle_by_id(
                 } else if (o.class_id == 1 || o.class_id == 21 || o.class_id == 28 ||
                            o.class_id == 43 || o.class_id == 48 || o.class_id == 74 ||
                            o.class_id == 83 || o.class_id == 91 || o.class_id == 128 ||
-                           o.class_id == 213) {
+                           o.class_id == 213 || o.class_id == 687078895) {
                     ResolvedAssetRef ref{&sf_ref, &o, pl};
                     if (auto mat_r = materialize_object(h, ref, out_err);
                         mat_r && mat_r.value() &&

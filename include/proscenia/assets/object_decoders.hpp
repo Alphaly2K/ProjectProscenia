@@ -146,9 +146,30 @@ struct SpriteAsset {
     Vec4 border;
     float pixels_to_units = 100.0f;
     Vec2 pivot{0.5f, 0.5f};
+    std::array<uint8_t, 24> render_data_key{};
     PPtr sprite_atlas;
     PPtr texture;
     PPtr alpha_texture;
+};
+
+struct SpriteAtlasData {
+    PPtr texture;
+    PPtr alpha_texture;
+    Rect texture_rect;
+    Vec2 texture_rect_offset;
+    Vec2 atlas_rect_offset;
+    Vec4 uv_transform;
+    float downscale_multiplier = 1.0f;
+    uint32_t settings_raw = 0;
+};
+
+struct SpriteAtlasAsset {
+    std::string name;
+    std::vector<PPtr> packed_sprites;
+    std::vector<std::string> packed_sprite_names;
+    std::vector<std::pair<std::array<uint8_t, 24>, SpriteAtlasData>> render_data_map;
+    std::string tag;
+    bool is_variant = false;
 };
 
 struct SpriteRendererAsset {
@@ -213,6 +234,9 @@ struct ResourceManagerAsset {
     std::span<const uint8_t> payload, bool big_endian = false);
 [[nodiscard]] Result<SpriteAsset> decode_sprite(std::span<const uint8_t> payload,
                                                 bool big_endian = false);
+[[nodiscard]] Result<SpriteAtlasAsset> decode_sprite_atlas(std::span<const uint8_t> payload,
+                                                           const UnityVersion& version,
+                                                           bool big_endian = false);
 [[nodiscard]] Result<SpriteRendererAsset> decode_sprite_renderer(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,

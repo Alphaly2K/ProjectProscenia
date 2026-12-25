@@ -34,6 +34,7 @@ enum class PlayerSupportStatus {
 struct PlayerProbeReport {
     std::string root_path;
     std::string data_dir_path;
+    std::string game_assembly_path; // Optional path to GameAssembly.{dylib,dll,so} for IL2CPP.
     DetectedPlatform platform = DetectedPlatform::Unknown;
     DetectedScriptingBackend scripting_backend = DetectedScriptingBackend::Unknown;
     uint32_t pointer_bits = 0; // 32, 64, or 0 if unknown

@@ -202,6 +202,19 @@ proscenia_script_status_t icall_time_now(void* ud, proscenia_script_host_t*, uin
     return PROSCENIA_SCRIPT_OK;
 }
 
+proscenia_script_status_t icall_time_now_f64(void* ud, proscenia_script_host_t*, uint32_t,
+                                             const proscenia_value_t*, proscenia_value_t* out_res,
+                                             proscenia_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_timeAsDouble context");
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = PROSCENIA_VAL_F64;
+    out_res->as.f64 = static_cast<double>(ctx->time_seconds);
+    return PROSCENIA_SCRIPT_OK;
+}
+
 proscenia_script_status_t icall_object_destroy(void* ud, proscenia_script_host_t*, uint32_t argc,
                                             const proscenia_value_t* argv, proscenia_value_t* out_res,
                                             proscenia_error_buf_t* out_err) {
@@ -237,6 +250,15 @@ constexpr IcallBinding kCoreBindings[] = {
     {"UnityEngine.Time::get_time", icall_time_now},
     {"UnityEngine.Time::get_unscaledTime", icall_time_now},
     {"UnityEngine.Time::get_realtimeSinceStartup", icall_time_now},
+    {"UnityEngine.Time::get_fixedTime", icall_time_now},
+    {"UnityEngine.Time::get_fixedUnscaledTime", icall_time_now},
+    {"UnityEngine.Time::get_timeSinceLevelLoad", icall_time_now},
+    {"UnityEngine.Time::get_timeAsDouble", icall_time_now_f64},
+    {"UnityEngine.Time::get_unscaledTimeAsDouble", icall_time_now_f64},
+    {"UnityEngine.Time::get_realtimeSinceStartupAsDouble", icall_time_now_f64},
+    {"UnityEngine.Time::get_fixedTimeAsDouble", icall_time_now_f64},
+    {"UnityEngine.Time::get_fixedUnscaledTimeAsDouble", icall_time_now_f64},
+    {"UnityEngine.Time::get_timeSinceLevelLoadAsDouble", icall_time_now_f64},
     {"UnityEngine.Time::get_frameCount", icall_time_frame_count},
     {"UnityEngine.Object::Destroy", icall_object_destroy},
 };
