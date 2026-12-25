@@ -24,6 +24,8 @@ See [AGENTS.md](AGENTS.md) and [CONSTRAINTS.md](CONSTRAINTS.md). In short:
 - `include/proscenia/render/`, `include/proscenia/audio/` — Abstract backends + null implementations
 - `src/script_backends/mock/` — Pure C-ABI mock backend proving full decoupling
 - `tools/proscenia_probe/` — CLI tool to inspect a Unity `*_Data` folder, `.assets`, or `.unity3d` bundle
+- `tools/proscenia_player/` — Unified SDL3 player executable (`proscenia_player`)
+- `docs/player_and_paths.md` — Unified SDL3 player CLI, Unity `Application` storage paths, and offscreen `Camera.Render()` notes
 - `docs/script_backend_poc_checklist.md` — LeanCLR vs Mono PoC evaluation matrix
 - `tests/` — Zero-dependency CTest suite (including strict C11 ABI header compilation test)
 

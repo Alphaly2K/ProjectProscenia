@@ -252,12 +252,17 @@ struct EglGlesRenderBackend::Impl {
     GLuint vbo = 0;
     GLuint ibo = 0;
     GLuint white_tex = 0;
+    GLuint offscreen_fbo = 0;
+    GLuint offscreen_tex = 0;
+    uint32_t offscreen_w = 0;
+    uint32_t offscreen_h = 0;
 
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t target_width = 0;
     uint32_t target_height = 0;
     bool in_frame = false;
+    bool in_offscreen_frame = false;
     bool in_render_target = false;
     bool target_is_r8 = false;
     bool has_custom_scissor = false;
@@ -301,6 +306,49 @@ struct EglGlesRenderBackend::Impl {
         return Result<void>::ok();
     }
 
+    bool ensure_offscreen_target(uint32_t w, uint32_t h) {
+        if (w == 0u || h == 0u) return false;
+        if (offscreen_fbo != 0 && offscreen_tex != 0 && offscreen_w == w && offscreen_h == h) {
+            return true;
+        }
+        if (offscreen_fbo != 0) {
+            glDeleteFramebuffers(1, &offscreen_fbo);
+            offscreen_fbo = 0;
+        }
+        if (offscreen_tex != 0) {
+            glDeleteTextures(1, &offscreen_tex);
+            offscreen_tex = 0;
+        }
+        glGenTextures(1, &offscreen_tex);
+        glBindTexture(GL_TEXTURE_2D, offscreen_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenFramebuffers(1, &offscreen_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, offscreen_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, offscreen_tex,
+                               0);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &offscreen_fbo);
+            glDeleteTextures(1, &offscreen_tex);
+            offscreen_fbo = 0;
+            offscreen_tex = 0;
+            offscreen_w = 0;
+            offscreen_h = 0;
+            return false;
+        }
+        offscreen_w = w;
+        offscreen_h = h;
+        return true;
+    }
+
     void apply_scissor(const Rect* rect) {
         const uint32_t tw = target_width;
         const uint32_t th = target_height;
@@ -315,11 +363,11 @@ struct EglGlesRenderBackend::Impl {
             return;
         }
         const double sx =
-            (!in_render_target && width > 0u)
+            (!in_render_target && !in_offscreen_frame && width > 0u)
                 ? (static_cast<double>(tw) / static_cast<double>(width))
                 : 1.0;
         const double sy =
-            (!in_render_target && height > 0u)
+            (!in_render_target && !in_offscreen_frame && height > 0u)
                 ? (static_cast<double>(th) / static_cast<double>(height))
                 : 1.0;
         const double fw = static_cast<double>(tw);
@@ -630,6 +678,7 @@ void EglGlesRenderBackend::begin_frame(const FrameClearParams& clear) {
     if (!impl_->make_current(impl_->active_surface)) return;
 
     impl_->in_frame = true;
+    impl_->in_offscreen_frame = false;
     impl_->in_render_target = false;
     impl_->target_is_r8 = false;
     impl_->has_custom_scissor = false;
@@ -665,6 +714,69 @@ void EglGlesRenderBackend::begin_frame(const FrameClearParams& clear) {
     }
 }
 
+bool EglGlesRenderBackend::begin_offscreen_frame(uint32_t width, uint32_t height,
+                                                 const Color& clear) {
+    if (impl_->context == EGL_NO_CONTEXT || impl_->in_frame || width == 0u || height == 0u) {
+        return false;
+    }
+    if (!impl_->make_current(impl_->active_surface)) return false;
+    if (!impl_->ensure_offscreen_target(width, height)) return false;
+
+    impl_->in_frame = true;
+    impl_->in_offscreen_frame = true;
+    impl_->in_render_target = false;
+    impl_->target_is_r8 = false;
+    impl_->target_width = width;
+    impl_->target_height = height;
+    impl_->has_custom_scissor = false;
+    impl_->scissor_empty = false;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, impl_->offscreen_fbo);
+    glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glClearColor(clear.r, clear.g, clear.b, clear.a);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return true;
+}
+
+bool EglGlesRenderBackend::end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) {
+    out_rgba.clear();
+    if (impl_->context == EGL_NO_CONTEXT || !impl_->in_frame || !impl_->in_offscreen_frame ||
+        impl_->offscreen_fbo == 0 || impl_->offscreen_w == 0u || impl_->offscreen_h == 0u) {
+        return false;
+    }
+    if (impl_->in_render_target) {
+        end_render_target();
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, impl_->offscreen_fbo);
+    glDisable(GL_SCISSOR_TEST);
+
+    const uint32_t rw = impl_->offscreen_w;
+    const uint32_t rh = impl_->offscreen_h;
+    const size_t row_bytes = static_cast<size_t>(rw) * 4u;
+    std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(rh));
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, static_cast<GLsizei>(rw), static_cast<GLsizei>(rh), GL_RGBA,
+                 GL_UNSIGNED_BYTE, raw.data());
+
+    // Flip bottom-left GL rows into top-down RGBA8 matching SdlGpuRenderBackend.
+    out_rgba.resize(raw.size());
+    for (uint32_t y = 0; y < rh; ++y) {
+        const size_t src_off = static_cast<size_t>(rh - 1u - y) * row_bytes;
+        const size_t dst_off = static_cast<size_t>(y) * row_bytes;
+        std::memcpy(out_rgba.data() + dst_off, raw.data() + src_off, row_bytes);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    impl_->in_offscreen_frame = false;
+    impl_->in_frame = false;
+    impl_->has_custom_scissor = false;
+    impl_->scissor_empty = false;
+    return true;
+}
+
 bool EglGlesRenderBackend::begin_render_target(TextureHandle target, bool clear_color,
                                                const Color& clear) {
     if (!impl_->in_frame || impl_->context == EGL_NO_CONTEXT) return false;
@@ -691,26 +803,34 @@ bool EglGlesRenderBackend::begin_render_target(TextureHandle target, bool clear_
 
 void EglGlesRenderBackend::end_render_target() {
     if (!impl_->in_render_target || impl_->context == EGL_NO_CONTEXT) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     impl_->in_render_target = false;
     impl_->target_is_r8 = false;
     impl_->has_custom_scissor = false;
     impl_->scissor_empty = false;
-    if (impl_->window_surface != EGL_NO_SURFACE) {
-        EGLint sw = 0;
-        EGLint sh = 0;
-        if (eglQuerySurface(impl_->display, impl_->window_surface, EGL_WIDTH, &sw) == EGL_TRUE &&
-            eglQuerySurface(impl_->display, impl_->window_surface, EGL_HEIGHT, &sh) == EGL_TRUE &&
-            sw > 0 && sh > 0) {
-            impl_->target_width = static_cast<uint32_t>(sw);
-            impl_->target_height = static_cast<uint32_t>(sh);
+    if (impl_->in_offscreen_frame && impl_->offscreen_fbo != 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER, impl_->offscreen_fbo);
+        impl_->target_width = impl_->offscreen_w;
+        impl_->target_height = impl_->offscreen_h;
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (impl_->window_surface != EGL_NO_SURFACE) {
+            EGLint sw = 0;
+            EGLint sh = 0;
+            if (eglQuerySurface(impl_->display, impl_->window_surface, EGL_WIDTH, &sw) ==
+                    EGL_TRUE &&
+                eglQuerySurface(impl_->display, impl_->window_surface, EGL_HEIGHT, &sh) ==
+                    EGL_TRUE &&
+                sw > 0 && sh > 0) {
+                impl_->target_width = static_cast<uint32_t>(sw);
+                impl_->target_height = static_cast<uint32_t>(sh);
+            } else {
+                impl_->target_width = impl_->width;
+                impl_->target_height = impl_->height;
+            }
         } else {
             impl_->target_width = impl_->width;
             impl_->target_height = impl_->height;
         }
-    } else {
-        impl_->target_width = impl_->width;
-        impl_->target_height = impl_->height;
     }
     glViewport(0, 0, static_cast<GLsizei>(impl_->target_width),
                static_cast<GLsizei>(impl_->target_height));
@@ -750,10 +870,11 @@ void EglGlesRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     };
     const uint32_t idx[6]{0u, 1u, 2u, 0u, 2u, 3u};
 
+    const bool use_target_vp = impl_->in_render_target || impl_->in_offscreen_frame;
     const float vp_w = static_cast<float>(
-        std::max<uint32_t>(1u, impl_->in_render_target ? impl_->target_width : impl_->width));
+        std::max<uint32_t>(1u, use_target_vp ? impl_->target_width : impl_->width));
     const float vp_h = static_cast<float>(
-        std::max<uint32_t>(1u, impl_->in_render_target ? impl_->target_height : impl_->height));
+        std::max<uint32_t>(1u, use_target_vp ? impl_->target_height : impl_->height));
     const GLuint prog = impl_->target_is_r8 ? impl_->prog_mask : impl_->prog_quad;
     glUseProgram(prog);
     glUniform2f(impl_->target_is_r8 ? impl_->u_mask_viewport : impl_->u_quad_viewport, vp_w, vp_h);
@@ -781,10 +902,11 @@ void EglGlesRenderBackend::draw_indexed_triangles(TextureHandle texture,
     for (const auto& v : vertices) {
         verts.push_back(QuadVertex{v.x, v.y, v.u, v.v, v.color.r, v.color.g, v.color.b, v.color.a});
     }
+    const bool use_target_vp = impl_->in_render_target || impl_->in_offscreen_frame;
     const float vp_w = static_cast<float>(
-        std::max<uint32_t>(1u, impl_->in_render_target ? impl_->target_width : impl_->width));
+        std::max<uint32_t>(1u, use_target_vp ? impl_->target_width : impl_->width));
     const float vp_h = static_cast<float>(
-        std::max<uint32_t>(1u, impl_->in_render_target ? impl_->target_height : impl_->height));
+        std::max<uint32_t>(1u, use_target_vp ? impl_->target_height : impl_->height));
     const GLuint prog = impl_->target_is_r8 ? impl_->prog_mask : impl_->prog_quad;
     glUseProgram(prog);
     glUniform2f(impl_->target_is_r8 ? impl_->u_mask_viewport : impl_->u_quad_viewport, vp_w, vp_h);
@@ -848,9 +970,9 @@ void EglGlesRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     const float tw = static_cast<float>(std::max<uint32_t>(1u, impl_->target_width));
     const float th = static_cast<float>(std::max<uint32_t>(1u, impl_->target_height));
 
+    const bool use_target_vp = impl_->in_render_target || impl_->in_offscreen_frame;
     glUseProgram(impl_->prog_ex);
-    glUniform2f(impl_->u_ex_viewport, impl_->in_render_target ? tw : vp_w,
-                impl_->in_render_target ? th : vp_h);
+    glUniform2f(impl_->u_ex_viewport, use_target_vp ? tw : vp_w, use_target_vp ? th : vp_h);
     glUniform4f(impl_->u_ex_multiply, opts.multiply_color.r, opts.multiply_color.g,
                 opts.multiply_color.b, opts.multiply_color.a);
     glUniform4f(impl_->u_ex_screen, opts.screen_color.r, opts.screen_color.g, opts.screen_color.b,
@@ -987,6 +1109,8 @@ void EglGlesRenderBackend::shutdown() {
                 if (entry.id != 0) glDeleteTextures(1, &entry.id);
             }
             impl_->textures.clear();
+            if (impl_->offscreen_fbo != 0) glDeleteFramebuffers(1, &impl_->offscreen_fbo);
+            if (impl_->offscreen_tex != 0) glDeleteTextures(1, &impl_->offscreen_tex);
             if (impl_->white_tex != 0) glDeleteTextures(1, &impl_->white_tex);
             if (impl_->ibo != 0) glDeleteBuffers(1, &impl_->ibo);
             if (impl_->vbo != 0) glDeleteBuffers(1, &impl_->vbo);
@@ -1021,7 +1145,12 @@ void EglGlesRenderBackend::shutdown() {
     impl_->vbo = 0;
     impl_->ibo = 0;
     impl_->white_tex = 0;
+    impl_->offscreen_fbo = 0;
+    impl_->offscreen_tex = 0;
+    impl_->offscreen_w = 0;
+    impl_->offscreen_h = 0;
     impl_->in_frame = false;
+    impl_->in_offscreen_frame = false;
     impl_->in_render_target = false;
     impl_->textures.clear();
 }

@@ -1515,6 +1515,15 @@ void NativePlatformHost::run_loop() {
         };
         frame_renderer = std::make_unique<proscenia::PlayerFrameRenderer>(
             *assets, *obj_bridge, rcfg, std::move(tops));
+#if defined(PROSCENIA_HAS_GLES)
+        obj_bridge->set_camera_render_callback(
+            [&](const proscenia::NativeAssetObject& cam,
+                proscenia::NativeAssetObject& target_rt) -> bool {
+                if (!render_ready || !frame_renderer || !script_host) return false;
+                return frame_renderer->render_camera_to_rt(renderer, script_host, cam, target_rt,
+                                                           static_cast<int>(frame_idx));
+            });
+#endif
     }
 
     auto update_status_snapshot = [&]() {
@@ -2008,6 +2017,9 @@ void NativePlatformHost::run_loop() {
     }
 
     // Clean shutdown strictly on owning thread.
+    if (obj_bridge) {
+        obj_bridge->set_camera_render_callback(nullptr);
+    }
     if (game_booted && obj_bridge && script_host) {
         obj_bridge->invoke_application_quit(script_host);
     }

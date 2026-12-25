@@ -27,6 +27,9 @@ public:
     void destroy_texture(TextureHandle handle) override;
 
     void begin_frame(const FrameClearParams& clear) override;
+    [[nodiscard]] bool begin_offscreen_frame(uint32_t width, uint32_t height,
+                                             const Color& clear) override;
+    [[nodiscard]] bool end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) override;
     [[nodiscard]] bool begin_render_target(
         TextureHandle target, bool clear_color = true,
         const Color& clear = {0.0f, 0.0f, 0.0f, 0.0f}) override;
