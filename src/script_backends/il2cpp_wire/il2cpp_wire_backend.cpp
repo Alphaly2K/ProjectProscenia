@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -217,6 +219,25 @@ struct RegisteredIcallEntry {
     void* user_data = nullptr;
 };
 
+enum class IcallSpecialKind : uint8_t {
+    None = 0,
+    BindingsAllocatorFree,
+    BurstGetOrCreateSharedMemory,
+    UnsafeMalloc,
+    UnsafeFree,
+    UnsafeMemClear,
+    UnsafeMemSet,
+    UnsafeMemCpy,
+    UnsafeMemMove,
+    UnsafeMemCmp,
+    MeshSetVertexBufferData,
+    MeshSetIndexBufferData,
+    GetComponentFastPath,
+    JobsSchedule,
+    AppGuestPath,
+    CreateJobReflectionData,
+};
+
 struct IcallTrampolineSlot {
     proscenia_script_host_t* host = nullptr;
     Il2CppWireImpl* impl = nullptr;
@@ -225,6 +246,7 @@ struct IcallTrampolineSlot {
     std::string signature;
     std::vector<Win64ParamPlan> params;
     Win64RetKind ret_kind = Win64RetKind::Gp;
+    IcallSpecialKind special = IcallSpecialKind::None;
     uint64_t guest_stub_addr = 0u;
     uint64_t guest_name_addr = 0u;
 };
@@ -350,6 +372,7 @@ struct Il2CppWireImpl {
     struct MethodInvokeMeta {
         bool is_instance = false;
         bool decl_is_valuetype = false;
+        bool is_nis_notify_update = false;
         uint32_t param_count = 0u;
         std::vector<MethodParamMeta> params;
         int ret_elem_type = kElemVoid;
@@ -365,6 +388,21 @@ struct Il2CppWireImpl {
     uint32_t fast_str_chars_off = 0u;
     bool fast_arr_len_verified = false;
     uint32_t fast_arr_len_off = 0u;
+
+    // Strong GCHandle target cache (IL2CPP uses non-moving Boehm GC; verified at init).
+    bool strong_gchandle_cache_enabled = false;
+    std::unordered_map<uint64_t, uint64_t> strong_gchandle_targets;
+
+    // Pre-allocated guest frames for nested il2w_invoke_method calls (avoids per-call GuestAlloc).
+    static constexpr uint32_t kInvokeFrameSlots = 64u;
+    static constexpr uint32_t kInvokeFrameStride = 256u; // 8B exc + 64B params[8] + 128B args[8]
+    uint64_t invoke_frame_base = 0u;
+    uint32_t invoke_frame_depth = 0u;
+
+    // Fast path for System.String::get_Chars / get_Length and m_CachedPtr field offset.
+    uint64_t m_string_get_chars = 0u;
+    uint64_t m_string_get_length = 0u;
+    std::unordered_map<uint64_t, uint64_t> cached_ptr_offset_by_class;
 
     // Reusable guest scratch buffer pools to avoid hot-path wire.alloc / wire.free_mem churn.
     std::vector<uint64_t> scratch_pool_64;
@@ -413,6 +451,38 @@ struct Il2CppWireImpl {
     std::array<const char*, 16> recent_icalls{};
     uint32_t recent_icall_cursor = 0u;
 
+    // Optional env-gated profiler (PROSCENIA_WIRE_PROFILE=1). Zero overhead when disabled.
+    bool prof_enabled = false;
+    uint64_t prof_read_calls = 0u;
+    uint64_t prof_read_bytes = 0u;
+    uint64_t prof_read_ns = 0u;
+    uint64_t prof_write_calls = 0u;
+    uint64_t prof_write_bytes = 0u;
+    uint64_t prof_write_ns = 0u;
+    uint64_t prof_call_ex_calls = 0u;
+    uint64_t prof_call_ex_ns = 0u;
+    uint64_t prof_icall_calls = 0u;
+    uint64_t prof_icall_total_ns = 0u;
+    uint64_t prof_icall_host_ns = 0u;
+    uint64_t prof_steady_start_retired = 0u;
+    uint64_t prof_steady_call_ex = 0u;
+    uint64_t prof_steady_call_ex_ns = 0u;
+    uint64_t prof_steady_icall_calls = 0u;
+    uint64_t prof_steady_icall_total_ns = 0u;
+    uint64_t prof_steady_icall_host_ns = 0u;
+    uint64_t prof_steady_read_calls = 0u;
+    uint64_t prof_steady_write_calls = 0u;
+    uint64_t prof_steady_alloc_calls = 0u;
+    struct ProfEntry {
+        uint64_t count = 0u;
+        uint64_t total_ns = 0u;
+        uint64_t host_ns = 0u;
+        uint64_t retired = 0u;
+    };
+    std::unordered_map<uint64_t, ProfEntry> prof_steady_methods;
+    std::unordered_map<const char*, ProfEntry> prof_steady_icalls;
+    std::unordered_map<uint64_t, ProfEntry> prof_steady_targets;
+
     std::recursive_mutex mu;
 };
 
@@ -432,6 +502,9 @@ struct GuestAlloc {
     GuestAlloc() = default;
     GuestAlloc(Il2CppWireImpl* i, uint64_t size) : impl(i) {
         if (!impl || !impl->wh || !impl->wire.alloc || size == 0u) return;
+        if (impl->prof_enabled && impl->stats.method_invokes >= 300000u) {
+            ++impl->prof_steady_alloc_calls;
+        }
         if (size <= 64u) {
             std::lock_guard<std::recursive_mutex> lock(impl->mu);
             if (!impl->scratch_pool_64.empty()) {
@@ -517,13 +590,38 @@ struct GuestAlloc {
 bool guest_read(Il2CppWireImpl* impl, uint64_t addr, void* out, size_t len) {
     if (len == 0u) return true;
     if (!impl || !impl->wh || !impl->wire.read_mem || addr == 0u || !out) return false;
-    return impl->wire.read_mem(impl->wh, addr, static_cast<uint8_t*>(out), len) == 0;
+    if (!impl->prof_enabled) {
+        return impl->wire.read_mem(impl->wh, addr, static_cast<uint8_t*>(out), len) == 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = impl->wire.read_mem(impl->wh, addr, static_cast<uint8_t*>(out), len) == 0;
+    const uint64_t dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+    ++impl->prof_read_calls;
+    impl->prof_read_bytes += len;
+    impl->prof_read_ns += dt;
+    if (impl->stats.method_invokes >= 300000u) ++impl->prof_steady_read_calls;
+    return ok;
 }
 
 bool guest_write(Il2CppWireImpl* impl, uint64_t addr, const void* data, size_t len) {
     if (len == 0u) return true;
     if (!impl || !impl->wh || !impl->wire.write_mem || addr == 0u || !data) return false;
-    return impl->wire.write_mem(impl->wh, addr, static_cast<const uint8_t*>(data), len) == 0;
+    if (!impl->prof_enabled) {
+        return impl->wire.write_mem(impl->wh, addr, static_cast<const uint8_t*>(data), len) == 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok =
+        impl->wire.write_mem(impl->wh, addr, static_cast<const uint8_t*>(data), len) == 0;
+    const uint64_t dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+    ++impl->prof_write_calls;
+    impl->prof_write_bytes += len;
+    impl->prof_write_ns += dt;
+    if (impl->stats.method_invokes >= 300000u) ++impl->prof_steady_write_calls;
+    return ok;
 }
 
 template <typename T>
@@ -599,8 +697,34 @@ bool call_guest_ex(Il2CppWireImpl* impl, uint64_t target, const uint64_t* args, 
     uint64_t rx = 0u;
     char err[512] = {};
     const uint64_t budget = (budget_override != 0u) ? budget_override : impl->call_budget;
+    const bool prof = impl->prof_enabled;
+    const bool steady = prof && (impl->stats.method_invokes >= 300000u);
+    if (steady && impl->prof_steady_start_retired == 0u && impl->wire.retired_instructions) {
+        impl->prof_steady_start_retired = impl->wire.retired_instructions(impl->wh);
+    }
+    const uint64_t ret0 =
+        (steady && impl->wire.retired_instructions) ? impl->wire.retired_instructions(impl->wh) : 0u;
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int32_t rc = impl->wire.call_ex(impl->wh, target, args, nargs, fp_args, fp_mask, budget,
                                           &ri, &rx, err, sizeof(err));
+    if (prof) {
+        const uint64_t dt = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+        ++impl->prof_call_ex_calls;
+        impl->prof_call_ex_ns += dt;
+        if (steady) {
+            const uint64_t ret1 =
+                impl->wire.retired_instructions ? impl->wire.retired_instructions(impl->wh) : 0u;
+            ++impl->prof_steady_call_ex;
+            impl->prof_steady_call_ex_ns += dt;
+            auto& pe = impl->prof_steady_targets[target];
+            ++pe.count;
+            pe.total_ns += dt;
+            pe.retired += (ret1 - ret0);
+        }
+    }
     if (rc != 0) {
         if (out_err) {
             *out_err = err[0] ? std::string(err)
@@ -1060,9 +1184,17 @@ const Il2CppWireImpl::MethodInvokeMeta& cached_method_invoke_meta(Il2CppWireImpl
     }
     Il2CppWireImpl::MethodInvokeMeta meta{};
     meta.is_instance = ((gcall1(impl, impl->exp.method_is_instance, method_h) & 0xFFu) != 0u);
+    const uint64_t decl = gcall1(impl, impl->exp.method_get_class, method_h);
     if (meta.is_instance) {
-        const uint64_t decl = gcall1(impl, impl->exp.method_get_class, method_h);
         meta.decl_is_valuetype = (decl != 0u && guest_class_is_valuetype(impl, decl));
+    }
+    if (!meta.is_instance && decl != 0u &&
+        cached_class_name(impl, decl) == "NativeInputSystem" &&
+        cached_class_ns(impl, decl) == "UnityEngineInternal.Input") {
+        const uint64_t mname_p = gcall1(impl, impl->exp.method_get_name, method_h);
+        if (mname_p != 0u && guest_read_cstr(impl, mname_p) == "NotifyUpdate") {
+            meta.is_nis_notify_update = true;
+        }
     }
     meta.param_count =
         static_cast<uint32_t>(gcall1(impl, impl->exp.method_get_param_count, method_h));
@@ -1323,7 +1455,7 @@ struct ByRefWriteback {
 };
 
 void flush_dirty_array_cache(Il2CppWireImpl* impl) {
-    if (!impl) return;
+    if (!impl || impl->array_read_guest_data_addr == 0u) return;
     std::lock_guard<std::recursive_mutex> lock(impl->mu);
     if (impl->array_read_guest_data_addr != 0u && !impl->array_read_cache.empty() &&
         impl->array_read_cache.size() == impl->array_read_orig.size() &&
@@ -1333,6 +1465,46 @@ void flush_dirty_array_cache(Il2CppWireImpl* impl) {
                           impl->array_read_cache.size());
         impl->array_read_orig = impl->array_read_cache;
     }
+}
+
+IcallSpecialKind classify_icall_special(std::string_view sig) {
+    if (sig == "UnityEngine.Bindings.BindingsAllocator::Free") {
+        return IcallSpecialKind::BindingsAllocatorFree;
+    }
+    if (sig.find("BurstCompilerService::GetOrCreateSharedMemory") != std::string_view::npos) {
+        return IcallSpecialKind::BurstGetOrCreateSharedMemory;
+    }
+    if (sig.starts_with("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::")) {
+        const std::string_view mname = sig.substr(49u);
+        if (mname.starts_with("Malloc")) return IcallSpecialKind::UnsafeMalloc;
+        if (mname.starts_with("Free")) return IcallSpecialKind::UnsafeFree;
+        if (mname.starts_with("MemClear")) return IcallSpecialKind::UnsafeMemClear;
+        if (mname.starts_with("MemSet")) return IcallSpecialKind::UnsafeMemSet;
+        if (mname.starts_with("MemCpy")) return IcallSpecialKind::UnsafeMemCpy;
+        if (mname.starts_with("MemMove")) return IcallSpecialKind::UnsafeMemMove;
+        if (mname.starts_with("MemCmp")) return IcallSpecialKind::UnsafeMemCmp;
+    }
+    if (sig.find("Mesh::InternalSetVertexBufferData") != std::string_view::npos) {
+        return IcallSpecialKind::MeshSetVertexBufferData;
+    }
+    if (sig.find("Mesh::InternalSetIndexBufferData") != std::string_view::npos) {
+        return IcallSpecialKind::MeshSetIndexBufferData;
+    }
+    if (sig.find("GetComponentFastPath") != std::string_view::npos) {
+        return IcallSpecialKind::GetComponentFastPath;
+    }
+    if (sig == "Unity.Jobs.LowLevel.Unsafe.JobsUtility::Schedule_Injected" ||
+        sig == "Unity.Jobs.LowLevel.Unsafe.JobsUtility::ScheduleParallelFor_Injected") {
+        return IcallSpecialKind::JobsSchedule;
+    }
+    if (sig.find("UnityEngine.Application::get_dataPath") != std::string_view::npos ||
+        sig.find("UnityEngine.Application::get_streamingAssetsPath") != std::string_view::npos) {
+        return IcallSpecialKind::AppGuestPath;
+    }
+    if (sig.find("CreateJobReflectionData") != std::string_view::npos) {
+        return IcallSpecialKind::CreateJobReflectionData;
+    }
+    return IcallSpecialKind::None;
 }
 
 int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
@@ -1348,6 +1520,9 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
 
     auto* impl = slot->impl;
     ++impl->stats.icall_invokes;
+    const bool prof = impl->prof_enabled;
+    const auto prof_ic_t0 =
+        prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     impl->recent_icalls[impl->recent_icall_cursor++ & 15u] = slot->signature.c_str();
     static const int trace_icalls = []() {
         const char* e = std::getenv("PROSCENIA_TRACE_ICALLS");
@@ -1363,66 +1538,56 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
         std::fflush(stderr);
     }
 
-    // Intercept BindingsAllocator::Free for guest buffers allocated during span copy-out.
-    if (slot->signature == "UnityEngine.Bindings.BindingsAllocator::Free") {
-        const uint64_t gptr = frame->rcx;
-        if (gptr != 0u) {
-            std::lock_guard<std::recursive_mutex> lock(impl->mu);
-            if (impl->span_guest_allocs.erase(gptr) > 0u && impl->wire.free_mem) {
-                (void)impl->wire.free_mem(impl->wh, gptr);
-                frame->ret_rax = 0u;
-                frame->ret_flags = 0u;
-                return 0;
-            }
-        }
-    }
-
-    // Intercept Unity.Burst.LowLevel.BurstCompilerService::GetOrCreateSharedMemory(ref Hash128 key,
-    // uint size_of, uint alignment) so Burst SharedStatic<T> buffers live in guest address space.
-    if (slot->signature.find("BurstCompilerService::GetOrCreateSharedMemory") !=
-        std::string::npos) {
-        uint8_t hash_bytes[16] = {};
-        if (frame->rcx != 0u) (void)guest_read(impl, frame->rcx, hash_bytes, sizeof(hash_bytes));
-        const uint32_t req_sz = std::max<uint32_t>(16u, static_cast<uint32_t>(frame->rdx));
-        const std::string key(reinterpret_cast<const char*>(hash_bytes), sizeof(hash_bytes));
-        uint64_t gaddr = 0u;
-        {
-            std::lock_guard<std::recursive_mutex> lock(impl->mu);
-            if (auto it = impl->burst_shared_mem.find(key); it != impl->burst_shared_mem.end()) {
-                gaddr = it->second;
-            } else if (impl->wire.alloc && req_sz <= 64u * 1024u * 1024u) {
-                gaddr = impl->wire.alloc(impl->wh, req_sz);
-                if (gaddr != 0u) {
-                    std::vector<uint8_t> zeros(req_sz, 0u);
-                    (void)guest_write(impl, gaddr, zeros.data(), zeros.size());
-                    impl->burst_shared_mem.emplace(key, gaddr);
+    const IcallSpecialKind special = slot->special;
+    if (special != IcallSpecialKind::None) {
+        // Intercept BindingsAllocator::Free for guest buffers allocated during span copy-out.
+        if (special == IcallSpecialKind::BindingsAllocatorFree) {
+            const uint64_t gptr = frame->rcx;
+            if (gptr != 0u) {
+                std::lock_guard<std::recursive_mutex> lock(impl->mu);
+                if (impl->span_guest_allocs.erase(gptr) > 0u && impl->wire.free_mem) {
+                    (void)impl->wire.free_mem(impl->wh, gptr);
+                    frame->ret_rax = 0u;
+                    frame->ret_flags = 0u;
+                    return 0;
                 }
             }
-        }
-        frame->ret_rax = gaddr;
-        frame->ret_xmm0 = 0u;
-        frame->ret_flags = 0u;
-        return 0;
-    }
-
-    // Intercept Unity.Collections.LowLevel.Unsafe.UnsafeUtility memory operations so all
-    // NativeArray / InputSystem / Collections buffers live in guest address space.
-    if (slot->signature.rfind("Unity.Collections.LowLevel.Unsafe.UnsafeUtility::", 0u) == 0u) {
-        const std::string_view mname = std::string_view(slot->signature).substr(49u);
-        if (mname.rfind("Malloc", 0u) == 0u) {
+        } else if (special == IcallSpecialKind::BurstGetOrCreateSharedMemory) {
+            uint8_t hash_bytes[16] = {};
+            if (frame->rcx != 0u) (void)guest_read(impl, frame->rcx, hash_bytes, sizeof(hash_bytes));
+            const uint32_t req_sz = std::max<uint32_t>(16u, static_cast<uint32_t>(frame->rdx));
+            const std::string key(reinterpret_cast<const char*>(hash_bytes), sizeof(hash_bytes));
+            uint64_t gaddr = 0u;
+            {
+                std::lock_guard<std::recursive_mutex> lock(impl->mu);
+                if (auto it = impl->burst_shared_mem.find(key); it != impl->burst_shared_mem.end()) {
+                    gaddr = it->second;
+                } else if (impl->wire.alloc && req_sz <= 64u * 1024u * 1024u) {
+                    gaddr = impl->wire.alloc(impl->wh, req_sz);
+                    if (gaddr != 0u) {
+                        std::vector<uint8_t> zeros(req_sz, 0u);
+                        (void)guest_write(impl, gaddr, zeros.data(), zeros.size());
+                        impl->burst_shared_mem.emplace(key, gaddr);
+                    }
+                }
+            }
+            frame->ret_rax = gaddr;
+            frame->ret_xmm0 = 0u;
+            frame->ret_flags = 0u;
+            return 0;
+        } else if (special == IcallSpecialKind::UnsafeMalloc) {
             const int64_t sz = static_cast<int64_t>(frame->rcx);
             uint64_t gaddr = 0u;
             if (sz > 0 && sz <= 256LL * 1024 * 1024 && impl->wire.alloc) {
                 const uint64_t alloc_sz = static_cast<uint64_t>(sz);
                 gaddr = impl->wire.alloc(impl->wh, alloc_sz);
                 if (gaddr != 0u) {
-                    const size_t chunk = 4096u;
-                    std::vector<uint8_t> zeros(std::min<size_t>(chunk, alloc_sz), 0u);
+                    static const uint8_t kZeros4K[4096] = {};
                     uint64_t off = 0u;
                     while (off < alloc_sz) {
                         const size_t n = static_cast<size_t>(
-                            std::min<uint64_t>(zeros.size(), alloc_sz - off));
-                        (void)guest_write(impl, gaddr + off, zeros.data(), n);
+                            std::min<uint64_t>(sizeof(kZeros4K), alloc_sz - off));
+                        (void)guest_write(impl, gaddr + off, kZeros4K, n);
                         off += n;
                     }
                     std::lock_guard<std::recursive_mutex> lock(impl->mu);
@@ -1433,8 +1598,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
             frame->ret_xmm0 = 0u;
             frame->ret_flags = 0u;
             return 0;
-        }
-        if (mname.rfind("Free", 0u) == 0u) {
+        } else if (special == IcallSpecialKind::UnsafeFree) {
             const uint64_t gptr = frame->rcx;
             if (gptr != 0u && impl->wire.free_mem) {
                 std::lock_guard<std::recursive_mutex> lock(impl->mu);
@@ -1445,55 +1609,86 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
             frame->ret_rax = 0u;
             frame->ret_flags = 0u;
             return 0;
-        }
-        if (mname.rfind("MemClear", 0u) == 0u) {
+        } else if (special == IcallSpecialKind::UnsafeMemClear) {
             const uint64_t dst = frame->rcx;
             const int64_t sz = static_cast<int64_t>(frame->rdx);
             if (dst != 0u && sz > 0 && sz <= 256LL * 1024 * 1024) {
+                static const uint8_t kZeros4K[4096] = {};
                 const uint64_t total = static_cast<uint64_t>(sz);
-                std::vector<uint8_t> zeros(std::min<size_t>(4096u, total), 0u);
                 uint64_t off = 0u;
                 while (off < total) {
                     const size_t n =
-                        static_cast<size_t>(std::min<uint64_t>(zeros.size(), total - off));
-                    (void)guest_write(impl, dst + off, zeros.data(), n);
+                        static_cast<size_t>(std::min<uint64_t>(sizeof(kZeros4K), total - off));
+                    (void)guest_write(impl, dst + off, kZeros4K, n);
                     off += n;
                 }
             }
             frame->ret_rax = 0u;
             frame->ret_flags = 0u;
             return 0;
-        }
-        if (mname.rfind("MemSet", 0u) == 0u) {
+        } else if (special == IcallSpecialKind::UnsafeMemSet) {
             const uint64_t dst = frame->rcx;
             const uint8_t val = static_cast<uint8_t>(frame->rdx & 0xFFu);
             const int64_t sz = static_cast<int64_t>(frame->r8);
             if (dst != 0u && sz > 0 && sz <= 256LL * 1024 * 1024) {
                 const uint64_t total = static_cast<uint64_t>(sz);
-                std::vector<uint8_t> fill(std::min<size_t>(4096u, total), val);
+                uint8_t fill[4096];
+                const size_t chunk = static_cast<size_t>(std::min<uint64_t>(sizeof(fill), total));
+                std::memset(fill, val, chunk);
                 uint64_t off = 0u;
                 while (off < total) {
-                    const size_t n =
-                        static_cast<size_t>(std::min<uint64_t>(fill.size(), total - off));
-                    (void)guest_write(impl, dst + off, fill.data(), n);
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(chunk, total - off));
+                    (void)guest_write(impl, dst + off, fill, n);
                     off += n;
                 }
             }
             frame->ret_rax = 0u;
             frame->ret_flags = 0u;
             return 0;
-        }
-        if (mname.rfind("MemCpy", 0u) == 0u) {
+        } else if (special == IcallSpecialKind::UnsafeMemCpy ||
+                   special == IcallSpecialKind::UnsafeMemMove) {
             const uint64_t dst = frame->rcx;
             const uint64_t src = frame->rdx;
             const int64_t sz = static_cast<int64_t>(frame->r8);
             if (dst != 0u && src != 0u && sz > 0 && sz <= 256LL * 1024 * 1024) {
-                std::vector<uint8_t> tmp(static_cast<size_t>(sz));
-                if (guest_read(impl, src, tmp.data(), tmp.size())) {
-                    (void)guest_write(impl, dst, tmp.data(), tmp.size());
+                if (sz <= 4096) {
+                    uint8_t tmp[4096];
+                    if (guest_read(impl, src, tmp, static_cast<size_t>(sz))) {
+                        (void)guest_write(impl, dst, tmp, static_cast<size_t>(sz));
+                    }
+                } else {
+                    std::vector<uint8_t> tmp(static_cast<size_t>(sz));
+                    if (guest_read(impl, src, tmp.data(), tmp.size())) {
+                        (void)guest_write(impl, dst, tmp.data(), tmp.size());
+                    }
                 }
             }
             frame->ret_rax = 0u;
+            frame->ret_flags = 0u;
+            return 0;
+        } else if (special == IcallSpecialKind::UnsafeMemCmp) {
+            const uint64_t p1 = frame->rcx;
+            const uint64_t p2 = frame->rdx;
+            const int64_t sz = static_cast<int64_t>(frame->r8);
+            int32_t cmp_res = 0;
+            if (p1 != p2 && p1 != 0u && p2 != 0u && sz > 0 && sz <= 256LL * 1024 * 1024) {
+                if (sz <= 4096) {
+                    uint8_t b1[4096];
+                    uint8_t b2[4096];
+                    if (guest_read(impl, p1, b1, static_cast<size_t>(sz)) &&
+                        guest_read(impl, p2, b2, static_cast<size_t>(sz))) {
+                        cmp_res = std::memcmp(b1, b2, static_cast<size_t>(sz));
+                    }
+                } else {
+                    std::vector<uint8_t> b1(static_cast<size_t>(sz));
+                    std::vector<uint8_t> b2(static_cast<size_t>(sz));
+                    if (guest_read(impl, p1, b1.data(), b1.size()) &&
+                        guest_read(impl, p2, b2.data(), b2.size())) {
+                        cmp_res = std::memcmp(b1.data(), b2.data(), b1.size());
+                    }
+                }
+            }
+            frame->ret_rax = static_cast<uint64_t>(static_cast<int64_t>(cmp_res));
             frame->ret_flags = 0u;
             return 0;
         }
@@ -1513,13 +1708,53 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
     }
 
     const size_t n = slot->params.size();
-    std::vector<proscenia_value_t> argv(n);
-    std::vector<std::string> temp_strings;
+    proscenia_value_t argv_stack[16];
+    std::vector<proscenia_value_t> argv_heap;
+    proscenia_value_t* argv = argv_stack;
+    if (n > 16u) {
+        argv_heap.resize(n);
+        argv = argv_heap.data();
+    }
+
+    // Small stack-allocated pools avoid heap malloc/free on 99%+ of steady-state icalls.
+    alignas(16) uint8_t small_bufs[6][64];
+    size_t small_buf_used = 0u;
+    ByRefWriteback wb_stack[8];
+    size_t wb_stack_used = 0u;
+    std::vector<ByRefWriteback> wb_heap;
+    auto push_wb = [&](const ByRefWriteback& wb) {
+        if (wb_stack_used < 8u) {
+            wb_stack[wb_stack_used++] = wb;
+        } else {
+            wb_heap.push_back(wb);
+        }
+    };
+    std::string temp_strings_stack[4];
+    size_t temp_strings_used = 0u;
+    std::deque<std::string> temp_strings_overflow;
+    auto push_temp_string = [&](std::string&& s) -> const std::string& {
+        if (temp_strings_used < 4u) {
+            temp_strings_stack[temp_strings_used] = std::move(s);
+            return temp_strings_stack[temp_strings_used++];
+        }
+        temp_strings_overflow.push_back(std::move(s));
+        return temp_strings_overflow.back();
+    };
     std::vector<std::unique_ptr<std::vector<uint8_t>>> temp_bufs;
     std::vector<std::unique_ptr<HostManagedSpanWrapper>> temp_spans;
     std::vector<std::unique_ptr<HostBlittableArrayWrapper>> temp_blits;
-    std::vector<ByRefWriteback> writebacks;
-    temp_strings.reserve(4u);
+
+    auto alloc_tmp_buf = [&](size_t sz) -> uint8_t* {
+        if (sz <= 64u && small_buf_used < 6u) {
+            uint8_t* p = small_bufs[small_buf_used++];
+            std::memset(p, 0, sz);
+            return p;
+        }
+        auto buf = std::make_unique<std::vector<uint8_t>>(sz, 0u);
+        uint8_t* p = buf->data();
+        temp_bufs.push_back(std::move(buf));
+        return p;
+    };
 
     for (size_t i = 0; i < n; ++i) {
         const auto& pp = slot->params[i];
@@ -1572,8 +1807,8 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                         !hp.empty()) {
                         s = std::move(hp);
                     }
-                    temp_strings.push_back(std::move(s));
-                    dst.as.utf8 = {temp_strings.back().data(), temp_strings.back().size()};
+                    const std::string& stored = push_temp_string(std::move(s));
+                    dst.as.utf8 = {stored.data(), stored.size()};
                 } else {
                     dst.as.utf8 = {nullptr, 0u};
                 }
@@ -1601,20 +1836,18 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
             }
             case Win64ParamKind::StructByVal: {
                 const size_t sz = std::clamp<size_t>(pp.byte_size, 1u, 8u);
-                auto buf = std::make_unique<std::vector<uint8_t>>(sz, 0u);
-                std::memcpy(buf->data(), &raw, sz);
+                uint8_t* p = alloc_tmp_buf(sz);
+                std::memcpy(p, &raw, sz);
                 dst.kind = PROSCENIA_VAL_PTR;
-                dst.as.ptr = buf->data();
-                temp_bufs.push_back(std::move(buf));
+                dst.as.ptr = p;
                 break;
             }
             case Win64ParamKind::StructIndirect: {
                 const size_t sz = std::clamp<size_t>(pp.byte_size, 1u, 4096u);
-                auto buf = std::make_unique<std::vector<uint8_t>>(sz, 0u);
-                if (raw != 0u) (void)guest_read(impl, raw, buf->data(), sz);
+                uint8_t* p = alloc_tmp_buf(sz);
+                if (raw != 0u) (void)guest_read(impl, raw, p, sz);
                 dst.kind = PROSCENIA_VAL_PTR;
-                dst.as.ptr = buf->data();
-                temp_bufs.push_back(std::move(buf));
+                dst.as.ptr = p;
                 break;
             }
             case Win64ParamKind::ByRef: {
@@ -1623,13 +1856,12 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                     dst.as.ptr = nullptr;
                 } else {
                     const size_t sz = std::clamp<size_t>(pp.byte_size, 1u, 4096u);
-                    auto buf = std::make_unique<std::vector<uint8_t>>(sz, 0u);
-                    (void)guest_read(impl, raw, buf->data(), sz);
+                    uint8_t* p = alloc_tmp_buf(sz);
+                    (void)guest_read(impl, raw, p, sz);
                     dst.kind = PROSCENIA_VAL_PTR;
-                    dst.as.ptr = buf->data();
-                    writebacks.push_back(ByRefWriteback{ByRefWriteback::Mode::Raw, raw, buf->data(),
-                                                        nullptr, 0u, 0u, 1u, false, sz});
-                    temp_bufs.push_back(std::move(buf));
+                    dst.as.ptr = p;
+                    push_wb(ByRefWriteback{ByRefWriteback::Mode::Raw, raw, p, nullptr, 0u, 0u, 1u,
+                                           false, sz});
                 }
                 break;
             }
@@ -1677,7 +1909,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                     }
                     dst.kind = PROSCENIA_VAL_PTR;
                     dst.as.ptr = hspan.get();
-                    writebacks.push_back(ByRefWriteback{
+                    push_wb(ByRefWriteback{
                         ByRefWriteback::Mode::Span, raw, hspan.get(), orig_inner, gspan.begin,
                         orig_nbytes, elem_sz, in_place, sizeof(GuestManagedSpanWrapper)});
                     temp_spans.push_back(std::move(hspan));
@@ -1711,7 +1943,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                     }
                     dst.kind = PROSCENIA_VAL_PTR;
                     dst.as.ptr = hw.get();
-                    writebacks.push_back(ByRefWriteback{
+                    push_wb(ByRefWriteback{
                         ByRefWriteback::Mode::BlitArray, raw, hw.get(), orig_inner, gw.data,
                         orig_nbytes, elem_sz, in_place, sizeof(GuestBlittableArrayWrapper)});
                     temp_blits.push_back(std::move(hw));
@@ -1723,7 +1955,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
 
     // Mirror guest NativeArray/IntPtr buffers for Mesh::InternalSetVertexBufferData and
     // Mesh::InternalSetIndexBufferData so host engine memcpy reads valid host memory.
-    if (slot->signature.find("Mesh::InternalSetVertexBufferData") != std::string::npos && n >= 7u &&
+    if (special == IcallSpecialKind::MeshSetVertexBufferData && n >= 7u &&
         argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr != nullptr &&
         argv[3].kind == PROSCENIA_VAL_I32 && argv[5].kind == PROSCENIA_VAL_I32 &&
         argv[6].kind == PROSCENIA_VAL_I32) {
@@ -1744,8 +1976,8 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                 }
             }
         }
-    } else if (slot->signature.find("Mesh::InternalSetIndexBufferData") != std::string::npos &&
-               n >= 6u && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr != nullptr &&
+    } else if (special == IcallSpecialKind::MeshSetIndexBufferData && n >= 6u &&
+               argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr != nullptr &&
                argv[2].kind == PROSCENIA_VAL_I32 && argv[4].kind == PROSCENIA_VAL_I32 &&
                argv[5].kind == PROSCENIA_VAL_I32) {
         const int64_t data_start = argv[2].as.i32;
@@ -1772,7 +2004,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
     // and the engine icall writes the result handle to ((uint64_t*)arg)[-1].
     uint64_t fastpath_guest_slot_addr = 0u;
     uint64_t fastpath_host_pair[2] = {0u, 0u};
-    if (slot->signature.find("GetComponentFastPath") != std::string::npos && n >= 3u &&
+    if (special == IcallSpecialKind::GetComponentFastPath && n >= 3u &&
         argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr != nullptr) {
         const uint64_t g_one_past =
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argv[2].as.ptr));
@@ -1791,20 +2023,19 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
         size_t word_idx = 0u;
         uint64_t orig_guest = 0u;
     };
-    std::vector<JobParamFixup> job_param_fixups;
-    if ((slot->signature == "Unity.Jobs.LowLevel.Unsafe.JobsUtility::Schedule_Injected" ||
-         slot->signature ==
-             "Unity.Jobs.LowLevel.Unsafe.JobsUtility::ScheduleParallelFor_Injected") &&
-        n >= 1u && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr != nullptr &&
-        !writebacks.empty() && writebacks[0].byte_size >= 32u) {
+    JobParamFixup job_fixups[2];
+    size_t job_fixup_cnt = 0u;
+    if (special == IcallSpecialKind::JobsSchedule && n >= 1u &&
+        argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr != nullptr && wb_stack_used > 0u &&
+        wb_stack[0].byte_size >= 32u) {
         auto* words = static_cast<uint64_t*>(argv[0].as.ptr);
-        const size_t nwords = writebacks[0].byte_size / sizeof(uint64_t);
+        const size_t nwords = wb_stack[0].byte_size / sizeof(uint64_t);
         std::lock_guard<std::recursive_mutex> lock(impl->mu);
         for (size_t wi : {size_t{1u}, size_t{3u}}) {
             if (wi < nwords && words[wi] != 0u) {
                 if (auto it = impl->guest_to_host_ptr.find(words[wi]);
                     it != impl->guest_to_host_ptr.end()) {
-                    job_param_fixups.push_back(JobParamFixup{argv[0].as.ptr, wi, words[wi]});
+                    job_fixups[job_fixup_cnt++] = JobParamFixup{argv[0].as.ptr, wi, words[wi]};
                     words[wi] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(it->second));
                 }
             }
@@ -1815,12 +2046,20 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
     result.kind = PROSCENIA_VAL_VOID;
     char err_buf[256] = {};
     proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    const auto prof_host_t0 =
+        prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const proscenia_script_status_t st =
         slot->fn(slot->user_data, slot->host, static_cast<uint32_t>(n),
-                 argv.empty() ? nullptr : argv.data(), &result, &err);
+                 (n == 0u) ? nullptr : argv, &result, &err);
+    const uint64_t prof_host_dt =
+        prof ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - prof_host_t0)
+                                         .count())
+             : 0u;
 
-    for (const auto& fx : job_param_fixups) {
-        static_cast<uint64_t*>(fx.buf)[fx.word_idx] = fx.orig_guest;
+    for (size_t fi = 0; fi < job_fixup_cnt; ++fi) {
+        static_cast<uint64_t*>(job_fixups[fi].buf)[job_fixups[fi].word_idx] =
+            job_fixups[fi].orig_guest;
     }
 
     if (fastpath_guest_slot_addr != 0u) {
@@ -1828,10 +2067,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
     }
     flush_dirty_array_cache(impl);
 
-    const bool is_app_guest_path_icall =
-        slot->signature.find("UnityEngine.Application::get_dataPath") != std::string::npos ||
-        slot->signature.find("UnityEngine.Application::get_streamingAssetsPath") !=
-            std::string::npos;
+    const bool is_app_guest_path_icall = (special == IcallSpecialKind::AppGuestPath);
     auto maybe_rewrite_guest_path = [&](std::string_view host_utf8) -> std::string {
         if (!is_app_guest_path_icall || host_utf8.empty()) return {};
         std::string wp = to_wire_guest_windows_path(impl->game_root_dir, fs::path(host_utf8));
@@ -1843,9 +2079,8 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
         return wp;
     };
 
-    // Copy-out byref arguments back into guest memory.
-    for (const auto& wb : writebacks) {
-        if (wb.guest_addr == 0u || !wb.host_ptr) continue;
+    auto apply_writeback = [&](const ByRefWriteback& wb) {
+        if (wb.guest_addr == 0u || !wb.host_ptr) return;
         if (wb.mode == ByRefWriteback::Mode::Raw) {
             (void)guest_write(impl, wb.guest_addr, wb.host_ptr, wb.byte_size);
         } else if (wb.mode == ByRefWriteback::Mode::Span) {
@@ -1913,7 +2148,9 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                 (void)guest_write(impl, wb.orig_guest_begin, wb.orig_inner_ptr, wb.orig_nbytes);
             }
         }
-    }
+    };
+    for (size_t wi = 0; wi < wb_stack_used; ++wi) apply_writeback(wb_stack[wi]);
+    for (const auto& wb : wb_heap) apply_writeback(wb);
 
     if (st != PROSCENIA_SCRIPT_OK) {
         result.kind = PROSCENIA_VAL_VOID;
@@ -1931,8 +2168,8 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
 
     // Mirror JobsUtility::CreateJobReflectionData host pointer into a 16-byte guest proxy so
     // guest job/reflection code never dereferences a raw host pointer.
-    if (result.kind == PROSCENIA_VAL_PTR && result.as.ptr != nullptr &&
-        slot->signature.find("CreateJobReflectionData") != std::string::npos) {
+    if (special == IcallSpecialKind::CreateJobReflectionData &&
+        result.kind == PROSCENIA_VAL_PTR && result.as.ptr != nullptr) {
         (void)map_cached_ptr_to_guest(impl, result.as.ptr);
     }
 
@@ -1940,6 +2177,24 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
         slot->ret_kind, sret_guest_addr, result,
         [impl](std::string_view sv) { return guest_string_new(impl, sv); },
         [impl](void* p) { return translate_host_ptr_to_guest(impl, p); }, write_fn, *frame);
+    if (prof) {
+        const uint64_t tot_dt = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - prof_ic_t0)
+                .count());
+        ++impl->prof_icall_calls;
+        impl->prof_icall_total_ns += tot_dt;
+        impl->prof_icall_host_ns += prof_host_dt;
+        if (impl->stats.method_invokes >= 300000u) {
+            ++impl->prof_steady_icall_calls;
+            impl->prof_steady_icall_total_ns += tot_dt;
+            impl->prof_steady_icall_host_ns += prof_host_dt;
+            auto& pe = impl->prof_steady_icalls[slot->signature.c_str()];
+            ++pe.count;
+            pe.total_ns += tot_dt;
+            pe.host_ns += prof_host_dt;
+        }
+    }
     return 0;
 }
 
@@ -2401,7 +2656,17 @@ void cleanup_wire_host(Il2CppWireImpl* impl) {
     if (impl->wh && impl->wire.free_mem) {
         for (uint64_t a : impl->scratch_pool_64) (void)impl->wire.free_mem(impl->wh, a);
         for (uint64_t a : impl->scratch_pool_256) (void)impl->wire.free_mem(impl->wh, a);
+        if (impl->invoke_frame_base != 0u) {
+            (void)impl->wire.free_mem(impl->wh, impl->invoke_frame_base);
+            impl->invoke_frame_base = 0u;
+        }
     }
+    impl->invoke_frame_depth = 0u;
+    impl->strong_gchandle_targets.clear();
+    impl->strong_gchandle_cache_enabled = false;
+    impl->cached_ptr_offset_by_class.clear();
+    impl->m_string_get_chars = 0u;
+    impl->m_string_get_length = 0u;
     impl->scratch_pool_64.clear();
     impl->scratch_pool_256.clear();
     if (impl->wh && impl->wire.unregister_callback) {
@@ -2507,6 +2772,9 @@ proscenia_script_status_t il2w_init(proscenia_script_host_t* host,
 
     impl->log_fn = config->log_fn;
     impl->log_user_data = config->log_user_data;
+    if (const char* pe = std::getenv("PROSCENIA_WIRE_PROFILE"); pe && pe[0] == '1') {
+        impl->prof_enabled = true;
+    }
     impl->init_budget = read_budget_env("PROSCENIA_WIRE_INIT_BUDGET", kDefaultInitBudget);
     impl->call_budget = read_budget_env("PROSCENIA_WIRE_CALL_BUDGET", kDefaultCallBudget);
 
@@ -2729,6 +2997,35 @@ proscenia_script_status_t il2w_init(proscenia_script_host_t* host,
                 gcall1(impl, impl->exp.object_get_class, probe_obj) == impl->cls_object) {
                 impl->fast_obj_klass_verified = true;
             }
+            // Verify strong GCHandle target stability (IL2CPP uses non-moving Boehm GC).
+            if (impl->exp.gchandle_new != 0u && impl->exp.gchandle_get_target != 0u &&
+                impl->exp.gchandle_free != 0u) {
+                const uint64_t pgh = gcall2(impl, impl->exp.gchandle_new, probe_obj, 0u);
+                if (pgh != 0u) {
+                    const uint64_t resolved = gcall1(impl, impl->exp.gchandle_get_target, pgh);
+                    (void)gcall1(impl, impl->exp.gchandle_free, pgh);
+                    if (resolved == probe_obj) {
+                        impl->strong_gchandle_cache_enabled = true;
+                    }
+                }
+            }
+        }
+    }
+    if (impl->wire.alloc) {
+        impl->invoke_frame_base =
+            impl->wire.alloc(impl->wh, static_cast<uint64_t>(Il2CppWireImpl::kInvokeFrameSlots) *
+                                           Il2CppWireImpl::kInvokeFrameStride);
+    }
+    if (impl->cls_string != 0u && impl->exp.class_get_method_from_name != 0u) {
+        GuestAlloc g_gc = guest_alloc_cstr(impl, "get_Chars");
+        if (g_gc) {
+            impl->m_string_get_chars =
+                gcall3(impl, impl->exp.class_get_method_from_name, impl->cls_string, g_gc.addr, 1u);
+        }
+        GuestAlloc g_gl = guest_alloc_cstr(impl, "get_Length");
+        if (g_gl) {
+            impl->m_string_get_length =
+                gcall3(impl, impl->exp.class_get_method_from_name, impl->cls_string, g_gl.addr, 0u);
         }
     }
     if (impl->exp.string_new_len != 0u && impl->exp.string_length != 0u &&
@@ -2775,6 +3072,106 @@ proscenia_script_status_t il2w_init(proscenia_script_host_t* host,
 proscenia_script_status_t il2w_shutdown(proscenia_script_host_t* host) {
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized) return PROSCENIA_SCRIPT_OK;
+    if (impl->prof_enabled) {
+        const uint64_t total_ret =
+            (impl->wh && impl->wire.retired_instructions) ? impl->wire.retired_instructions(impl->wh) : 0u;
+        const uint64_t steady_ret =
+            (total_ret >= impl->prof_steady_start_retired && impl->prof_steady_start_retired > 0u)
+                ? (total_ret - impl->prof_steady_start_retired)
+                : 0u;
+        auto ns_ms = [](uint64_t ns) -> double { return static_cast<double>(ns) / 1e6; };
+        auto bytes_mb = [](uint64_t b) -> double {
+            return static_cast<double>(b) / (1024.0 * 1024.0);
+        };
+        const uint64_t wire_only_ns =
+            (impl->prof_steady_call_ex_ns > impl->prof_steady_icall_total_ns)
+                ? (impl->prof_steady_call_ex_ns - impl->prof_steady_icall_total_ns)
+                : 0u;
+        std::fprintf(stderr,
+                     "\n=== PROSCENIA_WIRE_PROFILE ===\n"
+                     "TOTAL: call_ex=%llu (%.1fms) icalls=%llu (tot=%.1fms host=%.1fms marshal=%.1fms) "
+                     "reads=%llu (%.1fms, %.1fMB) writes=%llu (%.1fms, %.1fMB) retired=%llu\n"
+                     "STEADY(invoke>=300k): call_ex=%llu (%.1fms) icalls=%llu (tot=%.1fms host=%.1fms marshal=%.1fms) "
+                     "reads=%llu writes=%llu allocs=%llu retired=%llu (wire_only=%.1fms, MIPS=%.2f)\n",
+                     static_cast<unsigned long long>(impl->prof_call_ex_calls),
+                     ns_ms(impl->prof_call_ex_ns),
+                     static_cast<unsigned long long>(impl->prof_icall_calls),
+                     ns_ms(impl->prof_icall_total_ns), ns_ms(impl->prof_icall_host_ns),
+                     ns_ms(impl->prof_icall_total_ns - impl->prof_icall_host_ns),
+                     static_cast<unsigned long long>(impl->prof_read_calls),
+                     ns_ms(impl->prof_read_ns), bytes_mb(impl->prof_read_bytes),
+                     static_cast<unsigned long long>(impl->prof_write_calls),
+                     ns_ms(impl->prof_write_ns), bytes_mb(impl->prof_write_bytes),
+                     static_cast<unsigned long long>(total_ret),
+                     static_cast<unsigned long long>(impl->prof_steady_call_ex),
+                     ns_ms(impl->prof_steady_call_ex_ns),
+                     static_cast<unsigned long long>(impl->prof_steady_icall_calls),
+                     ns_ms(impl->prof_steady_icall_total_ns),
+                     ns_ms(impl->prof_steady_icall_host_ns),
+                     ns_ms(impl->prof_steady_icall_total_ns - impl->prof_steady_icall_host_ns),
+                     static_cast<unsigned long long>(impl->prof_steady_read_calls),
+                     static_cast<unsigned long long>(impl->prof_steady_write_calls),
+                     static_cast<unsigned long long>(impl->prof_steady_alloc_calls),
+                     static_cast<unsigned long long>(steady_ret), ns_ms(wire_only_ns),
+                     (wire_only_ns > 0u)
+                         ? (static_cast<double>(steady_ret) / static_cast<double>(wire_only_ns) *
+                            1000.0)
+                         : 0.0);
+        // Top 15 steady-state methods
+        std::vector<std::pair<uint64_t, Il2CppWireImpl::ProfEntry>> ms(
+            impl->prof_steady_methods.begin(), impl->prof_steady_methods.end());
+        std::sort(ms.begin(), ms.end(),
+                  [](const auto& a, const auto& b) { return a.second.total_ns > b.second.total_ns; });
+        std::fprintf(stderr, "-- Top 15 steady il2w_invoke_method:\n");
+        for (size_t i = 0; i < std::min<size_t>(15u, ms.size()); ++i) {
+            const uint64_t mh = ms[i].first;
+            const uint64_t cls = gcall1(impl, impl->exp.method_get_class, mh);
+            const std::string mnm = guest_read_cstr(impl, gcall1(impl, impl->exp.method_get_name, mh));
+            std::fprintf(stderr, "  %2zu. %s.%s::%s  cnt=%llu  tot=%.2fms  ret=%llu\n", i + 1u,
+                         cached_class_ns(impl, cls).c_str(), cached_class_name(impl, cls).c_str(),
+                         mnm.c_str(), static_cast<unsigned long long>(ms[i].second.count),
+                         ns_ms(ms[i].second.total_ns),
+                         static_cast<unsigned long long>(ms[i].second.retired));
+        }
+        // Top 15 steady-state icalls
+        std::vector<std::pair<const char*, Il2CppWireImpl::ProfEntry>> ics(
+            impl->prof_steady_icalls.begin(), impl->prof_steady_icalls.end());
+        std::sort(ics.begin(), ics.end(),
+                  [](const auto& a, const auto& b) { return a.second.total_ns > b.second.total_ns; });
+        std::fprintf(stderr, "-- Top 15 steady icalls:\n");
+        for (size_t i = 0; i < std::min<size_t>(15u, ics.size()); ++i) {
+            std::fprintf(stderr, "  %2zu. %s  cnt=%llu  tot=%.2fms  host=%.2fms  marshal=%.2fms\n",
+                         i + 1u, ics[i].first, static_cast<unsigned long long>(ics[i].second.count),
+                         ns_ms(ics[i].second.total_ns), ns_ms(ics[i].second.host_ns),
+                         ns_ms(ics[i].second.total_ns - ics[i].second.host_ns));
+        }
+        // Top 10 steady-state call_ex targets (identifies hot gcall* C-API exports!)
+        std::vector<std::pair<uint64_t, Il2CppWireImpl::ProfEntry>> tgts(
+            impl->prof_steady_targets.begin(), impl->prof_steady_targets.end());
+        std::sort(tgts.begin(), tgts.end(),
+                  [](const auto& a, const auto& b) { return a.second.total_ns > b.second.total_ns; });
+        std::fprintf(stderr, "-- Top 10 steady call_ex targets:\n");
+        for (size_t i = 0; i < std::min<size_t>(10u, tgts.size()); ++i) {
+            const uint64_t addr = tgts[i].first;
+            const char* label = (addr == impl->exp.runtime_invoke) ? "il2cpp_runtime_invoke"
+                                : (addr == impl->exp.gchandle_get_target) ? "il2cpp_gchandle_get_target"
+                                : (addr == impl->exp.string_new_len) ? "il2cpp_string_new_len"
+                                : (addr == impl->exp.object_new) ? "il2cpp_object_new"
+                                : (addr == impl->exp.object_unbox) ? "il2cpp_object_unbox"
+                                : (addr == impl->exp.field_set_value_object) ? "il2cpp_field_set_value_object"
+                                : (addr == impl->exp.gc_wbarrier_set_field) ? "il2cpp_gc_wbarrier_set_field"
+                                : (addr == impl->exp.array_new) ? "il2cpp_array_new"
+                                : (addr == impl->exp.gchandle_new) ? "il2cpp_gchandle_new"
+                                : (addr == impl->exp.gchandle_free) ? "il2cpp_gchandle_free"
+                                : "other";
+            std::fprintf(stderr, "  %2zu. 0x%llx (%s)  cnt=%llu  tot=%.2fms  ret=%llu\n", i + 1u,
+                         static_cast<unsigned long long>(addr), label,
+                         static_cast<unsigned long long>(tgts[i].second.count),
+                         ns_ms(tgts[i].second.total_ns),
+                         static_cast<unsigned long long>(tgts[i].second.retired));
+        }
+        std::fflush(stderr);
+    }
     cleanup_wire_host(impl);
     return PROSCENIA_SCRIPT_OK;
 }
@@ -2867,6 +3264,7 @@ proscenia_script_status_t il2w_register_icall(proscenia_script_host_t* host,
         slot->fn = fn;
         slot->user_data = user_data;
         slot->signature = reg_name;
+        slot->special = classify_icall_special(reg_name);
 
         const bool is_inst = ((gcall1(impl, impl->exp.method_is_instance, m) & 0xFFu) != 0u);
         if (is_inst) {
@@ -3066,6 +3464,10 @@ proscenia_script_status_t il2w_retain_handle(proscenia_script_host_t* host,
     const uint64_t gh = is_weak ? gcall2(impl, impl->exp.gchandle_new_weakref, obj, 0u)
                                 : gcall2(impl, impl->exp.gchandle_new, obj, 0u);
     if (gh == 0u) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    if (!is_weak && impl->strong_gchandle_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(impl->mu);
+        impl->strong_gchandle_targets[gh] = obj;
+    }
     *out_handle = gh;
     return PROSCENIA_SCRIPT_OK;
 }
@@ -3075,6 +3477,10 @@ proscenia_script_status_t il2w_release_handle(proscenia_script_host_t* host,
     auto* impl = get_impl(host);
     if (!impl || !impl->initialized || handle == PROSCENIA_VM_HANDLE_NULL) {
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    if (impl->strong_gchandle_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(impl->mu);
+        impl->strong_gchandle_targets.erase(handle);
     }
     (void)gcall1(impl, impl->exp.gchandle_free, handle);
     return PROSCENIA_SCRIPT_OK;
@@ -3088,6 +3494,14 @@ proscenia_script_status_t il2w_resolve_handle(proscenia_script_host_t* host,
     if (handle == PROSCENIA_VM_HANDLE_NULL) {
         *out_obj = PROSCENIA_VM_HANDLE_NULL;
         return PROSCENIA_SCRIPT_OK;
+    }
+    if (impl->strong_gchandle_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(impl->mu);
+        if (auto it = impl->strong_gchandle_targets.find(handle);
+            it != impl->strong_gchandle_targets.end()) {
+            *out_obj = it->second;
+            return PROSCENIA_SCRIPT_OK;
+        }
     }
     const uint64_t resolved = gcall1(impl, impl->exp.gchandle_get_target, handle);
     if (resolved != 0u) pin_recent_guest_object(impl, resolved);
@@ -3107,6 +3521,40 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
 
+    // Fast direct memory reads for System.String::get_Length() and get_Chars(int).
+    if (impl->fast_str_verified && instance_or_null != 0u) {
+        if (method_h == impl->m_string_get_length) {
+            int32_t len = 0;
+            if (guest_read_pod(impl, instance_or_null + impl->fast_str_len_off, len)) {
+                ++impl->stats.method_invokes;
+                if (out_result) {
+                    out_result->kind = PROSCENIA_VAL_I32;
+                    out_result->as.i32 = len;
+                }
+                return PROSCENIA_SCRIPT_OK;
+            }
+        } else if (method_h == impl->m_string_get_chars && argc >= 1u && argv &&
+                   argv[0].kind == PROSCENIA_VAL_I32) {
+            const int32_t idx = argv[0].as.i32;
+            int32_t len = 0;
+            if (idx >= 0 && guest_read_pod(impl, instance_or_null + impl->fast_str_len_off, len) &&
+                idx < len) {
+                uint16_t ch = 0u;
+                if (guest_read_pod(impl,
+                                   instance_or_null + impl->fast_str_chars_off +
+                                       static_cast<uint64_t>(idx) * 2u,
+                                   ch)) {
+                    ++impl->stats.method_invokes;
+                    if (out_result) {
+                        out_result->kind = PROSCENIA_VAL_I32;
+                        out_result->as.i32 = static_cast<int32_t>(ch);
+                    }
+                    return PROSCENIA_SCRIPT_OK;
+                }
+            }
+        }
+    }
+
     const auto& meta = cached_method_invoke_meta(impl, method_h);
     uint64_t inst = instance_or_null;
     if (inst != 0u && meta.is_instance && meta.decl_is_valuetype) {
@@ -3116,7 +3564,32 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
     const uint32_t expected_argc = meta.param_count;
     const uint32_t use_argc = std::min(argc, expected_argc);
 
-    // Allocate one contiguous guest slab for params[] + 16-byte arg value slots.
+    // Acquire a pre-allocated nested guest frame slot when available (zero GuestAlloc / lock).
+    struct InvokeDepthGuard {
+        Il2CppWireImpl* impl;
+        bool active;
+        ~InvokeDepthGuard() {
+            if (active && impl && impl->invoke_frame_depth > 0u) --impl->invoke_frame_depth;
+        }
+    };
+    uint64_t exc_guest_addr = 0u;
+    uint64_t params_guest_addr = 0u;
+    uint64_t slab_guest_addr = 0u;
+    bool using_prealloc = false;
+    if (impl->invoke_frame_base != 0u && impl->invoke_frame_depth < Il2CppWireImpl::kInvokeFrameSlots &&
+        expected_argc <= 8u) {
+        const uint64_t slot_base =
+            impl->invoke_frame_base +
+            static_cast<uint64_t>(impl->invoke_frame_depth) * Il2CppWireImpl::kInvokeFrameStride;
+        ++impl->invoke_frame_depth;
+        exc_guest_addr = slot_base;
+        params_guest_addr = (expected_argc > 0u) ? (slot_base + 8u) : 0u;
+        slab_guest_addr = (expected_argc > 0u) ? (slot_base + 72u) : 0u;
+        using_prealloc = true;
+    }
+    InvokeDepthGuard depth_guard{impl, using_prealloc};
+
+    GuestAlloc g_exc;
     GuestAlloc g_params;
     GuestAlloc g_slab;
     struct InvokeByRefMirror {
@@ -3125,20 +3598,31 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
         size_t size = 0u;
     };
     std::vector<InvokeByRefMirror> byref_mirrors;
-    std::vector<uint64_t> param_ptrs(expected_argc, 0u);
+    GuestAlloc g_nis_event_buf;
     if (expected_argc > 0u) {
-        g_params = GuestAlloc(impl, static_cast<uint64_t>(expected_argc) * 8u);
-        g_slab = GuestAlloc(impl, static_cast<uint64_t>(expected_argc) * 16u);
-        if (!g_params || !g_slab) {
-            set_err(out_err, "failed to allocate guest parameter buffers");
-            return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+        if (!using_prealloc) {
+            g_params = GuestAlloc(impl, static_cast<uint64_t>(expected_argc) * 8u);
+            g_slab = GuestAlloc(impl, static_cast<uint64_t>(expected_argc) * 16u);
+            if (!g_params || !g_slab) {
+                set_err(out_err, "failed to allocate guest parameter buffers");
+                return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+            }
+            params_guest_addr = g_params.addr;
+            slab_guest_addr = g_slab.addr;
+        }
+        uint64_t param_ptrs_stack[16] = {};
+        std::vector<uint64_t> param_ptrs_heap;
+        uint64_t* param_ptrs = param_ptrs_stack;
+        if (expected_argc > 16u) {
+            param_ptrs_heap.assign(expected_argc, 0u);
+            param_ptrs = param_ptrs_heap.data();
         }
         for (uint32_t i = 0; i < use_argc; ++i) {
             const auto& a = argv[i];
             const auto& pm = meta.params[i];
             const bool byref = pm.byref;
             const int et = pm.elem_type;
-            const uint64_t slot_addr = g_slab.addr + static_cast<uint64_t>(i) * 16u;
+            const uint64_t slot_addr = slab_guest_addr + static_cast<uint64_t>(i) * 16u;
 
             if (byref) {
                 if (a.kind != PROSCENIA_VAL_PTR || a.as.ptr == nullptr) {
@@ -3193,7 +3677,50 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
                     param_ptrs[i] = slot_addr;
                     break;
                 case PROSCENIA_VAL_PTR: {
-                    const uint64_t gp = translate_host_ptr_to_guest(impl, a.as.ptr);
+                    uint64_t gp = translate_host_ptr_to_guest(impl, a.as.ptr);
+                    if (meta.is_nis_notify_update && i == 1u && a.as.ptr != nullptr) {
+                        struct HostNativeEventBuf {
+                            void* event_buffer;
+                            int32_t event_count;
+                            int32_t size_in_bytes;
+                            int32_t capacity_in_bytes;
+                        };
+                        struct GuestNativeEventBuf {
+                            uint64_t event_buffer;
+                            int32_t event_count;
+                            int32_t size_in_bytes;
+                            int32_t capacity_in_bytes;
+                            int32_t pad;
+                        };
+                        HostNativeEventBuf hnb{};
+                        std::memcpy(&hnb, a.as.ptr, sizeof(hnb));
+                        const size_t data_sz =
+                            (hnb.event_buffer != nullptr && hnb.size_in_bytes > 0 &&
+                             hnb.size_in_bytes <= 65536)
+                                ? static_cast<size_t>(hnb.size_in_bytes)
+                                : 0u;
+                        const size_t cap_sz =
+                            (hnb.capacity_in_bytes > 0 && hnb.capacity_in_bytes <= 65536)
+                                ? std::max(data_sz, static_cast<size_t>(hnb.capacity_in_bytes))
+                                : data_sz;
+                        g_nis_event_buf = GuestAlloc(
+                            impl, static_cast<uint64_t>(sizeof(GuestNativeEventBuf) + cap_sz));
+                        if (g_nis_event_buf) {
+                            const uint64_t g_data_addr =
+                                (cap_sz > 0u) ? (g_nis_event_buf.addr + sizeof(GuestNativeEventBuf))
+                                              : 0u;
+                            if (data_sz > 0u) {
+                                (void)guest_write(impl, g_data_addr, hnb.event_buffer, data_sz);
+                            }
+                            GuestNativeEventBuf gnb{};
+                            gnb.event_buffer = g_data_addr;
+                            gnb.event_count = hnb.event_count;
+                            gnb.size_in_bytes = hnb.size_in_bytes;
+                            gnb.capacity_in_bytes = static_cast<int32_t>(cap_sz);
+                            (void)guest_write_pod(impl, g_nis_event_buf.addr, gnb);
+                            gp = g_nis_event_buf.addr;
+                        }
+                    }
                     if (et == kElemI || et == kElemU) {
                         (void)guest_write_pod(impl, slot_addr, gp);
                         param_ptrs[i] = slot_addr;
@@ -3235,22 +3762,30 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
                     break;
             }
         }
-        (void)guest_write(impl, g_params.addr, param_ptrs.data(),
-                          param_ptrs.size() * sizeof(uint64_t));
+        (void)guest_write(impl, params_guest_addr, param_ptrs,
+                          static_cast<size_t>(expected_argc) * sizeof(uint64_t));
     }
 
-    GuestAlloc g_exc(impl, 8u);
-    if (!g_exc) {
-        set_err(out_err, "failed to allocate guest exception slot");
-        return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    if (!using_prealloc) {
+        g_exc = GuestAlloc(impl, 8u);
+        if (!g_exc) {
+            set_err(out_err, "failed to allocate guest exception slot");
+            return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+        }
+        exc_guest_addr = g_exc.addr;
     }
     const uint64_t zero = 0u;
-    (void)guest_write_pod(impl, g_exc.addr, zero);
+    (void)guest_write_pod(impl, exc_guest_addr, zero);
 
     ++impl->stats.method_invokes;
+    const bool prof_m = impl->prof_enabled && (impl->stats.method_invokes >= 300000u);
+    const uint64_t prof_m_ret0 =
+        (prof_m && impl->wire.retired_instructions) ? impl->wire.retired_instructions(impl->wh) : 0u;
+    const auto prof_m_t0 =
+        prof_m ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t ret = 0u;
     std::string call_err;
-    const uint64_t invoke_args[4] = {method_h, inst, g_params.addr, g_exc.addr};
+    const uint64_t invoke_args[4] = {method_h, inst, params_guest_addr, exc_guest_addr};
     if (!call_guest_ex(impl, impl->exp.runtime_invoke, invoke_args, 4u, &ret, nullptr, 0u, nullptr,
                        &call_err)) {
         for (const auto& bm : byref_mirrors) {
@@ -3266,9 +3801,21 @@ proscenia_script_status_t il2w_invoke_method(proscenia_script_host_t* host,
             (void)guest_read(impl, bm.guest_buf.addr, bm.host_ptr, bm.size);
         }
     }
+    if (prof_m) {
+        const uint64_t dt = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - prof_m_t0)
+                .count());
+        const uint64_t ret1 =
+            impl->wire.retired_instructions ? impl->wire.retired_instructions(impl->wh) : 0u;
+        auto& pe = impl->prof_steady_methods[method_h];
+        ++pe.count;
+        pe.total_ns += dt;
+        pe.retired += (ret1 - prof_m_ret0);
+    }
 
     uint64_t exc_addr = 0u;
-    (void)guest_read_pod(impl, g_exc.addr, exc_addr);
+    (void)guest_read_pod(impl, exc_guest_addr, exc_addr);
     if (exc_addr != 0u) {
         static const bool trace_exc_ring = []() {
             const char* e = std::getenv("PROSCENIA_WIRE_TRACE_EXC_RING");
@@ -3468,12 +4015,83 @@ proscenia_script_status_t il2w_get_field_ptr(proscenia_script_host_t* host,
         !out_ptr_value) {
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
+    const bool is_cached_ptr =
+        (field_name_utf8[0] == 'm' && std::strcmp(field_name_utf8, "m_CachedPtr") == 0);
+    if (is_cached_ptr && impl->fast_obj_klass_verified && impl->cached_obj_hdr_size == 16u) {
+        // Fast single-read path: read klass (offset 0) + m_CachedPtr (offset 16) in one guest_read.
+        uint64_t words[3] = {};
+        if (guest_read(impl, obj, words, sizeof(words))) {
+            const uint64_t klass = words[0];
+            uint64_t off = 0u;
+            bool found = false;
+            void* translated = nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> lock(impl->mu);
+                if (auto it = impl->cached_ptr_offset_by_class.find(klass);
+                    it != impl->cached_ptr_offset_by_class.end()) {
+                    off = it->second;
+                    found = true;
+                    if (off == 16u) {
+                        const uint64_t raw = words[2];
+                        if (raw != 0u) {
+                            auto pit = impl->guest_to_host_ptr.find(raw);
+                            translated = (pit != impl->guest_to_host_ptr.end())
+                                             ? pit->second
+                                             : reinterpret_cast<void*>(static_cast<uintptr_t>(raw));
+                        }
+                    }
+                }
+            }
+            if (found) {
+                if (off == 0u) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+                if (off == 16u) {
+                    *out_ptr_value = translated;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                uint64_t raw = 0u;
+                if (guest_read_pod(impl, obj + off, raw)) {
+                    *out_ptr_value = translate_guest_ptr_to_host(impl, raw);
+                    return PROSCENIA_SCRIPT_OK;
+                }
+            }
+        }
+    }
     const uint64_t klass = fast_object_get_class(impl, obj);
+    if (is_cached_ptr) {
+        uint64_t off = 0u;
+        bool found = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(impl->mu);
+            if (auto it = impl->cached_ptr_offset_by_class.find(klass);
+                it != impl->cached_ptr_offset_by_class.end()) {
+                off = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            if (off == 0u) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            uint64_t raw = 0u;
+            if (guest_read_pod(impl, obj + off, raw)) {
+                *out_ptr_value = translate_guest_ptr_to_host(impl, raw);
+                return PROSCENIA_SCRIPT_OK;
+            }
+        }
+    }
     const uint64_t f = find_field_recursive(impl, klass, field_name_utf8);
-    if (f == 0u) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+    if (f == 0u) {
+        if (is_cached_ptr) {
+            std::lock_guard<std::recursive_mutex> lock(impl->mu);
+            impl->cached_ptr_offset_by_class.emplace(klass, 0u);
+        }
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+    }
 
     const auto fi = cached_field_info(impl, f);
     if (!fi.is_static && fi.offset >= impl->cached_obj_hdr_size && fi.byte_size == 8u) {
+        if (is_cached_ptr) {
+            std::lock_guard<std::recursive_mutex> lock(impl->mu);
+            impl->cached_ptr_offset_by_class.emplace(klass, fi.offset);
+        }
         uint64_t raw = 0u;
         if (guest_read_pod(impl, obj + fi.offset, raw)) {
             *out_ptr_value = translate_guest_ptr_to_host(impl, raw);

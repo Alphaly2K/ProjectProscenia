@@ -152,10 +152,12 @@ int main(int argc, char** argv) {
                      "[--invoke-beh=Type:Method] [--wire-lib=<dylib>] [--wire-dllhost=<dylib>] "
                      "[--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
-                     "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>]\n");
+                     "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>] "
+                     "[--perf-phases]\n");
         return 2;
     }
 
+    const auto proc_t0 = std::chrono::steady_clock::now();
     const std::string game_dir = argv[1];
     std::string bcl_dir;
     int first_opt_idx = 2;
@@ -166,6 +168,7 @@ int main(int argc, char** argv) {
     int max_frames = 0; // 0 = run until window closes
     bool silent = false;
     bool skip_splash = false;
+    bool perf_phases = false;
     bool diag_ui = false;
     std::string diag_go_name;
     int diag_go_frame = 25;
@@ -200,6 +203,8 @@ int main(int argc, char** argv) {
             silent = true;
         } else if (arg == "--skip-splash") {
             skip_splash = true;
+        } else if (arg == "--perf-phases") {
+            perf_phases = true;
         } else if (arg == "--diag-ui") {
             diag_ui = true;
         } else if (arg.starts_with("--diag-go=")) {
@@ -926,6 +931,18 @@ int main(int argc, char** argv) {
 
     // 8. Unified cross-platform SDL3 event & render loop.
     const auto t0 = std::chrono::steady_clock::now();
+    const double boot_init_ms =
+        std::chrono::duration<double, std::milli>(t0 - proc_t0).count();
+    struct FramePerfSample {
+        double total_ms = 0.0;
+        double script_ms = 0.0;
+        double render_ms = 0.0;
+        double present_ms = 0.0;
+    };
+    std::vector<FramePerfSample> frame_perf;
+    if (perf_phases) {
+        frame_perf.reserve(max_frames > 0 ? static_cast<size_t>(max_frames) : 2048u);
+    }
     auto last_frame_t = t0;
     constexpr double kSplashDurationMs = 1200.0;
     bool splash_active = !skip_splash;
@@ -1019,6 +1036,7 @@ int main(int argc, char** argv) {
     };
 
     while (!quit_requested && (max_frames == 0 || frame_idx < max_frames)) {
+        const auto frame_t0 = std::chrono::steady_clock::now();
         int cur_pt_w = 1, cur_pt_h = 1, cur_fb_w = 1, cur_fb_h = 1;
         (void)SDL_GetWindowSize(window, &cur_pt_w, &cur_pt_h);
         (void)SDL_GetWindowSizeInPixels(window, &cur_fb_w, &cur_fb_h);
@@ -1189,6 +1207,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        const auto script_t0 = std::chrono::steady_clock::now();
         if (m_sleep != 0 && (frame_idx < 30 || (frame_idx & 15) == 0)) {
             proscenia_value_t ms_arg{};
             ms_arg.kind = PROSCENIA_VAL_I32;
@@ -1239,6 +1258,8 @@ int main(int argc, char** argv) {
             }
         }
 
+        const auto script_t1 = std::chrono::steady_clock::now();
+        const auto render_t0 = script_t1;
         frame_renderer.upload_queued_textures(renderer, frame_idx);
 
         if (audio_ready) {
@@ -1332,7 +1353,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        const auto present_t0 = std::chrono::steady_clock::now();
         renderer.end_frame();
+        const auto render_t1 = std::chrono::steady_clock::now();
         if (capture_this_frame) {
             auto px_r = renderer.readback_rgba8();
             for (const auto& [df, dp] : dump_frames) {
@@ -1353,6 +1376,15 @@ int main(int argc, char** argv) {
         }
 
         obj_bridge.end_input_frame();
+        if (perf_phases) {
+            const auto frame_t1 = std::chrono::steady_clock::now();
+            frame_perf.push_back(FramePerfSample{
+                std::chrono::duration<double, std::milli>(frame_t1 - frame_t0).count(),
+                std::chrono::duration<double, std::milli>(script_t1 - script_t0).count(),
+                std::chrono::duration<double, std::milli>(present_t0 - render_t0).count(),
+                std::chrono::duration<double, std::milli>(render_t1 - present_t0).count(),
+            });
+        }
         ++frame_idx;
     }
 
@@ -1389,6 +1421,80 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(stats.method_invokes),
                 static_cast<unsigned long long>(stats.icall_invokes),
                 static_cast<long long>(elapsed_ms));
+
+    if (perf_phases && !frame_perf.empty()) {
+        std::printf("perf_boot ms=%.2f\n", boot_init_ms);
+        auto report_phase = [&](const char* name, size_t start, size_t end_excl) {
+            const size_t n_total = frame_perf.size();
+            if (start >= n_total) return;
+            const size_t hi = std::min(end_excl, n_total);
+            if (hi <= start) return;
+            const size_t cnt = hi - start;
+            std::vector<double> tot(cnt), scr(cnt), rnd(cnt), cpu_tot(cnt);
+            double tot_sum = 0.0, cpu_sum = 0.0;
+            for (size_t i = 0; i < cnt; ++i) {
+                const auto& s = frame_perf[start + i];
+                tot[i] = s.total_ms;
+                scr[i] = s.script_ms;
+                rnd[i] = s.render_ms;
+                cpu_tot[i] = s.script_ms + s.render_ms;
+                tot_sum += s.total_ms;
+                cpu_sum += cpu_tot[i];
+            }
+            std::sort(tot.begin(), tot.end());
+            std::sort(scr.begin(), scr.end());
+            std::sort(rnd.begin(), rnd.end());
+            std::sort(cpu_tot.begin(), cpu_tot.end());
+            auto pct = [](const std::vector<double>& v, double p) -> double {
+                if (v.empty()) return 0.0;
+                const size_t idx = std::min(
+                    v.size() - 1u,
+                    static_cast<size_t>(std::floor(p * static_cast<double>(v.size() - 1u))));
+                return v[idx];
+            };
+            const double p50 = pct(tot, 0.50);
+            const double p90 = pct(tot, 0.90);
+            const double p95 = pct(tot, 0.95);
+            const double mx = tot.back();
+            const double mean = tot_sum / static_cast<double>(cnt);
+            const double cpu_p50 = pct(cpu_tot, 0.50);
+            const double cpu_p95 = pct(cpu_tot, 0.95);
+            const double cpu_mean = cpu_sum / static_cast<double>(cnt);
+            const double fps_p50 = (p50 > 1e-6) ? (1000.0 / p50) : 0.0;
+            const double fps_cpu_p50 = (cpu_p50 > 1e-6) ? (1000.0 / cpu_p50) : 0.0;
+            std::printf("perf_phase name=%s frames=%zu..%zu count=%zu "
+                        "wall_p50=%.2f wall_p90=%.2f wall_p95=%.2f wall_max=%.2f wall_mean=%.2f "
+                        "fps_wall=%.1f cpu_p50=%.2f cpu_p95=%.2f cpu_mean=%.2f fps_cpu=%.1f "
+                        "script_p50=%.2f script_p95=%.2f script_max=%.2f render_p50=%.2f\n",
+                        name, start, hi - 1u, cnt, p50, p90, p95, mx, mean, fps_p50, cpu_p50,
+                        cpu_p95, cpu_mean, fps_cpu_p50, pct(scr, 0.50), pct(scr, 0.95),
+                        scr.back(), pct(rnd, 0.50));
+        };
+        report_phase("all", 0u, frame_perf.size());
+        report_phase("boot_splash", 0u, 200u);
+        report_phase("loading", 200u, 600u);
+        report_phase("title_transition", 600u, 850u);
+        report_phase("title_steady", 850u, 1000u);
+        report_phase("act1_transition", 1000u, 1350u);
+        report_phase("act1_steady", 1350u, 1550u);
+        if (frame_perf.size() > 1550u) {
+            report_phase("act1_deep", 1550u, frame_perf.size());
+        }
+        std::vector<size_t> idx(frame_perf.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+        const size_t top_k = std::min<size_t>(10u, idx.size());
+        std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(top_k), idx.end(),
+                          [&](size_t a, size_t b) {
+                              return frame_perf[a].total_ms > frame_perf[b].total_ms;
+                          });
+        std::printf("perf_top_spikes");
+        for (size_t i = 0; i < top_k; ++i) {
+            const size_t fi = idx[i];
+            const auto& s = frame_perf[fi];
+            std::printf(" f%zu=%.1fms(s=%.1f,r=%.1f)", fi, s.total_ms, s.script_ms, s.render_ms);
+        }
+        std::printf("\n");
+    }
 
     frame_renderer.destroy_gpu_resources(renderer);
     renderer.shutdown();

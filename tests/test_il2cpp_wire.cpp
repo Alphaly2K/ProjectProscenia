@@ -419,16 +419,20 @@ void test_live_manosaba_if_available() {
             }
         }
 
-        // Verify GC handle retain/resolve/release + m_CachedPtr host<->guest proxy roundtrip.
+        // Verify GC handle retain/resolve/release (including strong GCHandle direct cache) +
+        // m_CachedPtr host<->guest proxy roundtrip (including cached-offset fast path).
         proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
         EXPECT(host->vtable->create_object(host, cls_go, &go_obj, &err) == PROSCENIA_SCRIPT_OK);
         if (go_obj != PROSCENIA_VM_HANDLE_NULL) {
             proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
             EXPECT(host->vtable->retain_handle(host, go_obj, 0, &gh) == PROSCENIA_SCRIPT_OK);
             EXPECT(gh != PROSCENIA_VM_HANDLE_NULL);
-            proscenia_vm_object_t resolved_obj = PROSCENIA_VM_HANDLE_NULL;
-            EXPECT(host->vtable->resolve_handle(host, gh, &resolved_obj) == PROSCENIA_SCRIPT_OK);
-            EXPECT(resolved_obj == go_obj);
+            for (int iter = 0; iter < 4; ++iter) {
+                proscenia_vm_object_t resolved_obj = PROSCENIA_VM_HANDLE_NULL;
+                EXPECT(host->vtable->resolve_handle(host, gh, &resolved_obj) ==
+                       PROSCENIA_SCRIPT_OK);
+                EXPECT(resolved_obj == go_obj);
+            }
             EXPECT(host->vtable->release_handle(host, gh) == PROSCENIA_SCRIPT_OK);
 
             struct FakeNativeObj {
@@ -438,16 +442,66 @@ void test_live_manosaba_if_available() {
             } fake_native{};
             EXPECT(host->vtable->set_field_ptr(host, go_obj, "m_CachedPtr", &fake_native) ==
                    PROSCENIA_SCRIPT_OK);
-            void* got_ptr = nullptr;
-            EXPECT(host->vtable->get_field_ptr(host, go_obj, "m_CachedPtr", &got_ptr) ==
-                   PROSCENIA_SCRIPT_OK);
-            EXPECT(got_ptr == &fake_native);
+            for (int iter = 0; iter < 3; ++iter) {
+                void* got_ptr = nullptr;
+                EXPECT(host->vtable->get_field_ptr(host, go_obj, "m_CachedPtr", &got_ptr) ==
+                       PROSCENIA_SCRIPT_OK);
+                EXPECT(got_ptr == &fake_native);
+            }
         }
 
-        // Verify object creation + managed System.Object::ToString() invocation.
+        // Verify direct System.String::get_Length / get_Chars fast path and out-of-range fallback.
+        proscenia_vm_class_t cls_str = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_str_len = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_str_chars = PROSCENIA_VM_HANDLE_NULL;
+        if (g_str != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->find_class(host, asm_mscorlib, "System", "String", &cls_str) ==
+                PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_str, "get_Length", 0u, &m_str_len) ==
+                PROSCENIA_SCRIPT_OK &&
+            host->vtable->find_method(host, cls_str, "get_Chars", 1u, &m_str_chars) ==
+                PROSCENIA_SCRIPT_OK) {
+            proscenia_value_t len_res{};
+            EXPECT(host->vtable->invoke_method(host, m_str_len, g_str, 0u, nullptr, &len_res,
+                                               &err) == PROSCENIA_SCRIPT_OK);
+            EXPECT(len_res.kind == PROSCENIA_VAL_I32 &&
+                   len_res.as.i32 == static_cast<int32_t>(std::strlen(hello)));
+
+            proscenia_value_t idx_arg{};
+            idx_arg.kind = PROSCENIA_VAL_I32;
+            idx_arg.as.i32 = 0;
+            proscenia_value_t ch_res{};
+            EXPECT(host->vtable->invoke_method(host, m_str_chars, g_str, 1u, &idx_arg, &ch_res,
+                                               &err) == PROSCENIA_SCRIPT_OK);
+            EXPECT(ch_res.kind == PROSCENIA_VAL_I32 && ch_res.as.i32 == static_cast<int32_t>('p'));
+
+            idx_arg.as.i32 = static_cast<int32_t>(std::strlen(hello)) - 1;
+            EXPECT(host->vtable->invoke_method(host, m_str_chars, g_str, 1u, &idx_arg, &ch_res,
+                                               &err) == PROSCENIA_SCRIPT_OK);
+            EXPECT(ch_res.kind == PROSCENIA_VAL_I32 && ch_res.as.i32 == static_cast<int32_t>('e'));
+
+            // Out-of-bounds index must fall back to guest IL2CPP and raise IndexOutOfRangeException.
+            idx_arg.as.i32 = 99;
+            err_buf[0] = '\0';
+            EXPECT(host->vtable->invoke_method(host, m_str_chars, g_str, 1u, &idx_arg, &ch_res,
+                                               &err) == PROSCENIA_SCRIPT_ERR_EXCEPTION);
+            EXPECT(std::strstr(err_buf, "IndexOutOfRangeException") != nullptr);
+
+            idx_arg.as.i32 = -1;
+            err_buf[0] = '\0';
+            EXPECT(host->vtable->invoke_method(host, m_str_chars, g_str, 1u, &idx_arg, &ch_res,
+                                               &err) == PROSCENIA_SCRIPT_ERR_EXCEPTION);
+        }
+
+        // Verify object creation + managed System.Object::ToString() invocation + negative m_CachedPtr cache.
         proscenia_vm_object_t sys_obj = PROSCENIA_VM_HANDLE_NULL;
         EXPECT(host->vtable->create_object(host, cls_obj, &sys_obj, &err) == PROSCENIA_SCRIPT_OK);
         if (sys_obj != PROSCENIA_VM_HANDLE_NULL) {
+            void* missing_ptr = nullptr;
+            EXPECT(host->vtable->get_field_ptr(host, sys_obj, "m_CachedPtr", &missing_ptr) ==
+                   PROSCENIA_SCRIPT_ERR_NOT_FOUND);
+            EXPECT(host->vtable->get_field_ptr(host, sys_obj, "m_CachedPtr", &missing_ptr) ==
+                   PROSCENIA_SCRIPT_ERR_NOT_FOUND);
             proscenia_value_t tostr_res{};
             err_buf[0] = '\0';
             const auto ts_st =
