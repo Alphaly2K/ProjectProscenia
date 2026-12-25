@@ -2839,15 +2839,29 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR) {
             return PROSCENIA_SCRIPT_OK;
         }
-        // Record the instantiated prefab reference so AsyncInstantiateOperation completion
-        // helpers can return the materialized object synchronously.
+        // Clone GameObject/Component prefabs (never mutate prefab templates in-place, otherwise
+        // destroying the first instance destroys the prefab template and breaks subsequent
+        // InstantiateAsync calls on scene transitions).
         NativeAssetObject* orig = self->find_native_mut(argv[0].as.ptr);
-        if (orig) {
-            mark_hierarchy_prefab(orig, false);
-            // async_op_is_done reports completion synchronously on the same frame, so
-            // Awake/OnEnable must fire before returning; otherwise callers running immediately
-            // after awaiting InstantiateAsync (e.g. ShowUI) get clobbered by next-frame Awake.
-            self->awaken_hierarchy_immediate(h, orig);
+        const int32_t count =
+            (argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32 && argv[1].as.i32 > 0)
+                ? std::min<int32_t>(argv[1].as.i32, 64)
+                : 1;
+        std::vector<NativeAssetObject*> clones;
+        if (orig && !orig->destroyed) {
+            clones.reserve(static_cast<size_t>(count));
+            for (int32_t ci = 0; ci < count; ++ci) {
+                NativeAssetObject* inst = orig;
+                if (orig->class_id == 1 || orig->owner_go) {
+                    char cbuf[256] = {};
+                    proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
+                    inst = self->clone_hierarchy(h, orig, nullptr, &cerr);
+                } else {
+                    mark_hierarchy_prefab(inst, false);
+                    self->awaken_hierarchy_immediate(h, inst);
+                }
+                if (inst) clones.push_back(inst);
+            }
         }
         const auto op_cls = self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine",
                                                 "AsyncInstantiateOperation");
@@ -2860,28 +2874,36 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
         NativeAssetObject* op_nat = self->attach_native(h, op_obj, 0, "AsyncInstantiateOperation");
-        op_nat->owner_go = const_cast<NativeAssetObject*>(orig);
-        if (orig && orig->gc_handle != PROSCENIA_VM_HANDLE_NULL && h->vtable->resolve_handle &&
-            h->vtable->set_field_object) {
-            proscenia_vm_object_t orig_obj = PROSCENIA_VM_HANDLE_NULL;
-            if (h->vtable->resolve_handle(h, orig->gc_handle, &orig_obj) == PROSCENIA_SCRIPT_OK &&
-                orig_obj != PROSCENIA_VM_HANDLE_NULL) {
-                proscenia_vm_class_t elem_cls =
-                    self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Object");
-                if (h->vtable->get_object_class) {
-                    proscenia_vm_class_t actual_cls = PROSCENIA_VM_HANDLE_NULL;
-                    if (h->vtable->get_object_class(h, orig_obj, &actual_cls) == PROSCENIA_SCRIPT_OK &&
-                        actual_cls != PROSCENIA_VM_HANDLE_NULL) {
-                        elem_cls = actual_cls;
+        op_nat->owner_go = clones.empty() ? nullptr : clones[0];
+        if (!clones.empty() && h->vtable->resolve_handle && h->vtable->set_field_object &&
+            h->vtable->create_object_array) {
+            std::vector<proscenia_vm_object_t> clone_objs;
+            clone_objs.reserve(clones.size());
+            proscenia_vm_class_t elem_cls =
+                self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Object");
+            for (NativeAssetObject* inst : clones) {
+                if (!inst || inst->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+                proscenia_vm_object_t co = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, inst->gc_handle, &co) == PROSCENIA_SCRIPT_OK &&
+                    co != PROSCENIA_VM_HANDLE_NULL) {
+                    if (clone_objs.empty() && h->vtable->get_object_class) {
+                        proscenia_vm_class_t actual_cls = PROSCENIA_VM_HANDLE_NULL;
+                        if (h->vtable->get_object_class(h, co, &actual_cls) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            actual_cls != PROSCENIA_VM_HANDLE_NULL) {
+                            elem_cls = actual_cls;
+                        }
                     }
+                    clone_objs.push_back(co);
                 }
-                if (h->vtable->create_object_array) {
-                    proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
-                    if (h->vtable->create_object_array(h, elem_cls, &orig_obj, 1u, &arr, out_err) ==
-                            PROSCENIA_SCRIPT_OK &&
-                        arr != PROSCENIA_VM_HANDLE_NULL) {
-                        (void)h->vtable->set_field_object(h, op_obj, "m_Result", arr);
-                    }
+            }
+            if (!clone_objs.empty()) {
+                proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->create_object_array(h, elem_cls, clone_objs.data(),
+                                                   clone_objs.size(), &arr, out_err) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    arr != PROSCENIA_VM_HANDLE_NULL) {
+                    (void)h->vtable->set_field_object(h, op_obj, "m_Result", arr);
                 }
             }
         }
@@ -2992,6 +3014,249 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             out_res) {
             out_res->as.obj = arr;
         }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    static auto nis_now_sec = []() -> double {
+        static const auto t0 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    // Discovers virtual Mouse (id=1) & Keyboard (id=2) once InputSystem registers
+    // onDeviceDiscovered, and pushes MouseState/KeyboardState StateEvents into
+    // NativeInputSystem.NotifyUpdate when mouse/key state changes.
+    struct NativeInputBridgeState {
+        bool has_device_cb = false;
+        bool devices_notified = false;
+        bool pumping = false;
+        bool last_btn0 = false;
+        bool last_btn1 = false;
+        bool last_btn2 = false;
+        float last_mx = -1.0f;
+        float last_my = -1.0f;
+        bool last_space = false;
+        bool last_enter = false;
+        bool last_esc = false;
+        uint32_t next_event_id = 1u;
+        proscenia_vm_class_t nis_cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_dev = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_before = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_upd = PROSCENIA_VM_HANDLE_NULL;
+    };
+    static auto nis_states = []() -> std::unordered_map<const UnityObjectBridge*, NativeInputBridgeState>& {
+        static std::unordered_map<const UnityObjectBridge*, NativeInputBridgeState> map;
+        return map;
+    };
+    static auto nis_ensure_methods = [](UnityObjectBridge* self, proscenia_script_host_t* h,
+                                        NativeInputBridgeState& st) -> bool {
+        if (st.m_notify_upd != PROSCENIA_VM_HANDLE_NULL) return true;
+        if (!self || !h || !h->vtable->find_method || !h->vtable->invoke_method) return false;
+        st.nis_cls = self->resolve_class(h, "UnityEngine.InputModule",
+                                         "UnityEngineInternal.Input", "NativeInputSystem");
+        if (st.nis_cls == PROSCENIA_VM_HANDLE_NULL) return false;
+        (void)h->vtable->find_method(h, st.nis_cls, "NotifyDeviceDiscovered", 2u, &st.m_notify_dev);
+        (void)h->vtable->find_method(h, st.nis_cls, "NotifyBeforeUpdate", 1u, &st.m_notify_before);
+        (void)h->vtable->find_method(h, st.nis_cls, "NotifyUpdate", 2u, &st.m_notify_upd);
+        return st.m_notify_upd != PROSCENIA_VM_HANDLE_NULL;
+    };
+    static auto nis_notify_devices = [](UnityObjectBridge* self, proscenia_script_host_t* h,
+                                        NativeInputBridgeState& st) {
+        if (st.devices_notified || !st.has_device_cb) return;
+        if (!nis_ensure_methods(self, h, st) || st.m_notify_dev == PROSCENIA_VM_HANDLE_NULL ||
+            !h->vtable->create_string) {
+            return;
+        }
+        st.devices_notified = true;
+        auto send_dev = [&](int32_t dev_id, const char* desc_json) {
+            proscenia_vm_object_t s_obj = PROSCENIA_VM_HANDLE_NULL;
+            const proscenia_utf8_view_t desc_view{desc_json, std::strlen(desc_json)};
+            if (h->vtable->create_string(h, desc_view, &s_obj, nullptr) != PROSCENIA_SCRIPT_OK ||
+                s_obj == PROSCENIA_VM_HANDLE_NULL) {
+                return;
+            }
+            proscenia_value_t args[2]{};
+            args[0].kind = PROSCENIA_VAL_I32;
+            args[0].as.i32 = dev_id;
+            args[1].kind = PROSCENIA_VAL_OBJECT;
+            args[1].as.obj = s_obj;
+            char eb[128] = {};
+            proscenia_error_buf_t ebuf{eb, sizeof(eb)};
+            const auto st_call = h->vtable->invoke_method(
+                h, st.m_notify_dev, PROSCENIA_VM_HANDLE_NULL, 2u, args, nullptr, &ebuf);
+            if (st_call != PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Warning,
+                            "[NIS] NotifyDeviceDiscovered id=" + std::to_string(dev_id) +
+                                " err=" + eb);
+            }
+        };
+        // InputDeviceDescription JSON maps `type` -> `deviceClass` ("Mouse" / "Keyboard").
+        send_dev(1, "{\"interface\":\"\",\"type\":\"Mouse\",\"product\":\"Mouse\"}");
+        send_dev(2, "{\"interface\":\"\",\"type\":\"Keyboard\",\"product\":\"Keyboard\"}");
+    };
+    static auto nis_pump_if_changed = [](UnityObjectBridge* self, proscenia_script_host_t* h,
+                                         bool allow_discover) {
+        if (!self || !h) return;
+        auto it = nis_states().find(self);
+        if (it == nis_states().end()) return;
+        auto& st = it->second;
+        if (!st.has_device_cb || st.pumping) return;
+        if (!st.devices_notified && !allow_discover) return;
+        st.pumping = true;
+        nis_notify_devices(self, h, st);
+        if (st.m_notify_upd != PROSCENIA_VM_HANDLE_NULL) {
+            const bool b0 = self->input_.mouse_held[0] || self->input_.mouse_down[0];
+            const bool b1 = self->input_.mouse_held[1] || self->input_.mouse_down[1];
+            const bool b2 = self->input_.mouse_held[2] || self->input_.mouse_down[2];
+            const float mx = self->input_.mouse_x;
+            const float my = self->input_.mouse_y;
+            const bool k_sp =
+                self->input_.keys_held.contains(32) || self->input_.keys_down.contains(32);
+            const bool k_en =
+                self->input_.keys_held.contains(13) || self->input_.keys_down.contains(13);
+            const bool k_es =
+                self->input_.keys_held.contains(27) || self->input_.keys_down.contains(27);
+            const bool mouse_dirty =
+                (b0 != st.last_btn0 || b1 != st.last_btn1 || b2 != st.last_btn2 ||
+                 std::fabs(mx - st.last_mx) > 0.5f || std::fabs(my - st.last_my) > 0.5f);
+            const bool key_dirty =
+                (k_sp != st.last_space || k_en != st.last_enter || k_es != st.last_esc);
+            if (mouse_dirty || key_dirty) {
+                const double now_t = nis_now_sec();
+#pragma pack(push, 1)
+                struct MouseStateEv {
+                    uint32_t type;
+                    uint16_t size_in_bytes;
+                    uint16_t device_id;
+                    double time;
+                    uint32_t event_id;
+                    uint32_t state_format;
+                    float pos_x;
+                    float pos_y;
+                    float delta_x;
+                    float delta_y;
+                    float scroll_x;
+                    float scroll_y;
+                    uint16_t buttons;
+                    uint16_t display_index;
+                    uint16_t click_count;
+                    uint16_t pad_align;
+                };
+                struct KeyStateEv {
+                    uint32_t type;
+                    uint16_t size_in_bytes;
+                    uint16_t device_id;
+                    double time;
+                    uint32_t event_id;
+                    uint32_t state_format;
+                    uint8_t keys[14];
+                    uint16_t pad_align;
+                };
+#pragma pack(pop)
+                struct NativeEventBuf {
+                    void* event_buffer;
+                    int32_t event_count;
+                    int32_t size_in_bytes;
+                    int32_t capacity_in_bytes;
+                };
+                alignas(8) uint8_t raw_buf[128]{};
+                int32_t ev_cnt = 0;
+                int32_t ev_off = 0;
+                // UnityEngine.InputSystem.Utilities.FourCC packs (a<<24)|(b<<16)|(c<<8)|d.
+                constexpr uint32_t kFourCC_STAT = 0x53544154u;
+                constexpr uint32_t kFourCC_MOUS = 0x4D4F5553u;
+                constexpr uint32_t kFourCC_KEYS = 0x4B455953u;
+                if (mouse_dirty) {
+                    MouseStateEv mev{};
+                    mev.type = kFourCC_STAT;
+                    mev.size_in_bytes = 54u;
+                    mev.device_id = 1u;
+                    mev.time = now_t;
+                    mev.event_id = st.next_event_id++;
+                    mev.state_format = kFourCC_MOUS;
+                    mev.pos_x = mx;
+                    mev.pos_y = my;
+                    mev.delta_x = (st.last_mx >= 0.0f) ? (mx - st.last_mx) : 0.0f;
+                    mev.delta_y = (st.last_my >= 0.0f) ? (my - st.last_my) : 0.0f;
+                    mev.scroll_x = self->input_.scroll_x;
+                    mev.scroll_y = self->input_.scroll_y;
+                    mev.buttons = static_cast<uint16_t>((b0 ? 1u : 0u) | (b1 ? 2u : 0u) |
+                                                        (b2 ? 4u : 0u));
+                    mev.display_index = 0u;
+                    mev.click_count = (b0 && !st.last_btn0) ? 1u : 0u;
+                    std::memcpy(raw_buf + ev_off, &mev, sizeof(mev));
+                    ev_off += static_cast<int32_t>(sizeof(mev));
+                    ++ev_cnt;
+                    st.last_btn0 = b0;
+                    st.last_btn1 = b1;
+                    st.last_btn2 = b2;
+                    st.last_mx = mx;
+                    st.last_my = my;
+                }
+                if (key_dirty) {
+                    KeyStateEv kev{};
+                    kev.type = kFourCC_STAT;
+                    kev.size_in_bytes = 38u;
+                    kev.device_id = 2u;
+                    kev.time = now_t;
+                    kev.event_id = st.next_event_id++;
+                    kev.state_format = kFourCC_KEYS;
+                    // Unity InputSystem Key enum: Space=1, Enter=2, Escape=60.
+                    if (k_sp) kev.keys[1u >> 3u] |= static_cast<uint8_t>(1u << (1u & 7u));
+                    if (k_en) kev.keys[2u >> 3u] |= static_cast<uint8_t>(1u << (2u & 7u));
+                    if (k_es) kev.keys[60u >> 3u] |= static_cast<uint8_t>(1u << (60u & 7u));
+                    std::memcpy(raw_buf + ev_off, &kev, sizeof(kev));
+                    ev_off += static_cast<int32_t>(sizeof(kev));
+                    ++ev_cnt;
+                    st.last_space = k_sp;
+                    st.last_enter = k_en;
+                    st.last_esc = k_es;
+                }
+                if (st.m_notify_before != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_value_t bargs[1]{};
+                    bargs[0].kind = PROSCENIA_VAL_I32;
+                    bargs[0].as.i32 = 1; // NativeInputUpdateType.Dynamic
+                    (void)h->vtable->invoke_method(h, st.m_notify_before, PROSCENIA_VM_HANDLE_NULL,
+                                                   1u, bargs, nullptr, nullptr);
+                }
+                NativeEventBuf nbuf{raw_buf, ev_cnt, ev_off, static_cast<int32_t>(sizeof(raw_buf))};
+                proscenia_value_t uargs[2]{};
+                uargs[0].kind = PROSCENIA_VAL_I32;
+                uargs[0].as.i32 = 1; // NativeInputUpdateType.Dynamic
+                uargs[1].kind = PROSCENIA_VAL_PTR;
+                uargs[1].as.ptr = &nbuf;
+                char eb[128] = {};
+                proscenia_error_buf_t ebuf{eb, sizeof(eb)};
+                const auto st_u = h->vtable->invoke_method(
+                    h, st.m_notify_upd, PROSCENIA_VM_HANDLE_NULL, 2u, uargs, nullptr, &ebuf);
+                if (st_u != PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Warning,
+                                std::string("[NIS] NotifyUpdate failed: ") + eb);
+                }
+            }
+        }
+        st.pumping = false;
+    };
+    auto nis_set_has_dev_cb = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) {
+            auto& st = nis_states()[self];
+            st.has_device_cb = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_BOOL && argv[0].as.b != 0);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto nis_get_current_time = [](void*, proscenia_script_host_t*, uint32_t,
+                                   const proscenia_value_t*, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F64;
+            out_res->as.f64 = nis_now_sec();
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto nis_update = [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+                         proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) nis_pump_if_changed(self, h, true);
         return PROSCENIA_SCRIPT_OK;
     };
     auto input_zero_f64 = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
@@ -3114,6 +3379,40 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto unsafe_memcmp = [](void*, proscenia_script_host_t*, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t cmp = 0;
+        if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const int64_t len = (argv[2].kind == PROSCENIA_VAL_I64) ? argv[2].as.i64
+                                : (argv[2].kind == PROSCENIA_VAL_I32) ? argv[2].as.i32
+                                                                      : 0;
+            if (len > 0) {
+                cmp = static_cast<int32_t>(
+                    std::memcmp(argv[0].as.ptr, argv[1].as.ptr, static_cast<size_t>(len)));
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = cmp;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto unsafe_memmove = [](void*, proscenia_script_host_t*, uint32_t argc,
+                             const proscenia_value_t* argv, proscenia_value_t*,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const int64_t len = (argv[2].kind == PROSCENIA_VAL_I64) ? argv[2].as.i64
+                                : (argv[2].kind == PROSCENIA_VAL_I32) ? argv[2].as.i32
+                                                                      : 0;
+            if (len > 0) {
+                std::memmove(argv[0].as.ptr, argv[1].as.ptr, static_cast<size_t>(len));
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto async_op_set_managed = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                    const proscenia_value_t* argv, proscenia_value_t*,
                                    proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -3171,6 +3470,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) nis_pump_if_changed(self, h, false);
         bool ok = false;
         if (self && h && argc >= 1) {
             void* cached = (argv[0].kind == PROSCENIA_VAL_PTR) ? argv[0].as.ptr : nullptr;
@@ -4197,15 +4497,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
     auto display_relative_mouse_at = [](void*, proscenia_script_host_t*, uint32_t argc,
                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        // UnityEngine.Display::RelativeMouseAtImpl(int x, int y, out int rx, out int ry) -> int displayIndex
+        const int32_t x = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32 : 0;
+        const int32_t y = (argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            *static_cast<int32_t*>(argv[2].as.ptr) = x;
+        }
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
-            const float x = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32)
-                                ? static_cast<float>(argv[0].as.i32)
-                                : 0.0f;
-            const float y = (argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32)
-                                ? static_cast<float>(argv[1].as.i32)
-                                : 0.0f;
-            const float v[3]{x, y, 0.0f};
-            std::memcpy(argv[3].as.ptr, v, sizeof(v));
+            *static_cast<int32_t*>(argv[3].as.ptr) = y;
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
@@ -4581,10 +4880,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                  proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
         return PROSCENIA_SCRIPT_OK;
     };
-    auto legacy_mouse_pos = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto legacy_mouse_pos = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                const proscenia_value_t* argv, proscenia_value_t*,
                                proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) nis_pump_if_changed(self, h, false);
         if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
             const float p[3]{self ? self->input_.mouse_x : 0.0f,
                              self ? self->input_.mouse_y : 0.0f, 0.0f};
@@ -5085,8 +5385,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
          tr_noop},
         {"Unity.Profiling.LowLevel.Unsafe.ProfilerRecorderHandle::GetAvailable_Injected",
          tr_noop},
-        {"UnityEngineInternal.Input.NativeInputSystem::set_hasDeviceDiscoveredCallback", tr_noop},
-        {"UnityEngineInternal.Input.NativeInputSystem::get_currentTime", input_zero_f64},
+        {"UnityEngineInternal.Input.NativeInputSystem::set_hasDeviceDiscoveredCallback",
+         nis_set_has_dev_cb},
+        {"UnityEngineInternal.Input.NativeInputSystem::get_currentTime", nis_get_current_time},
         {"UnityEngineInternal.Input.NativeInputSystem::get_currentTimeOffsetToRealtimeSinceStartup",
          input_zero_f64},
         {"UnityEngineInternal.Input.NativeInputSystem::SetPollingFrequency", tr_noop},
@@ -5094,7 +5395,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngineInternal.Input.NativeInputSystem::AllocateDeviceId", input_alloc_id},
         {"UnityEngineInternal.Input.NativeInputSystem::IOCTL", input_ioctl},
         {"UnityEngineInternal.Input.NativeInputSystem::QueueInputEvent", tr_noop},
-        {"UnityEngineInternal.Input.NativeInputSystem::Update", tr_noop},
+        {"UnityEngineInternal.Input.NativeInputSystem::Update", nis_update},
         {"UnityEngineInternal.Input.NativeInputSystem::get_normalizeScrollWheelDelta",
          app_get_is_playing},
         {"UnityEngineInternal.Input.NativeInputSystem::set_normalizeScrollWheelDelta", tr_noop},
@@ -5105,6 +5406,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::FreeTracked", unsafe_free},
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemClear", unsafe_memclear},
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCpy", unsafe_memcpy},
+        {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemMove", unsafe_memmove},
+        {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp", unsafe_memcmp},
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet", unsafe_memset},
         {"UnityEngine.GameObject::Internal_CreateGameObject", go_internal_create},
         {"UnityEngine.GameObject::Internal_CreateGameObject_Injected", go_internal_create},

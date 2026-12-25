@@ -2196,6 +2196,170 @@ void register_script_abi_tests() {
                              &hva_res, nullptr) == PROSCENIA_SCRIPT_OK);
         PROSCENIA_EXPECT(hva_res.kind == PROSCENIA_VAL_BOOL && hva_res.as.b == 1);
 
+        // 5. Mesh::get_bounds_Injected computes AABB center & extents from vertex positions.
+        float bounds[6]{};
+        proscenia_value_t mb_args[2]{vbp_args[0], {}};
+        mb_args[1].kind = PROSCENIA_VAL_PTR;
+        mb_args[1].as.ptr = bounds;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::get_bounds_Injected", 2, mb_args, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(bounds[0], 0.5f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(bounds[1], 1.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(bounds[3], 0.5f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(bounds[4], 1.0f, 1e-5f);
+
+        // 6. Sprite::get_pivot_Injected returns pixel coordinates (normalized m_Pivot * rect.size).
+        auto* sp_holder = create_go("DicedSpriteHolder");
+        auto* sp_nat = sp_holder->transform;
+        sp_nat->class_id = 213;
+        sp_nat->sprite_rect = {0.0f, 0.0f, 800.0f, 1200.0f};
+        sp_nat->sprite_pivot = {0.5f, 0.25f};
+        proscenia::Vec2 sp_piv{};
+        proscenia_value_t sp_args[2]{};
+        sp_args[0].kind = PROSCENIA_VAL_PTR;
+        sp_args[0].as.ptr = sp_nat;
+        sp_args[1].kind = PROSCENIA_VAL_PTR;
+        sp_args[1].as.ptr = &sp_piv;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Sprite::get_pivot_Injected", 2, sp_args, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(sp_piv.x, 400.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(sp_piv.y, 300.0f, 1e-4f);
+
+        // 7. UnsafeUtility::{MemCmp,MemMove}, Display::RelativeMouseAtImpl,
+        //    Camera::get_{near,far}ClipPlane_Injected, SortingGroup::get_invalidSortingGroupID.
+        uint8_t buf_a[8]{1, 2, 3, 4, 5, 6, 7, 8};
+        uint8_t buf_b[8]{1, 2, 3, 9, 5, 6, 7, 8};
+        proscenia_value_t cmp_args[3]{};
+        cmp_args[0].kind = PROSCENIA_VAL_PTR;
+        cmp_args[0].as.ptr = buf_a;
+        cmp_args[1].kind = PROSCENIA_VAL_PTR;
+        cmp_args[1].as.ptr = buf_b;
+        cmp_args[2].kind = PROSCENIA_VAL_I64;
+        cmp_args[2].as.i64 = 3;
+        proscenia_value_t cmp_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp", 3,
+                             cmp_args, &cmp_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(cmp_res.kind == PROSCENIA_VAL_I32 && cmp_res.as.i32 == 0);
+        cmp_args[2].as.i64 = 4;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemCmp", 3,
+                             cmp_args, &cmp_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(cmp_res.kind == PROSCENIA_VAL_I32 && cmp_res.as.i32 < 0);
+
+        proscenia_value_t mv_args[3]{};
+        mv_args[0].kind = PROSCENIA_VAL_PTR;
+        mv_args[0].as.ptr = buf_a + 2;
+        mv_args[1].kind = PROSCENIA_VAL_PTR;
+        mv_args[1].as.ptr = buf_a;
+        mv_args[2].kind = PROSCENIA_VAL_I64;
+        mv_args[2].as.i64 = 4;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemMove", 3,
+                             mv_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(buf_a[2] == 1 && buf_a[3] == 2 && buf_a[4] == 3 && buf_a[5] == 4);
+
+        int32_t rel_x = -1, rel_y = -1;
+        proscenia_value_t disp_args[4]{};
+        disp_args[0].kind = PROSCENIA_VAL_I32;
+        disp_args[0].as.i32 = 640;
+        disp_args[1].kind = PROSCENIA_VAL_I32;
+        disp_args[1].as.i32 = 360;
+        disp_args[2].kind = PROSCENIA_VAL_PTR;
+        disp_args[2].as.ptr = &rel_x;
+        disp_args[3].kind = PROSCENIA_VAL_PTR;
+        disp_args[3].as.ptr = &rel_y;
+        proscenia_value_t disp_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Display::RelativeMouseAtImpl", 4, disp_args,
+                             &disp_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(disp_res.kind == PROSCENIA_VAL_I32 && disp_res.as.i32 == 0);
+        PROSCENIA_EXPECT(rel_x == 640 && rel_y == 360);
+
+        proscenia_value_t cam_arg{};
+        cam_arg.kind = PROSCENIA_VAL_PTR;
+        cam_arg.as.ptr = canvas_go->transform;
+        proscenia_value_t near_res{}, far_res{}, sg_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::get_nearClipPlane_Injected", 1, &cam_arg,
+                             &near_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::get_farClipPlane_Injected", 1, &cam_arg,
+                             &far_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(near_res.kind == PROSCENIA_VAL_F32 && near_res.as.f32 > 0.0f &&
+                         far_res.kind == PROSCENIA_VAL_F32 && far_res.as.f32 > near_res.as.f32);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Rendering.SortingGroup::get_invalidSortingGroupID",
+                             0, nullptr, &sg_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(sg_res.kind == PROSCENIA_VAL_I32 && sg_res.as.i32 == 0);
+
+        // 8. Nested Canvas inherits parent sortingOrder/sortingLayerID when overrideSorting=false,
+        //    and returns its own values when overrideSorting=true.
+        canvas_comp->canvas_sorting_order = 42;
+        canvas_comp->canvas_sorting_layer_id = 7;
+        auto* child_cv_go = create_go("NestedCanvasGo");
+        auto* child_cv_holder = create_go("NestedCanvasHolder");
+        auto* child_cv_rt = child_cv_go->transform;
+        child_cv_rt->class_id = 224;
+        child_cv_rt->parent = canvas_rt;
+        canvas_rt->children.push_back(child_cv_rt);
+        auto* child_cv = child_cv_holder->transform;
+        child_cv->class_id = 223;
+        child_cv->owner_go = child_cv_go;
+        child_cv->canvas_override_sorting = false;
+        child_cv->canvas_sorting_order = 0;
+        child_cv->canvas_sorting_layer_id = 0;
+        child_cv_go->components.push_back(child_cv);
+
+        proscenia_value_t cv_arg{};
+        cv_arg.kind = PROSCENIA_VAL_PTR;
+        cv_arg.as.ptr = child_cv;
+        proscenia_value_t ord_res{}, lid_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_sortingOrder_Injected", 1, &cv_arg,
+                             &ord_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_sortingLayerID_Injected", 1, &cv_arg,
+                             &lid_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ord_res.as.i32 == 42 && lid_res.as.i32 == 7);
+
+        child_cv->canvas_override_sorting = true;
+        child_cv->canvas_sorting_order = 99;
+        child_cv->canvas_sorting_layer_id = 13;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_sortingOrder_Injected", 1, &cv_arg,
+                             &ord_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_sortingLayerID_Injected", 1, &cv_arg,
+                             &lid_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ord_res.as.i32 == 99 && lid_res.as.i32 == 13);
+
+        // 9. RectTransformUtility::PointInRectangle_Injected uses effective pivot (0.5, 0.5)
+        //    for root Screen Space Canvases even when asset m_Pivot is (0, 0).
+        canvas_rt->pivot = {0.0f, 0.0f};
+        auto* full_child = create_go("FullScreenTrigger");
+        auto* full_rt = full_child->transform;
+        full_rt->class_id = 224;
+        full_rt->parent = canvas_rt;
+        full_rt->anchor_min = {0.0f, 0.0f};
+        full_rt->anchor_max = {1.0f, 1.0f};
+        full_rt->size_delta = {0.0f, 0.0f};
+        full_rt->anchored_position = {0.0f, 0.0f};
+        full_rt->pivot = {0.5f, 0.5f};
+        proscenia::Vec2 center_pt{640.0f, 360.0f};
+        proscenia_value_t pir_args[2]{};
+        pir_args[0].kind = PROSCENIA_VAL_PTR;
+        pir_args[0].as.ptr = &center_pt;
+        pir_args[1].kind = PROSCENIA_VAL_PTR;
+        pir_args[1].as.ptr = full_rt;
+        proscenia_value_t pir_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.RectTransformUtility::PointInRectangle_Injected",
+                             2, pir_args, &pir_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(pir_res.kind == PROSCENIA_VAL_BOOL && pir_res.as.b == 1);
+
         bridge.release_all(host);
         runtime.shutdown();
         host->vtable->destroy(host);
