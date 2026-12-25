@@ -158,34 +158,49 @@ bool TmpSdfFont::measure(std::string_view utf8, float px_size, float max_w, Vec2
 bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t max_w,
                                  uint32_t max_h, int32_t horiz_align,
                                  std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
-                                 const std::vector<uint8_t>* char_alpha) const {
+                                 const std::vector<uint8_t>* char_alpha,
+                                 const std::vector<uint8_t>* char_rgb) const {
     std::u32string u32;
     if (!atlas_data || !decode_utf8(utf8, u32)) return false;
     const bool use_char_alpha = (char_alpha && char_alpha->size() == u32.size());
+    const bool use_char_rgb = (char_rgb && char_rgb->size() == u32.size() * 3u);
     constexpr float kPad = 4.0f;
     const float box_w = static_cast<float>(std::max<uint32_t>(16u, max_w));
     const float box_h = static_cast<float>(std::max<uint32_t>(16u, max_h));
     const float avail_w = std::max(8.0f, box_w - kPad * 2.0f);
     const float avail_h = std::max(8.0f, box_h - kPad * 2.0f);
 
-    auto layout_with_alpha = [&](float scale, float lim_w, std::vector<std::u32string>& out_lines,
+    struct GlyphRgba {
+        uint8_t r = 255u;
+        uint8_t g = 255u;
+        uint8_t b = 255u;
+        uint8_t a = 255u;
+    };
+
+    auto layout_with_style = [&](float scale, float lim_w, std::vector<std::u32string>& out_lines,
                                  std::vector<float>& out_ws,
-                                 std::vector<std::vector<uint8_t>>& out_alphas) {
+                                 std::vector<std::vector<GlyphRgba>>& out_styles) {
         out_lines.clear();
         out_ws.clear();
-        out_alphas.clear();
+        out_styles.clear();
         std::u32string cur;
-        std::vector<uint8_t> cur_a;
+        std::vector<GlyphRgba> cur_s;
         float cur_w = 0.0f;
         for (size_t idx = 0; idx < u32.size(); ++idx) {
             const char32_t cp = u32[idx];
-            const uint8_t ca = use_char_alpha ? (*char_alpha)[idx] : 255u;
+            GlyphRgba gs{};
+            gs.a = use_char_alpha ? (*char_alpha)[idx] : 255u;
+            if (use_char_rgb) {
+                gs.r = (*char_rgb)[idx * 3u + 0u];
+                gs.g = (*char_rgb)[idx * 3u + 1u];
+                gs.b = (*char_rgb)[idx * 3u + 2u];
+            }
             if (cp == U'\n') {
                 out_lines.push_back(std::move(cur));
                 out_ws.push_back(cur_w);
-                out_alphas.push_back(std::move(cur_a));
+                out_styles.push_back(std::move(cur_s));
                 cur.clear();
-                cur_a.clear();
+                cur_s.clear();
                 cur_w = 0.0f;
                 continue;
             }
@@ -193,19 +208,19 @@ bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t 
             if (!cur.empty() && cur_w + adv > lim_w + 0.5f && lim_w > pt_size * scale) {
                 out_lines.push_back(std::move(cur));
                 out_ws.push_back(cur_w);
-                out_alphas.push_back(std::move(cur_a));
+                out_styles.push_back(std::move(cur_s));
                 cur.clear();
-                cur_a.clear();
+                cur_s.clear();
                 cur_w = 0.0f;
                 if (cp == U' ') continue;
             }
             cur.push_back(cp);
-            cur_a.push_back(ca);
+            cur_s.push_back(gs);
             cur_w += adv;
         }
         out_lines.push_back(std::move(cur));
         out_ws.push_back(cur_w);
-        out_alphas.push_back(std::move(cur_a));
+        out_styles.push_back(std::move(cur_s));
     };
 
     float cur_px = std::clamp(px_size, 10.0f, 160.0f);
@@ -213,11 +228,11 @@ bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t 
     float lh = std::max(line_height, pt_size * 1.15f) * sc;
     std::vector<std::u32string> lines;
     std::vector<float> line_ws;
-    std::vector<std::vector<uint8_t>> line_alphas;
+    std::vector<std::vector<GlyphRgba>> line_styles;
     for (int attempt = 0; attempt < 12; ++attempt) {
         sc = cur_px / std::max(1.0f, pt_size);
         lh = std::max(line_height, pt_size * 1.15f) * sc;
-        layout_with_alpha(sc, avail_w, lines, line_ws, line_alphas);
+        layout_with_style(sc, avail_w, lines, line_ws, line_styles);
         float max_lw = 0.0f;
         for (float lw : line_ws) max_lw = std::max(max_lw, lw);
         const float total_h = static_cast<float>(lines.size()) * lh;
@@ -261,8 +276,8 @@ bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t 
         const float baseline_y = kPad + static_cast<float>(li) * lh + asc_scaled;
         for (size_t ci = 0; ci < lines[li].size(); ++ci) {
             const char32_t cp = lines[li][ci];
-            const uint8_t glyph_alpha = line_alphas[li][ci];
-            if (glyph_alpha == 0u) {
+            const GlyphRgba gs = line_styles[li][ci];
+            if (gs.a == 0u) {
                 pen_x += char_advance(cp, sc);
                 continue;
             }
@@ -299,16 +314,28 @@ bool TmpSdfFont::rasterize_rgba8(std::string_view utf8, float px_size, uint32_t 
                                 float t = std::clamp((d - edge_lo) / (edge_hi - edge_lo), 0.0f, 1.0f);
                                 t = t * t * (3.0f - 2.0f * t);
                                 const uint8_t a = static_cast<uint8_t>(
-                                    std::round(t * static_cast<float>(glyph_alpha)));
-                                if (a == 0u) continue;
+                                    std::round(t * static_cast<float>(gs.a)));
                                 const size_t o =
                                     (static_cast<size_t>(py) * static_cast<size_t>(w) +
                                      static_cast<size_t>(px)) *
                                     4u;
-                                out_pixels[o + 0] = 255u;
-                                out_pixels[o + 1] = 255u;
-                                out_pixels[o + 2] = 255u;
-                                out_pixels[o + 3] = std::max(out_pixels[o + 3], a);
+                                if (a == 0u) {
+                                    // Keep transparent halo tinted to glyph RGB in multi-color mode
+                                    // so bilinear filtering does not pull white fringes into colored edges.
+                                    if (use_char_rgb && out_pixels[o + 3] == 0u &&
+                                        d > edge_lo - 0.15f) {
+                                        out_pixels[o + 0] = gs.r;
+                                        out_pixels[o + 1] = gs.g;
+                                        out_pixels[o + 2] = gs.b;
+                                    }
+                                    continue;
+                                }
+                                if (a >= out_pixels[o + 3]) {
+                                    out_pixels[o + 0] = gs.r;
+                                    out_pixels[o + 1] = gs.g;
+                                    out_pixels[o + 2] = gs.b;
+                                    out_pixels[o + 3] = a;
+                                }
                             }
                         }
                     }

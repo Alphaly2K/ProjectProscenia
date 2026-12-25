@@ -127,7 +127,8 @@ struct PlatformMediaAdapter::Impl {
     bool rasterize(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
                    int32_t horiz_align, const std::string& font_name,
                    std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
-                   const std::vector<uint8_t>* char_alpha = nullptr) const {
+                   const std::vector<uint8_t>* char_alpha = nullptr,
+                   const std::vector<uint8_t>* char_rgba = nullptr) const {
         if (utf8.empty()) return false;
         @autoreleasepool {
             NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
@@ -135,18 +136,24 @@ struct PlatformMediaAdapter::Impl {
                                                   encoding:NSUTF8StringEncoding];
             if (!ns || ns.length == 0) return false;
 
-            auto apply_char_alphas = [&](NSMutableAttributedString* mas) {
-                if (!char_alpha || char_alpha->empty()) return;
+            const bool use_rgba = (char_rgba && !char_rgba->empty() && (char_rgba->size() % 4u == 0u));
+            auto apply_char_styles = [&](NSMutableAttributedString* mas) {
+                const bool use_alpha = (!use_rgba && char_alpha && !char_alpha->empty());
+                if (!use_rgba && !use_alpha) return;
+                const size_t n_cp = use_rgba ? (char_rgba->size() / 4u) : char_alpha->size();
                 const NSUInteger ns_len = mas.length;
                 NSUInteger ns_pos = 0;
                 size_t cp_idx = 0;
                 NSUInteger run_start = 0;
-                uint8_t run_alpha = 255u;
+                uint32_t run_key = 0xFFFFFFFFu;
                 bool in_run = false;
                 auto flush_run = [&](NSUInteger end_pos) {
-                    if (!in_run || run_alpha == 255u || end_pos <= run_start) return;
-                    const CGFloat a = static_cast<CGFloat>(run_alpha) / 255.0;
-                    CGColorRef col = CGColorCreateGenericRGB(1.0, 1.0, 1.0, a);
+                    if (!in_run || run_key == 0xFFFFFFFFu || end_pos <= run_start) return;
+                    const CGFloat r = static_cast<CGFloat>((run_key >> 24u) & 0xFFu) / 255.0;
+                    const CGFloat g = static_cast<CGFloat>((run_key >> 16u) & 0xFFu) / 255.0;
+                    const CGFloat b = static_cast<CGFloat>((run_key >> 8u) & 0xFFu) / 255.0;
+                    const CGFloat a = static_cast<CGFloat>(run_key & 0xFFu) / 255.0;
+                    CGColorRef col = CGColorCreateGenericRGB(r, g, b, a);
                     if (col) {
                         [mas addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName
                                     value:(__bridge id)col
@@ -154,19 +161,28 @@ struct PlatformMediaAdapter::Impl {
                         CGColorRelease(col);
                     }
                 };
-                while (ns_pos < ns_len && cp_idx < char_alpha->size()) {
+                while (ns_pos < ns_len && cp_idx < n_cp) {
                     const unichar u = [ns characterAtIndex:ns_pos];
                     const NSUInteger step =
                         (CFStringIsSurrogateHighCharacter(u) && ns_pos + 1u < ns_len) ? 2u : 1u;
-                    const uint8_t a = (*char_alpha)[cp_idx];
+                    uint32_t key = 0xFFFFFFFFu;
+                    if (use_rgba) {
+                        const uint32_t r = (*char_rgba)[cp_idx * 4u + 0u];
+                        const uint32_t g = (*char_rgba)[cp_idx * 4u + 1u];
+                        const uint32_t b = (*char_rgba)[cp_idx * 4u + 2u];
+                        const uint32_t a = (*char_rgba)[cp_idx * 4u + 3u];
+                        key = (r << 24u) | (g << 16u) | (b << 8u) | a;
+                    } else {
+                        key = 0xFFFFFF00u | static_cast<uint32_t>((*char_alpha)[cp_idx]);
+                    }
                     if (!in_run) {
                         run_start = ns_pos;
-                        run_alpha = a;
+                        run_key = key;
                         in_run = true;
-                    } else if (a != run_alpha) {
+                    } else if (key != run_key) {
                         flush_run(ns_pos);
                         run_start = ns_pos;
-                        run_alpha = a;
+                        run_key = key;
                     }
                     ns_pos += step;
                     ++cp_idx;
@@ -204,8 +220,8 @@ struct PlatformMediaAdapter::Impl {
                     (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
                 };
                 attr_str = [[NSMutableAttributedString alloc] initWithString:ns attributes:attrs];
-                if (char_alpha && !char_alpha->empty()) {
-                    apply_char_alphas(attr_str);
+                if (use_rgba || (char_alpha && !char_alpha->empty())) {
+                    apply_char_styles(attr_str);
                 }
                 framesetter = CTFramesetterCreateWithAttributedString(
                     (__bridge CFAttributedStringRef)attr_str);
@@ -268,11 +284,30 @@ struct PlatformMediaAdapter::Impl {
                 CGPathRelease(path);
                 CGContextRelease(ctx);
             }
-            // Straight-alpha white RGBA8 with RGB=255 even at alpha=0 to avoid dark fringes.
-            for (size_t i = 0; i < out_pixels.size(); i += 4u) {
-                out_pixels[i + 0u] = 255u;
-                out_pixels[i + 1u] = 255u;
-                out_pixels[i + 2u] = 255u;
+            if (use_rgba) {
+                // Convert premultiplied RGBA8 output from CGBitmapContext into straight-alpha RGBA8.
+                for (size_t i = 0; i < out_pixels.size(); i += 4u) {
+                    const uint32_t a = out_pixels[i + 3u];
+                    if (a == 0u) {
+                        out_pixels[i + 0u] = 255u;
+                        out_pixels[i + 1u] = 255u;
+                        out_pixels[i + 2u] = 255u;
+                    } else if (a < 255u) {
+                        out_pixels[i + 0u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (out_pixels[i + 0u] * 255u + (a >> 1u)) / a));
+                        out_pixels[i + 1u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (out_pixels[i + 1u] * 255u + (a >> 1u)) / a));
+                        out_pixels[i + 2u] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255u, (out_pixels[i + 2u] * 255u + (a >> 1u)) / a));
+                    }
+                }
+            } else {
+                // Straight-alpha white RGBA8 with RGB=255 even at alpha=0 to avoid dark fringes.
+                for (size_t i = 0; i < out_pixels.size(); i += 4u) {
+                    out_pixels[i + 0u] = 255u;
+                    out_pixels[i + 1u] = 255u;
+                    out_pixels[i + 2u] = 255u;
+                }
             }
             CGColorSpaceRelease(cs);
             CFRelease(framesetter);
@@ -375,7 +410,17 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
                                      std::string_view font_name, std::vector<uint8_t>& out_rgba,
                                      uint32_t& out_w, uint32_t& out_h) -> bool {
         return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
-                                   std::string(font_name), out_rgba, out_w, out_h, &char_alpha);
+                                   std::string(font_name), out_rgba, out_w, out_h, &char_alpha,
+                                   nullptr);
+    };
+    ops.rasterize_rgba = [impl_ptr](std::string_view clean_utf8,
+                                    const std::vector<uint8_t>& char_rgba, float px_size,
+                                    uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                                    std::string_view font_name, std::vector<uint8_t>& out_rgba,
+                                    uint32_t& out_w, uint32_t& out_h) -> bool {
+        return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
+                                   std::string(font_name), out_rgba, out_w, out_h, nullptr,
+                                   &char_rgba);
     };
     return ops;
 }

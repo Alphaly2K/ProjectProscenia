@@ -74,6 +74,13 @@ struct TextRasterizerOps {
                        std::string_view font_name, std::vector<uint8_t>& out_rgba, uint32_t& out_w,
                        uint32_t& out_h)>
         rasterize_alpha;
+    // Optional per-codepoint RGBA variant (4 bytes R,G,B,A per UTF-8 codepoint) for mixed
+    // inline <color=...> + <alpha=#XX> rich text. Returns straight-alpha RGBA8.
+    std::function<bool(std::string_view clean_utf8, const std::vector<uint8_t>& char_rgba,
+                       float px_size, uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                       std::string_view font_name, std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                       uint32_t& out_h)>
+        rasterize_rgba;
 };
 
 struct PlayerRendererConfig {
@@ -132,7 +139,10 @@ public:
                                                    const std::string& raw_text, float px_size,
                                                    uint32_t max_w, uint32_t max_h,
                                                    int32_t horiz_align,
-                                                   const NativeAssetObject* font_nat = nullptr);
+                                                   const NativeAssetObject* font_nat = nullptr,
+                                                   const Color* base_rgb = nullptr,
+                                                   bool* out_baked_rgb = nullptr,
+                                                   Color* out_uniform_rgb = nullptr);
 
     // Executes one full scene + UI frame. `on_begin_scene_pass` (optional) runs after R8 mask
     // pre-pass and Camera.targetTexture offscreen passes finish, before drawing BG/world/UI

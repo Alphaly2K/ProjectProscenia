@@ -19,14 +19,31 @@ struct NativeAssetObject;
 
 std::string to_lower_ascii(std::string_view s);
 std::string strip_rich_text_tags(std::string_view in);
+struct RichTextColor {
+    uint8_t r = 255u;
+    uint8_t g = 255u;
+    uint8_t b = 255u;
+    uint8_t has_override = 0u; // 1 when inside an explicit <color=...> or <#...> tag.
+};
 struct RichTextAlpha {
     std::string clean;
-    std::vector<uint8_t> char_alpha; // One entry per UTF-8 codepoint in `clean` (excluding '\r').
-    bool has_alpha = false;          // True if any emitted codepoint has alpha < 255.
+    std::vector<uint8_t> char_alpha;       // One entry per UTF-8 codepoint in `clean` (excluding '\r').
+    std::vector<RichTextColor> char_color; // One entry per UTF-8 codepoint in `clean` (excluding '\r').
+    bool has_alpha = false;                // True if any emitted codepoint has alpha < 255.
+    bool has_color = false;                // True if any visible codepoint has an inline <color> override.
+    bool uniform_color = false;            // True if every visible codepoint shares one identical override RGB.
+    uint8_t uniform_r = 255u;
+    uint8_t uniform_g = 255u;
+    uint8_t uniform_b = 255u;
 };
-// Strips rich-text tags (like strip_rich_text_tags) while tracking TextMeshPro <alpha=#X/#XX>
-// and 4/8-digit <color=#RGBA/#RRGGBBAA> per-codepoint opacity for typewriter reveal animations.
+// Strips rich-text tags (like strip_rich_text_tags) while tracking TextMeshPro / UGUI
+// <alpha=#X/#XX>, <color=...>, and <#RGB/#RGBA/#RRGGBB/#RRGGBBAA> per-codepoint styles.
+// Basis: public Unity UGUI Rich Text and TextMeshPro Rich Text documentation.
 RichTextAlpha parse_rich_text_alpha(std::string_view in);
+// Quantizes 0..255 per-codepoint alpha into 17 deterministic buckets (isolating 0 and 255)
+// and returns an RLE-encoded cache key suffix so typewriter fades reuse cached textures safely.
+std::string quantize_and_encode_alpha_key(const std::vector<uint8_t>& char_alpha,
+                                          std::vector<uint8_t>& out_quantized);
 std::string normalize_font_key(std::string_view s);
 
 struct UiTextAlign {

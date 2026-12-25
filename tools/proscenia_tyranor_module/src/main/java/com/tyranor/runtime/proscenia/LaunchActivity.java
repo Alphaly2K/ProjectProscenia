@@ -19,8 +19,11 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
+import android.text.style.ForegroundColorSpan;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -694,9 +697,24 @@ public final class LaunchActivity extends Activity implements SurfaceHolder.Call
     public static byte[] rasterizeTextRgba(
             String text, float pxSize, int maxW, int maxH, int horizAlign,
             String fontKey, int[] outDims) {
+        return rasterizeTextRgbaStyled(
+                text, pxSize, maxW, maxH, horizAlign, fontKey, null, null, outDims);
+    }
+
+    /**
+     * Styled text rasterizer supporting optional per-codepoint alpha (`charAlpha`, 1 byte/cp) or
+     * per-codepoint RGBA (`charRgba`, 4 bytes/cp) for TMP/UGUI `<alpha>` and `<color>` tags.
+     */
+    @SuppressWarnings("unused")
+    public static byte[] rasterizeTextRgbaStyled(
+            String text, float pxSize, int maxW, int maxH, int horizAlign,
+            String fontKey, byte[] charAlpha, byte[] charRgba, int[] outDims) {
         if (text == null || text.isEmpty() || maxW <= 0 || maxH <= 0) {
             return null;
         }
+        final boolean useRgba = (charRgba != null && charRgba.length >= 4
+                && (charRgba.length % 4) == 0);
+        final boolean useAlpha = (!useRgba && charAlpha != null && charAlpha.length > 0);
         Bitmap bmp = null;
         try {
             Typeface tf = Typeface.DEFAULT;
@@ -710,6 +728,52 @@ public final class LaunchActivity extends Activity implements SurfaceHolder.Call
             paint.setColor(0xFFFFFFFF);
             paint.setTypeface(tf);
 
+            CharSequence styledText = text;
+            if (useRgba || useAlpha) {
+                final SpannableString sp = new SpannableString(text);
+                final int len = text.length();
+                final int nCp = useRgba ? (charRgba.length / 4) : charAlpha.length;
+                int pos = 0;
+                int cpIdx = 0;
+                int runStart = 0;
+                int runArgb = 0xFFFFFFFF;
+                boolean inRun = false;
+                while (pos < len && cpIdx < nCp) {
+                    final char ch = text.charAt(pos);
+                    final int step = (Character.isHighSurrogate(ch) && pos + 1 < len) ? 2 : 1;
+                    final int argbVal;
+                    if (useRgba) {
+                        final int r = charRgba[cpIdx * 4] & 0xFF;
+                        final int g = charRgba[cpIdx * 4 + 1] & 0xFF;
+                        final int b = charRgba[cpIdx * 4 + 2] & 0xFF;
+                        final int a = charRgba[cpIdx * 4 + 3] & 0xFF;
+                        argbVal = (a << 24) | (r << 16) | (g << 8) | b;
+                    } else {
+                        final int a = charAlpha[cpIdx] & 0xFF;
+                        argbVal = (a << 24) | 0x00FFFFFF;
+                    }
+                    if (!inRun) {
+                        runStart = pos;
+                        runArgb = argbVal;
+                        inRun = true;
+                    } else if (argbVal != runArgb) {
+                        if (runArgb != 0xFFFFFFFF && pos > runStart) {
+                            sp.setSpan(new ForegroundColorSpan(runArgb), runStart, pos,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        }
+                        runStart = pos;
+                        runArgb = argbVal;
+                    }
+                    pos += step;
+                    ++cpIdx;
+                }
+                if (inRun && runArgb != 0xFFFFFFFF && pos > runStart) {
+                    sp.setSpan(new ForegroundColorSpan(runArgb), runStart, pos,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                styledText = sp;
+            }
+
             final int layoutW = Math.max(8, Math.min(maxW, 2048));
             final Layout.Alignment al = (horizAlign == 0)
                     ? Layout.Alignment.ALIGN_NORMAL
@@ -721,7 +785,8 @@ public final class LaunchActivity extends Activity implements SurfaceHolder.Call
             StaticLayout layout = null;
             for (int attempt = 0; attempt < 6; ++attempt) {
                 paint.setTextSize(curPx);
-                layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint, layoutW)
+                layout = StaticLayout.Builder.obtain(
+                                styledText, 0, styledText.length(), paint, layoutW)
                         .setAlignment(al)
                         .setIncludePad(false)
                         .build();
@@ -758,17 +823,36 @@ public final class LaunchActivity extends Activity implements SurfaceHolder.Call
             final int[] argb = new int[tw * th];
             bmp.getPixels(argb, 0, tw, 0, 0, tw, th);
             final byte[] rgba = new byte[tw * th * 4];
-            for (int i = 0; i < argb.length; ++i) {
-                final int a = (argb[i] >>> 24) & 0xFF;
-                final int o = i * 4;
-                rgba[o] = (byte) 0xFF;
-                rgba[o + 1] = (byte) 0xFF;
-                rgba[o + 2] = (byte) 0xFF;
-                rgba[o + 3] = (byte) a;
+            if (useRgba) {
+                for (int i = 0; i < argb.length; ++i) {
+                    final int px = argb[i];
+                    final int a = (px >>> 24) & 0xFF;
+                    final int o = i * 4;
+                    if (a == 0) {
+                        rgba[o] = (byte) 0xFF;
+                        rgba[o + 1] = (byte) 0xFF;
+                        rgba[o + 2] = (byte) 0xFF;
+                        rgba[o + 3] = 0;
+                    } else {
+                        rgba[o] = (byte) ((px >>> 16) & 0xFF);
+                        rgba[o + 1] = (byte) ((px >>> 8) & 0xFF);
+                        rgba[o + 2] = (byte) (px & 0xFF);
+                        rgba[o + 3] = (byte) a;
+                    }
+                }
+            } else {
+                for (int i = 0; i < argb.length; ++i) {
+                    final int a = (argb[i] >>> 24) & 0xFF;
+                    final int o = i * 4;
+                    rgba[o] = (byte) 0xFF;
+                    rgba[o + 1] = (byte) 0xFF;
+                    rgba[o + 2] = (byte) 0xFF;
+                    rgba[o + 3] = (byte) a;
+                }
             }
             return rgba;
         } catch (Throwable t) {
-            Log.w(TAG, "rasterizeTextRgba failed", t);
+            Log.w(TAG, "rasterizeTextRgbaStyled failed", t);
             return null;
         } finally {
             if (bmp != null) {

@@ -270,10 +270,20 @@ Vec2 PlayerFrameRenderer::measure_text(const std::string& raw_text, float px_siz
 
 const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     RenderBackend& backend, const std::string& raw_text, float px_size, uint32_t max_w,
-    uint32_t max_h, int32_t horiz_align, const NativeAssetObject* font_nat) {
+    uint32_t max_h, int32_t horiz_align, const NativeAssetObject* font_nat, const Color* base_rgb,
+    bool* out_baked_rgb, Color* out_uniform_rgb) {
+    if (out_baked_rgb) *out_baked_rgb = false;
     const RichTextAlpha rta = parse_rich_text_alpha(raw_text);
     const std::string& clean = rta.clean;
     if (clean.empty()) return nullptr;
+    if (rta.uniform_color && out_uniform_rgb) {
+        *out_uniform_rgb = Color{
+            static_cast<float>(rta.uniform_r) / 255.0f,
+            static_cast<float>(rta.uniform_g) / 255.0f,
+            static_cast<float>(rta.uniform_b) / 255.0f,
+            1.0f,
+        };
+    }
     const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
     const std::string norm_font = normalize_font_key(font_name);
     const bool has_ttf = !norm_font.empty() && text_ops_.has_embedded_font &&
@@ -283,32 +293,81 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
         static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
     const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
     const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
+
+    const bool want_mixed_rgb =
+        rta.has_color && !rta.uniform_color && base_rgb != nullptr &&
+        (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_rgba));
+    const bool use_alpha =
+        rta.has_alpha &&
+        (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_alpha) ||
+         (want_mixed_rgb && static_cast<bool>(text_ops_.rasterize_rgba)));
+
+    std::vector<uint8_t> q_alpha;
     std::string alpha_key;
-    const bool use_alpha = rta.has_alpha && (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_alpha));
     if (use_alpha) {
-        // Quantize per-codepoint alpha into 16 levels and RLE-encode so smooth typewriter fades
-        // reuse cached textures across small opacity steps.
-        alpha_key = "|a:";
+        alpha_key = quantize_and_encode_alpha_key(rta.char_alpha, q_alpha);
+    }
+
+    std::vector<uint8_t> char_rgb;
+    std::vector<uint8_t> char_rgba;
+    std::string color_key;
+    if (want_mixed_rgb) {
+        const auto to_u8 = [](float v) noexcept -> uint8_t {
+            return static_cast<uint8_t>(std::clamp(std::round(v * 255.0f), 0.0f, 255.0f));
+        };
+        const uint8_t br = to_u8(base_rgb->r);
+        const uint8_t bg = to_u8(base_rgb->g);
+        const uint8_t bb = to_u8(base_rgb->b);
+        const size_t n = rta.char_color.size();
+        char_rgb.resize(n * 3u);
+        char_rgba.resize(n * 4u);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& cc = rta.char_color[i];
+            const uint8_t r = cc.has_override ? cc.r : br;
+            const uint8_t g = cc.has_override ? cc.g : bg;
+            const uint8_t b = cc.has_override ? cc.b : bb;
+            const uint8_t a = use_alpha ? q_alpha[i] : 255u;
+            char_rgb[i * 3u + 0u] = r;
+            char_rgb[i * 3u + 1u] = g;
+            char_rgb[i * 3u + 2u] = b;
+            char_rgba[i * 4u + 0u] = r;
+            char_rgba[i * 4u + 1u] = g;
+            char_rgba[i * 4u + 2u] = b;
+            char_rgba[i * 4u + 3u] = a;
+        }
+        color_key = "|c:";
         static constexpr char kHex[] = "0123456789abcdef";
         size_t i = 0;
-        while (i < rta.char_alpha.size()) {
-            const uint8_t q = static_cast<uint8_t>(rta.char_alpha[i] >> 4u);
+        while (i < n) {
+            const uint8_t r = char_rgb[i * 3u + 0u];
+            const uint8_t g = char_rgb[i * 3u + 1u];
+            const uint8_t b = char_rgb[i * 3u + 2u];
             size_t j = i + 1u;
-            while (j < rta.char_alpha.size() && (rta.char_alpha[j] >> 4u) == q) ++j;
-            alpha_key.push_back(kHex[q]);
-            if (j - i > 1u) {
-                alpha_key.push_back('x');
-                alpha_key += std::to_string(j - i);
+            while (j < n && char_rgb[j * 3u + 0u] == r && char_rgb[j * 3u + 1u] == g &&
+                   char_rgb[j * 3u + 2u] == b) {
+                ++j;
             }
-            if (j < rta.char_alpha.size()) alpha_key.push_back(',');
+            color_key.push_back(kHex[r >> 4u]);
+            color_key.push_back(kHex[r & 0xFu]);
+            color_key.push_back(kHex[g >> 4u]);
+            color_key.push_back(kHex[g & 0xFu]);
+            color_key.push_back(kHex[b >> 4u]);
+            color_key.push_back(kHex[b & 0xFu]);
+            if (j - i > 1u) {
+                color_key.push_back('x');
+                color_key += std::to_string(j - i);
+            }
+            if (j < n) color_key.push_back(',');
             i = j;
         }
     }
+
     const std::string key = (sdf ? ("sdf:" + sdf->name) : ("pf:" + norm_font)) + ":" +
                             std::to_string(bucket_px) + ":" + std::to_string(horiz_align) + ":" +
                             std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" +
-                            clean + alpha_key;
+                            clean + alpha_key + color_key;
     if (auto it = text_textures_.find(key); it != text_textures_.end()) {
+        if (out_baked_rgb) *out_baked_rgb = want_mixed_rgb;
         return &it->second;
     }
     if (text_textures_.size() > 512u) {
@@ -321,14 +380,21 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     std::vector<uint8_t> pixels;
     uint32_t tw = 0, th = 0;
     bool ok = false;
+    bool baked_rgb = false;
     if (sdf) {
         ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
-                                  horiz_align, pixels, tw, th,
-                                  rta.has_alpha ? &rta.char_alpha : nullptr);
+                                  horiz_align, pixels, tw, th, use_alpha ? &q_alpha : nullptr,
+                                  want_mixed_rgb ? &char_rgb : nullptr);
+        if (ok && want_mixed_rgb) baked_rgb = true;
     }
-    if (!ok && rta.has_alpha && text_ops_.rasterize_alpha) {
-        ok = text_ops_.rasterize_alpha(clean, rta.char_alpha, static_cast<float>(bucket_px),
-                                       bucket_w, bucket_h, horiz_align, font_name, pixels, tw, th);
+    if (!ok && want_mixed_rgb && text_ops_.rasterize_rgba) {
+        ok = text_ops_.rasterize_rgba(clean, char_rgba, static_cast<float>(bucket_px), bucket_w,
+                                      bucket_h, horiz_align, font_name, pixels, tw, th);
+        if (ok) baked_rgb = true;
+    }
+    if (!ok && use_alpha && text_ops_.rasterize_alpha) {
+        ok = text_ops_.rasterize_alpha(clean, q_alpha, static_cast<float>(bucket_px), bucket_w,
+                                       bucket_h, horiz_align, font_name, pixels, tw, th);
     }
     if (!ok && text_ops_.rasterize) {
         ok = text_ops_.rasterize(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
@@ -338,6 +404,7 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     auto th_r = backend.create_texture_rgba8(tw, th, pixels);
     if (!th_r) return nullptr;
     auto [it, _] = text_textures_.emplace(key, TextTextureEntry{th_r.value(), tw, th});
+    if (out_baked_rgb) *out_baked_rgb = baked_rgb;
     return &it->second;
 }
 
@@ -1713,11 +1780,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             allow_overflow_v ? std::max(rect.height, px * 2.5f) : rect.height;
                         const UiTextAlign align = map_text_alignment_full(live_al, is_tmp);
                         const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
+                        bool baked_rgb = false;
+                        Color uniform_rgb{-1.0f, -1.0f, -1.0f, 1.0f};
                         if (const auto* te = get_or_create_text_tex(
                                 backend, live, px,
                                 static_cast<uint32_t>(std::clamp(box_w, 32.0f, 2048.0f)),
                                 static_cast<uint32_t>(std::clamp(box_h, 24.0f, 1024.0f)),
-                                align.horiz, font_nat)) {
+                                align.horiz, font_nat, &live_txt_col, &baked_rgb, &uniform_rgb)) {
+                            Color main_txt_col = draw_txt_col;
+                            if (baked_rgb) {
+                                main_txt_col.r = cr_color.r;
+                                main_txt_col.g = cr_color.g;
+                                main_txt_col.b = cr_color.b;
+                            } else if (uniform_rgb.r >= 0.0f) {
+                                main_txt_col.r = uniform_rgb.r * cr_color.r;
+                                main_txt_col.g = uniform_rgb.g * cr_color.g;
+                                main_txt_col.b = uniform_rgb.b * cr_color.b;
+                            }
                             float tw = static_cast<float>(te->width);
                             float th = static_cast<float>(te->height);
                             float fit_s = 1.0f;
@@ -1775,7 +1854,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             }
                             ui_quads.push_back(UiQuadItem{te->handle, Rect{tx, ty, tw, th},
                                                           Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                                                          draw_txt_col, eff_alpha, eff_rot});
+                                                          main_txt_col, eff_alpha, eff_rot});
                             ++stats.ui_texts;
                         }
                     }

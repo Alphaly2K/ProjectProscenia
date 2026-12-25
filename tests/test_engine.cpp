@@ -2,12 +2,14 @@
 
 #include "mock_script_backend.h"
 #include "proscenia/assets/asset_database.hpp"
+#include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/scene_loader.hpp"
 #include "proscenia/engine/tmp_sdf_font.hpp"
 #include "proscenia/engine/ui_layout.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
+#include "proscenia/render/render_backend.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -531,12 +533,54 @@ void register_engine_tests() {
             "<color=#6e6e6e><alpha=#ff>H<alpha=#80>i<alpha=#00>a<br/><color=#ffffff80>中</color>");
         PROSCENIA_EXPECT(rta.clean == "Hia\n中");
         PROSCENIA_EXPECT(rta.has_alpha);
-        PROSCENIA_EXPECT(rta.char_alpha.size() == 5u);
+        PROSCENIA_EXPECT(rta.has_color && !rta.uniform_color);
+        PROSCENIA_EXPECT(rta.char_alpha.size() == 5u && rta.char_color.size() == 5u);
         PROSCENIA_EXPECT(rta.char_alpha[0] == 255u && rta.char_alpha[1] == 128u &&
                          rta.char_alpha[2] == 0u && rta.char_alpha[3] == 0u &&
                          rta.char_alpha[4] == 128u);
+        PROSCENIA_EXPECT(rta.char_color[0].has_override == 1u && rta.char_color[0].r == 0x6eu &&
+                         rta.char_color[0].g == 0x6eu && rta.char_color[0].b == 0x6eu);
+        PROSCENIA_EXPECT(rta.char_color[4].has_override == 1u && rta.char_color[4].r == 0xffu &&
+                         rta.char_color[4].g == 0xffu && rta.char_color[4].b == 0xffu);
+
+        const auto rta_uniform =
+            proscenia::parse_rich_text_alpha("<color=#6e6e6e><alpha=#ff>Hi <alpha=#40>all</color>");
+        PROSCENIA_EXPECT(rta_uniform.clean == "Hi all");
+        PROSCENIA_EXPECT(rta_uniform.has_alpha && rta_uniform.has_color &&
+                         rta_uniform.uniform_color);
+        PROSCENIA_EXPECT(rta_uniform.uniform_r == 0x6eu && rta_uniform.uniform_g == 0x6eu &&
+                         rta_uniform.uniform_b == 0x6eu);
+
+        const auto rta_nested = proscenia::parse_rich_text_alpha(
+            "A<color=red>B<#00ff0080>C<alpha=#40>D</alpha>E</color>F</color>G");
+        PROSCENIA_EXPECT(rta_nested.clean == "ABCDEFG");
+        PROSCENIA_EXPECT(rta_nested.has_color && !rta_nested.uniform_color && rta_nested.has_alpha);
+        PROSCENIA_EXPECT(rta_nested.char_color[0].has_override == 0u);
+        PROSCENIA_EXPECT(rta_nested.char_color[1].has_override == 1u &&
+                         rta_nested.char_color[1].r == 255u && rta_nested.char_color[1].g == 0u);
+        PROSCENIA_EXPECT(rta_nested.char_color[2].g == 255u && rta_nested.char_alpha[2] == 128u);
+        PROSCENIA_EXPECT(rta_nested.char_color[3].g == 255u && rta_nested.char_alpha[3] == 64u);
+        // </alpha> restores enclosing <#00ff0080> alpha (128).
+        PROSCENIA_EXPECT(rta_nested.char_color[4].g == 255u && rta_nested.char_alpha[4] == 128u);
+        // Inner </color> restores <color=red> (255,0,0) and its alpha (255).
+        PROSCENIA_EXPECT(rta_nested.char_color[5].r == 255u && rta_nested.char_color[5].g == 0u &&
+                         rta_nested.char_alpha[5] == 255u);
+        PROSCENIA_EXPECT(rta_nested.char_color[6].has_override == 0u &&
+                         rta_nested.char_alpha[6] == 255u);
+
+        std::vector<uint8_t> qa_zero, qa_one, qa_hi, qa_full;
+        const std::string k_zero = proscenia::quantize_and_encode_alpha_key({0u, 128u, 255u}, qa_zero);
+        const std::string k_one = proscenia::quantize_and_encode_alpha_key({1u, 128u, 255u}, qa_one);
+        const std::string k_hi = proscenia::quantize_and_encode_alpha_key({0u, 128u, 254u}, qa_hi);
+        const std::string k_full = proscenia::quantize_and_encode_alpha_key({255u, 255u}, qa_full);
+        PROSCENIA_EXPECT(k_zero != k_one && k_zero != k_hi);
+        PROSCENIA_EXPECT(qa_zero[0] == 0u && qa_zero[1] == 128u && qa_zero[2] == 255u);
+        PROSCENIA_EXPECT(qa_one[0] > 0u && qa_hi[2] < 255u);
+        PROSCENIA_EXPECT(k_full == "|a:gx2");
+
         const auto rta_opaque = proscenia::parse_rich_text_alpha("<alpha=#ff>Plain");
-        PROSCENIA_EXPECT(rta_opaque.clean == "Plain" && !rta_opaque.has_alpha);
+        PROSCENIA_EXPECT(rta_opaque.clean == "Plain" && !rta_opaque.has_alpha &&
+                         !rta_opaque.has_color);
         PROSCENIA_EXPECT(proscenia::normalize_font_key("Noto Sans-JP_Regular SDF") ==
                          "notosansjpregular");
 
@@ -791,5 +835,129 @@ void register_engine_tests() {
             if (rgba[i] > 200u) ++opaque_px;
         }
         PROSCENIA_EXPECT(opaque_px > 20u);
+
+        // Verify per-codepoint alpha and RGB styling in TmpSdfFont::rasterize_rgba8.
+        font.char_to_glyph.emplace(U'B', 1u);
+        std::vector<uint8_t> rgba_styled;
+        uint32_t sw = 0, sh = 0;
+        const std::vector<uint8_t> alphas_hide{255u, 0u};
+        const std::vector<uint8_t> rgbs{255u, 0u, 0u, 0u, 255u, 0u};
+        PROSCENIA_EXPECT(font.rasterize_rgba8("AB", 32.0f, 128u, 128u, 0, rgba_styled, sw, sh,
+                                              &alphas_hide, &rgbs));
+        PROSCENIA_EXPECT(sw >= 40u && sh > 0u);
+        uint32_t left_red = 0, right_vis = 0;
+        for (uint32_t y = 0; y < sh; ++y) {
+            for (uint32_t x = 0; x < sw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * sw + x) * 4u;
+                if (x < 24u && rgba_styled[o + 3u] > 200u && rgba_styled[o + 0u] == 255u &&
+                    rgba_styled[o + 1u] == 0u) {
+                    ++left_red;
+                }
+                if (x >= 26u && rgba_styled[o + 3u] > 10u) {
+                    ++right_vis;
+                }
+            }
+        }
+        PROSCENIA_EXPECT(left_red > 20u);
+        PROSCENIA_EXPECT(right_vis == 0u);
+
+        const std::vector<uint8_t> alphas_half{255u, 128u};
+        PROSCENIA_EXPECT(font.rasterize_rgba8("AB", 32.0f, 128u, 128u, 0, rgba_styled, sw, sh,
+                                              &alphas_half, &rgbs));
+        uint32_t right_green_half = 0;
+        for (uint32_t y = 0; y < sh; ++y) {
+            for (uint32_t x = 26u; x < sw; ++x) {
+                const size_t o = (static_cast<size_t>(y) * sw + x) * 4u;
+                const uint8_t a = rgba_styled[o + 3u];
+                if (a >= 100u && a <= 140u && rgba_styled[o + 0u] == 0u &&
+                    rgba_styled[o + 1u] == 255u && rgba_styled[o + 2u] == 0u) {
+                    ++right_green_half;
+                }
+            }
+        }
+        PROSCENIA_EXPECT(right_green_half > 20u);
+    });
+
+    proscenia::test::register_test("engine.player_frame_renderer_rich_text_color_and_alpha", [] {
+        proscenia::AssetDatabase assets{""};
+        proscenia::UnityObjectBridge bridge;
+        proscenia::NullRenderBackend backend;
+
+        int plain_calls = 0;
+        int alpha_calls = 0;
+        int rgba_calls = 0;
+        std::vector<uint8_t> last_alpha;
+        std::vector<uint8_t> last_rgba;
+
+        proscenia::TextRasterizerOps ops{};
+        ops.rasterize = [&](std::string_view, float, uint32_t, uint32_t, int32_t, std::string_view,
+                            std::vector<uint8_t>& out, uint32_t& ow, uint32_t& oh) -> bool {
+            ++plain_calls;
+            ow = 8u;
+            oh = 8u;
+            out.assign(8u * 8u * 4u, 255u);
+            return true;
+        };
+        ops.rasterize_alpha = [&](std::string_view, const std::vector<uint8_t>& ca, float, uint32_t,
+                                  uint32_t, int32_t, std::string_view, std::vector<uint8_t>& out,
+                                  uint32_t& ow, uint32_t& oh) -> bool {
+            ++alpha_calls;
+            last_alpha = ca;
+            ow = 8u;
+            oh = 8u;
+            out.assign(8u * 8u * 4u, 255u);
+            return true;
+        };
+        ops.rasterize_rgba = [&](std::string_view, const std::vector<uint8_t>& cr, float, uint32_t,
+                                 uint32_t, int32_t, std::string_view, std::vector<uint8_t>& out,
+                                 uint32_t& ow, uint32_t& oh) -> bool {
+            ++rgba_calls;
+            last_rgba = cr;
+            ow = 8u;
+            oh = 8u;
+            out.assign(8u * 8u * 4u, 255u);
+            return true;
+        };
+
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, {}, std::move(ops));
+        const proscenia::Color base{0.2f, 0.4f, 0.6f, 1.0f};
+
+        // Uniform <color=#6e6e6e> keeps monochrome texture (baked_rgb=false) and sets uniform_rgb.
+        bool baked = true;
+        proscenia::Color uniform{-1.0f, -1.0f, -1.0f, 1.0f};
+        const auto* t1 = renderer.get_or_create_text_tex(
+            backend, "<color=#6e6e6e>Hello</color>", 24.0f, 200u, 60u, 0, nullptr, &base, &baked,
+            &uniform);
+        PROSCENIA_EXPECT(t1 != nullptr && !baked && plain_calls == 1 && rgba_calls == 0);
+        PROSCENIA_EXPECT_NEAR(uniform.r, 0x6e / 255.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(uniform.g, 0x6e / 255.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(uniform.b, 0x6e / 255.0f, 1e-4f);
+
+        // Alpha=0 and Alpha=1 must NOT collide in cache.
+        const auto* t_a0 = renderer.get_or_create_text_tex(
+            backend, "<alpha=#ff>A<alpha=#00>B", 24.0f, 200u, 60u, 0, nullptr, &base, &baked,
+            &uniform);
+        PROSCENIA_EXPECT(t_a0 != nullptr && alpha_calls == 1 && last_alpha.size() == 2u &&
+                         last_alpha[1] == 0u);
+        const auto* t_a1 = renderer.get_or_create_text_tex(
+            backend, "<alpha=#ff>A<alpha=#01>B", 24.0f, 200u, 60u, 0, nullptr, &base, &baked,
+            &uniform);
+        PROSCENIA_EXPECT(t_a1 != nullptr && t_a1 != t_a0 && alpha_calls == 2 &&
+                         last_alpha[1] > 0u);
+
+        // Mixed inline colors invoke rasterize_rgba with base RGB on untagged chars and tag RGB on tagged chars.
+        uniform = proscenia::Color{-1.0f, -1.0f, -1.0f, 1.0f};
+        const auto* t_mix = renderer.get_or_create_text_tex(
+            backend, "A<color=#ff0000>B</color>", 24.0f, 200u, 60u, 0, nullptr, &base, &baked,
+            &uniform);
+        PROSCENIA_EXPECT(t_mix != nullptr && baked && uniform.r < 0.0f && rgba_calls == 1);
+        PROSCENIA_EXPECT(last_rgba.size() == 8u);
+        // 'A' gets base RGB (51, 102, 153, 255); 'B' gets red (255, 0, 0, 255).
+        PROSCENIA_EXPECT(last_rgba[0] == 51u && last_rgba[1] == 102u && last_rgba[2] == 153u &&
+                         last_rgba[3] == 255u);
+        PROSCENIA_EXPECT(last_rgba[4] == 255u && last_rgba[5] == 0u && last_rgba[6] == 0u &&
+                         last_rgba[7] == 255u);
+
+        renderer.destroy_gpu_resources(backend);
     });
 }

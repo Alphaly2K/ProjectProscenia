@@ -76,6 +76,7 @@ jclass g_activity_cls = nullptr;
 jmethodID g_decode_mid = nullptr;
 jmethodID g_register_font_mid = nullptr;
 jmethodID g_raster_text_mid = nullptr;
+jmethodID g_raster_text_styled_mid = nullptr;
 
 bool register_embedded_font_android(const std::string& key, const std::vector<uint8_t>& bytes,
                                     const std::string& cache_dir) {
@@ -115,9 +116,13 @@ bool register_embedded_font_android(const std::string& key, const std::vector<ui
 
 bool rasterize_text_android(const std::string& text, float px_size, uint32_t max_w, uint32_t max_h,
                             int32_t horiz_align, const std::string& font_key, uint32_t& out_w,
-                            uint32_t& out_h, std::vector<uint8_t>& out_rgba) {
+                            uint32_t& out_h, std::vector<uint8_t>& out_rgba,
+                            const std::vector<uint8_t>* char_alpha = nullptr,
+                            const std::vector<uint8_t>* char_rgba = nullptr) {
+    const bool want_styled =
+        (char_alpha && !char_alpha->empty()) || (char_rgba && !char_rgba->empty());
     if (text.empty() || max_w == 0u || max_h == 0u || !g_jvm || !g_activity_cls ||
-        !g_raster_text_mid) {
+        (!g_raster_text_mid && !g_raster_text_styled_mid)) {
         return false;
     }
     JNIEnv* env = nullptr;
@@ -133,11 +138,35 @@ bool rasterize_text_android(const std::string& text, float px_size, uint32_t max
     jstring jtext = env->NewStringUTF(text.c_str());
     jstring jfont = font_key.empty() ? nullptr : env->NewStringUTF(font_key.c_str());
     jintArray jdims = env->NewIntArray(2);
+    jbyteArray jalpha = nullptr;
+    jbyteArray jrgba_in = nullptr;
     if (jtext && jdims) {
-        auto* jrgba = static_cast<jbyteArray>(env->CallStaticObjectMethod(
-            g_activity_cls, g_raster_text_mid, jtext, static_cast<jfloat>(px_size),
-            static_cast<jint>(max_w), static_cast<jint>(max_h), static_cast<jint>(horiz_align),
-            jfont, jdims));
+        jbyteArray jrgba = nullptr;
+        if (want_styled && g_raster_text_styled_mid) {
+            if (char_alpha && !char_alpha->empty()) {
+                jalpha = env->NewByteArray(static_cast<jsize>(char_alpha->size()));
+                if (jalpha) {
+                    env->SetByteArrayRegion(jalpha, 0, static_cast<jsize>(char_alpha->size()),
+                                            reinterpret_cast<const jbyte*>(char_alpha->data()));
+                }
+            }
+            if (char_rgba && !char_rgba->empty()) {
+                jrgba_in = env->NewByteArray(static_cast<jsize>(char_rgba->size()));
+                if (jrgba_in) {
+                    env->SetByteArrayRegion(jrgba_in, 0, static_cast<jsize>(char_rgba->size()),
+                                            reinterpret_cast<const jbyte*>(char_rgba->data()));
+                }
+            }
+            jrgba = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                g_activity_cls, g_raster_text_styled_mid, jtext, static_cast<jfloat>(px_size),
+                static_cast<jint>(max_w), static_cast<jint>(max_h),
+                static_cast<jint>(horiz_align), jfont, jalpha, jrgba_in, jdims));
+        } else if (g_raster_text_mid) {
+            jrgba = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                g_activity_cls, g_raster_text_mid, jtext, static_cast<jfloat>(px_size),
+                static_cast<jint>(max_w), static_cast<jint>(max_h),
+                static_cast<jint>(horiz_align), jfont, jdims));
+        }
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
         } else if (jrgba) {
@@ -158,6 +187,8 @@ bool rasterize_text_android(const std::string& text, float px_size, uint32_t max
             env->DeleteLocalRef(jrgba);
         }
     }
+    if (jrgba_in) env->DeleteLocalRef(jrgba_in);
+    if (jalpha) env->DeleteLocalRef(jalpha);
     if (jdims) env->DeleteLocalRef(jdims);
     if (jfont) env->DeleteLocalRef(jfont);
     if (jtext) env->DeleteLocalRef(jtext);
@@ -1513,6 +1544,26 @@ void NativePlatformHost::run_loop() {
             return rasterize_text_android(std::string(clean_utf8), px_size, max_w, max_h,
                                           horiz_align, fk, out_w, out_h, out_rgba);
         };
+        tops.rasterize_alpha = [&](std::string_view clean_utf8,
+                                   const std::vector<uint8_t>& char_alpha, float px_size,
+                                   uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                                   std::string_view font_name, std::vector<uint8_t>& out_rgba,
+                                   uint32_t& out_w, uint32_t& out_h) -> bool {
+            const std::string fk = proscenia::normalize_font_key(font_name);
+            return rasterize_text_android(std::string(clean_utf8), px_size, max_w, max_h,
+                                          horiz_align, fk, out_w, out_h, out_rgba, &char_alpha,
+                                          nullptr);
+        };
+        tops.rasterize_rgba = [&](std::string_view clean_utf8,
+                                  const std::vector<uint8_t>& char_rgba, float px_size,
+                                  uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                                  std::string_view font_name, std::vector<uint8_t>& out_rgba,
+                                  uint32_t& out_w, uint32_t& out_h) -> bool {
+            const std::string fk = proscenia::normalize_font_key(font_name);
+            return rasterize_text_android(std::string(clean_utf8), px_size, max_w, max_h,
+                                          horiz_align, fk, out_w, out_h, out_rgba, nullptr,
+                                          &char_rgba);
+        };
         frame_renderer = std::make_unique<proscenia::PlayerFrameRenderer>(
             *assets, *obj_bridge, rcfg, std::move(tops));
 #if defined(PROSCENIA_HAS_GLES)
@@ -2104,6 +2155,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
                 g_raster_text_mid = nullptr;
+            }
+            g_raster_text_styled_mid = env->GetStaticMethodID(
+                g_activity_cls, "rasterizeTextRgbaStyled",
+                "(Ljava/lang/String;FIIILjava/lang/String;[B[B[I)[B");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                g_raster_text_styled_mid = nullptr;
             }
             env->DeleteLocalRef(local_cls);
         }

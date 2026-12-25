@@ -1498,9 +1498,9 @@ void register_script_abi_tests() {
         }
 
         // Verify UnityObjectBridge::read_live_ui_text honors TMP maxVisibleCharacters
-        // with UTF-8 codepoint counting and rich-text <...> tag skipping.
+        // with UTF-8 codepoint counting, rich-text <...> tag skipping, and long >512 char strings.
         {
-            static const std::u16string s_text = u"<color=#fff>你好世界</color>";
+            static std::u16string s_text = u"<color=#fff>你好世界</color>";
             static constexpr proscenia_vm_object_t kTxtObj = 77701;
             static constexpr proscenia_vm_object_t kStrObj = 77702;
             static constexpr proscenia_vm_class_t kTxtCls = 77711;
@@ -1622,6 +1622,19 @@ void register_script_abi_tests() {
 
             s_has_mvc_getter = false;
             PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) == kFull);
+
+            // Long per-character TMP typewriter string (> 800 UTF-16 code units) must not truncate at 512.
+            std::u16string long_u16;
+            std::string long_expected;
+            for (int idx = 0; idx < 70; ++idx) {
+                long_u16 += u"<alpha=#ff>X";
+                long_expected += "<alpha=#ff>X";
+            }
+            s_text = long_u16;
+            s_has_mvc_field = false;
+            s_has_mvc_getter = false;
+            PROSCENIA_EXPECT(long_expected.size() == 840u);
+            PROSCENIA_EXPECT(bridge.read_live_ui_text(host, txt_comp) == long_expected);
         }
 
         bridge.release_all(host);

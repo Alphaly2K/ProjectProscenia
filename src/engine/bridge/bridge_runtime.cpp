@@ -2189,7 +2189,9 @@ std::string UnityObjectBridge::read_live_ui_text(proscenia_script_host_t* host,
         return comp.ui_text;
     }
     if (tv.as.obj == PROSCENIA_VM_HANDLE_NULL) return {};
-    std::string text = read_managed_string_utf8(host, tv.as.obj, 512u);
+    // Allow up to 4096 UTF-16 code units so TMP typewriter strings with per-character
+    // <alpha=#XX> or <color=#RRGGBBAA> tags are not truncated mid-line.
+    std::string text = read_managed_string_utf8(host, tv.as.obj, 4096u);
     if (text.empty()) return text;
 
     // Respect TextMeshPro TMP_Text.maxVisibleCharacters (default 99999) for typewriter reveals.

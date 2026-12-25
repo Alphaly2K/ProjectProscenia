@@ -70,16 +70,134 @@ bool parse_hex_byte(std::string_view s, uint8_t& out) noexcept {
     return false;
 }
 
+bool parse_hex_color(std::string_view hex, uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a,
+                     bool& has_a) noexcept {
+    has_a = false;
+    a = 255u;
+    if (hex.size() == 3u || hex.size() == 4u) {
+        if (!parse_hex_byte(hex.substr(0u, 1u), r) || !parse_hex_byte(hex.substr(1u, 1u), g) ||
+            !parse_hex_byte(hex.substr(2u, 1u), b)) {
+            return false;
+        }
+        if (hex.size() == 4u) {
+            if (!parse_hex_byte(hex.substr(3u, 1u), a)) return false;
+            has_a = true;
+        }
+        return true;
+    }
+    if (hex.size() == 6u || hex.size() == 8u) {
+        if (!parse_hex_byte(hex.substr(0u, 2u), r) || !parse_hex_byte(hex.substr(2u, 2u), g) ||
+            !parse_hex_byte(hex.substr(4u, 2u), b)) {
+            return false;
+        }
+        if (hex.size() == 8u) {
+            if (!parse_hex_byte(hex.substr(6u, 2u), a)) return false;
+            has_a = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parse_named_color(std::string_view name, uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+    // Standard Unity UGUI / TextMeshPro rich-text named colors (public Unity docs).
+    struct NamedRgb {
+        std::string_view name;
+        uint8_t r, g, b;
+    };
+    static constexpr std::array<NamedRgb, 23> kNamed{{
+        {"aqua", 0u, 255u, 255u},
+        {"black", 0u, 0u, 0u},
+        {"blue", 0u, 0u, 255u},
+        {"brown", 165u, 42u, 42u},
+        {"cyan", 0u, 255u, 255u},
+        {"darkblue", 0u, 0u, 160u},
+        {"fuchsia", 255u, 0u, 255u},
+        {"gray", 128u, 128u, 128u},
+        {"green", 0u, 128u, 0u},
+        {"grey", 128u, 128u, 128u},
+        {"lightblue", 173u, 216u, 230u},
+        {"lime", 0u, 255u, 0u},
+        {"magenta", 255u, 0u, 255u},
+        {"maroon", 128u, 0u, 0u},
+        {"navy", 0u, 0u, 128u},
+        {"olive", 128u, 128u, 0u},
+        {"orange", 255u, 165u, 0u},
+        {"purple", 128u, 0u, 128u},
+        {"red", 255u, 0u, 0u},
+        {"silver", 192u, 192u, 192u},
+        {"teal", 0u, 128u, 128u},
+        {"white", 255u, 255u, 255u},
+        {"yellow", 255u, 255u, 0u},
+    }};
+    for (const auto& e : kNamed) {
+        if (e.name == name) {
+            r = e.r;
+            g = e.g;
+            b = e.b;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string_view trim_ascii_and_quotes(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1u);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1u);
+    if (s.size() >= 2u && ((s.front() == '"' && s.back() == '"') ||
+                           (s.front() == '\'' && s.back() == '\''))) {
+        s.remove_prefix(1u);
+        s.remove_suffix(1u);
+    }
+    return s;
+}
+
 } // namespace
 
 RichTextAlpha parse_rich_text_alpha(std::string_view in) {
     RichTextAlpha res{};
     res.clean.reserve(in.size());
     res.char_alpha.reserve(in.size());
+    res.char_color.reserve(in.size());
+
+    struct ColorStackEntry {
+        uint8_t r = 255u;
+        uint8_t g = 255u;
+        uint8_t b = 255u;
+        bool has_alpha = false;
+        uint8_t alpha = 255u;
+        uint8_t prev_alpha = 255u;
+        bool prev_explicit_alpha = false;
+    };
+    std::vector<ColorStackEntry> color_stack;
     uint8_t cur_alpha = 255u;
-    bool color_touched_alpha = false;
+    bool explicit_alpha = false;
     bool in_tag = false;
     std::string tag;
+
+    auto current_color = [&]() -> RichTextColor {
+        if (color_stack.empty()) return RichTextColor{};
+        const auto& top = color_stack.back();
+        return RichTextColor{top.r, top.g, top.b, 1u};
+    };
+
+    auto push_color = [&](uint8_t r, uint8_t g, uint8_t b, bool has_a, uint8_t a) {
+        ColorStackEntry entry{};
+        entry.r = r;
+        entry.g = g;
+        entry.b = b;
+        entry.has_alpha = has_a;
+        entry.alpha = a;
+        entry.prev_alpha = cur_alpha;
+        entry.prev_explicit_alpha = explicit_alpha;
+        color_stack.push_back(entry);
+        if (has_a) {
+            cur_alpha = a;
+            explicit_alpha = false;
+        } else if (!explicit_alpha) {
+            cur_alpha = 255u;
+        }
+    };
 
     size_t i = 0;
     while (i < in.size()) {
@@ -93,34 +211,52 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
         if (ch == '>' && in_tag) {
             in_tag = false;
             const std::string low = to_lower_ascii(tag);
-            const std::string_view tv(low);
+            const std::string_view tv = trim_ascii_and_quotes(low);
             if (tv == "br" || tv == "br/" || tv == "br /") {
                 res.clean.push_back('\n');
                 res.char_alpha.push_back(cur_alpha);
+                res.char_color.push_back(current_color());
             } else if (tv == "/alpha") {
-                cur_alpha = 255u;
-            } else if (tv.starts_with("alpha=#")) {
+                explicit_alpha = false;
+                if (!color_stack.empty() && color_stack.back().has_alpha) {
+                    cur_alpha = color_stack.back().alpha;
+                } else {
+                    cur_alpha = 255u;
+                }
+            } else if (tv.starts_with("alpha=")) {
+                std::string_view av = trim_ascii_and_quotes(tv.substr(6u));
+                if (!av.empty() && av.front() == '#') av.remove_prefix(1u);
                 uint8_t parsed = 255u;
-                if (parse_hex_byte(tv.substr(7u), parsed)) {
+                if (parse_hex_byte(av, parsed)) {
                     cur_alpha = parsed;
+                    explicit_alpha = true;
                 }
             } else if (tv == "/color") {
-                if (color_touched_alpha) {
-                    cur_alpha = 255u;
-                    color_touched_alpha = false;
+                if (!color_stack.empty()) {
+                    const auto popped = color_stack.back();
+                    color_stack.pop_back();
+                    if (!explicit_alpha) {
+                        cur_alpha = popped.prev_alpha;
+                        explicit_alpha = popped.prev_explicit_alpha;
+                    }
                 }
-            } else if (tv.starts_with("color=#")) {
-                const std::string_view hex = tv.substr(7u);
-                uint8_t parsed = 255u;
-                if (hex.size() == 8u && parse_hex_byte(hex.substr(6u, 2u), parsed)) {
-                    cur_alpha = parsed;
-                    color_touched_alpha = true;
-                } else if (hex.size() == 4u && parse_hex_byte(hex.substr(3u, 1u), parsed)) {
-                    cur_alpha = parsed;
-                    color_touched_alpha = true;
-                } else if (color_touched_alpha) {
-                    cur_alpha = 255u;
-                    color_touched_alpha = false;
+            } else if (tv.starts_with("color=")) {
+                const std::string_view cv = trim_ascii_and_quotes(tv.substr(6u));
+                uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
+                bool has_a = false;
+                if (!cv.empty() && cv.front() == '#') {
+                    if (parse_hex_color(cv.substr(1u), r, g, b, a, has_a)) {
+                        push_color(r, g, b, has_a, a);
+                    }
+                } else if (parse_named_color(cv, r, g, b)) {
+                    push_color(r, g, b, false, 255u);
+                }
+            } else if (tv.size() >= 4u && tv.front() == '#') {
+                // TextMeshPro shorthand <#RGB>, <#RGBA>, <#RRGGBB>, <#RRGGBBAA>.
+                uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
+                bool has_a = false;
+                if (parse_hex_color(tv.substr(1u), r, g, b, a, has_a)) {
+                    push_color(r, g, b, has_a, a);
                 }
             }
             ++i;
@@ -139,7 +275,7 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
         if (ch != '\r') {
             res.clean.append(in.data() + i, len);
             res.char_alpha.push_back(cur_alpha);
-            if (cur_alpha < 255u) res.has_alpha = true;
+            res.char_color.push_back(current_color());
         }
         i += len;
     }
@@ -149,6 +285,7 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
             res.clean.back() == '\n')) {
         res.clean.pop_back();
         if (!res.char_alpha.empty()) res.char_alpha.pop_back();
+        if (!res.char_color.empty()) res.char_color.pop_back();
     }
     res.has_alpha = false;
     for (uint8_t a : res.char_alpha) {
@@ -157,7 +294,83 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
             break;
         }
     }
+
+    // Determine whether visible (non-whitespace) codepoints use inline <color> overrides,
+    // and whether a single uniform override covers the entire visible text.
+    bool saw_visible = false;
+    bool all_overridden = true;
+    bool same_override = true;
+    uint8_t first_r = 255u, first_g = 255u, first_b = 255u;
+    bool have_first = false;
+    size_t cp_idx = 0;
+    for (size_t pos = 0; pos < res.clean.size() && cp_idx < res.char_color.size(); ++cp_idx) {
+        const uint8_t b0 = static_cast<uint8_t>(res.clean[pos]);
+        size_t len = 1u;
+        if ((b0 & 0xE0u) == 0xC0u && pos + 1u < res.clean.size()) len = 2u;
+        else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < res.clean.size()) len = 3u;
+        else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < res.clean.size()) len = 4u;
+        const bool is_ws = (len == 1u && (res.clean[pos] == ' ' || res.clean[pos] == '\t' ||
+                                          res.clean[pos] == '\n' || res.clean[pos] == '\r'));
+        pos += len;
+        if (is_ws) continue;
+        saw_visible = true;
+        const auto& cc = res.char_color[cp_idx];
+        if (!cc.has_override) {
+            all_overridden = false;
+        } else {
+            res.has_color = true;
+            if (!have_first) {
+                first_r = cc.r;
+                first_g = cc.g;
+                first_b = cc.b;
+                have_first = true;
+            } else if (cc.r != first_r || cc.g != first_g || cc.b != first_b) {
+                same_override = false;
+            }
+        }
+    }
+    if (saw_visible && res.has_color && all_overridden && same_override) {
+        res.uniform_color = true;
+        res.uniform_r = first_r;
+        res.uniform_g = first_g;
+        res.uniform_b = first_b;
+    }
     return res;
+}
+
+std::string quantize_and_encode_alpha_key(const std::vector<uint8_t>& char_alpha,
+                                          std::vector<uint8_t>& out_quantized) {
+    out_quantized.resize(char_alpha.size());
+    std::string key = "|a:";
+    static constexpr char kBucketChars[] = "0123456789abcdefg";
+    auto to_bucket = [](uint8_t a) noexcept -> uint8_t {
+        if (a == 0u) return 0u;
+        if (a == 255u) return 16u;
+        return static_cast<uint8_t>(1u + ((static_cast<uint32_t>(a - 1u) * 14u + 126u) / 253u));
+    };
+    auto bucket_to_alpha = [](uint8_t q) noexcept -> uint8_t {
+        if (q == 0u) return 0u;
+        if (q >= 16u) return 255u;
+        return static_cast<uint8_t>((static_cast<uint32_t>(q) * 255u + 8u) / 16u);
+    };
+    size_t i = 0;
+    while (i < char_alpha.size()) {
+        const uint8_t q = to_bucket(char_alpha[i]);
+        const uint8_t qa = bucket_to_alpha(q);
+        size_t j = i;
+        while (j < char_alpha.size() && to_bucket(char_alpha[j]) == q) {
+            out_quantized[j] = qa;
+            ++j;
+        }
+        key.push_back(kBucketChars[q]);
+        if (j - i > 1u) {
+            key.push_back('x');
+            key += std::to_string(j - i);
+        }
+        if (j < char_alpha.size()) key.push_back(',');
+        i = j;
+    }
+    return key;
 }
 
 std::string normalize_font_key(std::string_view s) {

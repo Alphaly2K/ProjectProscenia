@@ -55,10 +55,11 @@ struct TmpSdfFont {
 
     // horiz_align matches UiTextAlign::horiz (0=Left, 1=Center, 2=Right, 3=Justified).
     // Optional `char_alpha` provides per-codepoint opacity (0..255) for TMP <alpha=#XX> fades.
+    // Optional `char_rgb` provides per-codepoint RGB (3 bytes per codepoint) for mixed <color> tags.
     bool rasterize_rgba8(std::string_view utf8, float px_size, uint32_t max_w, uint32_t max_h,
                          int32_t horiz_align, std::vector<uint8_t>& out_pixels, uint32_t& out_w,
-                         uint32_t& out_h,
-                         const std::vector<uint8_t>* char_alpha = nullptr) const;
+                         uint32_t& out_h, const std::vector<uint8_t>* char_alpha = nullptr,
+                         const std::vector<uint8_t>* char_rgb = nullptr) const;
 };
 
 // Loads a TMP_FontAsset (v1.1.x) static Alpha8 SDF atlas via SerializedFile + resS mmap/copy.
