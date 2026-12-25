@@ -390,6 +390,35 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
+### `wire` / `wire-dllhost` (optional external dynamic library, not vendored)
+
+- **Version / Commit**: `0.1.0` (`0ab97ef` + local `wire-dllhost` callback ABI extensions)
+- **Upstream URL**: `https://github.com/Alphaly2K/wire`
+- **SPDX License**: `LGPL-2.1-only`
+- **Integration Boundary**: Loaded **strictly dynamically at runtime** via `dlopen()` (`PROSCENIA_WIRE_DLLHOST_LIB` / `--wire-lib`) by `proscenia_backend_il2cpp_wire` and `proscenia_backend_leanclr`'s optional P/Invoke host. Zero `wire` source code or binaries are vendored or statically linked into `proscenia`; users remain free to replace `libwire_dllhost.{dylib,so}` with any ABI-compatible build per LGPL-2.1 §6.
+
+```text
+GNU LESSER GENERAL PUBLIC LICENSE
+Version 2.1, February 1999
+
+Copyright (C) 1991, 1999 Free Software Foundation, Inc.
+<https://fsf.org/>
+Everyone is permitted to copy and distribute verbatim copies
+of this license document, but changing it is not allowed.
+
+This library (wire / wire-dllhost) is free software; you can redistribute it
+and/or modify it under the terms of the GNU Lesser General Public License as
+published by the Free Software Foundation; version 2.1 of the License only.
+
+This library is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+details.
+
+Full license text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+(and LICENSE in the upstream wire repository).
+```
+
 ## Candidate Dependencies (Not Yet Integrated)
 
 | Component | Purpose | Expected License | Notes |
