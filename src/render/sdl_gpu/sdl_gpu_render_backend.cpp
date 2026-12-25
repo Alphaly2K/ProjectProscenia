@@ -62,8 +62,9 @@ struct DrawUniforms {
     float4 multiply_color;
     float4 screen_color;
     float2 viewport;
-    int flags; // bit0=has_mask, bit1=invert_mask, bit2=premultiplied_tex
+    int flags; // bit0=has_mask, bit1=invert_mask, bit2=premultiplied_tex, bit3=blur_1d, bit4=blur_2d
     int pad;
+    float4 blur_params; // xy = step in UV space, z = radius_px
 };
 
 fragment float4 fs_quad_ex(VertexOut in [[stage_in]],
@@ -72,7 +73,42 @@ fragment float4 fs_quad_ex(VertexOut in [[stage_in]],
                            sampler samp [[sampler(0)]],
                            sampler mask_samp [[sampler(1)]],
                            constant DrawUniforms& u [[buffer(0)]]) {
-    float4 c = tex.sample(samp, in.uv);
+    float4 c;
+    if ((u.flags & 8) != 0) {
+        // 13-tap separable Gaussian kernel (sigma ~= 2.4 taps; step = radius / 6 in UV space).
+        constexpr float w[7] = {
+            0.16670f, 0.15284f, 0.11777f, 0.07625f, 0.04148f, 0.01896f, 0.00728f
+        };
+        float2 step_uv = u.blur_params.xy;
+        float2 lo = float2(0.0005f);
+        float2 hi = float2(0.9995f);
+        float4 acc = tex.sample(samp, clamp(in.uv, lo, hi)) * w[0];
+        float wsum = w[0];
+        for (int i = 1; i <= 6; ++i) {
+            float2 off = step_uv * float(i);
+            acc += tex.sample(samp, clamp(in.uv + off, lo, hi)) * w[i];
+            acc += tex.sample(samp, clamp(in.uv - off, lo, hi)) * w[i];
+            wsum += 2.0f * w[i];
+        }
+        c = acc / wsum;
+    } else if ((u.flags & 16) != 0) {
+        // 9-tap isotropic 2D Gaussian kernel (single-pass blur fallback).
+        float2 s = u.blur_params.xy;
+        float2 lo = float2(0.0005f);
+        float2 hi = float2(0.9995f);
+        float4 acc = tex.sample(samp, clamp(in.uv, lo, hi)) * 0.25f;
+        acc += tex.sample(samp, clamp(in.uv + float2( s.x, 0.0f), lo, hi)) * 0.125f;
+        acc += tex.sample(samp, clamp(in.uv + float2(-s.x, 0.0f), lo, hi)) * 0.125f;
+        acc += tex.sample(samp, clamp(in.uv + float2(0.0f,  s.y), lo, hi)) * 0.125f;
+        acc += tex.sample(samp, clamp(in.uv + float2(0.0f, -s.y), lo, hi)) * 0.125f;
+        acc += tex.sample(samp, clamp(in.uv + float2( s.x,  s.y), lo, hi)) * 0.0625f;
+        acc += tex.sample(samp, clamp(in.uv + float2(-s.x,  s.y), lo, hi)) * 0.0625f;
+        acc += tex.sample(samp, clamp(in.uv + float2( s.x, -s.y), lo, hi)) * 0.0625f;
+        acc += tex.sample(samp, clamp(in.uv + float2(-s.x, -s.y), lo, hi)) * 0.0625f;
+        c = acc;
+    } else {
+        c = tex.sample(samp, in.uv);
+    }
     float tex_a = clamp(c.a, 0.0, 1.0);
     float3 rgb = c.rgb;
     float a = tex_a * in.col.a;
@@ -123,6 +159,7 @@ struct DrawUniformsCpu {
     float vp[2]{1.0f, 1.0f};
     int32_t flags = 0;
     int32_t pad = 0;
+    float blur[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 static_assert(sizeof(Vertex2D) == 32u, "Vertex2D expected tightly packed 32-byte layout");
@@ -978,9 +1015,13 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
         if (indices[i] >= vcount) return;
     }
     SDL_GPUTexture* tex = impl_->white_fallback;
+    float src_w = 1.0f;
+    float src_h = 1.0f;
     if (texture != kNullTextureHandle) {
         if (auto it = impl_->textures.find(texture); it != impl_->textures.end()) {
             tex = it->second.tex;
+            src_w = static_cast<float>(std::max<uint32_t>(1u, it->second.width));
+            src_h = static_cast<float>(std::max<uint32_t>(1u, it->second.height));
         }
     }
     SDL_GPUTexture* mask_tex = impl_->white_fallback;
@@ -1018,6 +1059,25 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     d.uniforms.vp[1] = static_cast<float>(impl_->target_h);
     d.uniforms.flags =
         (has_mask ? 1 : 0) | (opts.invert_mask ? 2 : 0) | (opts.premultiplied_texture ? 4 : 0);
+    if (opts.blur_radius_px > 0.05f) {
+        const float r = std::clamp(opts.blur_radius_px, 0.05f, 128.0f);
+        if (opts.blur_axis == 0u) {
+            d.uniforms.flags |= 8;
+            d.uniforms.blur[0] = (r / 6.0f) / src_w;
+            d.uniforms.blur[1] = 0.0f;
+            d.uniforms.blur[2] = r;
+        } else if (opts.blur_axis == 1u) {
+            d.uniforms.flags |= 8;
+            d.uniforms.blur[0] = 0.0f;
+            d.uniforms.blur[1] = (r / 6.0f) / src_h;
+            d.uniforms.blur[2] = r;
+        } else {
+            d.uniforms.flags |= 16;
+            d.uniforms.blur[0] = r / src_w;
+            d.uniforms.blur[1] = r / src_h;
+            d.uniforms.blur[2] = r;
+        }
+    }
     d.has_scissor = impl_->cur_pass_has_scissor;
     d.scissor = impl_->cur_pass_scissor;
     impl_->frame_passes[impl_->active_pass_index].draws.push_back(d);

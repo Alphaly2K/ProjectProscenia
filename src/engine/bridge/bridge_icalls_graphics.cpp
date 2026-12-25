@@ -89,13 +89,11 @@ GlMat4 gl_from_pos_rot(const Vec3& p, const Quat& q) noexcept {
 
 struct ImmediateGfxBridgeState {
     std::vector<ImmediateMeshDraw> pending_draws;
-    struct RtState {
-        RtDrawNowBatch batch;
-        bool dirty = false;
-        uint64_t seq = 0;
-    };
-    std::unordered_map<const NativeAssetObject*, RtState> rt_batches;
-    uint64_t next_rt_seq = 1u;
+    // Ordered list of RenderTexture render passes recorded this frame so ping-pong
+    // blit chains (e.g. Naninovel.FX.Blur: rt0 -> rtA -> rtB -> rtA -> rt0) execute
+    // chronologically instead of overwriting earlier passes targeting the same RT.
+    std::vector<std::pair<const NativeAssetObject*, RtDrawNowBatch>> rt_ops;
+    std::unordered_map<int32_t, float> global_floats;
     const NativeAssetObject* active_material = nullptr;
     GlMat4 proj = gl_identity();
     GlMat4 view = gl_identity();
@@ -123,45 +121,72 @@ void record_draw_mesh_now(UnityObjectBridge* self, const NativeAssetObject* rt,
     const auto* mat = gs.active_material;
     if (!mat) return;
     const auto* main_tex = self->get_material_texture(mat, "_MainTex");
-    if (!main_tex) return;
+    const auto* trans_tex = self->get_material_texture(mat, "_TransitionTex");
+    const float trans_prog =
+        std::clamp(self->get_material_float(mat, "_TransitionProgress").value_or(0.0f), 0.0f, 1.0f);
+    if (!main_tex && !trans_tex) return;
 
-    RtDrawNowCmd cmd{};
-    cmd.main_tex = main_tex;
-    cmd.mat_name = mat->name_utf8;
     auto tint_opt = self->get_material_color(mat, "_TintColor");
     if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
-    cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-    cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+    const Color tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+    const float opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
     const GlMat4 mvp = gl_mul(gl_mul(gs.proj, gs.view), model);
-    std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
-    cmd.positions = md->positions;
-    cmd.uvs = md->uvs;
-    cmd.colors = md->colors;
-    cmd.indices = md->indices;
 
-    auto& slot = gs.rt_batches[rt];
-    if (slot.batch.cmds.size() < 512u) {
-        slot.batch.cmds.push_back(std::move(cmd));
+    auto push_now = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+        if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84)) return;
+        const float eff_op = opacity * extra_a;
+        if (tint.a * eff_op <= 0.002f) return;
+        RtDrawNowCmd cmd{};
+        cmd.main_tex = tex_ptr;
+        cmd.mat_name = mat->name_utf8;
+        cmd.tint = tint;
+        cmd.opacity = eff_op;
+        std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
+        cmd.positions = md->positions;
+        cmd.uvs = md->uvs;
+        cmd.colors = md->colors;
+        cmd.indices = md->indices;
+
+        if (!gs.rt_ops.empty() && gs.rt_ops.back().first == rt) {
+            if (gs.rt_ops.back().second.cmds.size() < 512u) {
+                gs.rt_ops.back().second.cmds.push_back(std::move(cmd));
+            }
+        } else if (gs.rt_ops.size() < 256u) {
+            RtDrawNowBatch batch{};
+            batch.clear = false;
+            batch.cmds.push_back(std::move(cmd));
+            gs.rt_ops.emplace_back(rt, std::move(batch));
+        }
+    };
+
+    if (trans_tex && trans_prog >= 0.999f) {
+        push_now(trans_tex, 1.0f);
+    } else if (trans_tex && trans_prog > 0.001f) {
+        push_now(main_tex, 1.0f - trans_prog);
+        push_now(trans_tex, trans_prog);
+    } else {
+        push_now(main_tex, 1.0f);
     }
-    slot.dirty = true;
-    slot.seq = gs.next_rt_seq++;
 }
 
 void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
                        const NativeAssetObject* dst, const NativeAssetObject* mat,
-                       const Vec2& scale, const Vec2& offset) {
+                       const Vec2& scale, const Vec2& offset, int32_t pass = -1) {
     if (!self || !dst || dst->class_id != 84) return;
     auto& gs = imm_gfx_states()[self];
-    auto& slot = gs.rt_batches[dst];
-    slot.batch.clear = true;
-    slot.batch.clear_color = Color{0.0f, 0.0f, 0.0f, 0.0f};
-    slot.batch.cmds.clear();
+    if (gs.rt_ops.size() >= 256u) return;
+
+    RtDrawNowBatch batch{};
+    batch.clear = true;
+    batch.clear_color = Color{0.0f, 0.0f, 0.0f, 0.0f};
 
     const NativeAssetObject* main_tex = src;
     const NativeAssetObject* trans_tex = nullptr;
     float trans_prog = 0.0f;
     Color tint{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
+    float blur_radius_px = 0.0f;
+    uint8_t blur_axis = 0u;
     std::string mat_name;
     if (mat) {
         mat_name = mat->name_utf8;
@@ -172,6 +197,29 @@ void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
         if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
         tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
         opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+
+        // Separable blur materials (e.g. Naninovel.FX.Blur: pass 0 = 4x downsample,
+        // pass 1 = horizontal Gaussian, pass 2 = vertical Gaussian, _Intensity in [0, 1]).
+        float blur_inten = self->get_material_float(mat, "_Intensity").value_or(0.0f);
+        if (blur_inten <= 0.001f) {
+            blur_inten = self->get_material_float(mat, "_BlurSize").value_or(0.0f);
+        }
+        if (blur_inten <= 0.001f) {
+            blur_inten = self->get_material_float(mat, "_Radius").value_or(0.0f);
+        }
+        if (blur_inten > 0.001f) {
+            if (pass == 1) {
+                blur_radius_px = blur_inten * 9.0f;
+                blur_axis = 0u;
+            } else if (pass == 2) {
+                blur_radius_px = blur_inten * 9.0f;
+                blur_axis = 1u;
+            } else if (pass < 0) {
+                blur_radius_px = blur_inten * 6.0f;
+                blur_axis = 2u;
+            }
+            // pass == 0 is the downsample blit (hardware bilinear filter averages 2x2 cleanly).
+        }
     }
 
     auto push_quad = [&](const NativeAssetObject* tex_ptr, float extra_a) {
@@ -183,6 +231,8 @@ void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
         cmd.mat_name = mat_name;
         cmd.tint = tint;
         cmd.opacity = eff_op;
+        cmd.blur_radius_px = blur_radius_px;
+        cmd.blur_axis = blur_axis;
         // Identity MVP: clip-space [-1, 1] x [-1, 1] maps directly to full RT [0..rw] x [0..rh].
         const float u0 = offset.x;
         const float v0 = offset.y;
@@ -192,7 +242,7 @@ void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
                          {1.0f, 1.0f, 0.0f}, {-1.0f, 1.0f, 0.0f}};
         cmd.uvs = {{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
         cmd.indices = {0u, 1u, 2u, 0u, 2u, 3u};
-        slot.batch.cmds.push_back(std::move(cmd));
+        batch.cmds.push_back(std::move(cmd));
     };
 
     const float prog = std::clamp(trans_prog, 0.0f, 1.0f);
@@ -204,8 +254,7 @@ void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
     } else {
         push_quad(main_tex, 1.0f);
     }
-    slot.dirty = true;
-    slot.seq = gs.next_rt_seq++;
+    gs.rt_ops.emplace_back(dst, std::move(batch));
 }
 
 } // namespace
@@ -225,23 +274,7 @@ void collect_dirty_rt_draw_batches(
     out.clear();
     auto it = imm_gfx_states().find(bridge);
     if (it == imm_gfx_states().end()) return;
-    struct Pending {
-        uint64_t seq = 0;
-        const NativeAssetObject* rt = nullptr;
-        RtDrawNowBatch batch;
-    };
-    std::vector<Pending> sorted;
-    for (auto& [rt, st] : it->second.rt_batches) {
-        if (!st.dirty) continue;
-        st.dirty = false;
-        sorted.push_back(Pending{st.seq, rt, st.batch});
-    }
-    std::sort(sorted.begin(), sorted.end(),
-              [](const Pending& a, const Pending& b) { return a.seq < b.seq; });
-    out.reserve(sorted.size());
-    for (auto& p : sorted) {
-        out.emplace_back(p.rt, std::move(p.batch));
-    }
+    out.swap(it->second.rt_ops);
 }
 
 } // namespace bridge_detail
@@ -4351,12 +4384,13 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
             std::memcpy(&bg, argv[2].as.ptr, sizeof(bg));
         }
-        auto& slot = imm_gfx_states()[self].rt_batches[rt];
-        slot.batch.clear = true;
-        slot.batch.clear_color = bg;
-        slot.batch.cmds.clear();
-        slot.dirty = true;
-        slot.seq = imm_gfx_states()[self].next_rt_seq++;
+        auto& gs = imm_gfx_states()[self];
+        if (gs.rt_ops.size() < 256u) {
+            RtDrawNowBatch batch{};
+            batch.clear = true;
+            batch.clear_color = bg;
+            gs.rt_ops.emplace_back(rt, std::move(batch));
+        }
         return PROSCENIA_SCRIPT_OK;
     };
     auto gfx_blit_simple = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -4397,7 +4431,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         const auto* dst = self->find_native(extract_native_ptr(h, argv[1]));
         if (!dst && self->active_rt_ptr_) dst = self->find_native(self->active_rt_ptr_);
         const auto* mat = self->find_native(extract_native_ptr(h, argv[2]));
-        record_blit_to_rt(self, src, dst, mat, Vec2{1.0f, 1.0f}, Vec2{0.0f, 0.0f});
+        const int32_t pass = (argc >= 4 && argv[3].kind == PROSCENIA_VAL_I32) ? argv[3].as.i32 : -1;
+        record_blit_to_rt(self, src, dst, mat, Vec2{1.0f, 1.0f}, Vec2{0.0f, 0.0f}, pass);
         return PROSCENIA_SCRIPT_OK;
     };
     auto gfx_copy_tex_slice = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -4495,51 +4530,80 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
         const auto* main_tex = self->get_material_texture(mat, "_MainTex");
-        if (!main_tex) {
+        const auto* trans_tex = self->get_material_texture(mat, "_TransitionTex");
+        const float trans_prog =
+            std::clamp(self->get_material_float(mat, "_TransitionProgress").value_or(0.0f), 0.0f, 1.0f);
+        if (!main_tex && !trans_tex) {
             gs.gl_pos.clear();
+            gs.gl_uv.clear();
+            gs.gl_col.clear();
             return PROSCENIA_SCRIPT_OK;
         }
-        RtDrawNowCmd cmd{};
-        cmd.main_tex = main_tex;
-        cmd.mat_name = mat->name_utf8;
         auto tint_opt = self->get_material_color(mat, "_TintColor");
         if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
-        cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-        cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+        const Color tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        const float opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
         const GlMat4 mvp = gl_mul(gs.proj, gs.view);
-        std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
-        cmd.positions = gs.gl_pos;
-        cmd.uvs = gs.gl_uv;
-        cmd.colors = gs.gl_col;
         // GL.TRIANGLES = 4, GL.TRIANGLE_STRIP = 5, GL.QUADS = 7
+        std::vector<uint32_t> indices;
         const uint32_t n = static_cast<uint32_t>(gs.gl_pos.size());
         if (gs.gl_mode == 7) {
             for (uint32_t i = 0; i + 3u < n; i += 4u) {
-                cmd.indices.push_back(i);
-                cmd.indices.push_back(i + 1u);
-                cmd.indices.push_back(i + 2u);
-                cmd.indices.push_back(i);
-                cmd.indices.push_back(i + 2u);
-                cmd.indices.push_back(i + 3u);
+                indices.push_back(i);
+                indices.push_back(i + 1u);
+                indices.push_back(i + 2u);
+                indices.push_back(i);
+                indices.push_back(i + 2u);
+                indices.push_back(i + 3u);
             }
         } else if (gs.gl_mode == 5) {
             for (uint32_t i = 0; i + 2u < n; ++i) {
-                cmd.indices.push_back(i);
-                cmd.indices.push_back(i + 1u);
-                cmd.indices.push_back(i + 2u);
+                indices.push_back(i);
+                indices.push_back(i + 1u);
+                indices.push_back(i + 2u);
             }
         } else {
             for (uint32_t i = 0; i + 2u < n; i += 3u) {
-                cmd.indices.push_back(i);
-                cmd.indices.push_back(i + 1u);
-                cmd.indices.push_back(i + 2u);
+                indices.push_back(i);
+                indices.push_back(i + 1u);
+                indices.push_back(i + 2u);
             }
         }
-        if (cmd.indices.size() >= 3u) {
-            auto& slot = gs.rt_batches[rt];
-            if (slot.batch.cmds.size() < 512u) slot.batch.cmds.push_back(std::move(cmd));
-            slot.dirty = true;
-            slot.seq = gs.next_rt_seq++;
+        auto push_gl = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+            if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84) ||
+                indices.size() < 3u) {
+                return;
+            }
+            const float eff_op = opacity * extra_a;
+            if (tint.a * eff_op <= 0.002f) return;
+            RtDrawNowCmd cmd{};
+            cmd.main_tex = tex_ptr;
+            cmd.mat_name = mat->name_utf8;
+            cmd.tint = tint;
+            cmd.opacity = eff_op;
+            std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
+            cmd.positions = gs.gl_pos;
+            cmd.uvs = gs.gl_uv;
+            cmd.colors = gs.gl_col;
+            cmd.indices = indices;
+            if (!gs.rt_ops.empty() && gs.rt_ops.back().first == rt) {
+                if (gs.rt_ops.back().second.cmds.size() < 512u) {
+                    gs.rt_ops.back().second.cmds.push_back(std::move(cmd));
+                }
+            } else if (gs.rt_ops.size() < 256u) {
+                RtDrawNowBatch batch{};
+                batch.clear = false;
+                batch.cmds.push_back(std::move(cmd));
+                gs.rt_ops.emplace_back(rt, std::move(batch));
+            }
+        };
+        if (trans_tex && trans_prog >= 0.999f) {
+            push_gl(trans_tex, 1.0f);
+        } else if (trans_tex && trans_prog > 0.001f) {
+            push_gl(main_tex, 1.0f - trans_prog);
+            push_gl(trans_tex, trans_prog);
+        } else {
+            push_gl(main_tex, 1.0f);
         }
         gs.gl_pos.clear();
         gs.gl_uv.clear();
@@ -5395,13 +5459,41 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Shader::PropertyToID_Injected", shader_name_to_id},
         {"UnityEngine.Shader::EnableKeyword_Injected", tr_noop},
         {"UnityEngine.Shader::DisableKeyword_Injected", tr_noop},
-        {"UnityEngine.Shader::SetGlobalFloatImpl", tr_noop},
+        {"UnityEngine.Shader::SetGlobalFloatImpl",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_I32 &&
+                 argv[1].kind == PROSCENIA_VAL_F32) {
+                 imm_gfx_states()[self].global_floats[argv[0].as.i32] = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Shader::SetGlobalIntImpl", tr_noop},
         {"UnityEngine.Shader::SetGlobalVectorImpl_Injected", tr_noop},
         {"UnityEngine.Shader::SetGlobalColorImpl_Injected", tr_noop},
         {"UnityEngine.Shader::SetGlobalMatrixImpl_Injected", tr_noop},
         {"UnityEngine.Shader::SetGlobalTextureImpl_Injected", tr_noop},
-        {"UnityEngine.Shader::GetGlobalFloatImpl", shader_zero_f32},
+        {"UnityEngine.Shader::GetGlobalFloatImpl",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             float v = 0.0f;
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32) {
+                 auto it = imm_gfx_states().find(self);
+                 if (it != imm_gfx_states().end()) {
+                     if (auto fit = it->second.global_floats.find(argv[0].as.i32);
+                         fit != it->second.global_floats.end()) {
+                         v = fit->second;
+                     }
+                 }
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Shader::GetGlobalIntImpl", cam_zero_i32},
         {"UnityEngine.Shader::get_isSupported_Injected", rt_true},
         {"UnityEngine.Shader::get_passCount_Injected", rt_true},

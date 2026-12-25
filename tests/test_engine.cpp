@@ -1066,4 +1066,258 @@ void register_engine_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("engine.ping_pong_rt_blur_post_process", [] {
+        // Recording RenderBackend verifying ordered ping-pong RT passes (rt0 -> rtA -> rtB ->
+        // rtA -> rt0) and separable Gaussian blur Draw2DOptions plumbing from Naninovel.FX.Blur.
+        struct RecordingBlurBackend final : public proscenia::RenderBackend {
+            struct RecordedDraw {
+                proscenia::TextureHandle target = proscenia::kNullTextureHandle;
+                proscenia::TextureHandle src_tex = proscenia::kNullTextureHandle;
+                float blur_radius_px = 0.0f;
+                uint8_t blur_axis = 0u;
+                bool premul = false;
+            };
+            proscenia::TextureHandle next_tex = 10u;
+            proscenia::TextureHandle active_rt = proscenia::kNullTextureHandle;
+            std::vector<proscenia::TextureHandle> pass_targets;
+            std::vector<RecordedDraw> draws;
+
+            [[nodiscard]] std::string_view name() const noexcept override { return "rec-blur"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(next_tex++);
+            }
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t, uint32_t, bool) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(next_tex++);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            [[nodiscard]] bool begin_render_target(proscenia::TextureHandle target, bool,
+                                                   const proscenia::Color&) override {
+                active_rt = target;
+                pass_targets.push_back(target);
+                return true;
+            }
+            void end_render_target() override { active_rt = proscenia::kNullTextureHandle; }
+            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void draw_indexed_triangles_ex(proscenia::TextureHandle texture,
+                                           std::span<const proscenia::Vertex2D>,
+                                           std::span<const uint32_t>,
+                                           const proscenia::Draw2DOptions& opts) override {
+                draws.push_back(RecordedDraw{active_rt, texture, opts.blur_radius_px,
+                                             opts.blur_axis, opts.premultiplied_texture});
+            }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets{""};
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 8000u;
+        auto create_native = [&](const char* name, int32_t cid) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t args[2]{};
+            args[0].kind = PROSCENIA_VAL_OBJECT;
+            args[0].as.obj = next_obj++;
+            args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            args[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, args,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    auto* tr = bridge.find_native_mut(bridge.objects()[i]->transform);
+                    tr->class_id = cid;
+                    tr->name_utf8 = name;
+                    return tr;
+                }
+            }
+            return nullptr;
+        };
+
+        auto* src_tex = create_native("Still_001_001", 28);
+        src_tex->rt_width = 4;
+        src_tex->rt_height = 4;
+        src_tex->runtime_rgba.assign(4u * 4u * 4u, 255u);
+
+        auto* rt0 = create_native("RT_Main", 84);
+        rt0->rt_width = 1024;
+        rt0->rt_height = 512;
+        auto* rtA = create_native("RT_BlurA", 84);
+        rtA->rt_width = 256;
+        rtA->rt_height = 128;
+        auto* rtB = create_native("RT_BlurB", 84);
+        rtB->rt_width = 256;
+        rtB->rt_height = 128;
+        auto* blur_mat = create_native("BlurMat", 21);
+
+        proscenia_value_t prop_arg{};
+        prop_arg.kind = PROSCENIA_VAL_UTF8_VIEW;
+        prop_arg.as.utf8 = {"_Intensity", 10u};
+        proscenia_value_t prop_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Shader::PropertyToID", 1,
+                                                    &prop_arg, &prop_res,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        const int32_t pid_inten = prop_res.as.i32;
+        proscenia_value_t sf_args[3]{};
+        sf_args[0].kind = PROSCENIA_VAL_PTR;
+        sf_args[0].as.ptr = blur_mat;
+        sf_args[1].kind = PROSCENIA_VAL_I32;
+        sf_args[1].as.i32 = pid_inten;
+        sf_args[2].kind = PROSCENIA_VAL_F32;
+        sf_args[2].as.f32 = 0.8f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::SetFloatImpl_Injected",
+                                                    3, sf_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Verify Shader::SetGlobalFloatImpl / GetGlobalFloatImpl round-trip.
+        proscenia_value_t sg_args[2]{sf_args[1], sf_args[2]};
+        proscenia_value_t gg_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Shader::SetGlobalFloatImpl",
+                                                    2, sg_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Shader::GetGlobalFloatImpl",
+                                                    1, sg_args, &gg_res,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(gg_res.as.f32, 0.8f, 1e-5f);
+
+        // Issue a 5-step ping-pong blur chain:
+        // 1) src_tex -> rt0, 2) rt0 -> rtA (pass=0 downsample), 3) rtA -> rtB (pass=1 H-blur),
+        // 4) rtB -> rtA (pass=2 V-blur), 5) rtA -> rt0 (upsample).
+        auto blit_simple = [&](void* s, void* d) {
+            proscenia_value_t ba[2]{};
+            ba[0].kind = PROSCENIA_VAL_PTR;
+            ba[0].as.ptr = s;
+            ba[1].kind = PROSCENIA_VAL_PTR;
+            ba[1].as.ptr = d;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Graphics::Blit2_Injected",
+                                                        2, ba, nullptr,
+                                                        nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+        auto blit_mat = [&](void* s, void* d, void* m, int32_t pass) {
+            proscenia_value_t ba[4]{};
+            ba[0].kind = PROSCENIA_VAL_PTR;
+            ba[0].as.ptr = s;
+            ba[1].kind = PROSCENIA_VAL_PTR;
+            ba[1].as.ptr = d;
+            ba[2].kind = PROSCENIA_VAL_PTR;
+            ba[2].as.ptr = m;
+            ba[3].kind = PROSCENIA_VAL_I32;
+            ba[3].as.i32 = pass;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Graphics::Internal_BlitMaterial6_Injected", 4,
+                                 ba, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+        blit_simple(src_tex, rt0);
+        blit_mat(rt0, rtA, blur_mat, 0);
+        blit_mat(rtA, rtB, blur_mat, 1);
+        blit_mat(rtB, rtA, blur_mat, 2);
+        blit_simple(rtA, rt0);
+
+        RecordingBlurBackend backend;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge);
+        std::vector<proscenia::UiHitEntry> hits;
+        (void)renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 1, 16, hits);
+
+        // All 5 chronological passes must execute (none overwritten by same-RT ping-pong).
+        PROSCENIA_EXPECT(backend.pass_targets.size() == 5u);
+        PROSCENIA_EXPECT(backend.draws.size() == 5u);
+        // Pass 0 (src->rt0): non-RT source, no blur.
+        PROSCENIA_EXPECT(!backend.draws[0].premul && backend.draws[0].blur_radius_px == 0.0f);
+        // Pass 1 (rt0->rtA pass=0 downsample): RT source (premul=true), no extra blur.
+        PROSCENIA_EXPECT(backend.draws[1].premul && backend.draws[1].blur_radius_px == 0.0f);
+        // Pass 2 (rtA->rtB pass=1): horizontal separable Gaussian blur.
+        PROSCENIA_EXPECT(backend.draws[2].premul && backend.draws[2].blur_radius_px > 5.0f &&
+                         backend.draws[2].blur_axis == 0u);
+        // Pass 3 (rtB->rtA pass=2): vertical separable Gaussian blur targeting same rtA as pass 1.
+        PROSCENIA_EXPECT(backend.draws[3].premul && backend.draws[3].blur_radius_px > 5.0f &&
+                         backend.draws[3].blur_axis == 1u &&
+                         backend.pass_targets[3] == backend.pass_targets[1]);
+        // Pass 4 (rtA->rt0 upsample): targeting same rt0 as pass 0.
+        PROSCENIA_EXPECT(backend.draws[4].premul && backend.draws[4].blur_radius_px == 0.0f &&
+                         backend.pass_targets[4] == backend.pass_targets[0]);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.rich_text_size_tags_and_baseline_alignment", [] {
+        const auto r = proscenia::parse_rich_text_alpha(
+            "<color=#ff88aa><size=180%>桜</size></color>羽 エマ");
+        PROSCENIA_EXPECT(r.clean == "桜羽 エマ");
+        PROSCENIA_EXPECT(r.has_color && r.has_size);
+        PROSCENIA_EXPECT(r.char_size.size() == 5u);
+        PROSCENIA_EXPECT(r.char_size[0].mode == 1u);
+        PROSCENIA_EXPECT_NEAR(r.char_size[0].value, 1.8f, 1e-4f);
+        PROSCENIA_EXPECT(r.char_size[1].mode == 0u);
+
+        const auto r2 = proscenia::parse_rich_text_alpha(
+            "<size=64>A</size><size=+8>B</size><size=1.5em>C</size>");
+        PROSCENIA_EXPECT(r2.clean == "ABC" && r2.has_size && r2.char_size.size() == 3u);
+        PROSCENIA_EXPECT(r2.char_size[0].mode == 2u && r2.char_size[0].value == 64.0f);
+        PROSCENIA_EXPECT(r2.char_size[1].mode == 3u && r2.char_size[1].value == 8.0f);
+        PROSCENIA_EXPECT(r2.char_size[2].mode == 1u && r2.char_size[2].value == 1.5f);
+
+        // TMPro Baseline (0x0800) maps to bottom (2); Capline (0x2000) maps to top (0).
+        const auto al_base = proscenia::map_text_alignment_full(0x0801, true);
+        PROSCENIA_EXPECT(al_base.horiz == 0 && al_base.vert == 2);
+        const auto al_cap = proscenia::map_text_alignment_full(0x2002, true);
+        PROSCENIA_EXPECT(al_cap.horiz == 1 && al_cap.vert == 0);
+
+        proscenia::AssetDatabase assets{""};
+        proscenia::UnityObjectBridge bridge;
+        proscenia::NullRenderBackend backend;
+        int styled_calls = 0;
+        std::vector<float> last_sizes;
+        proscenia::TextRasterizerOps ops{};
+        ops.rasterize_styled = [&](std::string_view, const std::vector<uint8_t>*,
+                                   const std::vector<uint8_t>*,
+                                   const std::vector<float>* char_size_px, float, uint32_t,
+                                   uint32_t, int32_t, std::string_view,
+                                   std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                                   uint32_t& out_h) -> bool {
+            ++styled_calls;
+            last_sizes = char_size_px ? *char_size_px : std::vector<float>{};
+            out_w = 16u;
+            out_h = 16u;
+            out_rgba.assign(16u * 16u * 4u, 255u);
+            return true;
+        };
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, {}, std::move(ops));
+        const proscenia::Color white{1.0f, 1.0f, 1.0f, 1.0f};
+        bool baked = false;
+        const auto* t1 = renderer.get_or_create_text_tex(
+            backend, "<color=#ff88aa><size=180%>桜</size></color>羽", 30.0f, 300u, 100u, 0,
+            nullptr, &white, &baked, nullptr, 30.0f);
+        PROSCENIA_EXPECT(t1 != nullptr && baked && styled_calls == 1 && last_sizes.size() == 2u);
+        PROSCENIA_EXPECT_NEAR(last_sizes[0], 54.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(last_sizes[1], 30.0f, 1e-3f);
+        renderer.destroy_gpu_resources(backend);
+    });
 }
