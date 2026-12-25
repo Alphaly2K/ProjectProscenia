@@ -1037,6 +1037,38 @@ Result<FontAsset> decode_font(std::span<const uint8_t> payload, bool big_endian)
     return Result<FontAsset>::ok(std::move(out));
 }
 
+Result<TagManagerAsset> decode_tag_manager(std::span<const uint8_t> payload, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    TagManagerAsset out{};
+    auto tag_cnt = r.read_u32();
+    if (!tag_cnt || tag_cnt.value() > 10000u) {
+        return Result<TagManagerAsset>::fail(ErrorCode::FormatError, "Invalid TagManager tag count");
+    }
+    out.tags.reserve(tag_cnt.value());
+    for (uint32_t i = 0; i < tag_cnt.value(); ++i) {
+        auto s = r.read_aligned_string();
+        if (!s) {
+            return Result<TagManagerAsset>::fail(ErrorCode::FormatError, "Truncated TagManager tag");
+        }
+        out.tags.push_back(std::move(s.value()));
+    }
+    auto layer_cnt = r.read_u32();
+    if (!layer_cnt || layer_cnt.value() > 64u) {
+        return Result<TagManagerAsset>::fail(ErrorCode::FormatError,
+                                             "Invalid TagManager layer count");
+    }
+    out.layers.reserve(layer_cnt.value());
+    for (uint32_t i = 0; i < layer_cnt.value(); ++i) {
+        auto s = r.read_aligned_string();
+        if (!s) {
+            return Result<TagManagerAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated TagManager layer");
+        }
+        out.layers.push_back(std::move(s.value()));
+    }
+    return Result<TagManagerAsset>::ok(std::move(out));
+}
+
 const char* texture_format_name(int32_t fmt) noexcept {
     switch (fmt) {
         case 1: return "Alpha8";

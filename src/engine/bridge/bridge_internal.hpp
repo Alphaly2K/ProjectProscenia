@@ -41,6 +41,13 @@ struct BlittableArrayWrapper {
     int32_t update_flags = 0;
 };
 
+struct RectOffsetData {
+    int32_t left = 0;
+    int32_t right = 0;
+    int32_t top = 0;
+    int32_t bottom = 0;
+};
+
 struct NativeAnimCurve {
     struct Key {
         float time = 0.0f;

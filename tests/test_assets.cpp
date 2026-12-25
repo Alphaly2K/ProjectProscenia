@@ -1388,4 +1388,130 @@ void register_asset_tests() {
 
         fs::remove_all(base, ec);
     });
+
+    proscenia::test::register_test("assets.decode_sprite_atlas", [] {
+        // Synthetic Unity 6000.0 SpriteAtlas (includes atlasRectOffset + secondaryTextures).
+        auto make_atlas = [](bool with_atlas_offset, bool with_secondary_textures) {
+            std::vector<uint8_t> buf;
+            push_aligned_str(buf, "LogoAtlas");
+            // packed_sprites (1 PPtr)
+            push_u32_le(buf, 1u);
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 7001u);
+            // packed_sprite_names (1 string)
+            push_u32_le(buf, 1u);
+            push_aligned_str(buf, "AcaciaLogo");
+            // render_data_map (1 entry)
+            push_u32_le(buf, 1u);
+            for (uint8_t b = 0; b < 24u; ++b) push_u8(buf, static_cast<uint8_t>(0xA0u + b));
+            // texture PPtr + alphaTexture PPtr
+            push_i32_le(buf, 1);
+            push_u64_le(buf, 9001u);
+            push_i32_le(buf, 0);
+            push_u64_le(buf, 0u);
+            // textureRect (x, y, w, h)
+            push_f32_le(buf, 16.0f);
+            push_f32_le(buf, 32.0f);
+            push_f32_le(buf, 256.0f);
+            push_f32_le(buf, 128.0f);
+            // textureRectOffset (Vec2)
+            push_f32_le(buf, 2.0f);
+            push_f32_le(buf, 4.0f);
+            if (with_atlas_offset) {
+                push_f32_le(buf, 8.0f);
+                push_f32_le(buf, 12.0f);
+            }
+            // uvTransform (Vec4)
+            push_f32_le(buf, 100.0f);
+            push_f32_le(buf, 16.0f);
+            push_f32_le(buf, 100.0f);
+            push_f32_le(buf, 32.0f);
+            // downscaleMultiplier + settingsRaw
+            push_f32_le(buf, 1.0f);
+            push_u32_le(buf, 3u);
+            if (with_secondary_textures) {
+                push_u32_le(buf, 1u); // 1 secondary texture
+                push_i32_le(buf, 0);
+                push_u64_le(buf, 9002u);
+                push_aligned_str(buf, "_MaskTex");
+            }
+            // m_Tag + m_IsVariant
+            push_aligned_str(buf, "UI_Splash");
+            push_u8(buf, 1u);
+            return buf;
+        };
+
+        const auto v6000 = proscenia::UnityVersion::parse("6000.0.45f1").value();
+        const auto raw6 = make_atlas(true, true);
+        auto r6 = proscenia::decode_sprite_atlas(raw6, v6000, false);
+        PROSCENIA_EXPECT(r6.has_value());
+        if (r6) {
+            const auto& a = r6.value();
+            PROSCENIA_EXPECT(a.name == "LogoAtlas");
+            PROSCENIA_EXPECT(a.packed_sprites.size() == 1u && a.packed_sprites[0].path_id == 7001);
+            PROSCENIA_EXPECT(a.packed_sprite_names.size() == 1u &&
+                             a.packed_sprite_names[0] == "AcaciaLogo");
+            PROSCENIA_EXPECT(a.render_data_map.size() == 1u);
+            if (a.render_data_map.size() == 1u) {
+                const auto& [key, data] = a.render_data_map[0];
+                PROSCENIA_EXPECT(key[0] == 0xA0u && key[23] == 0xB7u);
+                PROSCENIA_EXPECT(data.texture.file_id == 1 && data.texture.path_id == 9001);
+                PROSCENIA_EXPECT_NEAR(data.texture_rect.x, 16.0f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(data.texture_rect.width, 256.0f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(data.atlas_rect_offset.x, 8.0f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(data.atlas_rect_offset.y, 12.0f, 1e-5f);
+                PROSCENIA_EXPECT(data.settings_raw == 3u);
+            }
+            PROSCENIA_EXPECT(a.tag == "UI_Splash");
+            PROSCENIA_EXPECT(a.is_variant);
+        }
+
+        // Pre-2018.2 SpriteAtlas omits atlasRectOffset and secondaryTextures.
+        const auto v2017 = proscenia::UnityVersion::parse("2017.4.40f1").value();
+        const auto raw17 = make_atlas(false, false);
+        auto r17 = proscenia::decode_sprite_atlas(raw17, v2017, false);
+        PROSCENIA_EXPECT(r17.has_value());
+        if (r17) {
+            PROSCENIA_EXPECT(r17.value().render_data_map.size() == 1u);
+            PROSCENIA_EXPECT_NEAR(r17.value().render_data_map[0].second.atlas_rect_offset.x, 0.0f,
+                                  1e-5f);
+            PROSCENIA_EXPECT(r17.value().tag == "UI_Splash");
+            PROSCENIA_EXPECT(r17.value().is_variant);
+        }
+
+        // Truncated buffer fails cleanly.
+        std::vector<uint8_t> trunc(raw6.begin(), raw6.begin() + 16);
+        PROSCENIA_EXPECT(!proscenia::decode_sprite_atlas(trunc, v6000, false).has_value());
+    });
+
+    proscenia::test::register_test("assets.decode_tag_manager", [] {
+        std::vector<uint8_t> buf;
+        push_u32_le(buf, 2u);
+        push_aligned_str(buf, "Dialogue");
+        push_aligned_str(buf, "Transition");
+        push_u32_le(buf, 8u);
+        push_aligned_str(buf, "Default");
+        push_aligned_str(buf, "TransparentFX");
+        push_aligned_str(buf, "Ignore Raycast");
+        push_aligned_str(buf, "");
+        push_aligned_str(buf, "Water");
+        push_aligned_str(buf, "UI");
+        push_aligned_str(buf, "Naninovel 1");
+        push_aligned_str(buf, "Naninovel 2");
+
+        auto tm_r = proscenia::decode_tag_manager(buf, false);
+        PROSCENIA_EXPECT(tm_r.has_value());
+        if (tm_r) {
+            PROSCENIA_EXPECT(tm_r.value().tags.size() == 2u);
+            PROSCENIA_EXPECT(tm_r.value().tags[0] == "Dialogue" &&
+                             tm_r.value().tags[1] == "Transition");
+            PROSCENIA_EXPECT(tm_r.value().layers.size() == 8u);
+            PROSCENIA_EXPECT(tm_r.value().layers[5] == "UI");
+            PROSCENIA_EXPECT(tm_r.value().layers[6] == "Naninovel 1");
+            PROSCENIA_EXPECT(tm_r.value().layers[7] == "Naninovel 2");
+        }
+
+        std::vector<uint8_t> bad(buf.begin(), buf.begin() + 10);
+        PROSCENIA_EXPECT(!proscenia::decode_tag_manager(bad, false).has_value());
+    });
 }

@@ -841,6 +841,54 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto screen_resolutions_inj = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t*,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            struct UnityRes {
+                int32_t w;
+                int32_t h;
+                uint32_t num;
+                uint32_t den;
+            };
+            static UnityRes kRes[3] = {
+                {1280, 720, 60u, 1u},
+                {1920, 1080, 60u, 1u},
+                {2560, 1440, 60u, 1u},
+            };
+            if (self && self->screen_width_ > 0 && self->screen_height_ > 0) {
+                kRes[0].w = self->screen_width_;
+                kRes[0].h = self->screen_height_;
+            }
+            auto* wrap = static_cast<BlittableArrayWrapper*>(argv[0].as.ptr);
+            wrap->data = kRes;
+            wrap->size = 3;
+            wrap->update_flags = 1;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto screen_safe_area_inj = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t*,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            const float rect[4] = {0.0f, 0.0f,
+                                   static_cast<float>(self ? self->screen_width_ : 1280),
+                                   static_cast<float>(self ? self->screen_height_ : 720)};
+            std::memcpy(argv[0].as.ptr, rect, sizeof(rect));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto screen_orientation = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                                 proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = 3; // ScreenOrientation.LandscapeLeft
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto sysinfo_os_family = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
                                 proscenia_value_t* out_res,
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -3886,6 +3934,56 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 2);
     };
+    auto comp_get_comp_by_name_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2 || !h->vtable->get_gc_handle_intptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        if (argv[1].kind == PROSCENIA_VAL_OBJECT) {
+            return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0);
+        }
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+        const NativeAssetObject* go = nat ? ((nat->class_id == 1) ? nat : nat->owner_go) : nullptr;
+        if (!go) return PROSCENIA_SCRIPT_OK;
+        const std::string want = uwr_read_span_or_str(argv[1]);
+        if (want.empty()) return PROSCENIA_SCRIPT_OK;
+        auto matches = [&](const NativeAssetObject* c) -> bool {
+            if (!c || c->destroyed || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) return false;
+            if (!c->script_full_name.empty()) {
+                if (c->script_full_name == want) return true;
+                const auto dot = c->script_full_name.rfind('.');
+                if (dot != std::string::npos && c->script_full_name.substr(dot + 1u) == want) {
+                    return true;
+                }
+            }
+            if (!c->name_utf8.empty() && c->name_utf8 == want) return true;
+            return false;
+        };
+        const NativeAssetObject* hit = nullptr;
+        if (go->transform && matches(go->transform)) hit = go->transform;
+        if (!hit) {
+            for (const auto* c : go->components) {
+                if (matches(c)) {
+                    hit = c;
+                    break;
+                }
+            }
+        }
+        if (hit && out_res) {
+            void* gc_ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, hit->gc_handle, &gc_ptr) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = gc_ptr;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto go_get_comp_fast_path = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t*,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -4910,6 +5008,34 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Object::Internal_CloneSingleWithParent_Injected",
          obj_clone_single_parent_inj},
         {"UnityEngine.SystemInfo::get_operatingSystemFamily", sysinfo_os_family},
+        {"UnityEngine.SystemInfo::GetOperatingSystemFamily", sysinfo_os_family},
+        {"UnityEngine.SystemInfo::GetProcessorCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 8; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SystemInfo::GetDeviceType",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 3; } // Desktop
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SystemInfo::GetMaxRenderTextureSize",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 8192; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SystemInfo::GetGraphicsUVStartsAtTop", rt_true},
+        {"UnityEngine.SystemInfo::SupportsTextureFormatNative", rt_true},
+        {"UnityEngine.SystemInfo::HasRenderTextureNative", rt_true},
+        {"UnityEngine.SystemInfo::SupportedRenderTargetCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 4; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.MonoBehaviour::IsObjectMonoBehaviour", rt_true},
         {"UnityEngine.MonoBehaviour::IsObjectMonoBehaviour_Injected", rt_true},
         {"UnityEngine.MonoBehaviour::StartCoroutineManaged", mb_start_coroutine_by_name},
@@ -5068,6 +5194,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Screen::get_fullScreenMode_Injected", screen_fs_mode},
         {"UnityEngine.Screen::set_fullScreenMode_Injected", screen_set_fs_mode},
         {"UnityEngine.Screen::get_currentResolution_Injected", screen_cur_res},
+        {"UnityEngine.Screen::get_resolutions_Injected", screen_resolutions_inj},
+        {"UnityEngine.Screen::get_safeArea_Injected", screen_safe_area_inj},
+        {"UnityEngine.Screen::GetScreenOrientation", screen_orientation},
+        {"UnityEngine.Screen::SetMSAASamples", tr_noop},
+        {"UnityEngine.Screen::GetMSAASamples",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Component::get_transform", go_get_transform},
         {"UnityEngine.Component::get_transform_Injected", go_get_transform_inj},
         {"UnityEngine.Component::get_gameObject", comp_get_game_object},
@@ -5081,6 +5217,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.GameObject::GetComponentsInternal", go_get_components_internal},
         {"UnityEngine.GameObject::GetComponentsInternal_Injected", go_get_components_internal},
         {"UnityEngine.GameObject::GetComponent_Injected", go_get_comp_inj},
+        {"UnityEngine.GameObject::GetComponentByName_Injected", comp_get_comp_by_name_inj},
+        {"UnityEngine.Component::GetComponent_Injected", comp_get_comp_by_name_inj},
+        {"UnityEngine.GameObject::TryGetComponentInternal_Injected", go_get_comp_inj},
         {"UnityEngine.GameObject::GetComponentInParent_Injected", go_get_comp_parent_inj},
         {"UnityEngine.GameObject::GetComponentInChildren_Injected", go_get_comp_child_inj},
         {"UnityEngine.GameObject::TryGetComponentFastPath_Injected", go_get_comp_fast_path},
@@ -5193,6 +5332,82 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Quaternion::Internal_ToEulerRad_Injected", quat_to_euler_rad},
         {"UnityEngine.Quaternion::Internal_FromEulerRad", quat_from_euler_rad},
         {"UnityEngine.Quaternion::Internal_FromEulerRad_Injected", quat_from_euler_rad},
+        {"UnityEngine.Quaternion::Inverse_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 float q[4]{};
+                 std::memcpy(q, argv[0].as.ptr, sizeof(q));
+                 const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                 const float inv = (n2 > 1e-12f) ? (1.0f / n2) : 1.0f;
+                 const float r[4]{-q[0] * inv, -q[1] * inv, -q[2] * inv, q[3] * inv};
+                 std::memcpy(argv[1].as.ptr, r, sizeof(r));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Matrix4x4::TRS_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 4 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr &&
+                 argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr &&
+                 argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+                 float pos[3]{}, q[4]{}, s[3]{};
+                 std::memcpy(pos, argv[0].as.ptr, sizeof(pos));
+                 std::memcpy(q, argv[1].as.ptr, sizeof(q));
+                 std::memcpy(s, argv[2].as.ptr, sizeof(s));
+                 const float x = q[0], y = q[1], z = q[2], w = q[3];
+                 const float xx = x * x, yy = y * y, zz = z * z;
+                 const float xy = x * y, xz = x * z, yz = y * z;
+                 const float wx = w * x, wy = w * y, wz = w * z;
+                 // Unity Matrix4x4 is column-major: m[col * 4 + row].
+                 float m[16]{};
+                 m[0] = (1.0f - 2.0f * (yy + zz)) * s[0];
+                 m[1] = (2.0f * (xy + wz)) * s[0];
+                 m[2] = (2.0f * (xz - wy)) * s[0];
+                 m[3] = 0.0f;
+                 m[4] = (2.0f * (xy - wz)) * s[1];
+                 m[5] = (1.0f - 2.0f * (xx + zz)) * s[1];
+                 m[6] = (2.0f * (yz + wx)) * s[1];
+                 m[7] = 0.0f;
+                 m[8] = (2.0f * (xz + wy)) * s[2];
+                 m[9] = (2.0f * (yz - wx)) * s[2];
+                 m[10] = (1.0f - 2.0f * (xx + yy)) * s[2];
+                 m[11] = 0.0f;
+                 m[12] = pos[0];
+                 m[13] = pos[1];
+                 m[14] = pos[2];
+                 m[15] = 1.0f;
+                 std::memcpy(argv[3].as.ptr, m, sizeof(m));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Matrix4x4::Ortho_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 7 && argv[6].kind == PROSCENIA_VAL_PTR && argv[6].as.ptr) {
+                 const float l = (argv[0].kind == PROSCENIA_VAL_F32) ? argv[0].as.f32 : -1.0f;
+                 const float r = (argv[1].kind == PROSCENIA_VAL_F32) ? argv[1].as.f32 : 1.0f;
+                 const float b = (argv[2].kind == PROSCENIA_VAL_F32) ? argv[2].as.f32 : -1.0f;
+                 const float t = (argv[3].kind == PROSCENIA_VAL_F32) ? argv[3].as.f32 : 1.0f;
+                 const float zn = (argv[4].kind == PROSCENIA_VAL_F32) ? argv[4].as.f32 : -1.0f;
+                 const float zf = (argv[5].kind == PROSCENIA_VAL_F32) ? argv[5].as.f32 : 1.0f;
+                 const float dx = (std::fabs(r - l) > 1e-6f) ? (r - l) : 1.0f;
+                 const float dy = (std::fabs(t - b) > 1e-6f) ? (t - b) : 1.0f;
+                 const float dz = (std::fabs(zf - zn) > 1e-6f) ? (zf - zn) : 1.0f;
+                 float m[16]{};
+                 m[0] = 2.0f / dx;
+                 m[5] = 2.0f / dy;
+                 m[10] = -2.0f / dz;
+                 m[12] = -(r + l) / dx;
+                 m[13] = -(t + b) / dy;
+                 m[14] = -(zf + zn) / dz;
+                 m[15] = 1.0f;
+                 std::memcpy(argv[6].as.ptr, m, sizeof(m));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Cursor::SetCursor", tr_noop},
         {"UnityEngine.Cursor::SetCursor_Injected", tr_noop},
         {"UnityEngine.Cursor::get_lockState", cam_zero_i32},
@@ -5244,6 +5459,87 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Application::get_productName_Injected", app_get_product_name},
         {"UnityEngine.Application::get_version", app_get_version_str},
         {"UnityEngine.Application::get_version_Injected", app_get_version},
+        {"UnityEngine.Application::get_unityVersion_Injected", app_get_version},
+        {"UnityEngine.Application::OpenURL_Injected", tr_noop},
+        {"UnityEngine.LayerMask::LayerToName_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && !self->tag_manager_loaded_) {
+                 self->tag_manager_loaded_ = true;
+                 self->layer_names_utf8_.assign(32u, std::string{});
+                 self->layer_names_utf8_[0] = "Default";
+                 self->layer_names_utf8_[1] = "TransparentFX";
+                 self->layer_names_utf8_[2] = "Ignore Raycast";
+                 self->layer_names_utf8_[4] = "Water";
+                 self->layer_names_utf8_[5] = "UI";
+                 if (self->assets_) {
+                     if (auto ggm = self->assets_->load_file("globalgamemanagers"); ggm && ggm.value()) {
+                         for (const auto& obj : ggm.value()->file.objects) {
+                             if (obj.class_id != 78) continue;
+                             if (auto ref = self->assets_->find_object(*ggm.value(), obj.path_id);
+                                 ref) {
+                                 if (auto tm = decode_tag_manager(
+                                         ref.value().payload,
+                                         ggm.value()->file.header.big_endian);
+                                     tm) {
+                                     for (size_t i = 0; i < tm.value().layers.size() && i < 32u;
+                                          ++i) {
+                                         self->layer_names_utf8_[i] = tm.value().layers[i];
+                                     }
+                                 }
+                             }
+                             break;
+                         }
+                     }
+                 }
+                 self->layer_names_utf16_.resize(self->layer_names_utf8_.size());
+                 for (size_t i = 0; i < self->layer_names_utf8_.size(); ++i) {
+                     self->layer_names_utf16_[i] = utf8_to_utf16_basic(self->layer_names_utf8_[i]);
+                 }
+             }
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 const int32_t layer = (argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32 : -1;
+                 static const std::u16string kEmpty;
+                 const std::u16string* s = &kEmpty;
+                 if (self && layer >= 0 &&
+                     static_cast<size_t>(layer) < self->layer_names_utf16_.size()) {
+                     s = &self->layer_names_utf16_[static_cast<size_t>(layer)];
+                 }
+                 auto* span = static_cast<ManagedSpanWrapper*>(argv[1].as.ptr);
+                 span->begin = s->c_str();
+                 span->length = static_cast<int32_t>(s->size());
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.LayerMask::NameToLayer_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t layer = -1;
+             if (argc >= 1) {
+                 const std::string name = uwr_read_span_or_str(argv[0]);
+                 if (self && self->tag_manager_loaded_) {
+                     for (size_t i = 0; i < self->layer_names_utf8_.size(); ++i) {
+                         if (!name.empty() && self->layer_names_utf8_[i] == name) {
+                             layer = static_cast<int32_t>(i);
+                             break;
+                         }
+                     }
+                 } else {
+                     if (name == "Default") layer = 0;
+                     else if (name == "TransparentFX") layer = 1;
+                     else if (name == "Ignore Raycast") layer = 2;
+                     else if (name == "Water") layer = 4;
+                     else if (name == "UI") layer = 5;
+                 }
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = layer;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Bindings.BindingsAllocator::Free", bindings_free},
         {"UnityEngine.TextAsset::get_bytes_Injected", text_get_bytes},
         {"UnityEngine.TextAsset::GetDataPtr_Injected", text_data_ptr},

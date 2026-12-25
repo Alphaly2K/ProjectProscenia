@@ -1642,4 +1642,203 @@ void register_script_abi_tests() {
         host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.unity6_injected_icalls_and_rect_offset", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_u6_icalls";
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
+        PROSCENIA_EXPECT(
+            bridge.register_icalls(host, &assets, PROSCENIA_VM_HANDLE_NULL).has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
+
+        // 1. VideoPlayer controlled audio track icalls (required by Naninovel MoviePlayer init).
+        proscenia_value_t max_tracks{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::get_controlledAudioTrackMaxCount",
+                             0, nullptr, &max_tracks, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(max_tracks.kind == PROSCENIA_VAL_I32 && max_tracks.as.i32 == 8);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::SetControlledAudioTrackCount_Injected",
+                             0, nullptr, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // 2. Screen::get_resolutions_Injected & get_safeArea_Injected & GetScreenOrientation.
+        struct BlittableArr {
+            void* data = nullptr;
+            int32_t size = 0;
+            int32_t update_flags = 0;
+        } res_wrap{};
+        proscenia_value_t wrap_arg{};
+        wrap_arg.kind = PROSCENIA_VAL_PTR;
+        wrap_arg.as.ptr = &res_wrap;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Screen::get_resolutions_Injected", 1, &wrap_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res_wrap.data != nullptr && res_wrap.size >= 1);
+
+        float safe_area[4]{};
+        proscenia_value_t sa_arg{};
+        sa_arg.kind = PROSCENIA_VAL_PTR;
+        sa_arg.as.ptr = safe_area;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Screen::get_safeArea_Injected", 1, &sa_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(safe_area[2], 1280.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(safe_area[3], 720.0f, 1e-4f);
+
+        proscenia_value_t orient{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Screen::GetScreenOrientation",
+                                                    0, nullptr, &orient,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(orient.kind == PROSCENIA_VAL_I32 && orient.as.i32 == 3);
+
+        // 3. ColorUtility::DoTryParseHtmlColor_Injected (hex #RGB/#RRGGBB/#RRGGBBAA + named).
+        auto test_html_color = [&](const char* s, bool expect_ok, uint8_t r, uint8_t g, uint8_t b,
+                                   uint8_t a) {
+            uint8_t out_rgba[4]{0, 0, 0, 0};
+            proscenia_value_t cargs[2]{};
+            cargs[0].kind = PROSCENIA_VAL_UTF8_VIEW;
+            cargs[0].as.utf8 = {s, std::strlen(s)};
+            cargs[1].kind = PROSCENIA_VAL_PTR;
+            cargs[1].as.ptr = out_rgba;
+            proscenia_value_t ok{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.ColorUtility::DoTryParseHtmlColor_Injected", 2,
+                                 cargs, &ok, nullptr) == PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(ok.kind == PROSCENIA_VAL_BOOL &&
+                             (ok.as.b != 0) == expect_ok);
+            if (expect_ok) {
+                PROSCENIA_EXPECT(out_rgba[0] == r && out_rgba[1] == g && out_rgba[2] == b &&
+                                 out_rgba[3] == a);
+            }
+        };
+        test_html_color("#f0a", true, 0xFFu, 0x00u, 0xAAu, 0xFFu);
+        test_html_color("#123456", true, 0x12u, 0x34u, 0x56u, 0xFFu);
+        test_html_color("#12345680", true, 0x12u, 0x34u, 0x56u, 0x80u);
+        test_html_color("Magenta", true, 0xFFu, 0x00u, 0xFFu, 0xFFu);
+        test_html_color("clear", true, 0u, 0u, 0u, 0u);
+        test_html_color("not-a-color", false, 0u, 0u, 0u, 0u);
+
+        // 4. Quaternion::Inverse_Injected & Matrix4x4::{TRS,Ortho}_Injected.
+        float q_in[4]{0.0f, 0.0f, 0.70710678f, 0.70710678f};
+        float q_out[4]{};
+        proscenia_value_t qargs[2]{};
+        qargs[0].kind = PROSCENIA_VAL_PTR;
+        qargs[0].as.ptr = q_in;
+        qargs[1].kind = PROSCENIA_VAL_PTR;
+        qargs[1].as.ptr = q_out;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Quaternion::Inverse_Injected",
+                                                    2, qargs, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(q_out[2], -0.70710678f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(q_out[3], 0.70710678f, 1e-4f);
+
+        float pos[3]{3.0f, -4.0f, 5.0f};
+        float q_id[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        float scl[3]{2.0f, 3.0f, 4.0f};
+        float trs[16]{};
+        proscenia_value_t trs_args[4]{};
+        trs_args[0].kind = PROSCENIA_VAL_PTR;
+        trs_args[0].as.ptr = pos;
+        trs_args[1].kind = PROSCENIA_VAL_PTR;
+        trs_args[1].as.ptr = q_id;
+        trs_args[2].kind = PROSCENIA_VAL_PTR;
+        trs_args[2].as.ptr = scl;
+        trs_args[3].kind = PROSCENIA_VAL_PTR;
+        trs_args[3].as.ptr = trs;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Matrix4x4::TRS_Injected", 4,
+                                                    trs_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(trs[0], 2.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[5], 3.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[10], 4.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[12], 3.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[13], -4.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[14], 5.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(trs[15], 1.0f, 1e-5f);
+
+        float ortho[16]{};
+        proscenia_value_t oargs[7]{};
+        const float oparams[6]{-10.0f, 10.0f, -5.0f, 5.0f, 0.0f, 100.0f};
+        for (int i = 0; i < 6; ++i) {
+            oargs[i].kind = PROSCENIA_VAL_F32;
+            oargs[i].as.f32 = oparams[i];
+        }
+        oargs[6].kind = PROSCENIA_VAL_PTR;
+        oargs[6].as.ptr = ortho;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Matrix4x4::Ortho_Injected", 7,
+                                                    oargs, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ortho[0], 0.1f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(ortho[5], 0.2f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(ortho[10], -0.02f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(ortho[14], -1.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(ortho[15], 1.0f, 1e-5f);
+
+        // 5. LayerMask::{LayerToName,NameToLayer}_Injected (must return non-null empty span for
+        // unnamed layers so Unity 6 OutStringMarshaller produces "" instead of null).
+        struct SpanOut {
+            const void* begin = nullptr;
+            int32_t length = 0;
+        } layer_span{};
+        proscenia_value_t lm_args[2]{};
+        lm_args[0].kind = PROSCENIA_VAL_I32;
+        lm_args[0].as.i32 = 5; // UI
+        lm_args[1].kind = PROSCENIA_VAL_PTR;
+        lm_args[1].as.ptr = &layer_span;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.LayerMask::LayerToName_Injected", 2, lm_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(layer_span.begin != nullptr && layer_span.length == 2);
+
+        layer_span = {};
+        lm_args[0].as.i32 = 3; // unnamed built-in slot
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.LayerMask::LayerToName_Injected", 2, lm_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(layer_span.begin != nullptr && layer_span.length == 0);
+
+        proscenia_value_t n2l_arg{};
+        n2l_arg.kind = PROSCENIA_VAL_UTF8_VIEW;
+        n2l_arg.as.utf8 = {"UI", 2};
+        proscenia_value_t n2l_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.LayerMask::NameToLayer_Injected", 1, &n2l_arg,
+                             &n2l_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(n2l_res.kind == PROSCENIA_VAL_I32 && n2l_res.as.i32 == 5);
+
+        // 6. RectOffset native creation + getter/setter roundtrip via RectOffsetData m_Ptr.
+        proscenia_value_t ro_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::InternalCreate",
+                                                    0, nullptr, &ro_ptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ro_ptr.kind == PROSCENIA_VAL_PTR && ro_ptr.as.ptr != nullptr);
+        proscenia_value_t set_left_args[2]{ro_ptr, {}};
+        set_left_args[1].kind = PROSCENIA_VAL_I32;
+        set_left_args[1].as.i32 = 14;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::set_left_Injected",
+                                                    2, set_left_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t got_left{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::get_left_Injected",
+                                                    1, &ro_ptr, &got_left,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(got_left.kind == PROSCENIA_VAL_I32 && got_left.as.i32 == 14);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::InternalDestroy",
+                                                    1, &ro_ptr, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }
