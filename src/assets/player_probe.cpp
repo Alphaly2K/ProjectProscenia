@@ -201,13 +201,26 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
         report.platform = DetectedPlatform::Windows;
         report.pointer_bits = probe_pe_bits(game_root / "UnityPlayer.dll");
     }
-    if (report.platform != DetectedPlatform::MacOS &&
-        fs::exists(game_root / "GameAssembly.dll", ec)) {
-        report.platform = DetectedPlatform::Windows;
-        report.scripting_backend = DetectedScriptingBackend::Il2Cpp;
-        report.game_assembly_path = (game_root / "GameAssembly.dll").string();
-        if (report.pointer_bits == 0) {
-            report.pointer_bits = probe_pe_bits(game_root / "GameAssembly.dll");
+    if (report.platform != DetectedPlatform::MacOS) {
+        fs::path ga_dll = game_root / "GameAssembly.dll";
+        if (!fs::is_regular_file(ga_dll, ec)) {
+            ga_dll.clear();
+            for (const auto& entry : fs::directory_iterator(game_root, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file() &&
+                    equals_ci(entry.path().filename().string(), "GameAssembly.dll")) {
+                    ga_dll = entry.path();
+                    break;
+                }
+            }
+        }
+        if (!ga_dll.empty()) {
+            report.platform = DetectedPlatform::Windows;
+            report.scripting_backend = DetectedScriptingBackend::Il2Cpp;
+            report.game_assembly_path = ga_dll.string();
+            if (report.pointer_bits == 0) {
+                report.pointer_bits = probe_pe_bits(ga_dll);
+            }
         }
     }
     if (report.pointer_bits == 0 && !game_root.empty()) {
@@ -353,7 +366,7 @@ Result<PlayerProbeReport> probe_player_directory(const std::string& path_utf8) {
     } else if (report.scripting_backend == DetectedScriptingBackend::Il2Cpp) {
         report.support = PlayerSupportStatus::UnsupportedScriptingBackend;
         report.summary =
-            "Windows 64-bit IL2CPP detected (requires future Blink + il2cpp shim backend).";
+            "Windows 64-bit IL2CPP detected (GameAssembly.dll; supported via optional il2cpp-wire backend).";
     } else if (report.scripting_backend == DetectedScriptingBackend::Mono) {
         if (report.pointer_bits == 64u) {
             report.support = PlayerSupportStatus::SupportedTarget;

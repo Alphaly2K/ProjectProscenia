@@ -7,6 +7,9 @@
 #if defined(PROSCENIA_HAS_IL2CPP)
 #include "il2cpp_backend.h"
 #endif
+#if defined(PROSCENIA_HAS_IL2CPP_WIRE)
+#include "il2cpp_wire_backend.h"
+#endif
 #include "steamworks_dylib_provider.hpp"
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/binary_reader.hpp"
@@ -144,8 +147,10 @@ int main(int argc, char** argv) {
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
                      "[--vorbis-headers=<dir>] [--persistent-dir=<dir>] [--cache-dir=<dir>] "
                      "[--log-path=<file>] [--width=1280] [--height=720] "
-                     "[--renderer=sdl_gpu|metal] [--diag-ui] [--diag-go=FRAME:NAME] "
-                     "[--invoke-beh=Type:Method] [--wire-dllhost=<dylib>] [--wire-dll-dir=<dir>] "
+                     "[--renderer=sdl_gpu|metal] [--backend=auto|leanclr|il2cpp|il2cpp-wire] "
+                     "[--diag-ui] [--diag-go=FRAME:NAME] "
+                     "[--invoke-beh=Type:Method] [--wire-lib=<dylib>] [--wire-dllhost=<dylib>] "
+                     "[--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
                      "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>]\n");
         return 2;
@@ -173,6 +178,7 @@ int main(int argc, char** argv) {
     std::string log_path_arg;
     std::string wire_dylib;
     std::string wire_dll_dir;
+    std::string backend_choice = "auto";
     struct WireMapArg {
         std::string key;
         std::string dll;
@@ -232,8 +238,12 @@ int main(int argc, char** argv) {
             cache_dir_arg = parse_str_flag(arg, "--cache-dir=");
         } else if (arg.starts_with("--log-path=")) {
             log_path_arg = parse_str_flag(arg, "--log-path=");
+        } else if (arg.starts_with("--wire-lib=")) {
+            wire_dylib = parse_str_flag(arg, "--wire-lib=");
         } else if (arg.starts_with("--wire-dllhost=")) {
             wire_dylib = parse_str_flag(arg, "--wire-dllhost=");
+        } else if (arg.starts_with("--backend=")) {
+            backend_choice = parse_str_flag(arg, "--backend=");
         } else if (arg.starts_with("--wire-dll-dir=")) {
             wire_dll_dir = parse_str_flag(arg, "--wire-dll-dir=");
         } else if (arg.starts_with("--wire-map=")) {
@@ -275,8 +285,30 @@ int main(int argc, char** argv) {
     const std::string managed_dir = (fs::path(data_dir) / "Managed").string();
     const AppInfo app_info = read_app_info(data_dir, fs::path(game_dir).filename().string());
 
-    const bool use_il2cpp =
+    const bool detected_il2cpp =
         (probe_r.value().scripting_backend == proscenia::DetectedScriptingBackend::Il2Cpp);
+    const bool detected_win_ga =
+        (probe_r.value().platform == proscenia::DetectedPlatform::Windows) ||
+        (probe_r.value().game_assembly_path.size() >= 4u &&
+         probe_r.value().game_assembly_path.ends_with(".dll"));
+    bool use_il2cpp_native = false;
+    bool use_il2cpp_wire = false;
+    if (backend_choice == "il2cpp-wire") {
+        use_il2cpp_wire = true;
+    } else if (backend_choice == "il2cpp") {
+        use_il2cpp_native = true;
+    } else if (backend_choice == "leanclr") {
+        // Explicit Mono/LeanCLR backend.
+    } else {
+        if (detected_il2cpp) {
+            if (detected_win_ga) {
+                use_il2cpp_wire = true;
+            } else {
+                use_il2cpp_native = true;
+            }
+        }
+    }
+    const bool use_il2cpp = use_il2cpp_native || use_il2cpp_wire;
     if (!use_il2cpp && bcl_dir.empty()) {
         std::fprintf(stderr, "error: Mono backend requires <bcl_dir> argument\n");
         return 2;
@@ -302,7 +334,19 @@ int main(int argc, char** argv) {
     char err_buf[2048] = {};
     proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
     const proscenia_script_backend_descriptor_t* desc = nullptr;
-    if (use_il2cpp) {
+    if (use_il2cpp_wire) {
+#if defined(PROSCENIA_HAS_IL2CPP_WIRE)
+        if (!wire_dylib.empty()) {
+            proscenia_il2cpp_wire_set_library_path(wire_dylib.c_str());
+        }
+        desc = proscenia_il2cpp_wire_backend_descriptor();
+        std::printf("[BACKEND] Selected %s (%s)\n", desc->backend_name,
+                    probe_r.value().game_assembly_path.c_str());
+#else
+        std::fprintf(stderr, "error: il2cpp-wire backend not compiled into this build\n");
+        return 1;
+#endif
+    } else if (use_il2cpp_native) {
 #if defined(PROSCENIA_HAS_IL2CPP)
         desc = proscenia_il2cpp_backend_descriptor();
         std::printf("[BACKEND] Selected %s (%s)\n", desc->backend_name,
@@ -329,7 +373,7 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
-    if (!wire_dylib.empty()) {
+    if (!use_il2cpp && !wire_dylib.empty()) {
         const std::string eff_dir = wire_dll_dir.empty()
                                         ? (fs::path(data_dir) / "Plugins" / "x86_64").string()
                                         : wire_dll_dir;

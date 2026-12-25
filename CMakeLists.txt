@@ -207,6 +207,15 @@ if(NOT WIN32)
     )
     target_link_libraries(proscenia_backend_il2cpp PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
     proscenia_apply_warnings(proscenia_backend_il2cpp)
+
+    add_library(proscenia_backend_il2cpp_wire STATIC
+        src/script_backends/il2cpp_wire/il2cpp_wire_backend.cpp
+    )
+    target_include_directories(proscenia_backend_il2cpp_wire PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/il2cpp_wire
+    )
+    target_link_libraries(proscenia_backend_il2cpp_wire PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
+    proscenia_apply_warnings(proscenia_backend_il2cpp_wire)
 endif()
 
 if(APPLE AND PROSCENIA_ENABLE_METAL)
@@ -382,6 +391,10 @@ if(PROSCENIA_BUILD_TOOLS)
             target_link_libraries(proscenia_player PRIVATE proscenia_backend_il2cpp)
             target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP=1)
         endif()
+        if(TARGET proscenia_backend_il2cpp_wire)
+            target_link_libraries(proscenia_player PRIVATE proscenia_backend_il2cpp_wire)
+            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP_WIRE=1)
+        endif()
         target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_SDL_GPU=1)
         if(APPLE AND PROSCENIA_ENABLE_METAL)
             target_sources(proscenia_player PRIVATE
@@ -456,6 +469,18 @@ if(PROSCENIA_BUILD_TESTS)
     endif()
     proscenia_apply_warnings(proscenia_tests)
     add_test(NAME proscenia_tests COMMAND proscenia_tests)
+
+    if(TARGET proscenia_backend_il2cpp_wire)
+        add_executable(test_il2cpp_wire tests/test_il2cpp_wire.cpp)
+        target_link_libraries(test_il2cpp_wire PRIVATE
+            proscenia_backend_il2cpp_wire proscenia_engine ${CMAKE_DL_LIBS})
+        if(PROSCENIA_WIRE_DLLHOST_LIB)
+            target_compile_definitions(test_il2cpp_wire PRIVATE
+                PROSCENIA_TEST_WIRE_DLLHOST_LIB="${PROSCENIA_WIRE_DLLHOST_LIB}")
+        endif()
+        proscenia_apply_warnings(test_il2cpp_wire)
+        add_test(NAME il2cpp_wire COMMAND test_il2cpp_wire)
+    endif()
 
     set(PROSCENIA_WIRE_DLLHOST_LIB "" CACHE FILEPATH "Optional path to libwire_dllhost.{dylib,so} for ctest")
     set(PROSCENIA_WIRE_TEST_DLL "" CACHE FILEPATH "Optional path to PE32+ test DLL for wire_dllhost ctest")
