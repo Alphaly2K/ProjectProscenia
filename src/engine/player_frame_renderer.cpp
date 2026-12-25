@@ -363,7 +363,7 @@ Vec2 PlayerFrameRenderer::measure_text(const std::string& raw_text, float px_siz
 const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     RenderBackend& backend, const std::string& raw_text, float px_size, uint32_t max_w,
     uint32_t max_h, int32_t horiz_align, const NativeAssetObject* font_nat, const Color* base_rgb,
-    bool* out_baked_rgb, Color* out_uniform_rgb) {
+    bool* out_baked_rgb, Color* out_uniform_rgb, float base_font_size) {
     if (out_baked_rgb) *out_baked_rgb = false;
     const RichTextAlpha rta = parse_rich_text_alpha(raw_text);
     const std::string& clean = rta.clean;
@@ -388,11 +388,51 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
 
     const bool want_mixed_rgb =
         rta.has_color && !rta.uniform_color && base_rgb != nullptr &&
-        (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_rgba));
+        (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_rgba) ||
+         static_cast<bool>(text_ops_.rasterize_styled));
     const bool use_alpha =
         rta.has_alpha &&
         (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_alpha) ||
+         static_cast<bool>(text_ops_.rasterize_styled) ||
          (want_mixed_rgb && static_cast<bool>(text_ops_.rasterize_rgba)));
+    const bool use_sizes = rta.has_size && static_cast<bool>(text_ops_.rasterize_styled);
+
+    std::vector<float> char_px;
+    std::string size_key;
+    if (use_sizes) {
+        const size_t n = rta.char_size.size();
+        char_px.resize(n, static_cast<float>(bucket_px));
+        for (size_t i = 0; i < n; ++i) {
+            const auto& cs = rta.char_size[i];
+            float p = static_cast<float>(bucket_px);
+            if (cs.mode == 1u) {
+                p = static_cast<float>(bucket_px) * cs.value;
+            } else if (cs.mode == 2u) {
+                p = (base_font_size > 0.1f) ? (static_cast<float>(bucket_px) * (cs.value / base_font_size))
+                                            : cs.value;
+            } else if (cs.mode == 3u) {
+                p = (base_font_size > 0.1f)
+                        ? (static_cast<float>(bucket_px) *
+                           std::max(0.1f, (base_font_size + cs.value) / base_font_size))
+                        : (static_cast<float>(bucket_px) + cs.value);
+            }
+            char_px[i] = std::clamp(p, 8.0f, 256.0f);
+        }
+        size_key = "|s:";
+        size_t i = 0;
+        while (i < n) {
+            const int32_t q = static_cast<int32_t>(std::round(char_px[i] * 2.0f));
+            size_t j = i + 1u;
+            while (j < n && static_cast<int32_t>(std::round(char_px[j] * 2.0f)) == q) ++j;
+            size_key += std::to_string(q);
+            if (j - i > 1u) {
+                size_key.push_back('x');
+                size_key += std::to_string(j - i);
+            }
+            if (j < n) size_key.push_back(',');
+            i = j;
+        }
+    }
 
     std::vector<uint8_t> q_alpha;
     std::string alpha_key;
@@ -457,7 +497,7 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     const std::string key = (sdf ? ("sdf:" + sdf->name) : ("pf:" + norm_font)) + ":" +
                             std::to_string(bucket_px) + ":" + std::to_string(horiz_align) + ":" +
                             std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" +
-                            clean + alpha_key + color_key;
+                            clean + alpha_key + color_key + size_key;
     if (auto it = text_textures_.find(key); it != text_textures_.end()) {
         if (out_baked_rgb) *out_baked_rgb = want_mixed_rgb;
         return &it->second;
@@ -473,10 +513,17 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     uint32_t tw = 0, th = 0;
     bool ok = false;
     bool baked_rgb = false;
-    if (sdf) {
+    if (sdf && !use_sizes) {
         ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
                                   horiz_align, pixels, tw, th, use_alpha ? &q_alpha : nullptr,
                                   want_mixed_rgb ? &char_rgb : nullptr);
+        if (ok && want_mixed_rgb) baked_rgb = true;
+    }
+    if (!ok && use_sizes && text_ops_.rasterize_styled) {
+        ok = text_ops_.rasterize_styled(clean, (!want_mixed_rgb && use_alpha) ? &q_alpha : nullptr,
+                                        want_mixed_rgb ? &char_rgba : nullptr, &char_px,
+                                        static_cast<float>(bucket_px), bucket_w, bucket_h,
+                                        horiz_align, font_name, pixels, tw, th);
         if (ok && want_mixed_rgb) baked_rgb = true;
     }
     if (!ok && want_mixed_rgb && text_ops_.rasterize_rgba) {
@@ -1162,6 +1209,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                               cmd.tint.b * vc_col.b, cmd.tint.a * vc_col.a * cmd.opacity}};
                 }
                 Draw2DOptions opts{};
+                opts.premultiplied_texture = (cmd.main_tex && cmd.main_tex->class_id == 84);
+                opts.blur_radius_px = cmd.blur_radius_px;
+                opts.blur_axis = cmd.blur_axis;
                 const std::string mlow = to_lower_ascii(cmd.mat_name);
                 if (mlow.find("additive") != std::string::npos) opts.blend = BlendMode::Additive;
                 else if (mlow.find("multiply") != std::string::npos) opts.blend = BlendMode::Multiply;
@@ -2216,7 +2266,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 backend, live, px,
                                 static_cast<uint32_t>(std::clamp(box_w, 32.0f, 2048.0f)),
                                 static_cast<uint32_t>(std::clamp(box_h, 24.0f, 1024.0f)),
-                                align.horiz, font_nat, &live_txt_col, &baked_rgb, &uniform_rgb)) {
+                                align.horiz, font_nat, &live_txt_col, &baked_rgb, &uniform_rgb,
+                                live_fs)) {
                             Color main_txt_col = draw_txt_col;
                             if (baked_rgb) {
                                 main_txt_col.r = cr_color.r;
@@ -2468,6 +2519,22 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
     }
     flush_ui_quads();
+
+    // Evict stale temporary RenderTexture GPU handles (e.g. per-frame GetTemporary blur RTs)
+    // so GPU memory stays bounded across multi-second post-process transitions.
+    if (cam_rt_gpu_.size() > 16u) {
+        for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end();) {
+            if (frame_idx - it->second.last_frame > 8) {
+                if (it->second.handle != kNullTextureHandle) {
+                    backend.destroy_texture(it->second.handle);
+                }
+                cam_rt_views_.erase(it->first);
+                it = cam_rt_gpu_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     if (diag.dump_diag_go && !diag.diag_go_name.empty()) {
         if (diag.diag_go_name == "*") {

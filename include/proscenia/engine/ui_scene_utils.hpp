@@ -25,12 +25,18 @@ struct RichTextColor {
     uint8_t b = 255u;
     uint8_t has_override = 0u; // 1 when inside an explicit <color=...> or <#...> tag.
 };
+struct RichTextSize {
+    float value = 1.0f;   // scale factor (mode=1), absolute font units (mode=2), delta (mode=3).
+    uint8_t mode = 0u;    // 0=inherit, 1=relative (% / em), 2=absolute, 3=delta (+/-).
+};
 struct RichTextAlpha {
     std::string clean;
     std::vector<uint8_t> char_alpha;       // One entry per UTF-8 codepoint in `clean` (excluding '\r').
     std::vector<RichTextColor> char_color; // One entry per UTF-8 codepoint in `clean` (excluding '\r').
+    std::vector<RichTextSize> char_size;   // One entry per UTF-8 codepoint in `clean` (excluding '\r').
     bool has_alpha = false;                // True if any emitted codepoint has alpha < 255.
     bool has_color = false;                // True if any visible codepoint has an inline <color> override.
+    bool has_size = false;                 // True if any visible codepoint has an inline <size> override.
     bool uniform_color = false;            // True if every visible codepoint shares one identical override RGB.
     uint8_t uniform_r = 255u;
     uint8_t uniform_g = 255u;

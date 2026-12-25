@@ -125,6 +125,8 @@ struct RtDrawNowCmd {
     const NativeAssetObject* main_tex = nullptr;
     Color tint{1.0f, 1.0f, 1.0f, 1.0f};
     float opacity = 1.0f;
+    float blur_radius_px = 0.0f;
+    uint8_t blur_axis = 0u; // 0 = horizontal 1D, 1 = vertical 1D, 2 = isotropic 2D
     std::string mat_name;
     // Combined clip-space transform (proj * view * model) in column-major order.
     float mvp[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};

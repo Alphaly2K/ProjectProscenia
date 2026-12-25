@@ -237,7 +237,8 @@ struct PlatformMediaAdapter::Impl {
                    int32_t horiz_align, const std::string& font_name,
                    std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
                    const std::vector<uint8_t>* char_alpha = nullptr,
-                   const std::vector<uint8_t>* char_rgba = nullptr) const {
+                   const std::vector<uint8_t>* char_rgba = nullptr,
+                   const std::vector<float>* char_size_px = nullptr) const {
         if (utf8.empty()) return false;
         @autoreleasepool {
             NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
@@ -246,57 +247,102 @@ struct PlatformMediaAdapter::Impl {
             if (!ns || ns.length == 0) return false;
 
             const bool use_rgba = (char_rgba && !char_rgba->empty() && (char_rgba->size() % 4u == 0u));
-            auto apply_char_styles = [&](NSMutableAttributedString* mas) {
+            const bool use_sizes = (char_size_px && !char_size_px->empty());
+            const CGFloat base_req_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            auto apply_char_styles = [&](NSMutableAttributedString* mas, CGFloat cur_px) {
                 const bool use_alpha = (!use_rgba && char_alpha && !char_alpha->empty());
-                if (!use_rgba && !use_alpha) return;
-                const size_t n_cp = use_rgba ? (char_rgba->size() / 4u) : char_alpha->size();
-                const NSUInteger ns_len = mas.length;
-                NSUInteger ns_pos = 0;
-                size_t cp_idx = 0;
-                NSUInteger run_start = 0;
-                uint32_t run_key = 0xFFFFFFFFu;
-                bool in_run = false;
-                auto flush_run = [&](NSUInteger end_pos) {
-                    if (!in_run || run_key == 0xFFFFFFFFu || end_pos <= run_start) return;
-                    const CGFloat r = static_cast<CGFloat>((run_key >> 24u) & 0xFFu) / 255.0;
-                    const CGFloat g = static_cast<CGFloat>((run_key >> 16u) & 0xFFu) / 255.0;
-                    const CGFloat b = static_cast<CGFloat>((run_key >> 8u) & 0xFFu) / 255.0;
-                    const CGFloat a = static_cast<CGFloat>(run_key & 0xFFu) / 255.0;
-                    CGColorRef col = CGColorCreateGenericRGB(r, g, b, a);
-                    if (col) {
-                        [mas addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName
-                                    value:(__bridge id)col
-                                    range:NSMakeRange(run_start, end_pos - run_start)];
-                        CGColorRelease(col);
+                if (use_rgba || use_alpha) {
+                    const size_t n_cp = use_rgba ? (char_rgba->size() / 4u) : char_alpha->size();
+                    const NSUInteger ns_len = mas.length;
+                    NSUInteger ns_pos = 0;
+                    size_t cp_idx = 0;
+                    NSUInteger run_start = 0;
+                    uint32_t run_key = 0xFFFFFFFFu;
+                    bool in_run = false;
+                    auto flush_run = [&](NSUInteger end_pos) {
+                        if (!in_run || run_key == 0xFFFFFFFFu || end_pos <= run_start) return;
+                        const CGFloat r = static_cast<CGFloat>((run_key >> 24u) & 0xFFu) / 255.0;
+                        const CGFloat g = static_cast<CGFloat>((run_key >> 16u) & 0xFFu) / 255.0;
+                        const CGFloat b = static_cast<CGFloat>((run_key >> 8u) & 0xFFu) / 255.0;
+                        const CGFloat a = static_cast<CGFloat>(run_key & 0xFFu) / 255.0;
+                        CGColorRef col = CGColorCreateGenericRGB(r, g, b, a);
+                        if (col) {
+                            [mas addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName
+                                        value:(__bridge id)col
+                                        range:NSMakeRange(run_start, end_pos - run_start)];
+                            CGColorRelease(col);
+                        }
+                    };
+                    while (ns_pos < ns_len && cp_idx < n_cp) {
+                        const unichar u = [ns characterAtIndex:ns_pos];
+                        const NSUInteger step =
+                            (CFStringIsSurrogateHighCharacter(u) && ns_pos + 1u < ns_len) ? 2u : 1u;
+                        uint32_t key = 0xFFFFFFFFu;
+                        if (use_rgba) {
+                            const uint32_t r = (*char_rgba)[cp_idx * 4u + 0u];
+                            const uint32_t g = (*char_rgba)[cp_idx * 4u + 1u];
+                            const uint32_t b = (*char_rgba)[cp_idx * 4u + 2u];
+                            const uint32_t a = (*char_rgba)[cp_idx * 4u + 3u];
+                            key = (r << 24u) | (g << 16u) | (b << 8u) | a;
+                        } else {
+                            key = 0xFFFFFF00u | static_cast<uint32_t>((*char_alpha)[cp_idx]);
+                        }
+                        if (!in_run) {
+                            run_start = ns_pos;
+                            run_key = key;
+                            in_run = true;
+                        } else if (key != run_key) {
+                            flush_run(ns_pos);
+                            run_start = ns_pos;
+                            run_key = key;
+                        }
+                        ns_pos += step;
+                        ++cp_idx;
                     }
-                };
-                while (ns_pos < ns_len && cp_idx < n_cp) {
-                    const unichar u = [ns characterAtIndex:ns_pos];
-                    const NSUInteger step =
-                        (CFStringIsSurrogateHighCharacter(u) && ns_pos + 1u < ns_len) ? 2u : 1u;
-                    uint32_t key = 0xFFFFFFFFu;
-                    if (use_rgba) {
-                        const uint32_t r = (*char_rgba)[cp_idx * 4u + 0u];
-                        const uint32_t g = (*char_rgba)[cp_idx * 4u + 1u];
-                        const uint32_t b = (*char_rgba)[cp_idx * 4u + 2u];
-                        const uint32_t a = (*char_rgba)[cp_idx * 4u + 3u];
-                        key = (r << 24u) | (g << 16u) | (b << 8u) | a;
-                    } else {
-                        key = 0xFFFFFF00u | static_cast<uint32_t>((*char_alpha)[cp_idx]);
-                    }
-                    if (!in_run) {
-                        run_start = ns_pos;
-                        run_key = key;
-                        in_run = true;
-                    } else if (key != run_key) {
-                        flush_run(ns_pos);
-                        run_start = ns_pos;
-                        run_key = key;
-                    }
-                    ns_pos += step;
-                    ++cp_idx;
+                    flush_run(ns_pos);
                 }
-                flush_run(ns_pos);
+                if (use_sizes) {
+                    const size_t n_cp = char_size_px->size();
+                    const CGFloat scale_ratio =
+                        (base_req_px > 1.0) ? (cur_px / base_req_px) : 1.0;
+                    const NSUInteger ns_len = mas.length;
+                    NSUInteger ns_pos = 0;
+                    size_t cp_idx = 0;
+                    NSUInteger run_start = 0;
+                    int32_t run_q = -1;
+                    bool in_run = false;
+                    auto flush_sz = [&](NSUInteger end_pos) {
+                        if (!in_run || run_q <= 0 || end_pos <= run_start) return;
+                        const CGFloat sub_px = std::clamp<CGFloat>(
+                            static_cast<CGFloat>(run_q) * 0.5 * scale_ratio, 8.0, 256.0);
+                        if (std::fabs(sub_px - cur_px) < 0.25) return;
+                        if (CTFontRef sub_font = create_font(font_name, sub_px)) {
+                            [mas addAttribute:(__bridge NSString*)kCTFontAttributeName
+                                        value:(__bridge id)sub_font
+                                        range:NSMakeRange(run_start, end_pos - run_start)];
+                            CFRelease(sub_font);
+                        }
+                    };
+                    while (ns_pos < ns_len && cp_idx < n_cp) {
+                        const unichar u = [ns characterAtIndex:ns_pos];
+                        const NSUInteger step =
+                            (CFStringIsSurrogateHighCharacter(u) && ns_pos + 1u < ns_len) ? 2u : 1u;
+                        const int32_t q =
+                            static_cast<int32_t>(std::round((*char_size_px)[cp_idx] * 2.0f));
+                        if (!in_run) {
+                            run_start = ns_pos;
+                            run_q = q;
+                            in_run = true;
+                        } else if (q != run_q) {
+                            flush_sz(ns_pos);
+                            run_start = ns_pos;
+                            run_q = q;
+                        }
+                        ns_pos += step;
+                        ++cp_idx;
+                    }
+                    flush_sz(ns_pos);
+                }
             };
 
             constexpr CGFloat kPad = 4.0;
@@ -329,8 +375,8 @@ struct PlatformMediaAdapter::Impl {
                     (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
                 };
                 attr_str = [[NSMutableAttributedString alloc] initWithString:ns attributes:attrs];
-                if (use_rgba || (char_alpha && !char_alpha->empty())) {
-                    apply_char_styles(attr_str);
+                if (use_rgba || use_sizes || (char_alpha && !char_alpha->empty())) {
+                    apply_char_styles(attr_str, cur_px);
                 }
                 framesetter = CTFramesetterCreateWithAttributedString(
                     (__bridge CFAttributedStringRef)attr_str);
@@ -553,6 +599,17 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
         return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
                                    std::string(font_name), out_rgba, out_w, out_h, nullptr,
                                    &char_rgba);
+    };
+    ops.rasterize_styled = [impl_ptr](std::string_view clean_utf8,
+                                      const std::vector<uint8_t>* char_alpha,
+                                      const std::vector<uint8_t>* char_rgba,
+                                      const std::vector<float>* char_size_px, float px_size,
+                                      uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                                      std::string_view font_name, std::vector<uint8_t>& out_rgba,
+                                      uint32_t& out_w, uint32_t& out_h) -> bool {
+        return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
+                                   std::string(font_name), out_rgba, out_w, out_h, char_alpha,
+                                   char_rgba, char_size_px);
     };
     return ops;
 }

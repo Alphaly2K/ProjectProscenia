@@ -159,6 +159,7 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
     res.clean.reserve(in.size());
     res.char_alpha.reserve(in.size());
     res.char_color.reserve(in.size());
+    res.char_size.reserve(in.size());
 
     struct ColorStackEntry {
         uint8_t r = 255u;
@@ -170,6 +171,7 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
         bool prev_explicit_alpha = false;
     };
     std::vector<ColorStackEntry> color_stack;
+    std::vector<RichTextSize> size_stack;
     uint8_t cur_alpha = 255u;
     bool explicit_alpha = false;
     bool in_tag = false;
@@ -179,6 +181,9 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
         if (color_stack.empty()) return RichTextColor{};
         const auto& top = color_stack.back();
         return RichTextColor{top.r, top.g, top.b, 1u};
+    };
+    auto current_size = [&]() -> RichTextSize {
+        return size_stack.empty() ? RichTextSize{} : size_stack.back();
     };
 
     auto push_color = [&](uint8_t r, uint8_t g, uint8_t b, bool has_a, uint8_t a) {
@@ -216,6 +221,45 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
                 res.clean.push_back('\n');
                 res.char_alpha.push_back(cur_alpha);
                 res.char_color.push_back(current_color());
+                res.char_size.push_back(current_size());
+            } else if (tv == "/size") {
+                if (!size_stack.empty()) size_stack.pop_back();
+            } else if (tv.starts_with("size=")) {
+                std::string_view sv = trim_ascii_and_quotes(tv.substr(5u));
+                if (!sv.empty()) {
+                    bool is_pct = false;
+                    bool is_em = false;
+                    bool is_delta = (sv.front() == '+' || sv.front() == '-');
+                    if (sv.ends_with("%")) {
+                        is_pct = true;
+                        sv.remove_suffix(1u);
+                    } else if (sv.ends_with("em")) {
+                        is_em = true;
+                        sv.remove_suffix(2u);
+                    } else if (sv.ends_with("px")) {
+                        sv.remove_suffix(2u);
+                    }
+                    std::string num_str(sv);
+                    char* endp = nullptr;
+                    const float val = std::strtof(num_str.c_str(), &endp);
+                    if (endp && endp != num_str.c_str() && std::isfinite(val)) {
+                        RichTextSize rs{};
+                        if (is_pct) {
+                            rs.mode = 1u;
+                            rs.value = std::clamp(val * 0.01f, 0.1f, 8.0f);
+                        } else if (is_em) {
+                            rs.mode = 1u;
+                            rs.value = std::clamp(val, 0.1f, 8.0f);
+                        } else if (is_delta) {
+                            rs.mode = 3u;
+                            rs.value = val;
+                        } else if (val > 0.0f) {
+                            rs.mode = 2u;
+                            rs.value = val;
+                        }
+                        if (rs.mode != 0u) size_stack.push_back(rs);
+                    }
+                }
             } else if (tv == "/alpha") {
                 explicit_alpha = false;
                 if (!color_stack.empty() && color_stack.back().has_alpha) {
@@ -276,6 +320,7 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
             res.clean.append(in.data() + i, len);
             res.char_alpha.push_back(cur_alpha);
             res.char_color.push_back(current_color());
+            res.char_size.push_back(current_size());
         }
         i += len;
     }
@@ -286,11 +331,19 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
         res.clean.pop_back();
         if (!res.char_alpha.empty()) res.char_alpha.pop_back();
         if (!res.char_color.empty()) res.char_color.pop_back();
+        if (!res.char_size.empty()) res.char_size.pop_back();
     }
     res.has_alpha = false;
     for (uint8_t a : res.char_alpha) {
         if (a < 255u) {
             res.has_alpha = true;
+            break;
+        }
+    }
+    res.has_size = false;
+    for (const auto& cs : res.char_size) {
+        if (cs.mode != 0u) {
+            res.has_size = true;
             break;
         }
     }
@@ -395,9 +448,9 @@ UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
         else out.horiz = 1;
 
         const int32_t v = unity_align & 0xFF00;
-        if (v & 0x0100) out.vert = 0;
-        else if (v & 0x0400) out.vert = 2;
-        else out.vert = 1;
+        if (v & (0x0100 | 0x2000)) out.vert = 0;      // Top / Capline
+        else if (v & (0x0400 | 0x0800)) out.vert = 2; // Bottom / Baseline
+        else out.vert = 1;                            // Middle / Midline / GeoAligned
         return out;
     }
     out.horiz = std::clamp(unity_align % 3, 0, 2);
