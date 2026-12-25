@@ -212,6 +212,11 @@ struct ResourceManagerAsset {
     std::vector<std::pair<std::string, PPtr>> entries;
 };
 
+struct TagManagerAsset {
+    std::vector<std::string> tags;
+    std::vector<std::string> layers;
+};
+
 [[nodiscard]] Result<GameObjectAsset> decode_game_object(std::span<const uint8_t> payload,
                                                          bool big_endian = false);
 [[nodiscard]] Result<TransformAsset> decode_transform(std::span<const uint8_t> payload,
@@ -248,6 +253,8 @@ struct ResourceManagerAsset {
                                                                bool big_endian = false);
 [[nodiscard]] Result<ResourceManagerAsset> decode_resource_manager(
     std::span<const uint8_t> payload, bool big_endian = false);
+[[nodiscard]] Result<TagManagerAsset> decode_tag_manager(std::span<const uint8_t> payload,
+                                                         bool big_endian = false);
 [[nodiscard]] Result<MonoScriptAsset> decode_mono_script(std::span<const uint8_t> payload,
                                                          bool big_endian = false);
 [[nodiscard]] Result<TextAssetData> decode_text_asset(std::span<const uint8_t> payload,

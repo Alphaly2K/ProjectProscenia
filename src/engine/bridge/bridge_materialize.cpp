@@ -521,20 +521,23 @@ void UnityObjectBridge::deserialize_managed_fields(
                 }
                 // Unity RectOffset serializes as 4 int32s (left, right, top, bottom) even though
                 // its managed fields are non-serialized (m_Ptr / m_SourceStyle) so sub_need == 0.
+                // Check getters (set_* may be stripped under IL2CPP) and populate via setters when
+                // available or directly into the native RectOffsetData* stored in m_Ptr.
                 bool handled_rect_offset = false;
-                if (f.kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS && host->vtable->find_method &&
-                    host->vtable->invoke_method) {
+                if (f.kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS && host->vtable->find_method) {
                     size_t sub_need = 0;
                     if (host->vtable->get_serializable_fields(host, f.value_class, nullptr, 0,
                                                               &sub_need) == PROSCENIA_SCRIPT_OK &&
                         sub_need == 0u) {
+                        const char* getters[4]{"get_left", "get_right", "get_top", "get_bottom"};
                         const char* setters[4]{"set_left", "set_right", "set_top", "set_bottom"};
+                        proscenia_vm_method_t gm[4]{};
                         proscenia_vm_method_t sm[4]{};
                         bool is_rect_offset = true;
                         for (int si = 0; si < 4; ++si) {
-                            if (host->vtable->find_method(host, f.value_class, setters[si], 1u,
-                                                          &sm[si]) != PROSCENIA_SCRIPT_OK ||
-                                sm[si] == PROSCENIA_VM_HANDLE_NULL) {
+                            if (host->vtable->find_method(host, f.value_class, getters[si], 0u,
+                                                          &gm[si]) != PROSCENIA_SCRIPT_OK ||
+                                gm[si] == PROSCENIA_VM_HANDLE_NULL) {
                                 is_rect_offset = false;
                                 break;
                             }
@@ -550,14 +553,39 @@ void UnityObjectBridge::deserialize_managed_fields(
                                 return false;
                             }
                             const int32_t vals_i[4]{l.value(), ri.value(), t.value(), b.value()};
-                            for (int si = 0; si < 4; ++si) {
-                                proscenia_value_t av{};
-                                av.kind = PROSCENIA_VAL_I32;
-                                av.as.i32 = vals_i[si];
-                                char ebuf[128] = {};
-                                proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
-                                (void)host->vtable->invoke_method(host, sm[si], nested, 1u, &av,
-                                                                  nullptr, &eb);
+                            bool has_all_setters = (host->vtable->invoke_method != nullptr);
+                            for (int si = 0; si < 4 && has_all_setters; ++si) {
+                                if (host->vtable->find_method(host, f.value_class, setters[si], 1u,
+                                                              &sm[si]) != PROSCENIA_SCRIPT_OK ||
+                                    sm[si] == PROSCENIA_VM_HANDLE_NULL) {
+                                    has_all_setters = false;
+                                }
+                            }
+                            if (has_all_setters) {
+                                for (int si = 0; si < 4; ++si) {
+                                    proscenia_value_t av{};
+                                    av.kind = PROSCENIA_VAL_I32;
+                                    av.as.i32 = vals_i[si];
+                                    char ebuf[128] = {};
+                                    proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                                    (void)host->vtable->invoke_method(host, sm[si], nested, 1u, &av,
+                                                                      nullptr, &eb);
+                                }
+                            } else if (host->vtable->get_field_ptr) {
+                                void* ro_ptr = nullptr;
+                                (void)host->vtable->get_field_ptr(host, nested, "m_Ptr", &ro_ptr);
+                                if (!ro_ptr && host->vtable->set_field_ptr) {
+                                    auto* fresh = new RectOffsetData{};
+                                    (void)host->vtable->set_field_ptr(host, nested, "m_Ptr", fresh);
+                                    ro_ptr = fresh;
+                                }
+                                if (ro_ptr) {
+                                    auto* ro = static_cast<RectOffsetData*>(ro_ptr);
+                                    ro->left = vals_i[0];
+                                    ro->right = vals_i[1];
+                                    ro->top = vals_i[2];
+                                    ro->bottom = vals_i[3];
+                                }
                             }
                             if (track_layout && depth == 0 && f.name &&
                                 std::strcmp(f.name, "m_Padding") == 0) {

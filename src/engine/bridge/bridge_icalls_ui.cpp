@@ -313,9 +313,6 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    struct RectOffsetData {
-        int32_t left = 0, right = 0, top = 0, bottom = 0;
-    };
     auto rect_offset_create = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
                                  proscenia_value_t* out_res,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -948,9 +945,12 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::GetColor_Injected", cr_get_color},
         {"UnityEngine.CanvasRenderer::SetMaterial_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::SetTexture_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetAlphaTexture_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::SetMesh_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::EnableRectClipping_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::DisableRectClipping_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::set_clippingSoftness_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::get_clippingSoftness_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::get_hasRectClipping_Injected", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_materialCount", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_materialCount_Injected", cam_zero_i32},
@@ -1018,7 +1018,38 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::get_rootCanvas_Injected", canvas_get_root},
         {"UnityEngine.Canvas::get_renderingDisplaySize_Injected", canvas_display_size},
         {"UnityEngine.Canvas::GetDefaultCanvasMaterial", canvas_default_mat},
+        {"UnityEngine.Canvas::GetDefaultCanvasMaterial_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_PTR;
+                 out_res->as.ptr = nullptr;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && h && h->vtable->create_object && h->vtable->get_gc_handle_intptr &&
+                 out_res) {
+                 const auto cls_mat =
+                     self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Material");
+                 if (cls_mat != PROSCENIA_VM_HANDLE_NULL) {
+                     proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                     if (h->vtable->create_object(h, cls_mat, &obj, out_err) == PROSCENIA_SCRIPT_OK &&
+                         obj != PROSCENIA_VM_HANDLE_NULL) {
+                         if (auto* nat = self->attach_native(h, obj, 21, "DefaultCanvasMaterial");
+                             nat && nat->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                             void* gc_ptr = nullptr;
+                             if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &gc_ptr) ==
+                                 PROSCENIA_SCRIPT_OK) {
+                                 out_res->as.ptr = gc_ptr;
+                             }
+                         }
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Canvas::GetDefaultCanvasTextMaterial_Injected", canvas_null_ptr},
         {"UnityEngine.Canvas::GetETC1SupportedCanvasMaterial", canvas_default_mat},
+        {"UnityEngine.Canvas::GetETC1SupportedCanvasMaterial_Injected", canvas_null_ptr},
         {"UnityEngine.Canvas::ForceUpdateCanvases", tr_noop},
         {"UnityEngine.CanvasGroup::get_alpha", cg_get_alpha},
         {"UnityEngine.CanvasGroup::get_alpha_Injected", cg_get_alpha},

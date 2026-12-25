@@ -793,6 +793,9 @@ private:
         asset_bundle_manifests_;
     std::unordered_map<const NativeAssetObject*, std::vector<proscenia_vm_gc_handle_t>>
         ab_request_assets_;
+    bool tag_manager_loaded_ = false;
+    std::vector<std::string> layer_names_utf8_;
+    std::vector<std::u16string> layer_names_utf16_;
 };
 
 } // namespace proscenia

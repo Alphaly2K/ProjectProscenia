@@ -1787,8 +1787,20 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.Video.VideoPlayer::get_canSetPlaybackSpeed_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::get_canStep_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::get_audioTrackCount_Injected", zero_i32},
+        {"UnityEngine.Video.VideoPlayer::get_controlledAudioTrackMaxCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 8;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Video.VideoPlayer::SetControlledAudioTrackCount", tr_noop},
+        {"UnityEngine.Video.VideoPlayer::SetControlledAudioTrackCount_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::set_controlledAudioTrackCount_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::get_controlledAudioTrackCount_Injected", zero_i32},
+        {"UnityEngine.Video.VideoPlayer::get_texture_Injected", null_ptr},
         {"UnityEngine.Video.VideoPlayer::set_sendFrameReadyEvents_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::get_sendFrameReadyEvents_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::set_timeReference_Injected", tr_noop},
@@ -1835,10 +1847,18 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::get_panStereo", shader_zero_f32},
         {"UnityEngine.AudioSource::set_spatialBlend_Injected", tr_noop},
         {"UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected", tr_noop},
+        {"UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected", null_ptr},
+        {"UnityEngine.AudioSettings::get_dspTime", zero_f64},
+        {"UnityEngine.AudioListener::get_volume", one_f32},
+        {"UnityEngine.AudioListener::set_volume", tr_noop},
+        {"UnityEngine.AudioListener::get_pause", rt_false},
+        {"UnityEngine.AudioListener::set_pause", tr_noop},
         {"UnityEngine.AudioSource::set_clip", audio_set_clip},
         {"UnityEngine.AudioSource::set_clip_Injected", audio_set_clip},
+        {"UnityEngine.AudioSource::set_resource_Injected", audio_set_clip},
         {"UnityEngine.AudioSource::set_generatorObject_Injected", audio_set_clip},
         {"UnityEngine.AudioSource::get_clip", audio_get_clip_obj},
+        {"UnityEngine.AudioSource::get_resource_Injected", audio_get_clip},
         {"UnityEngine.AudioSource::get_generatorObject_Injected", audio_get_clip},
         {"UnityEngine.AudioSource::set_mute", audio_set_mute},
         {"UnityEngine.AudioSource::set_mute_Injected", audio_set_mute},
