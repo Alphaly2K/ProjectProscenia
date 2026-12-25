@@ -444,7 +444,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     const bool want_metal = (renderer_choice == "metal");
-    SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    // Keep the window non-resizable so user drag-resizing cannot alter the viewport
+    // aspect ratio or break Unity CanvasScaler / anchored UI layouts.
+    SDL_WindowFlags win_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
     if (want_metal) win_flags |= SDL_WINDOW_METAL;
 #endif
@@ -460,6 +462,7 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
+    (void)SDL_SetWindowResizable(window, false);
     (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
     int init_fb_w = static_cast<int>(win_w);

@@ -353,6 +353,23 @@ struct Il2CppImpl {
     std::unordered_map<std::string, RegisteredIcallEntry> icalls;
     std::vector<FieldInfo*> field_defs;
     std::unordered_map<FieldInfo*, uint32_t> field_id_by_ptr;
+    struct MethodCacheKey {
+        uintptr_t klass = 0;
+        std::string name;
+        uint32_t param_count = 0;
+        bool operator==(const MethodCacheKey& o) const noexcept {
+            return klass == o.klass && param_count == o.param_count && name == o.name;
+        }
+    };
+    struct MethodCacheHash {
+        size_t operator()(const MethodCacheKey& k) const noexcept {
+            size_t h = std::hash<uintptr_t>{}(k.klass);
+            h ^= std::hash<std::string>{}(k.name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.param_count) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    std::unordered_map<MethodCacheKey, const MethodInfo*, MethodCacheHash> method_cache;
 
     Il2CppClass* cls_object = nullptr;
     Il2CppClass* cls_string = nullptr;
@@ -1553,13 +1570,21 @@ proscenia_script_status_t il2_find_method(proscenia_script_host_t* host,
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     auto* klass = reinterpret_cast<Il2CppClass*>(static_cast<uintptr_t>(klass_h));
+    Il2CppImpl::MethodCacheKey key{static_cast<uintptr_t>(klass_h), method_name_utf8, param_count};
+    if (auto it = impl->method_cache.find(key); it != impl->method_cache.end()) {
+        if (!it->second) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        *out_method = static_cast<proscenia_vm_method_t>(reinterpret_cast<uintptr_t>(it->second));
+        return PROSCENIA_SCRIPT_OK;
+    }
     const int pcnt = (param_count == UINT32_MAX) ? -1 : static_cast<int>(param_count);
     for (Il2CppClass* c = klass; c; c = impl->api.class_get_parent(c)) {
         if (const MethodInfo* m = impl->api.class_get_method_from_name(c, method_name_utf8, pcnt)) {
+            impl->method_cache.emplace(std::move(key), m);
             *out_method = static_cast<proscenia_vm_method_t>(reinterpret_cast<uintptr_t>(m));
             return PROSCENIA_SCRIPT_OK;
         }
     }
+    impl->method_cache.emplace(std::move(key), nullptr);
     return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
 }
 

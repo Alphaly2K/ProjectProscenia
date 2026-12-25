@@ -150,22 +150,39 @@ void disable_go_subtree_on_deactivate(proscenia_script_host_t* host, NativeAsset
 } // namespace bridge_detail
 
 struct UnityObjectBridge::RectTransformHelper {
+    // Returns true if `tr` owns an enabled Screen Space Canvas (Overlay or Camera) with no
+    // enclosing ancestor Canvas. In Unity, root Screen Space Canvases drive their RectTransform
+    // to logical viewport size and pivot (0.5, 0.5) even when nested under a plain Transform
+    // container (e.g. Naninovel<Runtime>/TextPrinter/NormalPrinter) and even if the prefab
+    // serialized m_Pivot = (0, 0).
+    static bool is_root_screen_canvas(const NativeAssetObject* tr) noexcept {
+        if (!tr || !tr->owner_go) return false;
+        bool has_screen_canvas = false;
+        for (const auto* c : tr->owner_go->components) {
+            if (c && c->class_id == 223 && c->enabled && c->canvas_render_mode != 2) {
+                has_screen_canvas = true;
+                break;
+            }
+        }
+        if (!has_screen_canvas) return false;
+        for (const auto* p = tr->parent; p; p = p->parent) {
+            if (!p->owner_go) continue;
+            for (const auto* c : p->owner_go->components) {
+                if (c && c->class_id == 223 && c->enabled) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     static Vec2 calc_size(const UnityObjectBridge* self, const NativeAssetObject* tr,
                           int depth = 0) {
         if (!self || !tr || depth > 24) {
             return Vec2{self ? static_cast<float>(self->screen_width_) : 1280.0f,
                         self ? static_cast<float>(self->screen_height_) : 720.0f};
         }
-        bool is_root_canvas = false;
-        if (tr->owner_go) {
-            for (const auto* c : tr->owner_go->components) {
-                if (c && c->class_id == 223 && c->enabled) {
-                    is_root_canvas = true;
-                    break;
-                }
-            }
-        }
-        if (is_root_canvas && !tr->parent) {
+        if (is_root_screen_canvas(tr)) {
             float rw = static_cast<float>(self->screen_width_);
             float rh = static_cast<float>(self->screen_height_);
             // Reuse player renderer's canvas scale factor so root Canvases without a
@@ -193,7 +210,8 @@ struct UnityObjectBridge::RectTransformHelper {
             return Vec2{0.0f, 0.0f};
         }
         const Vec2 psz = calc_size(self, tr->parent, 0);
-        const Vec2 pp = tr->parent->pivot;
+        const Vec2 pp =
+            is_root_screen_canvas(tr->parent) ? Vec2{0.5f, 0.5f} : tr->parent->pivot;
         return Vec2{
             (tr->anchor_min.x + (tr->anchor_max.x - tr->anchor_min.x) * tr->pivot.x - pp.x) *
                 psz.x,

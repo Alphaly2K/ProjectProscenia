@@ -135,8 +135,7 @@ int main(int argc, char** argv) {
                                         static_cast<CGFloat>(kWinH));
         NSWindow* window = [[NSWindow alloc]
             initWithContentRect:frame
-                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                 NSWindowStyleMaskResizable)
+                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
         window.title = [NSString stringWithFormat:@"Proscenia Metal Window — %s", chosen_name.c_str()];

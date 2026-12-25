@@ -253,6 +253,23 @@ struct Il2CppWireImpl {
     std::vector<uint64_t> all_images;
 
     std::unordered_map<std::string, RegisteredIcallEntry> icalls;
+    struct MethodCacheKey {
+        uint64_t klass = 0;
+        std::string name;
+        uint32_t param_count = 0;
+        bool operator==(const MethodCacheKey& o) const noexcept {
+            return klass == o.klass && param_count == o.param_count && name == o.name;
+        }
+    };
+    struct MethodCacheHash {
+        size_t operator()(const MethodCacheKey& k) const noexcept {
+            size_t h = std::hash<uint64_t>{}(k.klass);
+            h ^= std::hash<std::string>{}(k.name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.param_count) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    std::unordered_map<MethodCacheKey, uint64_t, MethodCacheHash> method_cache;
     std::vector<std::unique_ptr<IcallTrampolineSlot>> trampolines;
     uint64_t log_cb_guest_addr = 0u;
     uint64_t plugin_cb_guest_addr = 0u;
@@ -2251,6 +2268,12 @@ proscenia_script_status_t il2w_find_method(proscenia_script_host_t* host,
         !out_method) {
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
+    Il2CppWireImpl::MethodCacheKey key{klass_h, method_name_utf8, param_count};
+    if (auto it = impl->method_cache.find(key); it != impl->method_cache.end()) {
+        if (it->second == 0u) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        *out_method = it->second;
+        return PROSCENIA_SCRIPT_OK;
+    }
     GuestAlloc g_name = guest_alloc_cstr(impl, method_name_utf8);
     if (!g_name) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     const uint64_t pcnt =
@@ -2258,10 +2281,12 @@ proscenia_script_status_t il2w_find_method(proscenia_script_host_t* host,
                                     : static_cast<uint64_t>(param_count);
     for (uint64_t c = klass_h; c != 0u; c = cached_class_parent(impl, c)) {
         if (uint64_t m = gcall3(impl, impl->exp.class_get_method_from_name, c, g_name.addr, pcnt)) {
+            impl->method_cache.emplace(std::move(key), m);
             *out_method = m;
             return PROSCENIA_SCRIPT_OK;
         }
     }
+    impl->method_cache.emplace(std::move(key), 0u);
     return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
 }
 

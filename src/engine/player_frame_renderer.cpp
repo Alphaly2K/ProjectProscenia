@@ -645,6 +645,15 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
         std::optional<float> opt_op = bridge_.get_renderer_float(mr, "_Opacity");
         std::optional<Color> opt_col = bridge_.get_renderer_color(mr, "_Color");
+        if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_TintColor");
+        if (mat) {
+            const auto* trans_tex = bridge_.get_material_texture(mat, "_TransitionTex");
+            const float trans_prog =
+                bridge_.get_material_float(mat, "_TransitionProgress").value_or(0.0f);
+            if (trans_tex && trans_tex->class_id == 28 && trans_prog >= 0.5f) {
+                tex = trans_tex;
+            }
+        }
         Color mult_col =
             bridge_.get_renderer_color(mr, "_MultiplyColor").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
         Color scr_col =
@@ -695,6 +704,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
         if (!found) continue;
         const Color col = opt_col.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        if (col.a * opacity <= 0.005f) continue;
         std::sort(mask_gos.begin(), mask_gos.end());
         mask_gos.erase(std::unique(mask_gos.begin(), mask_gos.end()), mask_gos.end());
         world_meshes.push_back(WorldMeshItem{
@@ -1010,8 +1020,36 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                       Rect{0.0f, 0.0f, 1.0f, 1.0f}, col});
     };
     if (!bg_materials_.empty()) {
+        // Track materials owned by MeshRenderers so SpriteDicing/character atlases (custom
+        // diced meshes with >4 vertices, or inactive/disabled MeshRenderers, or meshes already
+        // rendered in the world_meshes pass) are never mistakenly drawn as flat fullscreen quads.
+        std::unordered_set<const NativeAssetObject*> skip_bg_mats;
+        for (const auto& wm : world_meshes) {
+            if (wm.mat) skip_bg_mats.insert(wm.mat);
+        }
+        for (const auto& up : bridge_.objects()) {
+            const auto* mr = up.get();
+            if (!mr || mr->class_id != 23) continue;
+            const auto* m = bridge_.get_renderer_material(mr);
+            if (!m) continue;
+            const auto* mesh_nat = bridge_.find_mesh_filter_mesh(mr->owner_go);
+            const auto* md = mesh_nat ? bridge_.get_mesh_data(mesh_nat) : nullptr;
+            const bool is_custom_diced_mesh = (md && md->positions.size() > 4u);
+            const bool is_hidden =
+                (!mr->renderer_enabled || !mr->owner_go || !is_hierarchy_active(mr->owner_go));
+            if (is_custom_diced_mesh || is_hidden) {
+                skip_bg_mats.insert(m);
+            }
+        }
         for (const auto* mat : bg_materials_) {
+            if (skip_bg_mats.contains(mat)) continue;
             const auto* main_nat = bridge_.get_material_texture(mat, "_MainTex");
+            // Skip SpriteDicing atlases whose textures belong to a DicedSpriteRenderer rather than
+            // a fullscreen background quad (e.g. character atlases preloaded before mesh upload).
+            if (main_nat && main_nat->name_utf8.find(" 00") != std::string::npos &&
+                main_nat->rt_height > main_nat->rt_width) {
+                continue;
+            }
             const auto* trans_nat = bridge_.get_material_texture(mat, "_TransitionTex");
             const float progress = std::clamp(
                 bridge_.get_material_float(mat, "_TransitionProgress").value_or(0.0f), 0.0f, 1.0f);
@@ -1516,8 +1554,42 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     const auto* df = bridge_.read_live_ui_font(host, *c);
                     const float dfs = bridge_.read_live_ui_font_size(host, *c);
                     const auto dcol = bridge_.read_live_ui_color(host, *c, true, dt);
+                    int32_t dmv = -1;
+                    float drp = -1.0f;
+                    if (host && host->vtable && c->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+                        host->vtable->resolve_handle) {
+                        proscenia_vm_object_t to = PROSCENIA_VM_HANDLE_NULL;
+                        if (host->vtable->resolve_handle(host, c->gc_handle, &to) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            to) {
+                            if (host->vtable->get_field_bytes) {
+                                size_t got = 0;
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_maxVisibleCharacters", &dmv, sizeof(dmv), &got);
+                            }
+                            proscenia_vm_class_t tcls = PROSCENIA_VM_HANDLE_NULL;
+                            proscenia_vm_method_t m_rp = PROSCENIA_VM_HANDLE_NULL;
+                            if (host->vtable->get_object_class && host->vtable->find_method &&
+                                host->vtable->invoke_method &&
+                                host->vtable->get_object_class(host, to, &tcls) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                host->vtable->find_method(host, tcls, "get_RevealProgress", 0u,
+                                                          &m_rp) == PROSCENIA_SCRIPT_OK &&
+                                m_rp) {
+                                proscenia_value_t rpv{};
+                                char eb[64] = {};
+                                proscenia_error_buf_t ebuf{eb, sizeof(eb)};
+                                if (host->vtable->invoke_method(host, m_rp, to, 0u, nullptr, &rpv,
+                                                                &ebuf) == PROSCENIA_SCRIPT_OK &&
+                                    rpv.kind == PROSCENIA_VAL_F32) {
+                                    drp = rpv.as.f32;
+                                }
+                            }
+                        }
+                    }
                     info += " [Txt=\"" + bridge_.read_live_ui_text(host, *c) +
-                            "\" tmp=" + (dt ? "1" : "0") + " fs=" + std::to_string(dfs) +
+                            "\" tmp=" + (dt ? "1" : "0") + " mv=" + std::to_string(dmv) +
+                            " rp=" + std::to_string(drp) + " fs=" + std::to_string(dfs) +
                             " f=\"" + (df ? df->name_utf8 : "") + "\" c=(" +
                             std::to_string(dcol.r) + "," + std::to_string(dcol.g) + "," +
                             std::to_string(dcol.b) + "," + std::to_string(dcol.a) + ")]";

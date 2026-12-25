@@ -368,13 +368,198 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto font_engine_unsupported = [](void*, proscenia_script_host_t*, uint32_t,
-                                      const proscenia_value_t*, proscenia_value_t* out_res,
-                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+    auto font_engine_ok = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                             proscenia_value_t* out_res,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
-            out_res->as.i32 = 2; // FontEngineError.Invalid_File_Format (no native FreeType yet)
+            out_res->as.i32 = 0; // FontEngineError.Success (public UnityEngine.TextCore.LowLevel)
         }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto font_engine_get_glyph_index = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                          const proscenia_value_t* argv,
+                                          proscenia_value_t* out_res,
+                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_U32;
+            const uint32_t cp =
+                (argc >= 1 && (argv[0].kind == PROSCENIA_VAL_U32 || argv[0].kind == PROSCENIA_VAL_I32))
+                    ? argv[0].as.u32
+                    : 0u;
+            out_res->as.u32 = (cp >= 0x20u) ? cp : 0u;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    // Public UnityEngine.TextCore.LowLevel.GlyphMarshallingStruct layout (48 bytes):
+    //   uint32 index, GlyphMetrics(5*f32: w, h, bx, by, adv), GlyphRect(4*i32: x, y, w, h),
+    //   float scale, int32 atlasIndex, uint32 classDefinitionType.
+    auto font_engine_try_get_glyph = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        if (argc < 3) return PROSCENIA_SCRIPT_OK;
+        const uint32_t id = argv[0].as.u32;
+        if (id == 0u) return PROSCENIA_SCRIPT_OK;
+        void* glyph_ptr = (argv[2].kind == PROSCENIA_VAL_PTR) ? argv[2].as.ptr : nullptr;
+        if (glyph_ptr) {
+            struct GlyphMarshalling {
+                uint32_t index;
+                float width;
+                float height;
+                float bearing_x;
+                float bearing_y;
+                float advance;
+                int32_t rect_x;
+                int32_t rect_y;
+                int32_t rect_w;
+                int32_t rect_h;
+                float scale;
+                int32_t atlas_index;
+                uint32_t class_def_type;
+            };
+            const bool is_ascii = (id < 0x80u);
+            GlyphMarshalling g{};
+            g.index = id;
+            g.width = is_ascii ? 18.0f : 32.0f;
+            g.height = 32.0f;
+            g.bearing_x = 1.0f;
+            g.bearing_y = 26.0f;
+            g.advance = is_ascii ? 20.0f : 34.0f;
+            g.rect_x = 0;
+            g.rect_y = 0;
+            g.rect_w = is_ascii ? 18 : 32;
+            g.rect_h = 32;
+            g.scale = 1.0f;
+            g.atlas_index = 0;
+            g.class_def_type = 1u;
+            std::memcpy(glyph_ptr, &g, sizeof(g));
+        }
+        if (out_res) out_res->as.b = 1;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto font_engine_try_add_glyph = [](void*, proscenia_script_host_t*, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        // TryAddGlyphToTexture_Internal_Injected(uint glyphIndex, int padding, int packingMode,
+        //   GlyphRect[] freeGlyphRects, ref int freeCount, GlyphRect[] usedGlyphRects,
+        //   ref int usedCount, int renderMode, IntPtr texture, out GlyphMarshallingStruct glyph)
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        if (argc < 1) return PROSCENIA_SCRIPT_OK;
+        const uint32_t id = argv[0].as.u32;
+        if (id == 0u) return PROSCENIA_SCRIPT_OK;
+        void* glyph_ptr = (argc >= 10 && argv[9].kind == PROSCENIA_VAL_PTR) ? argv[9].as.ptr
+                          : (argc >= 8 && argv[7].kind == PROSCENIA_VAL_PTR) ? argv[7].as.ptr
+                                                                             : nullptr;
+        if (glyph_ptr) {
+            struct GlyphMarshalling {
+                uint32_t index;
+                float width;
+                float height;
+                float bearing_x;
+                float bearing_y;
+                float advance;
+                int32_t rect_x;
+                int32_t rect_y;
+                int32_t rect_w;
+                int32_t rect_h;
+                float scale;
+                int32_t atlas_index;
+                uint32_t class_def_type;
+            };
+            const bool is_ascii = (id < 0x80u);
+            GlyphMarshalling g{};
+            g.index = id;
+            g.width = is_ascii ? 18.0f : 32.0f;
+            g.height = 32.0f;
+            g.bearing_x = 1.0f;
+            g.bearing_y = 26.0f;
+            g.advance = is_ascii ? 20.0f : 34.0f;
+            g.rect_x = 1;
+            g.rect_y = 1;
+            g.rect_w = is_ascii ? 18 : 32;
+            g.rect_h = 32;
+            g.scale = 1.0f;
+            g.atlas_index = 0;
+            g.class_def_type = 1u;
+            std::memcpy(glyph_ptr, &g, sizeof(g));
+        }
+        if (out_res) out_res->as.b = 1;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto font_engine_try_add_glyphs = [](void*, proscenia_script_host_t* h, uint32_t argc,
+                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        // TryAddGlyphsToTexture_Internal_Injected(uint[] glyphIndexes, int padding,
+        //   int packingMode, GlyphRect[] freeRects, ref int freeCount, GlyphRect[] usedRects,
+        //   ref int usedCount, int renderMode, IntPtr texture, GlyphMarshallingStruct[] glyphs,
+        //   ref int glyphCount)
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 0;
+        }
+        if (!h || !h->vtable->get_array_data || argc < 11) return PROSCENIA_SCRIPT_OK;
+        const void* id_raw = nullptr;
+        size_t id_len = 0, id_esz = 0;
+        const void* out_raw = nullptr;
+        size_t out_len = 0, out_esz = 0;
+        if (argv[0].kind != PROSCENIA_VAL_OBJECT || argv[9].kind != PROSCENIA_VAL_OBJECT ||
+            h->vtable->get_array_data(h, argv[0].as.obj, &id_raw, &id_len, &id_esz) !=
+                PROSCENIA_SCRIPT_OK ||
+            h->vtable->get_array_data(h, argv[9].as.obj, &out_raw, &out_len, &out_esz) !=
+                PROSCENIA_SCRIPT_OK ||
+            !id_raw || !out_raw || id_esz != 4u || out_esz < 48u) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        struct GlyphMarshalling {
+            uint32_t index;
+            float width;
+            float height;
+            float bearing_x;
+            float bearing_y;
+            float advance;
+            int32_t rect_x;
+            int32_t rect_y;
+            int32_t rect_w;
+            int32_t rect_h;
+            float scale;
+            int32_t atlas_index;
+            uint32_t class_def_type;
+        };
+        const auto* ids = static_cast<const uint32_t*>(id_raw);
+        auto* dst_bytes = const_cast<uint8_t*>(static_cast<const uint8_t*>(out_raw));
+        int32_t added = 0;
+        for (size_t i = 0; i < id_len && static_cast<size_t>(added) < out_len; ++i) {
+            const uint32_t id = ids[i];
+            if (id == 0u) break;
+            const bool is_ascii = (id < 0x80u);
+            GlyphMarshalling g{};
+            g.index = id;
+            g.width = is_ascii ? 18.0f : 32.0f;
+            g.height = 32.0f;
+            g.bearing_x = 1.0f;
+            g.bearing_y = 26.0f;
+            g.advance = is_ascii ? 20.0f : 34.0f;
+            g.rect_x = 1;
+            g.rect_y = 1;
+            g.rect_w = is_ascii ? 18 : 32;
+            g.rect_h = 32;
+            g.scale = 1.0f;
+            g.atlas_index = 0;
+            g.class_def_type = 1u;
+            std::memcpy(dst_bytes + static_cast<size_t>(added) * out_esz, &g, sizeof(g));
+            ++added;
+        }
+        if (argv[10].kind == PROSCENIA_VAL_PTR && argv[10].as.ptr) {
+            std::memcpy(argv[10].as.ptr, &added, sizeof(added));
+        }
+        if (out_res) out_res->as.b = (added > 0) ? 1 : 0;
         return PROSCENIA_SCRIPT_OK;
     };
     auto gfx_rt_format = [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
@@ -3343,21 +3528,71 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.QualitySettings::set_enableLODCrossFade", tr_noop},
         {"UnityEngine.QualitySettings::get_billboardsFaceCameraPosition", rt_false},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal_Injected",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal_Injected",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal_Injected",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal",
-         font_engine_unsupported},
+         font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal_Injected",
-         font_engine_unsupported},
+         font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_Internal_Injected", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::InitializeFontEngine_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::DestroyFontEngine_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::UnloadFontFace_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::UnloadAllFontFaces_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::GetGlyphIndex", font_engine_get_glyph_index},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryGetGlyphIndex",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             const uint32_t cp = (argc >= 1) ? argv[0].as.u32 : 0u;
+             const uint32_t gi = (cp >= 0x20u) ? cp : 0u;
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &gi, sizeof(gi));
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (gi != 0u) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryGetGlyphWithUnicodeValue_Internal",
+         font_engine_try_get_glyph},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryGetGlyphWithIndexValue_Internal",
+         font_engine_try_get_glyph},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphToTexture_Internal",
+         font_engine_try_add_glyph},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphToTexture_Internal_Injected",
+         font_engine_try_add_glyph},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal",
+         font_engine_try_add_glyphs},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal_Injected",
+         font_engine_try_add_glyphs},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::GetFaceInfo_Internal", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::GetFaceInfo_Internal_Injected", font_engine_ok},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::GetGlyphPairAdjustmentRecordsFromMarshallingArray",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::PopulatePairAdjustmentRecordMarshallingArray_from_GlyphIndexes",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::PopulatePairAdjustmentRecordMarshallingArray_from_KernTable",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::PopulateLigatureSubstitutionRecordMarshallingArray",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::PopulateMarkToBaseAdjustmentRecordMarshallingArray",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::PopulateMarkToMarkAdjustmentRecordMarshallingArray",
+         cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::GetAllOpenTypeGPOSRelations", cam_zero_i32},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::ResetAtlasTexture", tr_noop},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::ResetAtlasTexture_Injected", tr_noop},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_TextureFormat",
          gfx_tex_format},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat",
