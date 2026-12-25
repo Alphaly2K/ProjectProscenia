@@ -68,6 +68,12 @@ struct TextRasterizerOps {
                        int32_t horiz_align, std::string_view font_name,
                        std::vector<uint8_t>& out_rgba, uint32_t& out_w, uint32_t& out_h)>
         rasterize;
+    // Optional per-codepoint opacity variant (one 0..255 alpha entry per UTF-8 codepoint).
+    std::function<bool(std::string_view clean_utf8, const std::vector<uint8_t>& char_alpha,
+                       float px_size, uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                       std::string_view font_name, std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                       uint32_t& out_h)>
+        rasterize_alpha;
 };
 
 struct PlayerRendererConfig {

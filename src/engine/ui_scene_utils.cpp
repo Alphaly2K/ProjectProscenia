@@ -44,6 +44,122 @@ std::string strip_rich_text_tags(std::string_view in) {
     return out;
 }
 
+namespace {
+
+int hex_digit_val(char ch) noexcept {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+bool parse_hex_byte(std::string_view s, uint8_t& out) noexcept {
+    if (s.size() == 1u) {
+        const int v = hex_digit_val(s[0]);
+        if (v < 0) return false;
+        out = static_cast<uint8_t>(v * 17);
+        return true;
+    }
+    if (s.size() == 2u) {
+        const int hi = hex_digit_val(s[0]);
+        const int lo = hex_digit_val(s[1]);
+        if (hi < 0 || lo < 0) return false;
+        out = static_cast<uint8_t>((hi << 4) | lo);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+RichTextAlpha parse_rich_text_alpha(std::string_view in) {
+    RichTextAlpha res{};
+    res.clean.reserve(in.size());
+    res.char_alpha.reserve(in.size());
+    uint8_t cur_alpha = 255u;
+    bool color_touched_alpha = false;
+    bool in_tag = false;
+    std::string tag;
+
+    size_t i = 0;
+    while (i < in.size()) {
+        const char ch = in[i];
+        if (ch == '<') {
+            in_tag = true;
+            tag.clear();
+            ++i;
+            continue;
+        }
+        if (ch == '>' && in_tag) {
+            in_tag = false;
+            const std::string low = to_lower_ascii(tag);
+            const std::string_view tv(low);
+            if (tv == "br" || tv == "br/" || tv == "br /") {
+                res.clean.push_back('\n');
+                res.char_alpha.push_back(cur_alpha);
+            } else if (tv == "/alpha") {
+                cur_alpha = 255u;
+            } else if (tv.starts_with("alpha=#")) {
+                uint8_t parsed = 255u;
+                if (parse_hex_byte(tv.substr(7u), parsed)) {
+                    cur_alpha = parsed;
+                }
+            } else if (tv == "/color") {
+                if (color_touched_alpha) {
+                    cur_alpha = 255u;
+                    color_touched_alpha = false;
+                }
+            } else if (tv.starts_with("color=#")) {
+                const std::string_view hex = tv.substr(7u);
+                uint8_t parsed = 255u;
+                if (hex.size() == 8u && parse_hex_byte(hex.substr(6u, 2u), parsed)) {
+                    cur_alpha = parsed;
+                    color_touched_alpha = true;
+                } else if (hex.size() == 4u && parse_hex_byte(hex.substr(3u, 1u), parsed)) {
+                    cur_alpha = parsed;
+                    color_touched_alpha = true;
+                } else if (color_touched_alpha) {
+                    cur_alpha = 255u;
+                    color_touched_alpha = false;
+                }
+            }
+            ++i;
+            continue;
+        }
+        if (in_tag) {
+            tag.push_back(ch);
+            ++i;
+            continue;
+        }
+        const uint8_t b0 = static_cast<uint8_t>(ch);
+        size_t len = 1u;
+        if ((b0 & 0xE0u) == 0xC0u && i + 1u < in.size()) len = 2u;
+        else if ((b0 & 0xF0u) == 0xE0u && i + 2u < in.size()) len = 3u;
+        else if ((b0 & 0xF8u) == 0xF0u && i + 3u < in.size()) len = 4u;
+        if (ch != '\r') {
+            res.clean.append(in.data() + i, len);
+            res.char_alpha.push_back(cur_alpha);
+            if (cur_alpha < 255u) res.has_alpha = true;
+        }
+        i += len;
+    }
+
+    while (!res.clean.empty() &&
+           (res.clean.back() == ' ' || res.clean.back() == '\t' || res.clean.back() == '\r' ||
+            res.clean.back() == '\n')) {
+        res.clean.pop_back();
+        if (!res.char_alpha.empty()) res.char_alpha.pop_back();
+    }
+    res.has_alpha = false;
+    for (uint8_t a : res.char_alpha) {
+        if (a < 255u) {
+            res.has_alpha = true;
+            break;
+        }
+    }
+    return res;
+}
+
 std::string normalize_font_key(std::string_view s) {
     std::string out;
     out.reserve(s.size());

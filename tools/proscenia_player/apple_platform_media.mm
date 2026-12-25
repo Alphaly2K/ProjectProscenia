@@ -126,13 +126,53 @@ struct PlatformMediaAdapter::Impl {
 
     bool rasterize(const std::string& utf8, float px_size, uint32_t max_w, uint32_t max_h,
                    int32_t horiz_align, const std::string& font_name,
-                   std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h) const {
+                   std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
+                   const std::vector<uint8_t>* char_alpha = nullptr) const {
         if (utf8.empty()) return false;
         @autoreleasepool {
             NSString* ns = [[NSString alloc] initWithBytes:utf8.data()
                                                     length:utf8.size()
                                                   encoding:NSUTF8StringEncoding];
             if (!ns || ns.length == 0) return false;
+
+            auto apply_char_alphas = [&](NSMutableAttributedString* mas) {
+                if (!char_alpha || char_alpha->empty()) return;
+                const NSUInteger ns_len = mas.length;
+                NSUInteger ns_pos = 0;
+                size_t cp_idx = 0;
+                NSUInteger run_start = 0;
+                uint8_t run_alpha = 255u;
+                bool in_run = false;
+                auto flush_run = [&](NSUInteger end_pos) {
+                    if (!in_run || run_alpha == 255u || end_pos <= run_start) return;
+                    const CGFloat a = static_cast<CGFloat>(run_alpha) / 255.0;
+                    CGColorRef col = CGColorCreateGenericRGB(1.0, 1.0, 1.0, a);
+                    if (col) {
+                        [mas addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName
+                                    value:(__bridge id)col
+                                    range:NSMakeRange(run_start, end_pos - run_start)];
+                        CGColorRelease(col);
+                    }
+                };
+                while (ns_pos < ns_len && cp_idx < char_alpha->size()) {
+                    const unichar u = [ns characterAtIndex:ns_pos];
+                    const NSUInteger step =
+                        (CFStringIsSurrogateHighCharacter(u) && ns_pos + 1u < ns_len) ? 2u : 1u;
+                    const uint8_t a = (*char_alpha)[cp_idx];
+                    if (!in_run) {
+                        run_start = ns_pos;
+                        run_alpha = a;
+                        in_run = true;
+                    } else if (a != run_alpha) {
+                        flush_run(ns_pos);
+                        run_start = ns_pos;
+                        run_alpha = a;
+                    }
+                    ns_pos += step;
+                    ++cp_idx;
+                }
+                flush_run(ns_pos);
+            };
 
             constexpr CGFloat kPad = 4.0;
             const CGFloat box_w = static_cast<CGFloat>(std::max<uint32_t>(16u, max_w));
@@ -148,7 +188,7 @@ struct PlatformMediaAdapter::Impl {
 
             CGFloat cur_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
             CTFontRef font = nullptr;
-            NSAttributedString* attr_str = nil;
+            NSMutableAttributedString* attr_str = nil;
             CTFramesetterRef framesetter = nullptr;
             CGSize suggested = CGSizeZero;
             CGFloat min_line_h = 0.0;
@@ -163,7 +203,10 @@ struct PlatformMediaAdapter::Impl {
                     (__bridge NSString*)kCTForegroundColorAttributeName: (__bridge id)white,
                     (__bridge NSString*)kCTParagraphStyleAttributeName: (__bridge id)pstyle,
                 };
-                attr_str = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+                attr_str = [[NSMutableAttributedString alloc] initWithString:ns attributes:attrs];
+                if (char_alpha && !char_alpha->empty()) {
+                    apply_char_alphas(attr_str);
+                }
                 framesetter = CTFramesetterCreateWithAttributedString(
                     (__bridge CFAttributedStringRef)attr_str);
                 const CFIndex total_len = static_cast<CFIndex>(attr_str.length);
@@ -325,6 +368,14 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
                                uint32_t& out_h) -> bool {
         return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
                                    std::string(font_name), out_rgba, out_w, out_h);
+    };
+    ops.rasterize_alpha = [impl_ptr](std::string_view clean_utf8,
+                                     const std::vector<uint8_t>& char_alpha, float px_size,
+                                     uint32_t max_w, uint32_t max_h, int32_t horiz_align,
+                                     std::string_view font_name, std::vector<uint8_t>& out_rgba,
+                                     uint32_t& out_w, uint32_t& out_h) -> bool {
+        return impl_ptr->rasterize(std::string(clean_utf8), px_size, max_w, max_h, horiz_align,
+                                   std::string(font_name), out_rgba, out_w, out_h, &char_alpha);
     };
     return ops;
 }

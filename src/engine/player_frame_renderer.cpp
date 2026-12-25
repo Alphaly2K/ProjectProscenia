@@ -271,7 +271,8 @@ Vec2 PlayerFrameRenderer::measure_text(const std::string& raw_text, float px_siz
 const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     RenderBackend& backend, const std::string& raw_text, float px_size, uint32_t max_w,
     uint32_t max_h, int32_t horiz_align, const NativeAssetObject* font_nat) {
-    const std::string clean = strip_rich_text_tags(raw_text);
+    const RichTextAlpha rta = parse_rich_text_alpha(raw_text);
+    const std::string& clean = rta.clean;
     if (clean.empty()) return nullptr;
     const std::string font_name = font_nat ? font_nat->name_utf8 : std::string{};
     const std::string norm_font = normalize_font_key(font_name);
@@ -282,9 +283,31 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
         static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
     const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
     const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
+    std::string alpha_key;
+    const bool use_alpha = rta.has_alpha && (sdf != nullptr || static_cast<bool>(text_ops_.rasterize_alpha));
+    if (use_alpha) {
+        // Quantize per-codepoint alpha into 16 levels and RLE-encode so smooth typewriter fades
+        // reuse cached textures across small opacity steps.
+        alpha_key = "|a:";
+        static constexpr char kHex[] = "0123456789abcdef";
+        size_t i = 0;
+        while (i < rta.char_alpha.size()) {
+            const uint8_t q = static_cast<uint8_t>(rta.char_alpha[i] >> 4u);
+            size_t j = i + 1u;
+            while (j < rta.char_alpha.size() && (rta.char_alpha[j] >> 4u) == q) ++j;
+            alpha_key.push_back(kHex[q]);
+            if (j - i > 1u) {
+                alpha_key.push_back('x');
+                alpha_key += std::to_string(j - i);
+            }
+            if (j < rta.char_alpha.size()) alpha_key.push_back(',');
+            i = j;
+        }
+    }
     const std::string key = (sdf ? ("sdf:" + sdf->name) : ("pf:" + norm_font)) + ":" +
                             std::to_string(bucket_px) + ":" + std::to_string(horiz_align) + ":" +
-                            std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" + clean;
+                            std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" +
+                            clean + alpha_key;
     if (auto it = text_textures_.find(key); it != text_textures_.end()) {
         return &it->second;
     }
@@ -300,7 +323,12 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     bool ok = false;
     if (sdf) {
         ok = sdf->rasterize_rgba8(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,
-                                  horiz_align, pixels, tw, th);
+                                  horiz_align, pixels, tw, th,
+                                  rta.has_alpha ? &rta.char_alpha : nullptr);
+    }
+    if (!ok && rta.has_alpha && text_ops_.rasterize_alpha) {
+        ok = text_ops_.rasterize_alpha(clean, rta.char_alpha, static_cast<float>(bucket_px),
+                                       bucket_w, bucket_h, horiz_align, font_name, pixels, tw, th);
     }
     if (!ok && text_ops_.rasterize) {
         ok = text_ops_.rasterize(clean, static_cast<float>(bucket_px), bucket_w, bucket_h,

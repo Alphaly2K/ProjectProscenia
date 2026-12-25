@@ -527,6 +527,16 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(proscenia::to_lower_ascii("HeLLo-123") == "hello-123");
         PROSCENIA_EXPECT(proscenia::strip_rich_text_tags("<color=#fff>Hi<br/>All</color>  \n") ==
                          "Hi\nAll");
+        const auto rta = proscenia::parse_rich_text_alpha(
+            "<color=#6e6e6e><alpha=#ff>H<alpha=#80>i<alpha=#00>a<br/><color=#ffffff80>中</color>");
+        PROSCENIA_EXPECT(rta.clean == "Hia\n中");
+        PROSCENIA_EXPECT(rta.has_alpha);
+        PROSCENIA_EXPECT(rta.char_alpha.size() == 5u);
+        PROSCENIA_EXPECT(rta.char_alpha[0] == 255u && rta.char_alpha[1] == 128u &&
+                         rta.char_alpha[2] == 0u && rta.char_alpha[3] == 0u &&
+                         rta.char_alpha[4] == 128u);
+        const auto rta_opaque = proscenia::parse_rich_text_alpha("<alpha=#ff>Plain");
+        PROSCENIA_EXPECT(rta_opaque.clean == "Plain" && !rta_opaque.has_alpha);
         PROSCENIA_EXPECT(proscenia::normalize_font_key("Noto Sans-JP_Regular SDF") ==
                          "notosansjpregular");
 

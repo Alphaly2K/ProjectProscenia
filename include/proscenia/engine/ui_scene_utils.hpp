@@ -19,6 +19,14 @@ struct NativeAssetObject;
 
 std::string to_lower_ascii(std::string_view s);
 std::string strip_rich_text_tags(std::string_view in);
+struct RichTextAlpha {
+    std::string clean;
+    std::vector<uint8_t> char_alpha; // One entry per UTF-8 codepoint in `clean` (excluding '\r').
+    bool has_alpha = false;          // True if any emitted codepoint has alpha < 255.
+};
+// Strips rich-text tags (like strip_rich_text_tags) while tracking TextMeshPro <alpha=#X/#XX>
+// and 4/8-digit <color=#RGBA/#RRGGBBAA> per-codepoint opacity for typewriter reveal animations.
+RichTextAlpha parse_rich_text_alpha(std::string_view in);
 std::string normalize_font_key(std::string_view s);
 
 struct UiTextAlign {
