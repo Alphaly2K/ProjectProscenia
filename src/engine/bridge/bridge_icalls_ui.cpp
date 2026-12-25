@@ -49,7 +49,18 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         }
         std::vector<const NativeAssetObject*> chain;
         for (const NativeAssetObject* cur = rt; cur && chain.size() < 32; cur = cur->parent) {
+            if (cur->class_id != 224) break;
             chain.push_back(cur);
+            bool has_canvas = false;
+            if (cur->owner_go) {
+                for (const auto* c : cur->owner_go->components) {
+                    if (c && c->class_id == 223) {
+                        has_canvas = true;
+                        break;
+                    }
+                }
+            }
+            if (has_canvas && (!cur->parent || cur->parent->class_id != 224)) break;
         }
         const NativeAssetObject* root = chain.back();
         const Vec2 root_sz = RectTransformHelper::calc_size(self, root, 0);
@@ -57,8 +68,12 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : 720);
         const float sx = (root_sz.x > 1e-3f) ? (sw / root_sz.x) : 1.0f;
         const float sy = (root_sz.y > 1e-3f) ? (sh / root_sz.y) : 1.0f;
+        // Root Screen Space Canvases always use effective pivot (0.5, 0.5) matching
+        // RectTransformHelper::calc_anchor_ref and Unity's driven root Canvas RectTransform.
+        const Vec2 root_pivot =
+            RectTransformHelper::is_root_screen_canvas(root) ? Vec2{0.5f, 0.5f} : root->pivot;
         // Origin at bottom-left of screen in canvas-logical units.
-        Vec2 pivot_pos{root_sz.x * root->pivot.x, root_sz.y * root->pivot.y};
+        Vec2 pivot_pos{root_sz.x * root_pivot.x, root_sz.y * root_pivot.y};
         for (size_t i = chain.size() - 1; i > 0; --i) {
             const NativeAssetObject* ch = chain[i - 1];
             const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, ch);
@@ -84,6 +99,28 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
             }
             return p ? self->find_native_mut(p) : nullptr;
         }
+        // Per Unity public docs: nested Canvas without overrideSorting inherits sortingOrder and
+        // sortingLayerID from the nearest ancestor Canvas that has overrideSorting or is root.
+        static const NativeAssetObject* effective_sorting_canvas(const NativeAssetObject* nat) {
+            if (!nat) return nullptr;
+            if (nat->canvas_override_sorting) return nat;
+            const auto* go = (nat->class_id == 1) ? nat : nat->owner_go;
+            const auto* cur = (go && go->transform) ? go->transform->parent : nullptr;
+            const NativeAssetObject* best = nat;
+            for (int depth = 0; cur && depth < 64; ++depth) {
+                if (cur->owner_go) {
+                    for (const auto* c : cur->owner_go->components) {
+                        if (c && c->class_id == 223) {
+                            best = c;
+                            if (c->canvas_override_sorting) return c;
+                            break;
+                        }
+                    }
+                }
+                cur = cur->parent;
+            }
+            return best;
+        }
     };
     auto canvas_get_sorting_order = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
@@ -92,7 +129,9 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 1) {
             if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
-                ord = nat->canvas_sorting_order;
+                if (const auto* eff = CanvasIcallHelper::effective_sorting_canvas(nat)) {
+                    ord = eff->canvas_sorting_order;
+                }
             }
         }
         if (out_res) {
@@ -119,7 +158,9 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 1) {
             if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
-                lid = nat->canvas_sorting_layer_id;
+                if (const auto* eff = CanvasIcallHelper::effective_sorting_canvas(nat)) {
+                    lid = eff->canvas_sorting_layer_id;
+                }
             }
         }
         if (out_res) {
@@ -977,6 +1018,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::set_renderMode_Injected", canvas_set_render_mode},
         {"UnityEngine.Canvas::get_sortingOrder", canvas_get_sorting_order},
         {"UnityEngine.Canvas::get_sortingOrder_Injected", canvas_get_sorting_order},
+        {"UnityEngine.Canvas::get_renderOrder", canvas_get_sorting_order},
+        {"UnityEngine.Canvas::get_renderOrder_Injected", canvas_get_sorting_order},
         {"UnityEngine.Canvas::set_sortingOrder", canvas_set_sorting_order},
         {"UnityEngine.Canvas::set_sortingOrder_Injected", canvas_set_sorting_order},
         {"UnityEngine.Canvas::get_sortingLayerID", canvas_get_sorting_layer_id},

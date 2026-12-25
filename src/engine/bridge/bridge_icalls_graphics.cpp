@@ -22,6 +22,436 @@
 
 namespace proscenia {
 
+namespace bridge_detail {
+
+namespace {
+
+struct GlMat4 {
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+};
+
+GlMat4 gl_identity() noexcept {
+    return GlMat4{};
+}
+
+GlMat4 gl_mul(const GlMat4& a, const GlMat4& b) noexcept {
+    GlMat4 r{};
+    for (int c = 0; c < 4; ++c) {
+        for (int row = 0; row < 4; ++row) {
+            r.m[c * 4 + row] = a.m[0 * 4 + row] * b.m[c * 4 + 0] +
+                               a.m[1 * 4 + row] * b.m[c * 4 + 1] +
+                               a.m[2 * 4 + row] * b.m[c * 4 + 2] +
+                               a.m[3 * 4 + row] * b.m[c * 4 + 3];
+        }
+    }
+    return r;
+}
+
+GlMat4 gl_ortho(float l, float r, float b, float t, float n, float f) noexcept {
+    GlMat4 o{};
+    const float rl = (std::fabs(r - l) > 1e-6f) ? (r - l) : 1.0f;
+    const float tb = (std::fabs(t - b) > 1e-6f) ? (t - b) : 1.0f;
+    const float fn = (std::fabs(f - n) > 1e-6f) ? (f - n) : 1.0f;
+    o.m[0] = 2.0f / rl;
+    o.m[5] = 2.0f / tb;
+    o.m[10] = -2.0f / fn;
+    o.m[12] = -(r + l) / rl;
+    o.m[13] = -(t + b) / tb;
+    o.m[14] = -(f + n) / fn;
+    o.m[15] = 1.0f;
+    return o;
+}
+
+GlMat4 gl_from_pos_rot(const Vec3& p, const Quat& q) noexcept {
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+    GlMat4 m{};
+    m.m[0] = 1.0f - 2.0f * (yy + zz);
+    m.m[1] = 2.0f * (xy + wz);
+    m.m[2] = 2.0f * (xz - wy);
+    m.m[3] = 0.0f;
+    m.m[4] = 2.0f * (xy - wz);
+    m.m[5] = 1.0f - 2.0f * (xx + zz);
+    m.m[6] = 2.0f * (yz + wx);
+    m.m[7] = 0.0f;
+    m.m[8] = 2.0f * (xz + wy);
+    m.m[9] = 2.0f * (yz - wx);
+    m.m[10] = 1.0f - 2.0f * (xx + yy);
+    m.m[11] = 0.0f;
+    m.m[12] = p.x;
+    m.m[13] = p.y;
+    m.m[14] = p.z;
+    m.m[15] = 1.0f;
+    return m;
+}
+
+struct ImmediateGfxBridgeState {
+    std::vector<ImmediateMeshDraw> pending_draws;
+    struct RtState {
+        RtDrawNowBatch batch;
+        bool dirty = false;
+        uint64_t seq = 0;
+    };
+    std::unordered_map<const NativeAssetObject*, RtState> rt_batches;
+    uint64_t next_rt_seq = 1u;
+    const NativeAssetObject* active_material = nullptr;
+    GlMat4 proj = gl_identity();
+    GlMat4 view = gl_identity();
+    std::vector<std::pair<GlMat4, GlMat4>> matrix_stack;
+    // Immediate-mode GL.Begin/Vertex/TexCoord/Color/End builder
+    int32_t gl_mode = -1;
+    Vec2 gl_cur_uv{0.0f, 0.0f};
+    Color gl_cur_col{1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<Vec3> gl_pos;
+    std::vector<Vec2> gl_uv;
+    std::vector<Color> gl_col;
+};
+
+std::unordered_map<const UnityObjectBridge*, ImmediateGfxBridgeState>& imm_gfx_states() {
+    static std::unordered_map<const UnityObjectBridge*, ImmediateGfxBridgeState> map;
+    return map;
+}
+
+void record_draw_mesh_now(UnityObjectBridge* self, const NativeAssetObject* rt,
+                          const NativeAssetObject* mesh, const GlMat4& model) {
+    if (!self || !mesh || !rt || rt->class_id != 84) return;
+    const auto* md = self->get_mesh_data(mesh);
+    if (!md || md->positions.empty() || md->indices.size() < 3u) return;
+    auto& gs = imm_gfx_states()[self];
+    const auto* mat = gs.active_material;
+    if (!mat) return;
+    const auto* main_tex = self->get_material_texture(mat, "_MainTex");
+    if (!main_tex) return;
+
+    RtDrawNowCmd cmd{};
+    cmd.main_tex = main_tex;
+    cmd.mat_name = mat->name_utf8;
+    auto tint_opt = self->get_material_color(mat, "_TintColor");
+    if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
+    cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+    cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+    const GlMat4 mvp = gl_mul(gl_mul(gs.proj, gs.view), model);
+    std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
+    cmd.positions = md->positions;
+    cmd.uvs = md->uvs;
+    cmd.colors = md->colors;
+    cmd.indices = md->indices;
+
+    auto& slot = gs.rt_batches[rt];
+    if (slot.batch.cmds.size() < 512u) {
+        slot.batch.cmds.push_back(std::move(cmd));
+    }
+    slot.dirty = true;
+    slot.seq = gs.next_rt_seq++;
+}
+
+void record_blit_to_rt(UnityObjectBridge* self, const NativeAssetObject* src,
+                       const NativeAssetObject* dst, const NativeAssetObject* mat,
+                       const Vec2& scale, const Vec2& offset) {
+    if (!self || !dst || dst->class_id != 84) return;
+    auto& gs = imm_gfx_states()[self];
+    auto& slot = gs.rt_batches[dst];
+    slot.batch.clear = true;
+    slot.batch.clear_color = Color{0.0f, 0.0f, 0.0f, 0.0f};
+    slot.batch.cmds.clear();
+
+    const NativeAssetObject* main_tex = src;
+    const NativeAssetObject* trans_tex = nullptr;
+    float trans_prog = 0.0f;
+    Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+    float opacity = 1.0f;
+    std::string mat_name;
+    if (mat) {
+        mat_name = mat->name_utf8;
+        if (!main_tex) main_tex = self->get_material_texture(mat, "_MainTex");
+        trans_tex = self->get_material_texture(mat, "_TransitionTex");
+        trans_prog = self->get_material_float(mat, "_TransitionProgress").value_or(0.0f);
+        auto tint_opt = self->get_material_color(mat, "_TintColor");
+        if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
+        tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+    }
+
+    auto push_quad = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+        if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84)) return;
+        const float eff_op = opacity * extra_a;
+        if (tint.a * eff_op <= 0.002f) return;
+        RtDrawNowCmd cmd{};
+        cmd.main_tex = tex_ptr;
+        cmd.mat_name = mat_name;
+        cmd.tint = tint;
+        cmd.opacity = eff_op;
+        // Identity MVP: clip-space [-1, 1] x [-1, 1] maps directly to full RT [0..rw] x [0..rh].
+        const float u0 = offset.x;
+        const float v0 = offset.y;
+        const float u1 = offset.x + scale.x;
+        const float v1 = offset.y + scale.y;
+        cmd.positions = {{-1.0f, -1.0f, 0.0f}, {1.0f, -1.0f, 0.0f},
+                         {1.0f, 1.0f, 0.0f}, {-1.0f, 1.0f, 0.0f}};
+        cmd.uvs = {{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+        cmd.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        slot.batch.cmds.push_back(std::move(cmd));
+    };
+
+    const float prog = std::clamp(trans_prog, 0.0f, 1.0f);
+    if (trans_tex && prog >= 0.999f) {
+        push_quad(trans_tex, 1.0f);
+    } else if (trans_tex && prog > 0.001f) {
+        push_quad(main_tex, 1.0f - prog);
+        push_quad(trans_tex, prog);
+    } else {
+        push_quad(main_tex, 1.0f);
+    }
+    slot.dirty = true;
+    slot.seq = gs.next_rt_seq++;
+}
+
+} // namespace
+
+std::vector<ImmediateMeshDraw> drain_immediate_mesh_draws(const UnityObjectBridge* bridge) {
+    std::vector<ImmediateMeshDraw> out;
+    auto it = imm_gfx_states().find(bridge);
+    if (it != imm_gfx_states().end()) {
+        out.swap(it->second.pending_draws);
+    }
+    return out;
+}
+
+void collect_dirty_rt_draw_batches(
+    const UnityObjectBridge* bridge,
+    std::vector<std::pair<const NativeAssetObject*, RtDrawNowBatch>>& out) {
+    out.clear();
+    auto it = imm_gfx_states().find(bridge);
+    if (it == imm_gfx_states().end()) return;
+    struct Pending {
+        uint64_t seq = 0;
+        const NativeAssetObject* rt = nullptr;
+        RtDrawNowBatch batch;
+    };
+    std::vector<Pending> sorted;
+    for (auto& [rt, st] : it->second.rt_batches) {
+        if (!st.dirty) continue;
+        st.dirty = false;
+        sorted.push_back(Pending{st.seq, rt, st.batch});
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Pending& a, const Pending& b) { return a.seq < b.seq; });
+    out.reserve(sorted.size());
+    for (auto& p : sorted) {
+        out.emplace_back(p.rt, std::move(p.batch));
+    }
+}
+
+} // namespace bridge_detail
+
+struct DecodedSpriteRdMesh {
+    bool attempted = false;
+    bool has_mesh = false;
+    std::vector<Vec2> vertices;
+    std::vector<Vec2> uvs;
+    std::vector<uint16_t> triangles;
+};
+
+static const DecodedSpriteRdMesh* get_sprite_rd_mesh(AssetDatabase* assets,
+                                                     const NativeAssetObject* sprite) {
+    static std::unordered_map<const NativeAssetObject*, DecodedSpriteRdMesh> cache;
+    if (!assets || !sprite || sprite->class_id != 213) return nullptr;
+    auto& entry = cache[sprite];
+    if (entry.attempted) return entry.has_mesh ? &entry : nullptr;
+    entry.attempted = true;
+    if (sprite->file_key.empty() || sprite->path_id == 0) return nullptr;
+    auto sf_r = assets->load_file(sprite->file_key);
+    if (!sf_r || !sf_r.value()) return nullptr;
+    auto obj_r = assets->find_object(*sf_r.value(), sprite->path_id);
+    if (!obj_r || obj_r.value().payload.empty()) return nullptr;
+    const auto& sf = sf_r.value()->file;
+    BinaryReader r(obj_r.value().payload, sf.header.big_endian ? ByteOrder::Big : ByteOrder::Little);
+
+    // Skip Sprite header fields up through m_RD.alphaTexture (matching decode_sprite).
+    if (!r.read_aligned_string()) return nullptr; // m_Name
+    if (!r.read_bytes(16u + 8u + 16u + 4u + 8u + 4u + 1u)) return nullptr;
+    if (!r.align(4u)) return nullptr;
+    if (!r.read_bytes(24u)) return nullptr; // m_RenderDataKey
+    auto tag_cnt = r.read_u32();
+    if (!tag_cnt || tag_cnt.value() > 10000u) return nullptr;
+    for (uint32_t i = 0; i < tag_cnt.value(); ++i) {
+        if (!r.read_aligned_string()) return nullptr;
+    }
+    if (!r.read_bytes(12u)) return nullptr; // m_SpriteAtlas PPtr
+    if (!r.read_bytes(12u)) return nullptr; // m_RD.texture PPtr
+    if (!r.read_bytes(12u)) return nullptr; // m_RD.alphaTexture PPtr
+
+    // m_RD.secondaryTextures (Unity 2019.1+)
+    if (sf.unity_version.major > 2019 ||
+        (sf.unity_version.major == 2019 && sf.unity_version.minor >= 1)) {
+        auto sec_cnt = r.read_u32();
+        if (!sec_cnt || sec_cnt.value() > 1024u) return nullptr;
+        for (uint32_t i = 0; i < sec_cnt.value(); ++i) {
+            if (!r.read_bytes(12u)) return nullptr;
+            if (!r.read_aligned_string()) return nullptr;
+        }
+    }
+    // m_RD.m_SubMeshes (48 bytes each in Unity 2017.3+)
+    auto sm_cnt = r.read_u32();
+    if (!sm_cnt || sm_cnt.value() > 1024u) return nullptr;
+    uint32_t sm0_idx_count = 0;
+    uint32_t sm0_first_byte = 0;
+    for (uint32_t i = 0; i < sm_cnt.value(); ++i) {
+        auto fb = r.read_u32();
+        auto ic = r.read_u32();
+        if (!fb || !ic) return nullptr;
+        if (i == 0) {
+            sm0_first_byte = fb.value();
+            sm0_idx_count = ic.value();
+        }
+        if (!r.read_bytes(40u)) return nullptr;
+    }
+    // m_RD.m_IndexBuffer (vector<uint8_t>, aligned to 4)
+    auto ib_len = r.read_u32();
+    if (!ib_len || ib_len.value() > 16u * 1024u * 1024u) return nullptr;
+    auto ib_bytes = r.read_bytes(ib_len.value());
+    if (!ib_bytes || !r.align(4u)) return nullptr;
+
+    // m_RD.m_VertexData (Unity 2018.1+: m_VertexCount, m_Channels[], m_DataSize[])
+    auto vcount_r = r.read_u32();
+    auto ch_cnt_r = r.read_u32();
+    if (!vcount_r || !ch_cnt_r || vcount_r.value() == 0u || vcount_r.value() > 262144u ||
+        ch_cnt_r.value() > 64u) {
+        return nullptr;
+    }
+    const uint32_t vcount = vcount_r.value();
+    struct ChInfo {
+        uint8_t stream = 0;
+        uint8_t offset = 0;
+        uint8_t format = 0;
+        uint8_t dim = 0;
+    };
+    std::vector<ChInfo> channels(ch_cnt_r.value());
+    for (uint32_t i = 0; i < ch_cnt_r.value(); ++i) {
+        auto cb = r.read_bytes(4u);
+        if (!cb) return nullptr;
+        channels[i].stream = cb.value()[0];
+        channels[i].offset = cb.value()[1];
+        channels[i].format = cb.value()[2];
+        channels[i].dim = cb.value()[3] & 0x0Fu;
+    }
+    auto vd_len = r.read_u32();
+    if (!vd_len || vd_len.value() > 64u * 1024u * 1024u) return nullptr;
+    auto vd_bytes = r.read_bytes(vd_len.value());
+    if (!vd_bytes) return nullptr;
+
+    auto fmt_bytes = [](uint8_t fmt) -> uint32_t {
+        switch (fmt) {
+            case 0: return 4u;
+            case 1: return 2u;
+            case 2: return 1u;
+            case 3: return 1u;
+            case 4: return 2u;
+            case 5: return 2u;
+            case 6: return 1u;
+            case 7: return 1u;
+            case 8: return 2u;
+            case 9: return 2u;
+            case 10: return 4u;
+            case 11: return 4u;
+            default: return 4u;
+        }
+    };
+    uint32_t stream_stride[4]{0, 0, 0, 0};
+    for (const auto& ch : channels) {
+        if (ch.dim == 0 || ch.stream >= 4u) continue;
+        const uint32_t end = static_cast<uint32_t>(ch.offset) + fmt_bytes(ch.format) * ch.dim;
+        if (end > stream_stride[ch.stream]) stream_stride[ch.stream] = end;
+    }
+    uint32_t stream_off[4]{0, 0, 0, 0};
+    uint32_t cur_off = 0;
+    for (int s = 0; s < 4; ++s) {
+        if (stream_stride[s] == 0) continue;
+        if (s > 0 && cur_off > 0) {
+            const uint32_t aligned16 = (cur_off + 15u) & ~15u;
+            if (aligned16 + vcount * stream_stride[s] <= vd_bytes.value().size()) {
+                uint32_t rem = 0;
+                for (int ns = s; ns < 4; ++ns) rem += vcount * stream_stride[ns];
+                stream_off[s] = (cur_off + rem == vd_bytes.value().size()) ? cur_off : aligned16;
+            } else {
+                stream_off[s] = cur_off;
+            }
+        } else {
+            stream_off[s] = cur_off;
+        }
+        cur_off = stream_off[s] + vcount * stream_stride[s];
+    }
+
+    if (channels.empty() || channels[0].dim < 2 || channels[0].format != 0 ||
+        channels[0].stream >= 4u) {
+        return nullptr;
+    }
+    const auto& pos_ch = channels[0];
+    const uint32_t pos_stride = stream_stride[pos_ch.stream];
+    const uint32_t pos_base = stream_off[pos_ch.stream];
+    if (pos_stride == 0 || pos_base + vcount * pos_stride > vd_bytes.value().size()) return nullptr;
+
+    entry.vertices.resize(vcount);
+    for (uint32_t v = 0; v < vcount; ++v) {
+        const uint8_t* ptr = vd_bytes.value().data() + pos_base + v * pos_stride + pos_ch.offset;
+        float x = 0.0f, y = 0.0f;
+        std::memcpy(&x, ptr, 4u);
+        std::memcpy(&y, ptr + 4u, 4u);
+        entry.vertices[v] = Vec2{x, y};
+    }
+
+    bool got_uv = false;
+    if (channels.size() > 4u && channels[4].dim >= 2 && channels[4].format == 0 &&
+        channels[4].stream < 4u) {
+        const auto& uv_ch = channels[4];
+        const uint32_t uv_stride = stream_stride[uv_ch.stream];
+        const uint32_t uv_base = stream_off[uv_ch.stream];
+        if (uv_stride > 0 && uv_base + vcount * uv_stride <= vd_bytes.value().size()) {
+            entry.uvs.resize(vcount);
+            for (uint32_t v = 0; v < vcount; ++v) {
+                const uint8_t* ptr =
+                    vd_bytes.value().data() + uv_base + v * uv_stride + uv_ch.offset;
+                float u = 0.0f, vv = 0.0f;
+                std::memcpy(&u, ptr, 4u);
+                std::memcpy(&vv, ptr + 4u, 4u);
+                entry.uvs[v] = Vec2{u, vv};
+            }
+            got_uv = true;
+        }
+    }
+    if (!got_uv) {
+        const float ppu = (sprite->sprite_pixels_to_units > 1e-4f) ? sprite->sprite_pixels_to_units
+                                                                   : 100.0f;
+        const float tw = (sprite->sprite_texture && sprite->sprite_texture->rt_width > 0)
+                             ? static_cast<float>(sprite->sprite_texture->rt_width)
+                             : 1.0f;
+        const float th = (sprite->sprite_texture && sprite->sprite_texture->rt_height > 0)
+                             ? static_cast<float>(sprite->sprite_texture->rt_height)
+                             : 1.0f;
+        const float px = sprite->sprite_pivot.x * sprite->sprite_rect.width;
+        const float py = sprite->sprite_pivot.y * sprite->sprite_rect.height;
+        entry.uvs.resize(vcount);
+        for (uint32_t v = 0; v < vcount; ++v) {
+            const float u = (sprite->sprite_rect.x + px + entry.vertices[v].x * ppu) / tw;
+            const float vv = (sprite->sprite_rect.y + py + entry.vertices[v].y * ppu) / th;
+            entry.uvs[v] = Vec2{u, vv};
+        }
+    }
+
+    const uint32_t total_ib_idx = static_cast<uint32_t>(ib_bytes.value().size() / 2u);
+    const uint32_t first_idx = sm0_first_byte / 2u;
+    const uint32_t use_cnt =
+        (sm0_idx_count > 0 && first_idx + sm0_idx_count <= total_ib_idx) ? sm0_idx_count
+                                                                         : total_ib_idx;
+    if (use_cnt < 3u) return nullptr;
+    entry.triangles.resize(use_cnt);
+    std::memcpy(entry.triangles.data(), ib_bytes.value().data() + first_idx * 2u, use_cnt * 2u);
+    entry.has_mesh = true;
+    return &entry;
+}
+
 using namespace bridge_detail;
 
 void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
@@ -3088,6 +3518,18 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto cam_get_near = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.f32 = n ? n->cam_near : 0.3f;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto cam_set_far = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                           const proscenia_value_t* argv, proscenia_value_t*,
                           proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -3096,6 +3538,18 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 n->cam_far = argv[1].as.f32;
             }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cam_get_far = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t* out_res,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.f32 = n ? n->cam_far : 1000.0f;
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -3532,7 +3986,13 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
-            *static_cast<Vec2*>(argv[1].as.ptr) = n ? n->sprite_pivot : Vec2{0.5f, 0.5f};
+            // UnityEngine.Sprite.pivot is in sprite rect pixels; serialized m_Pivot is normalized [0..1].
+            Vec2 piv{0.0f, 0.0f};
+            if (n) {
+                piv.x = n->sprite_pivot.x * n->sprite_rect.width;
+                piv.y = n->sprite_pivot.y * n->sprite_rect.height;
+            }
+            *static_cast<Vec2*>(argv[1].as.ptr) = piv;
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -3740,6 +4200,472 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto gfx_set_rt_impl = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1) {
+            self->active_rt_ptr_ = extract_native_ptr(h, argv[0]);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_get_color_buf = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t*,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            struct UnityRenderBuffer {
+                int32_t rt_instance_id;
+                void* buffer_ptr;
+            };
+            void* rtp = extract_native_ptr(h, argv[0]);
+            const auto* nat = rtp ? self->find_native(rtp) : nullptr;
+            UnityRenderBuffer rb{nat ? nat->instance_id : 0, rtp};
+            std::memcpy(argv[1].as.ptr, &rb, sizeof(rb));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_set_rt_simple = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            struct UnityRenderBuffer {
+                int32_t rt_instance_id;
+                void* buffer_ptr;
+            };
+            UnityRenderBuffer rb{};
+            std::memcpy(&rb, argv[0].as.ptr, sizeof(rb));
+            self->active_rt_ptr_ = rb.buffer_ptr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mat_set_pass = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1) {
+            imm_gfx_states()[self].active_material =
+                self->find_native(extract_native_ptr(h, argv[0]));
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = 1;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_push_matrix = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) {
+            auto& gs = imm_gfx_states()[self];
+            if (gs.matrix_stack.size() < 32u) {
+                gs.matrix_stack.emplace_back(gs.proj, gs.view);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_pop_matrix = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) {
+            auto& gs = imm_gfx_states()[self];
+            if (!gs.matrix_stack.empty()) {
+                gs.proj = gs.matrix_stack.back().first;
+                gs.view = gs.matrix_stack.back().second;
+                gs.matrix_stack.pop_back();
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_load_ortho = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self) {
+            auto& gs = imm_gfx_states()[self];
+            gs.proj = gl_ortho(0.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f);
+            gs.view = gl_identity();
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_load_pixel_mat = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self) return PROSCENIA_SCRIPT_OK;
+        auto& gs = imm_gfx_states()[self];
+        if (argc >= 4) {
+            gs.proj = gl_ortho(argv[0].as.f32, argv[1].as.f32, argv[2].as.f32, argv[3].as.f32,
+                               -1.0f, 1.0f);
+        } else {
+            const auto* rt = self->active_rt_ptr_ ? self->find_native(self->active_rt_ptr_) : nullptr;
+            const float rw = (rt && rt->rt_width > 0) ? static_cast<float>(rt->rt_width)
+                                                      : static_cast<float>(self->screen_width_);
+            const float rh = (rt && rt->rt_height > 0) ? static_cast<float>(rt->rt_height)
+                                                       : static_cast<float>(self->screen_height_);
+            gs.proj = gl_ortho(0.0f, rw, 0.0f, rh, -1.0f, 1.0f);
+        }
+        gs.view = gl_identity();
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_load_proj = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            std::memcpy(imm_gfx_states()[self].proj.m, argv[0].as.ptr, sizeof(float) * 16u);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_set_view = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            std::memcpy(imm_gfx_states()[self].view.m, argv[0].as.ptr, sizeof(float) * 16u);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_mult_mat = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            GlMat4 rhs{};
+            std::memcpy(rhs.m, argv[0].as.ptr, sizeof(float) * 16u);
+            auto& gs = imm_gfx_states()[self];
+            gs.view = gl_mul(gs.view, rhs);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_clear = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                       const proscenia_value_t* argv, proscenia_value_t*,
+                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !self->active_rt_ptr_) return PROSCENIA_SCRIPT_OK;
+        const auto* rt = self->find_native(self->active_rt_ptr_);
+        if (!rt || rt->class_id != 84) return PROSCENIA_SCRIPT_OK;
+        const bool clear_color = (argc >= 2) ? (argv[1].as.b != 0) : true;
+        if (!clear_color) return PROSCENIA_SCRIPT_OK;
+        Color bg{0.0f, 0.0f, 0.0f, 0.0f};
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(&bg, argv[2].as.ptr, sizeof(bg));
+        }
+        auto& slot = imm_gfx_states()[self].rt_batches[rt];
+        slot.batch.clear = true;
+        slot.batch.clear_color = bg;
+        slot.batch.cmds.clear();
+        slot.dirty = true;
+        slot.seq = imm_gfx_states()[self].next_rt_seq++;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_blit_simple = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2) return PROSCENIA_SCRIPT_OK;
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        const auto* dst = self->find_native(extract_native_ptr(h, argv[1]));
+        if (!dst && self->active_rt_ptr_) dst = self->find_native(self->active_rt_ptr_);
+        record_blit_to_rt(self, src, dst, nullptr, Vec2{1.0f, 1.0f}, Vec2{0.0f, 0.0f});
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_blit_scale_off = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2) return PROSCENIA_SCRIPT_OK;
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        const auto* dst = self->find_native(extract_native_ptr(h, argv[1]));
+        if (!dst && self->active_rt_ptr_) dst = self->find_native(self->active_rt_ptr_);
+        Vec2 scale{1.0f, 1.0f}, offset{0.0f, 0.0f};
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(&scale, argv[2].as.ptr, sizeof(scale));
+        }
+        if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(&offset, argv[3].as.ptr, sizeof(offset));
+        }
+        record_blit_to_rt(self, src, dst, nullptr, scale, offset);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_blit_material = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 3) return PROSCENIA_SCRIPT_OK;
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        const auto* dst = self->find_native(extract_native_ptr(h, argv[1]));
+        if (!dst && self->active_rt_ptr_) dst = self->find_native(self->active_rt_ptr_);
+        const auto* mat = self->find_native(extract_native_ptr(h, argv[2]));
+        record_blit_to_rt(self, src, dst, mat, Vec2{1.0f, 1.0f}, Vec2{0.0f, 0.0f});
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_copy_tex_slice = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 4) return PROSCENIA_SCRIPT_OK;
+        // CopyTexture_Slice_Injected(IntPtr src, int srcElement, int srcMip, IntPtr dst, ...)
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        const auto* dst = self->find_native(extract_native_ptr(h, argv[3]));
+        record_blit_to_rt(self, src, dst, nullptr, Vec2{1.0f, 1.0f}, Vec2{0.0f, 0.0f});
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_begin = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                       const proscenia_value_t* argv, proscenia_value_t*,
+                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            auto& gs = imm_gfx_states()[self];
+            gs.gl_mode = argv[0].as.i32;
+            gs.gl_pos.clear();
+            gs.gl_uv.clear();
+            gs.gl_col.clear();
+            gs.gl_cur_uv = Vec2{0.0f, 0.0f};
+            gs.gl_cur_col = Color{1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_texcoord2 = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            imm_gfx_states()[self].gl_cur_uv = Vec2{argv[0].as.f32, argv[1].as.f32};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_texcoord_vec = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t*,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            Vec2 uv{};
+            std::memcpy(&uv, argv[0].as.ptr, sizeof(uv));
+            imm_gfx_states()[self].gl_cur_uv = uv;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_color_vec = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t*,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            std::memcpy(&imm_gfx_states()[self].gl_cur_col, argv[0].as.ptr, sizeof(Color));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_vertex3 = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                         const proscenia_value_t* argv, proscenia_value_t*,
+                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 3) {
+            auto& gs = imm_gfx_states()[self];
+            gs.gl_pos.push_back(Vec3{argv[0].as.f32, argv[1].as.f32, argv[2].as.f32});
+            gs.gl_uv.push_back(gs.gl_cur_uv);
+            gs.gl_col.push_back(gs.gl_cur_col);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_vertex_vec = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t*,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+            Vec3 p{};
+            std::memcpy(&p, argv[0].as.ptr, sizeof(p));
+            auto& gs = imm_gfx_states()[self];
+            gs.gl_pos.push_back(p);
+            gs.gl_uv.push_back(gs.gl_cur_uv);
+            gs.gl_col.push_back(gs.gl_cur_col);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gl_end = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+                     proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !self->active_rt_ptr_) return PROSCENIA_SCRIPT_OK;
+        auto& gs = imm_gfx_states()[self];
+        const auto* rt = self->find_native(self->active_rt_ptr_);
+        const auto* mat = gs.active_material;
+        if (!rt || rt->class_id != 84 || !mat || gs.gl_pos.size() < 3u) {
+            gs.gl_pos.clear();
+            gs.gl_uv.clear();
+            gs.gl_col.clear();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* main_tex = self->get_material_texture(mat, "_MainTex");
+        if (!main_tex) {
+            gs.gl_pos.clear();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        RtDrawNowCmd cmd{};
+        cmd.main_tex = main_tex;
+        cmd.mat_name = mat->name_utf8;
+        auto tint_opt = self->get_material_color(mat, "_TintColor");
+        if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
+        cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+        const GlMat4 mvp = gl_mul(gs.proj, gs.view);
+        std::memcpy(cmd.mvp, mvp.m, sizeof(cmd.mvp));
+        cmd.positions = gs.gl_pos;
+        cmd.uvs = gs.gl_uv;
+        cmd.colors = gs.gl_col;
+        // GL.TRIANGLES = 4, GL.TRIANGLE_STRIP = 5, GL.QUADS = 7
+        const uint32_t n = static_cast<uint32_t>(gs.gl_pos.size());
+        if (gs.gl_mode == 7) {
+            for (uint32_t i = 0; i + 3u < n; i += 4u) {
+                cmd.indices.push_back(i);
+                cmd.indices.push_back(i + 1u);
+                cmd.indices.push_back(i + 2u);
+                cmd.indices.push_back(i);
+                cmd.indices.push_back(i + 2u);
+                cmd.indices.push_back(i + 3u);
+            }
+        } else if (gs.gl_mode == 5) {
+            for (uint32_t i = 0; i + 2u < n; ++i) {
+                cmd.indices.push_back(i);
+                cmd.indices.push_back(i + 1u);
+                cmd.indices.push_back(i + 2u);
+            }
+        } else {
+            for (uint32_t i = 0; i + 2u < n; i += 3u) {
+                cmd.indices.push_back(i);
+                cmd.indices.push_back(i + 1u);
+                cmd.indices.push_back(i + 2u);
+            }
+        }
+        if (cmd.indices.size() >= 3u) {
+            auto& slot = gs.rt_batches[rt];
+            if (slot.batch.cmds.size() < 512u) slot.batch.cmds.push_back(std::move(cmd));
+            slot.dirty = true;
+            slot.seq = gs.next_rt_seq++;
+        }
+        gs.gl_pos.clear();
+        gs.gl_uv.clear();
+        gs.gl_col.clear();
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_draw_mesh = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t*,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 4) return PROSCENIA_SCRIPT_OK;
+        const auto* mesh = self->find_native(extract_native_ptr(h, argv[0]));
+        if (!mesh) return PROSCENIA_SCRIPT_OK;
+        const auto* md = self->get_mesh_data(mesh);
+        if (!md || md->positions.empty() || md->indices.size() < 3u) return PROSCENIA_SCRIPT_OK;
+        const auto* mat = self->find_native(extract_native_ptr(h, argv[3]));
+        if (!mat) return PROSCENIA_SCRIPT_OK;
+
+        ImmediateMeshDraw cmd{};
+        cmd.mesh = mesh;
+        cmd.material = mat;
+        cmd.mat_name = mat->name_utf8;
+        cmd.submesh = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+        if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(cmd.matrix, argv[2].as.ptr, sizeof(cmd.matrix));
+        }
+        cmd.layer = (argc >= 5 && argv[4].kind == PROSCENIA_VAL_I32) ? argv[4].as.i32 : 0;
+        if (argc >= 6) {
+            cmd.camera = self->find_native(extract_native_ptr(h, argv[5]));
+        }
+        cmd.main_tex = self->get_material_texture(mat, "_MainTex");
+        cmd.trans_tex = self->get_material_texture(mat, "_TransitionTex");
+        cmd.trans_progress = self->get_material_float(mat, "_TransitionProgress").value_or(0.0f);
+        auto tint_opt = self->get_material_color(mat, "_TintColor");
+        if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
+        cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+        cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+
+        if (argc >= 7 && argv[6].kind == PROSCENIA_VAL_PTR && argv[6].as.ptr) {
+            const auto* mpb = static_cast<const NativePropBlock*>(argv[6].as.ptr);
+            for (const auto& [pid, tp] : mpb->textures) {
+                const auto pname = self->shader_prop_name(pid);
+                if (pname == "_MainTex" && tp) cmd.main_tex = tp;
+                else if (pname == "_TransitionTex" && tp) cmd.trans_tex = tp;
+            }
+            for (const auto& [pid, c] : mpb->colors) {
+                const auto pname = self->shader_prop_name(pid);
+                if (pname == "_TintColor" || pname == "_Color") cmd.tint = c;
+            }
+            for (const auto& [pid, fv] : mpb->floats) {
+                const auto pname = self->shader_prop_name(pid);
+                if (pname == "_TransitionProgress") cmd.trans_progress = fv;
+                else if (pname == "_Opacity") cmd.opacity = fv;
+            }
+        }
+        cmd.positions = md->positions;
+        cmd.uvs = md->uvs;
+        cmd.colors = md->colors;
+        cmd.indices = md->indices;
+
+        auto& list = imm_gfx_states()[self].pending_draws;
+        if (list.size() < 512u) {
+            list.push_back(std::move(cmd));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_draw_mesh_now1 = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        static int dmn_log = 0;
+        if (dmn_log < 12) {
+            ++dmn_log;
+            const auto* rt_dbg = (self && self->active_rt_ptr_) ? self->find_native(self->active_rt_ptr_) : nullptr;
+            const auto* m_dbg = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            const auto* md_dbg = (self && m_dbg) ? self->get_mesh_data(m_dbg) : nullptr;
+            const auto* mat_dbg = self ? imm_gfx_states()[self].active_material : nullptr;
+            const auto* mt_dbg = (self && mat_dbg) ? self->get_material_texture(mat_dbg, "_MainTex") : nullptr;
+            log_message(LogLevel::Info,
+                        "[DMN1-DBG #" + std::to_string(dmn_log) + "] argc=" + std::to_string(argc) +
+                            " k0=" + std::to_string(argc > 0 ? argv[0].kind : -1) +
+                            " k1=" + std::to_string(argc > 1 ? argv[1].kind : -1) +
+                            " k2=" + std::to_string(argc > 2 ? argv[2].kind : -1) +
+                            " rt=" + (rt_dbg ? (rt_dbg->name_utf8 + " " + std::to_string(rt_dbg->rt_width) + "x" + std::to_string(rt_dbg->rt_height)) : "null") +
+                            " mesh=" + (m_dbg ? m_dbg->name_utf8 : "null") +
+                            " v=" + std::to_string(md_dbg ? md_dbg->positions.size() : 0) +
+                            " i=" + std::to_string(md_dbg ? md_dbg->indices.size() : 0) +
+                            " mat=" + (mat_dbg ? mat_dbg->name_utf8 : "null") +
+                            " tex=" + (mt_dbg ? mt_dbg->name_utf8 : "null"));
+        }
+        if (!self || !h || argc < 3 || !self->active_rt_ptr_) return PROSCENIA_SCRIPT_OK;
+        const auto* rt = self->find_native(self->active_rt_ptr_);
+        const auto* mesh = self->find_native(extract_native_ptr(h, argv[0]));
+        if (!mesh || !rt) return PROSCENIA_SCRIPT_OK;
+        Vec3 pos{0.0f, 0.0f, 0.0f};
+        Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+        if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr &&
+            argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(&pos, argv[1].as.ptr, sizeof(pos));
+            std::memcpy(&rot, argv[2].as.ptr, sizeof(rot));
+        } else if (argc >= 4 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr &&
+                   argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(&pos, argv[2].as.ptr, sizeof(pos));
+            std::memcpy(&rot, argv[3].as.ptr, sizeof(rot));
+        }
+        record_draw_mesh_now(self, rt, mesh, gl_from_pos_rot(pos, rot));
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto gfx_draw_mesh_now2 = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2 || !self->active_rt_ptr_) return PROSCENIA_SCRIPT_OK;
+        const auto* rt = self->find_native(self->active_rt_ptr_);
+        const auto* mesh = self->find_native(extract_native_ptr(h, argv[0]));
+        if (!mesh || !rt) return PROSCENIA_SCRIPT_OK;
+        GlMat4 model = gl_identity();
+        if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(model.m, argv[1].as.ptr, sizeof(model.m));
+        } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(model.m, argv[2].as.ptr, sizeof(model.m));
+        }
+        record_draw_mesh_now(self, rt, mesh, model);
+        return PROSCENIA_SCRIPT_OK;
+    };
+
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.Camera::set_depth", cam_set_depth},
         {"UnityEngine.Camera::set_depth_Injected", cam_set_depth},
@@ -3759,8 +4685,12 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::get_fieldOfView_Injected", cam_get_fov},
         {"UnityEngine.Camera::set_nearClipPlane", cam_set_near},
         {"UnityEngine.Camera::set_nearClipPlane_Injected", cam_set_near},
+        {"UnityEngine.Camera::get_nearClipPlane", cam_get_near},
+        {"UnityEngine.Camera::get_nearClipPlane_Injected", cam_get_near},
         {"UnityEngine.Camera::set_farClipPlane", cam_set_far},
         {"UnityEngine.Camera::set_farClipPlane_Injected", cam_set_far},
+        {"UnityEngine.Camera::get_farClipPlane", cam_get_far},
+        {"UnityEngine.Camera::get_farClipPlane_Injected", cam_get_far},
         {"UnityEngine.Camera::set_cullingMask", cam_set_culling},
         {"UnityEngine.Camera::set_cullingMask_Injected", cam_set_culling},
         {"UnityEngine.Camera::get_cullingMask", cam_get_culling},
@@ -3877,6 +4807,24 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::get_currentInternal_Injected", canvas_null_ptr},
         {"UnityEngine.Camera::SetupCurrent", tr_noop},
         {"UnityEngine.Camera::SetupCurrent_Injected", tr_noop},
+        {"UnityEngine.Rendering.SortingGroup::get_invalidSortingGroupID", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::GetSortingGroupByIndex", canvas_null_ptr},
+        {"UnityEngine.Rendering.SortingGroup::GetSortingGroupByIndex_Injected", canvas_null_ptr},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingGroupID", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingGroupID_Injected", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingGroupOrder", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingGroupOrder_Injected", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingLayerID", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingLayerID_Injected", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::set_sortingLayerID", tr_noop},
+        {"UnityEngine.Rendering.SortingGroup::set_sortingLayerID_Injected", tr_noop},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingOrder", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_sortingOrder_Injected", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::set_sortingOrder", tr_noop},
+        {"UnityEngine.Rendering.SortingGroup::set_sortingOrder_Injected", tr_noop},
+        {"UnityEngine.Rendering.SortingGroup::get_index", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::get_index_Injected", cam_zero_i32},
+        {"UnityEngine.Rendering.SortingGroup::UpdateAllSortingGroups", tr_noop},
         {"UnityEngine.Sprite::get_pixelsPerUnit", sprite_get_ppu},
         {"UnityEngine.Sprite::get_pixelsPerUnit_Injected", sprite_get_ppu},
         {"UnityEngine.Sprite::CreateSprite_Injected", sprite_create_inj},
@@ -3966,6 +4914,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
              const auto cls_v2 =
                  self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Vector2");
              if (cls_v2 == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+             if (const auto* rd = get_sprite_rd_mesh(self->assets_, n); rd && !rd->vertices.empty()) {
+                 proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->create_object_array(h, cls_v2, nullptr, rd->vertices.size(), &arr,
+                                                    out_err) == PROSCENIA_SCRIPT_OK &&
+                     arr != PROSCENIA_VM_HANDLE_NULL) {
+                     (void)h->vtable->write_array_data(h, arr, 0u, rd->vertices.data(),
+                                                       rd->vertices.size() * sizeof(Vec2));
+                     if (out_res) out_res->as.obj = arr;
+                 }
+                 return PROSCENIA_SCRIPT_OK;
+             }
              const float ppu = (n && n->sprite_pixels_to_units > 1e-4f) ? n->sprite_pixels_to_units
                                                                         : 100.0f;
              const float w = (n && n->sprite_rect.width > 0.0f) ? n->sprite_rect.width : 100.0f;
@@ -3988,7 +4947,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Sprite::get_triangles_Injected",
-         [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
              if (out_res) {
                  out_res->kind = PROSCENIA_VAL_OBJECT;
@@ -4000,6 +4959,19 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
              }
              const auto cls_u16 = self->resolve_class(h, "mscorlib", "System", "UInt16");
              if (cls_u16 == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+             const auto* n =
+                 (argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (const auto* rd = get_sprite_rd_mesh(self->assets_, n); rd && !rd->triangles.empty()) {
+                 proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->create_object_array(h, cls_u16, nullptr, rd->triangles.size(), &arr,
+                                                    out_err) == PROSCENIA_SCRIPT_OK &&
+                     arr != PROSCENIA_VM_HANDLE_NULL) {
+                     (void)h->vtable->write_array_data(h, arr, 0u, rd->triangles.data(),
+                                                       rd->triangles.size() * sizeof(uint16_t));
+                     if (out_res) out_res->as.obj = arr;
+                 }
+                 return PROSCENIA_SCRIPT_OK;
+             }
              const uint16_t tris[6] = {0, 1, 2, 0, 2, 3};
              proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
              if (h->vtable->create_object_array(h, cls_u16, nullptr, 6u, &arr, out_err) ==
@@ -4026,6 +4998,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
              const auto cls_v2 =
                  self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Vector2");
              if (cls_v2 == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+             if (const auto* rd = get_sprite_rd_mesh(self->assets_, n); rd && !rd->uvs.empty()) {
+                 proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->create_object_array(h, cls_v2, nullptr, rd->uvs.size(), &arr,
+                                                    out_err) == PROSCENIA_SCRIPT_OK &&
+                     arr != PROSCENIA_VM_HANDLE_NULL) {
+                     (void)h->vtable->write_array_data(h, arr, 0u, rd->uvs.data(),
+                                                       rd->uvs.size() * sizeof(Vec2));
+                     if (out_res) out_res->as.obj = arr;
+                 }
+                 return PROSCENIA_SCRIPT_OK;
+             }
              float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
              if (n && n->sprite_texture && n->sprite_texture->rt_width > 0 &&
                  n->sprite_texture->rt_height > 0 && n->sprite_rect.width > 0.0f &&
@@ -4302,20 +5285,12 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected", rt_noop},
         {"UnityEngine.RenderTexture::INTERNAL_CALL_GetDescriptor", rt_noop},
         {"UnityEngine.RenderTexture::GetDescriptor_Injected", rt_noop},
-        {"UnityEngine.RenderTexture::GetColorBuffer", tr_noop},
-        {"UnityEngine.RenderTexture::GetColorBuffer_Injected", tr_noop},
+        {"UnityEngine.RenderTexture::GetColorBuffer", rt_get_color_buf},
+        {"UnityEngine.RenderTexture::GetColorBuffer_Injected", rt_get_color_buf},
         {"UnityEngine.RenderTexture::GetDepthBuffer", tr_noop},
         {"UnityEngine.RenderTexture::GetDepthBuffer_Injected", tr_noop},
-        {"UnityEngine.Graphics::SetRenderTargetImpl", tr_noop},
-        {"UnityEngine.Graphics::SetRenderTargetImpl_Injected", tr_noop},
-        {"UnityEngine.GL::GLClear", tr_noop},
-        {"UnityEngine.GL::PushMatrix", tr_noop},
-        {"UnityEngine.GL::PopMatrix", tr_noop},
-        {"UnityEngine.GL::LoadOrtho", tr_noop},
-        {"UnityEngine.GL::LoadPixelMatrix", tr_noop},
-        {"UnityEngine.GL::LoadProjectionMatrix_Injected", tr_noop},
-        {"UnityEngine.GL::MultMatrix_Injected", tr_noop},
-        {"UnityEngine.GL::SetViewMatrix_Injected", tr_noop},
+        {"UnityEngine.Graphics::SetRenderTargetImpl", gfx_set_rt_impl},
+        {"UnityEngine.Graphics::SetRenderTargetImpl_Injected", gfx_set_rt_impl},
         {"UnityEngine.GL::Begin", tr_noop},
         {"UnityEngine.GL::End", tr_noop},
         {"UnityEngine.GL::Vertex3", tr_noop},
@@ -4484,47 +5459,50 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Material::HasPropertyImpl", mat_has_property},
         {"UnityEngine.Material::HasProperty", mat_has_property},
         {"UnityEngine.Material::HasProperty_Injected", mat_has_property},
-        {"UnityEngine.Material::SetPass_Injected", rt_true},
+        {"UnityEngine.Material::SetPass", mat_set_pass},
+        {"UnityEngine.Material::SetPass_Injected", mat_set_pass},
         {"UnityEngine.Material::CopyPropertiesFromMaterial_Injected", tr_noop},
         {"UnityEngine.Material::CopyMatchingPropertiesFromMaterial_Injected", tr_noop},
         {"UnityEngine.Material::ComputeCRC", mat_compute_crc},
         {"UnityEngine.Material::ComputeCRC_Injected", mat_compute_crc},
         {"UnityEngine.Graphics::get_minOpenGLESVersion", gfx_min_gles_version},
-        {"UnityEngine.Graphics::Internal_SetRTSimple_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_SetRTSimple", tr_noop},
-        {"UnityEngine.Graphics::Blit2_Injected", tr_noop},
-        {"UnityEngine.Graphics::Blit3_Injected", tr_noop},
-        {"UnityEngine.Graphics::Blit4_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_BlitMaterial5_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_BlitMaterial6_Injected", tr_noop},
+        {"UnityEngine.Graphics::Internal_SetRTSimple_Injected", gfx_set_rt_simple},
+        {"UnityEngine.Graphics::Internal_SetRTSimple", gfx_set_rt_simple},
+        {"UnityEngine.Graphics::Blit2_Injected", gfx_blit_simple},
+        {"UnityEngine.Graphics::Blit3_Injected", gfx_blit_simple},
+        {"UnityEngine.Graphics::Blit4_Injected", gfx_blit_scale_off},
+        {"UnityEngine.Graphics::Internal_BlitMaterial5_Injected", gfx_blit_material},
+        {"UnityEngine.Graphics::Internal_BlitMaterial6_Injected", gfx_blit_material},
         {"UnityEngine.Graphics::Internal_BlitMultiTap4_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_DrawMesh_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_DrawMeshNow1_Injected", tr_noop},
-        {"UnityEngine.Graphics::Internal_DrawMeshNow2_Injected", tr_noop},
-        {"UnityEngine.Graphics::CopyTexture_Slice_Injected", tr_noop},
-        {"UnityEngine.GL::GLClear_Injected", tr_noop},
-        {"UnityEngine.GL::GLClear", tr_noop},
-        {"UnityEngine.GL::PushMatrix", tr_noop},
-        {"UnityEngine.GL::PopMatrix", tr_noop},
-        {"UnityEngine.GL::LoadOrtho", tr_noop},
-        {"UnityEngine.GL::LoadPixelMatrix", tr_noop},
-        {"UnityEngine.GL::GLLoadPixelMatrixScript", tr_noop},
-        {"UnityEngine.GL::LoadProjectionMatrix_Injected", tr_noop},
+        {"UnityEngine.Graphics::Internal_DrawMesh", gfx_draw_mesh},
+        {"UnityEngine.Graphics::Internal_DrawMesh_Injected", gfx_draw_mesh},
+        {"UnityEngine.Graphics::Internal_DrawMeshNow1_Injected", gfx_draw_mesh_now1},
+        {"UnityEngine.Graphics::Internal_DrawMeshNow2_Injected", gfx_draw_mesh_now2},
+        {"UnityEngine.Graphics::CopyTexture_Slice_Injected", gfx_copy_tex_slice},
+        {"UnityEngine.GL::GLClear_Injected", gl_clear},
+        {"UnityEngine.GL::GLClear", gl_clear},
+        {"UnityEngine.GL::PushMatrix", gl_push_matrix},
+        {"UnityEngine.GL::PopMatrix", gl_pop_matrix},
+        {"UnityEngine.GL::LoadOrtho", gl_load_ortho},
+        {"UnityEngine.GL::LoadPixelMatrix", gl_load_pixel_mat},
+        {"UnityEngine.GL::GLLoadPixelMatrixScript", gl_load_pixel_mat},
+        {"UnityEngine.GL::LoadProjectionMatrix_Injected", gl_load_proj},
+        {"UnityEngine.GL::SetViewMatrix_Injected", gl_set_view},
         {"UnityEngine.GL::Viewport_Injected", tr_noop},
         {"UnityEngine.GL::Flush", tr_noop},
         {"UnityEngine.GL::InvalidateState", tr_noop},
         {"UnityEngine.GL::ImmediateColor", tr_noop},
-        {"UnityEngine.GL::Begin", tr_noop},
-        {"UnityEngine.GL::End", tr_noop},
-        {"UnityEngine.GL::Vertex3", tr_noop},
-        {"UnityEngine.GL::Vertex", tr_noop},
-        {"UnityEngine.GL::TexCoord2", tr_noop},
-        {"UnityEngine.GL::TexCoord3", tr_noop},
-        {"UnityEngine.GL::TexCoord", tr_noop},
+        {"UnityEngine.GL::Begin", gl_begin},
+        {"UnityEngine.GL::End", gl_end},
+        {"UnityEngine.GL::Vertex3", gl_vertex3},
+        {"UnityEngine.GL::Vertex", gl_vertex_vec},
+        {"UnityEngine.GL::TexCoord2", gl_texcoord2},
+        {"UnityEngine.GL::TexCoord3", gl_texcoord2},
+        {"UnityEngine.GL::TexCoord", gl_texcoord_vec},
         {"UnityEngine.GL::MultiTexCoord2", tr_noop},
         {"UnityEngine.GL::MultiTexCoord3", tr_noop},
-        {"UnityEngine.GL::Color", tr_noop},
-        {"UnityEngine.GL::MultMatrix_Injected", tr_noop},
+        {"UnityEngine.GL::Color", gl_color_vec},
+        {"UnityEngine.GL::MultMatrix_Injected", gl_mult_mat},
         {"UnityEngine.Rendering.CommandBuffer::InitBuffer",
          [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -4541,6 +5519,10 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Rendering.CommandBuffer::Clear_Injected", tr_noop},
         {"UnityEngine.Rendering.CommandBuffer::set_name_Injected", tr_noop},
         {"UnityEngine.Rendering.CommandBuffer::get_name_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::BeginSample_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::EndSample_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::BeginSample", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::EndSample", tr_noop},
         {"UnityEngine.ColorUtility::DoTryParseHtmlColor_Injected",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -4659,7 +5641,28 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Mesh::SetSubMesh_Injected", mesh_set_submesh},
         {"UnityEngine.Mesh::RecalculateBoundsImpl_Injected", tr_noop},
         {"UnityEngine.Mesh::set_bounds_Injected", tr_noop},
-        {"UnityEngine.Mesh::get_bounds_Injected", tr_noop},
+        {"UnityEngine.Mesh::get_bounds_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 float b[6]{0, 0, 0, 0, 0, 0};
+                 const auto* m = self->find_native(extract_native_ptr(h, argv[0]));
+                 const auto* md = m ? self->get_mesh_data(m) : nullptr;
+                 if (md && !md->positions.empty()) {
+                     Vec3 mn = md->positions[0], mx = md->positions[0];
+                     for (const auto& p : md->positions) {
+                         mn.x = std::min(mn.x, p.x); mx.x = std::max(mx.x, p.x);
+                         mn.y = std::min(mn.y, p.y); mx.y = std::max(mx.y, p.y);
+                         mn.z = std::min(mn.z, p.z); mx.z = std::max(mx.z, p.z);
+                     }
+                     b[0] = (mn.x + mx.x) * 0.5f; b[1] = (mn.y + mx.y) * 0.5f; b[2] = (mn.z + mx.z) * 0.5f;
+                     b[3] = (mx.x - mn.x) * 0.5f; b[4] = (mx.y - mn.y) * 0.5f; b[5] = (mx.z - mn.z) * 0.5f;
+                 }
+                 std::memcpy(argv[1].as.ptr, b, sizeof(b));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Mesh::get_vertexCount_Injected", mesh_get_vcount},
         {"UnityEngine.Mesh::HasVertexAttribute", mesh_has_vertex_attr},
         {"UnityEngine.Mesh::HasVertexAttribute_Injected", mesh_has_vertex_attr},

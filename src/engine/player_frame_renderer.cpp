@@ -1,5 +1,7 @@
 #include "proscenia/engine/player_frame_renderer.hpp"
 
+#include "bridge/bridge_internal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +16,96 @@
 #include "proscenia/engine/unity_object_bridge.hpp"
 
 namespace proscenia {
+
+namespace {
+
+struct SpriteTrimPadding {
+    bool resolved = false;
+    bool has_trim = false;
+    float orig_w = 0.0f;
+    float orig_h = 0.0f;
+    float left_frac = 0.0f;
+    float top_frac = 0.0f;
+    float w_frac = 1.0f;
+    float h_frac = 1.0f;
+};
+
+const SpriteTrimPadding* lookup_sprite_trim_padding(AssetDatabase& assets,
+                                                    const NativeAssetObject* sp) {
+    static std::unordered_map<const NativeAssetObject*, SpriteTrimPadding> sp_cache;
+    static std::unordered_map<std::string, SpriteAtlasAsset> atlas_cache;
+    if (!sp || sp->class_id != 213 || sp->file_key.empty() || sp->path_id == 0) return nullptr;
+    auto& entry = sp_cache[sp];
+    if (entry.resolved) return entry.has_trim ? &entry : nullptr;
+    entry.resolved = true;
+
+    auto sf_r = assets.load_file(sp->file_key);
+    if (!sf_r || !sf_r.value()) return nullptr;
+    auto obj_r = assets.find_object(*sf_r.value(), sp->path_id);
+    if (!obj_r || obj_r.value().payload.empty()) return nullptr;
+    auto dec_r = decode_sprite(obj_r.value().payload, sf_r.value()->file.header.big_endian);
+    if (!dec_r) return nullptr;
+    const auto& sd = dec_r.value();
+    if (sd.rect.width <= 0.5f || sd.rect.height <= 0.5f || sd.sprite_atlas.path_id == 0) {
+        return nullptr;
+    }
+
+    auto aref_r = assets.resolve_pptr(*sf_r.value(), sd.sprite_atlas);
+    if (!aref_r || !aref_r.value().file || !aref_r.value().object ||
+        aref_r.value().object->class_id != 687078895) {
+        return nullptr;
+    }
+    const std::string akey =
+        aref_r.value().file->key + "#" + std::to_string(aref_r.value().object->path_id);
+    auto ait = atlas_cache.find(akey);
+    if (ait == atlas_cache.end()) {
+        auto ar = decode_sprite_atlas(aref_r.value().payload,
+                                      aref_r.value().file->file.unity_version,
+                                      aref_r.value().file->file.header.big_endian);
+        if (!ar) return nullptr;
+        ait = atlas_cache.emplace(akey, std::move(ar.value())).first;
+    }
+    const auto& atlas = ait->second;
+    const SpriteAtlasData* matched = nullptr;
+    for (const auto& [rdk, sdata] : atlas.render_data_map) {
+        if (rdk == sd.render_data_key) {
+            matched = &sdata;
+            break;
+        }
+    }
+    if (!matched) {
+        for (size_t i = 0; i < atlas.packed_sprite_names.size() &&
+                           i < atlas.render_data_map.size();
+             ++i) {
+            if (atlas.packed_sprite_names[i] == sd.name) {
+                matched = &atlas.render_data_map[i].second;
+                break;
+            }
+        }
+    }
+    if (!matched) return nullptr;
+    const float ow = sd.rect.width;
+    const float oh = sd.rect.height;
+    const float tw = matched->texture_rect.width;
+    const float th = matched->texture_rect.height;
+    if (tw <= 0.5f || th <= 0.5f) return nullptr;
+    if (ow <= tw + 0.5f && oh <= th + 0.5f) return nullptr;
+    // SpriteAtlasData.texture_rect_offset is the bottom-left pixel offset of the trimmed
+    // textureRect inside the original untrimmed Sprite.rect (Unity Y-up).
+    const float off_x = std::clamp(matched->texture_rect_offset.x, 0.0f, std::max(0.0f, ow - tw));
+    const float off_y = std::clamp(matched->texture_rect_offset.y, 0.0f, std::max(0.0f, oh - th));
+    entry.orig_w = ow;
+    entry.orig_h = oh;
+    entry.left_frac = off_x / ow;
+    entry.w_frac = std::clamp(tw / ow, 0.0f, 1.0f - entry.left_frac);
+    const float bottom_frac = off_y / oh;
+    entry.h_frac = std::clamp(th / oh, 0.0f, 1.0f - bottom_frac);
+    entry.top_frac = std::max(0.0f, 1.0f - bottom_frac - entry.h_frac);
+    entry.has_trim = true;
+    return &entry;
+}
+
+} // namespace
 
 PlayerFrameRenderer::PlayerFrameRenderer(AssetDatabase& assets, UnityObjectBridge& bridge,
                                          PlayerRendererConfig config, TextRasterizerOps text_ops)
@@ -471,16 +563,21 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         active_cams.push_back(ci);
     }
 
-    // 2. Collect world-space 2D MeshRenderers (Live2D Cubism / Spine).
+    // 2. Collect world-space 2D MeshRenderers (Live2D Cubism / Spine) and immediate Graphics.DrawMesh.
     struct WorldMeshItem {
         const NativeAssetObject* mr = nullptr;
-        const UnityObjectBridge::NativeMeshData* md = nullptr;
+        const std::vector<Vec3>* positions = nullptr;
+        const std::vector<Vec2>* uvs = nullptr;
+        const std::vector<Color>* colors = nullptr;
+        const std::vector<uint32_t>* indices = nullptr;
         const NativeAssetObject* mat = nullptr;
         const NativeAssetObject* tex = nullptr;
         CamInfo cam{};
         Mat4d world{};
         float opacity = 1.0f;
+        int32_t sorting_layer_id = 0;
         int32_t sort_order = 0;
+        int32_t tie_id = 0;
         Color color{1.0f, 1.0f, 1.0f, 1.0f};
         Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
         Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
@@ -650,7 +747,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const auto* trans_tex = bridge_.get_material_texture(mat, "_TransitionTex");
             const float trans_prog =
                 bridge_.get_material_float(mat, "_TransitionProgress").value_or(0.0f);
-            if (trans_tex && trans_tex->class_id == 28 && trans_prog >= 0.5f) {
+            if (trans_tex && (trans_tex->class_id == 28 || trans_tex->class_id == 84) &&
+                trans_prog >= 0.5f) {
                 tex = trans_tex;
             }
         }
@@ -669,7 +767,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
         const float opacity = opt_op.value_or(1.0f);
         if (opacity <= 0.005f) continue;
-        if (!tex || tex->class_id != 28) continue;
+        if (!tex || (tex->class_id != 28 && tex->class_id != 84)) continue;
         const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
         if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
         BlendMode blend = BlendMode::Alpha;
@@ -708,17 +806,94 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         std::sort(mask_gos.begin(), mask_gos.end());
         mask_gos.erase(std::unique(mask_gos.begin(), mask_gos.end()), mask_gos.end());
         world_meshes.push_back(WorldMeshItem{
-            mr, md, mat, tex, chosen, compute_world_mat4d(mr->owner_go), opacity,
-            opt_sort.value_or(mr->sorting_order), col, mult_col, scr_col, blend, invert_mask,
-            std::move(mask_gos), kNullTextureHandle});
+            mr, &md->positions, &md->uvs, &md->colors, &md->indices, mat, tex, chosen,
+            compute_world_mat4d(mr->owner_go), opacity, mr->sorting_layer_id,
+            opt_sort.value_or(mr->sorting_order), mr->instance_id, col, mult_col, scr_col, blend,
+            invert_mask, std::move(mask_gos), kNullTextureHandle});
     }
+
+    // 2b. Collect immediate-mode Graphics.DrawMesh calls (e.g. Naninovel TransitionalSpriteRenderer,
+    // DicedSpriteCharacter, LayeredCharacter quads).
+    std::vector<bridge_detail::ImmediateMeshDraw> imm_draws =
+        bridge_detail::drain_immediate_mesh_draws(&bridge_);
+    for (size_t ii = 0; ii < imm_draws.size(); ++ii) {
+        const auto& im = imm_draws[ii];
+        if (im.positions.empty() || im.indices.size() < 3u) continue;
+        if (im.tint.a * im.opacity <= 0.005f) continue;
+        const std::string mlow = to_lower_ascii(im.mat_name);
+        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
+        BlendMode blend = BlendMode::Alpha;
+        if (mlow.find("additive") != std::string::npos) blend = BlendMode::Additive;
+        else if (mlow.find("multiply") != std::string::npos) blend = BlendMode::Multiply;
+        else if (mlow.find("screen") != std::string::npos) blend = BlendMode::Screen;
+
+        CamInfo chosen{};
+        bool found = false;
+        if (im.camera) {
+            for (const auto& ci : active_cams) {
+                if (ci.cam == im.camera) {
+                    chosen = ci;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            const uint32_t layer_bit = 1u << (static_cast<uint32_t>(im.layer) & 31u);
+            for (const auto& ci : active_cams) {
+                if (ci.cam && ci.cam->cam_target_texture) continue;
+                if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) == 0u) continue;
+                if (!found || ci.depth < chosen.depth) {
+                    chosen = ci;
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
+            for (const auto& ci : active_cams) {
+                if (ci.cam && ci.cam->cam_target_texture) continue;
+                if (ci.ortho && (!found || ci.depth < chosen.depth)) {
+                    chosen = ci;
+                    found = true;
+                }
+            }
+        }
+        if (!found && !active_cams.empty()) {
+            chosen = active_cams.front();
+            found = true;
+        }
+        if (!found) continue;
+
+        Mat4d world{};
+        for (int k = 0; k < 16; ++k) world.m[k] = static_cast<double>(im.matrix[k]);
+        auto push_imm = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+            if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84)) return;
+            const float eff_op = im.opacity * extra_a;
+            if (im.tint.a * eff_op <= 0.005f) return;
+            world_meshes.push_back(WorldMeshItem{
+                nullptr, &im.positions, &im.uvs, &im.colors, &im.indices, im.material, tex_ptr,
+                chosen, world, eff_op, 0, 0, 1000000 + static_cast<int32_t>(ii), im.tint,
+                Color{1.0f, 1.0f, 1.0f, 1.0f}, Color{0.0f, 0.0f, 0.0f, 0.0f}, blend, false, {},
+                kNullTextureHandle});
+        };
+        const float prog = std::clamp(im.trans_progress, 0.0f, 1.0f);
+        if (im.trans_tex && prog >= 0.999f) {
+            push_imm(im.trans_tex, 1.0f);
+        } else if (im.trans_tex && prog > 0.001f) {
+            push_imm(im.main_tex, 1.0f - prog);
+            push_imm(im.trans_tex, prog);
+        } else {
+            push_imm(im.main_tex, 1.0f);
+        }
+    }
+
     std::stable_sort(world_meshes.begin(), world_meshes.end(),
                      [](const WorldMeshItem& a, const WorldMeshItem& b) {
                          if (std::fabs(a.cam.depth - b.cam.depth) > 1e-4f) {
                              return a.cam.depth < b.cam.depth;
                          }
-                         if (a.mr->sorting_layer_id != b.mr->sorting_layer_id) {
-                             return a.mr->sorting_layer_id < b.mr->sorting_layer_id;
+                         if (a.sorting_layer_id != b.sorting_layer_id) {
+                             return a.sorting_layer_id < b.sorting_layer_id;
                          }
                          if (a.sort_order != b.sort_order) {
                              return a.sort_order < b.sort_order;
@@ -726,7 +901,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                          const double az = a.world.wz();
                          const double bz = b.world.wz();
                          if (std::fabs(az - bz) > 1e-9) return az > bz;
-                         return a.mr->instance_id < b.mr->instance_id;
+                         return a.tie_id < b.tie_id;
                      });
     stats.world_meshes = world_meshes.size();
 
@@ -892,24 +1067,25 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     }
 
     auto draw_world_mesh_to = [&](const WorldMeshItem& wm, float target_w, float target_h) {
+        if (!wm.positions || !wm.indices || wm.positions->empty() || wm.indices->size() < 3u) return;
         const auto* te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
         if (!te) return;
         const double ppu =
             static_cast<double>(target_h) / (2.0 * static_cast<double>(wm.cam.ortho_size));
-        const size_t vc = wm.md->positions.size();
-        const bool has_uv = (wm.md->uvs.size() >= vc);
-        const bool has_col = (wm.md->colors.size() >= vc);
+        const size_t vc = wm.positions->size();
+        const bool has_uv = (wm.uvs && wm.uvs->size() >= vc);
+        const bool has_col = (wm.colors && wm.colors->size() >= vc);
         mesh_verts_.resize(vc);
         for (size_t vi = 0; vi < vc; ++vi) {
-            const auto& p = wm.md->positions[vi];
+            const auto& p = (*wm.positions)[vi];
             double wx = 0.0, wy = 0.0, wz = 0.0;
             wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
             const float sx = static_cast<float>(target_w * 0.5 + (wx - wm.cam.cx) * ppu);
             const float sy = static_cast<float>(target_h * 0.5 - (wy - wm.cam.cy) * ppu);
-            const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
-            const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
+            const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
+            const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
             const Color vc_col =
-                has_col ? wm.md->colors[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+                has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
             mesh_verts_[vi] =
                 Vertex2D{sx, sy, u, v,
                          Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
@@ -922,9 +1098,80 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         opts.premultiplied_texture = false;
         opts.mask_texture = wm.mask_rt;
         opts.invert_mask = wm.invert_mask;
-        backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, wm.md->indices, opts);
+        backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, *wm.indices, opts);
         ++stats.mesh_draws;
     };
+
+    // 3b. Replay dirty immediate-mode GL/Graphics.DrawMeshNow batches into RenderTextures
+    // (e.g. Naninovel LayeredActorBehaviour compositing character layers into a RenderTexture).
+    {
+        std::vector<std::pair<const NativeAssetObject*, bridge_detail::RtDrawNowBatch>> dirty_rts;
+        bridge_detail::collect_dirty_rt_draw_batches(&bridge_, dirty_rts);
+        for (const auto& [rt, batch] : dirty_rts) {
+            if (!rt || rt->class_id != 84 || rt->rt_width <= 0 || rt->rt_height <= 0) continue;
+            const uint32_t rw = static_cast<uint32_t>(
+                std::clamp<int32_t>(rt->rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            const uint32_t rh = static_cast<uint32_t>(
+                std::clamp<int32_t>(rt->rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            auto& slot = cam_rt_gpu_[rt];
+            if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
+                if (slot.handle != kNullTextureHandle) backend.destroy_texture(slot.handle);
+                auto rtr = backend.create_render_target(rw, rh, false);
+                if (!rtr) {
+                    slot = CamRtEntry{};
+                    continue;
+                }
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx};
+            }
+            slot.last_frame = frame_idx;
+            // Pre-ensure textures before beginning the offscreen render pass.
+            for (const auto& cmd : batch.cmds) {
+                (void)ensure_gpu_texture_obj(backend, cmd.main_tex, -1, frame_idx);
+            }
+            if (!backend.begin_render_target(slot.handle, batch.clear, batch.clear_color)) {
+                continue;
+            }
+            const float frw = static_cast<float>(rw);
+            const float frh = static_cast<float>(rh);
+            for (const auto& cmd : batch.cmds) {
+                if (cmd.positions.empty() || cmd.indices.size() < 3u) continue;
+                const auto* te = ensure_gpu_texture_obj(backend, cmd.main_tex, -1, frame_idx);
+                if (!te) continue;
+                const size_t vc = cmd.positions.size();
+                const bool has_uv = (cmd.uvs.size() >= vc);
+                const bool has_col = (cmd.colors.size() >= vc);
+                mesh_verts_.resize(vc);
+                for (size_t vi = 0; vi < vc; ++vi) {
+                    const auto& p = cmd.positions[vi];
+                    const float cx = cmd.mvp[0] * p.x + cmd.mvp[4] * p.y + cmd.mvp[8] * p.z +
+                                     cmd.mvp[12];
+                    const float cy = cmd.mvp[1] * p.x + cmd.mvp[5] * p.y + cmd.mvp[9] * p.z +
+                                     cmd.mvp[13];
+                    const float cw = cmd.mvp[3] * p.x + cmd.mvp[7] * p.y + cmd.mvp[11] * p.z +
+                                     cmd.mvp[15];
+                    const float inv_w = (std::fabs(cw) > 1e-6f) ? (1.0f / cw) : 1.0f;
+                    const float sx = (cx * inv_w * 0.5f + 0.5f) * frw;
+                    const float sy = (0.5f - cy * inv_w * 0.5f) * frh;
+                    const float u = has_uv ? cmd.uvs[vi].x : 0.0f;
+                    const float v = has_uv ? (1.0f - cmd.uvs[vi].y) : 0.0f;
+                    const Color vc_col =
+                        has_col ? cmd.colors[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+                    mesh_verts_[vi] = Vertex2D{
+                        sx, sy, u, v,
+                        Color{cmd.tint.r * vc_col.r, cmd.tint.g * vc_col.g,
+                              cmd.tint.b * vc_col.b, cmd.tint.a * vc_col.a * cmd.opacity}};
+                }
+                Draw2DOptions opts{};
+                const std::string mlow = to_lower_ascii(cmd.mat_name);
+                if (mlow.find("additive") != std::string::npos) opts.blend = BlendMode::Additive;
+                else if (mlow.find("multiply") != std::string::npos) opts.blend = BlendMode::Multiply;
+                else if (mlow.find("screen") != std::string::npos) opts.blend = BlendMode::Screen;
+                backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, cmd.indices, opts);
+                ++stats.mesh_draws;
+            }
+            backend.end_render_target();
+        }
+    }
 
     // 4. Render active Cameras with assigned RenderTexture (targetTexture).
     std::vector<WorldMeshItem> screen_world_meshes;
@@ -1476,6 +1723,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             eff_sx *= sx;
             eff_sy *= sy;
         }
+        // When an ancestor RectTransform is rotated (e.g. tilted Smartphone pause menu), rotate
+        // this child's position around its parent's pivot so corner buttons (e.g. top-right X)
+        // stay anchored to the rotated bezel.
+        if (depth > 0 && std::fabs(accum_rot) > 1e-4f && tr->parent && tr->parent->class_id == 224) {
+            const float ppx = parent_rect.x + parent_rect.width * tr->parent->pivot.x;
+            const float ppy = parent_rect.y + parent_rect.height * (1.0f - tr->parent->pivot.y);
+            const float cx = rect.x + rect.width * 0.5f;
+            const float cy = rect.y + rect.height * 0.5f;
+            const float dx = cx - ppx;
+            const float dy = cy - ppy;
+            const float c = std::cos(accum_rot);
+            const float s = std::sin(accum_rot);
+            const float rx = ppx + dx * c - dy * s;
+            const float ry = ppy + dx * s + dy * c;
+            rect.x = rx - rect.width * 0.5f;
+            rect.y = ry - rect.height * 0.5f;
+        }
         const float eff_rot = accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
 
         if (dump_tree && depth <= 9) {
@@ -1699,8 +1963,31 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     ++stats.ui_buttons;
                 } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                    insert_ui_pointer_hit(out_ui_hits, canvas_hits_start, comp, go_has_canvas,
-                                          hit_rect, go->name_utf8);
+                    if (go_has_canvas && !has_raycast_graphic_for_handler(go, 0) && tr) {
+                        // A root Canvas GO (e.g. Naninovel.UI.ContinueInputUI) may host an
+                        // IPointerDown/Click handler whose transparent raycast Graphic lives on a
+                        // child (Wrapper/Trigger). Check immediate non-Canvas children too.
+                        bool child_has_rt = false;
+                        for (const auto* ch : tr->children) {
+                            if (ch && ch->owner_go && ch->class_id == 224 &&
+                                has_raycast_graphic_for_handler(ch->owner_go, 1)) {
+                                child_has_rt = true;
+                                break;
+                            }
+                        }
+                        if (child_has_rt) {
+                            const auto ins =
+                                out_ui_hits.begin() +
+                                static_cast<std::ptrdiff_t>(
+                                    std::min(canvas_hits_start, out_ui_hits.size()));
+                            out_ui_hits.insert(
+                                ins, UiHitEntry{comp, true, false, 0, hit_rect, hit_rect,
+                                                go->name_utf8});
+                        }
+                    } else {
+                        insert_ui_pointer_hit(out_ui_hits, canvas_hits_start, comp, go_has_canvas,
+                                              hit_rect, go->name_utf8);
+                    }
                 }
 
                 if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
@@ -1786,9 +2073,15 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         }
                     }
                     if (draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
+                        const SpriteTrimPadding* trim_pad =
+                            (th != kNullTextureHandle && !comp->ui_is_raw_image && sp)
+                                ? lookup_sprite_trim_padding(assets_, sp)
+                                : nullptr;
                         if (th != kNullTextureHandle && comp->ui_preserve_aspect && sp &&
                             sp->sprite_rect.width > 0.5f && sp->sprite_rect.height > 0.5f) {
-                            const float sa = sp->sprite_rect.width / sp->sprite_rect.height;
+                            const float sw_ref = trim_pad ? trim_pad->orig_w : sp->sprite_rect.width;
+                            const float sh_ref = trim_pad ? trim_pad->orig_h : sp->sprite_rect.height;
+                            const float sa = sw_ref / sh_ref;
                             const float da = draw_rect.width / draw_rect.height;
                             if (sa > da) {
                                 const float nh = draw_rect.width / sa;
@@ -1799,6 +2092,30 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 draw_rect.x += (draw_rect.width - nw) * 0.5f;
                                 draw_rect.width = nw;
                             }
+                        }
+                        if (trim_pad && comp->ui_image_type != 1) {
+                            // Apply Unity SpriteAtlas tight-trimming padding inset so trimmed
+                            // sprites (e.g. AutoToggle_Off 217x109 inside 253x169) keep exact
+                            // untrimmed visual size and position instead of stretching to fill rect.
+                            const float ow = draw_rect.width;
+                            const float oh = draw_rect.height;
+                            const float nw = trim_pad->w_frac * ow;
+                            const float nh = trim_pad->h_frac * oh;
+                            const float dcx =
+                                (trim_pad->left_frac + trim_pad->w_frac * 0.5f - 0.5f) * ow;
+                            const float dcy =
+                                (trim_pad->top_frac + trim_pad->h_frac * 0.5f - 0.5f) * oh;
+                            const float ocx = draw_rect.x + ow * 0.5f;
+                            const float ocy = draw_rect.y + oh * 0.5f;
+                            float rcx = ocx + dcx;
+                            float rcy = ocy + dcy;
+                            if (std::fabs(eff_rot) > 1e-4f) {
+                                const float cs = std::cos(eff_rot);
+                                const float sn = std::sin(eff_rot);
+                                rcx = ocx + dcx * cs - dcy * sn;
+                                rcy = ocy + dcx * sn + dcy * cs;
+                            }
+                            draw_rect = Rect{rcx - nw * 0.5f, rcy - nh * 0.5f, nw, nh};
                         }
                         if (diag.diag_ui && (frame_idx == 25 || diag.dump_diag_go)) {
                             std::string root_nm =
@@ -2115,8 +2432,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             bool before = false;
             if (std::fabs(wm.cam.depth - rc.cam_depth) > 1e-4f) {
                 before = (wm.cam.depth < rc.cam_depth);
-            } else if (wm.mr->sorting_layer_id != rc.sorting_layer_id) {
-                before = (wm.mr->sorting_layer_id < rc.sorting_layer_id);
+            } else if (wm.sorting_layer_id != rc.sorting_layer_id) {
+                before = (wm.sorting_layer_id < rc.sorting_layer_id);
             } else if (wm.sort_order != rc.sorting_order) {
                 before = (wm.sort_order < rc.sorting_order);
             }

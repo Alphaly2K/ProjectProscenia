@@ -947,15 +947,15 @@ int main(int argc, char** argv) {
     int async_pump_errs = 0;
 
     auto dispatch_pointer_down = [&](float mx, float my_top, bool is_auto,
-                                     std::vector<const proscenia::NativeAssetObject*>& out_comps) {
+                                     std::vector<const proscenia::NativeAssetObject*>& out_comps) -> bool {
         out_comps.clear();
         const auto hit = resolve_ui_click_target(ui_hits, mx, my_top);
         const char* tag = is_auto ? "auto " : "";
         if (hit.blocked) {
             std::printf("[UI] %sClick blocked by \"%s\"\n", tag, hit.blocked_name.c_str());
-            return;
+            return true;
         }
-        if (!hit.hit) return;
+        if (!hit.hit) return false;
         if (hit.primary_comp) {
             err_buf[0] = '\0';
             bool ok = false;
@@ -995,6 +995,7 @@ int main(int argc, char** argv) {
                             ok ? 1 : 0, err_buf);
             }
         }
+        return true;
     };
 
     auto dispatch_pointer_up = [&](std::vector<const proscenia::NativeAssetObject*>& comps,
@@ -1060,12 +1061,16 @@ int main(int argc, char** argv) {
                     const float my_top = ev.button.y * scale_y;
                     update_pointer_top(mx, my_top);
                     if (ev.button.button == SDL_BUTTON_LEFT) {
-                        obj_bridge.set_mouse_button(0, true);
                         if (splash_active) {
                             splash_active = false;
+                            obj_bridge.set_mouse_button(0, true);
                         } else {
                             active_slider_comp = nullptr;
-                            dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                            const bool ui_handled =
+                                dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                            if (!ui_handled) {
+                                obj_bridge.set_mouse_button(0, true);
+                            }
                         }
                     } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                         obj_bridge.set_mouse_button(1, true);
@@ -1093,12 +1098,16 @@ int main(int argc, char** argv) {
                     const float mx = ev.tfinger.x * static_cast<float>(cur_w);
                     const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
                     update_pointer_top(mx, my_top);
-                    obj_bridge.set_mouse_button(0, true);
                     if (splash_active) {
                         splash_active = false;
+                        obj_bridge.set_mouse_button(0, true);
                     } else {
                         active_slider_comp = nullptr;
-                        dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                        const bool ui_handled =
+                            dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
+                        if (!ui_handled) {
+                            obj_bridge.set_mouse_button(0, true);
+                        }
                     }
                     break;
                 }
@@ -1171,8 +1180,11 @@ int main(int argc, char** argv) {
                 const float cx = nx * static_cast<float>(cur_w);
                 const float cy = ny * static_cast<float>(cur_h);
                 update_pointer_top(cx, cy);
-                obj_bridge.set_mouse_button(0, true);
-                dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                const bool ui_handled =
+                    dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                if (!ui_handled) {
+                    obj_bridge.set_mouse_button(0, true);
+                }
                 auto_release_frame = frame_idx + 3;
             }
         }

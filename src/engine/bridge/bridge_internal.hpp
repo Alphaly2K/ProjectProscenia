@@ -100,6 +100,51 @@ std::u16string utf8_to_utf16_basic(std::string_view s);
 bool populate_json_object(std::string_view src, proscenia_script_host_t* host,
                           proscenia_vm_object_t target, proscenia_error_buf_t* out_err);
 
+// Immediate-mode draw commands recorded from UnityEngine.Graphics.DrawMesh and
+// UnityEngine.Graphics.DrawMeshNow (into an active RenderTexture via GL state).
+struct ImmediateMeshDraw {
+    const NativeAssetObject* mesh = nullptr;
+    const NativeAssetObject* material = nullptr;
+    const NativeAssetObject* camera = nullptr;
+    const NativeAssetObject* main_tex = nullptr;
+    const NativeAssetObject* trans_tex = nullptr;
+    float trans_progress = 0.0f;
+    Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+    float opacity = 1.0f;
+    float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // column-major
+    int32_t layer = 0;
+    int32_t submesh = 0;
+    std::string mat_name;
+    std::vector<Vec3> positions;
+    std::vector<Vec2> uvs;
+    std::vector<Color> colors;
+    std::vector<uint32_t> indices;
+};
+
+struct RtDrawNowCmd {
+    const NativeAssetObject* main_tex = nullptr;
+    Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+    float opacity = 1.0f;
+    std::string mat_name;
+    // Combined clip-space transform (proj * view * model) in column-major order.
+    float mvp[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::vector<Vec3> positions;
+    std::vector<Vec2> uvs;
+    std::vector<Color> colors;
+    std::vector<uint32_t> indices;
+};
+
+struct RtDrawNowBatch {
+    Color clear_color{0.0f, 0.0f, 0.0f, 0.0f};
+    bool clear = true;
+    std::vector<RtDrawNowCmd> cmds;
+};
+
+std::vector<ImmediateMeshDraw> drain_immediate_mesh_draws(const UnityObjectBridge* bridge);
+void collect_dirty_rt_draw_batches(
+    const UnityObjectBridge* bridge,
+    std::vector<std::pair<const NativeAssetObject*, RtDrawNowBatch>>& out);
+
 // Shared stateless icall callbacks referenced across multiple domains.
 proscenia_script_status_t app_get_is_editor(void*, proscenia_script_host_t*, uint32_t,
                                             const proscenia_value_t*, proscenia_value_t* out_res,

@@ -4,8 +4,10 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 
+#include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/assets/serialized_file.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
 
 #include <algorithm>
@@ -34,8 +36,9 @@ CTTextAlignment to_ct_alignment(int32_t horiz) noexcept {
 } // namespace
 
 struct PlatformMediaAdapter::Impl {
-    std::vector<CTFontDescriptorRef> owned_descs;
-    std::unordered_map<std::string, CTFontDescriptorRef> by_key;
+    mutable std::vector<CTFontDescriptorRef> owned_descs;
+    mutable std::unordered_map<std::string, CTFontDescriptorRef> by_key;
+    mutable std::vector<std::pair<std::string, std::string>> pending_font_bundles;
 
     ~Impl() {
         for (auto d : owned_descs) {
@@ -43,24 +46,95 @@ struct PlatformMediaAdapter::Impl {
         }
     }
 
-    void add_key(std::string_view raw, CTFontDescriptorRef desc) {
+    void add_key(std::string_view raw, CTFontDescriptorRef desc) const {
         if (raw.empty() || !desc) return;
         std::string k = normalize_font_key(raw);
         if (!k.empty()) by_key.emplace(std::move(k), desc);
     }
 
-    CTFontRef create_font(const std::string& preferred_name, CGFloat font_px) const {
-        CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, nullptr);
-        if (!sys) sys = CTFontCreateWithName(CFSTR("Helvetica"), font_px, nullptr);
-        if (preferred_name.empty()) return sys;
-        auto it = by_key.find(normalize_font_key(preferred_name));
-        if (it == by_key.end()) return sys;
-        CTFontDescriptorRef base_desc = it->second;
-        if (sys) {
-            CTFontDescriptorRef sys_desc = CTFontCopyFontDescriptor(sys);
-            if (sys_desc) {
+    void register_font_bytes(const FontAsset& fa) const {
+        if (fa.font_data.empty()) return;
+        CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, fa.font_data.data(),
+                                         static_cast<CFIndex>(fa.font_data.size()));
+        if (!cf_data) return;
+        CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(cf_data);
+        CFRelease(cf_data);
+        if (!descs || CFArrayGetCount(descs) <= 0) {
+            if (descs) CFRelease(descs);
+            return;
+        }
+        auto desc = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, 0));
+        if (desc) {
+            CFRetain(desc);
+            owned_descs.push_back(desc);
+            add_key(fa.name, desc);
+            std::printf("[FONT] embedded font name=\"%s\"\n", fa.name.c_str());
+            for (const auto& fn : fa.font_names) add_key(fn, desc);
+            if (auto ps = static_cast<CFStringRef>(
+                    CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute))) {
+                char buf[256] = {};
+                if (CFStringGetCString(ps, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                    add_key(buf, desc);
+                }
+                CFRelease(ps);
+            }
+            if (auto fam = static_cast<CFStringRef>(
+                    CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute))) {
+                char buf[256] = {};
+                if (CFStringGetCString(fam, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                    add_key(buf, desc);
+                }
+                CFRelease(fam);
+            }
+        }
+        CFRelease(descs);
+    }
+
+    void try_load_matching_font_bundle(const std::string& norm_key) const {
+        if (norm_key.size() < 4u || pending_font_bundles.empty()) return;
+        for (auto it = pending_font_bundles.begin(); it != pending_font_bundles.end();) {
+            if (it->first.find(norm_key) == std::string::npos) {
+                ++it;
+                continue;
+            }
+            const std::string bpath = it->second;
+            it = pending_font_bundles.erase(it);
+            auto dir_r = AssetBundleDirectory::parse_file(bpath);
+            if (!dir_r) continue;
+            const auto& dir = dir_r.value();
+            for (const auto& node : dir.nodes) {
+                if (node.path.ends_with(".resS") || node.path.ends_with(".resource")) continue;
+                auto bytes_r = dir.extract_node_from_file(bpath, node.path);
+                if (!bytes_r) continue;
+                auto sf_r = SerializedFile::parse(bytes_r.value());
+                if (!sf_r) continue;
+                const auto& sf = sf_r.value();
+                for (const auto& obj : sf.objects) {
+                    if (obj.class_id != 128) continue;
+                    auto pl_r = sf.object_payload(bytes_r.value(), obj);
+                    if (!pl_r) continue;
+                    auto fr = decode_font(pl_r.value(), sf.header.big_endian);
+                    if (!fr || fr.value().font_data.empty()) continue;
+                    register_font_bytes(fr.value());
+                    // Also bind the requested normalized key so TMP_FontAsset names like
+                    // "TsukushiMincho" resolve even if the embedded TTF uses a longer face name.
+                    if (!owned_descs.empty() && !by_key.contains(norm_key)) {
+                        by_key.emplace(norm_key, owned_descs.back());
+                    }
+                }
+            }
+            if (by_key.contains(norm_key)) break;
+        }
+    }
+
+    CTFontRef create_font_with_cascade(CTFontDescriptorRef base_desc, CTFontRef fallback_font,
+                                       CGFloat font_px) const {
+        if (!base_desc) return nullptr;
+        if (fallback_font) {
+            CTFontDescriptorRef fb_desc = CTFontCopyFontDescriptor(fallback_font);
+            if (fb_desc) {
                 CFArrayRef cascade = CFArrayCreate(
-                    kCFAllocatorDefault, reinterpret_cast<const void**>(&sys_desc), 1,
+                    kCFAllocatorDefault, reinterpret_cast<const void**>(&fb_desc), 1,
                     &kCFTypeArrayCallBacks);
                 if (cascade) {
                     NSDictionary* attrs = @{
@@ -70,24 +144,59 @@ struct PlatformMediaAdapter::Impl {
                     CTFontDescriptorRef with_fb = CTFontDescriptorCreateCopyWithAttributes(
                         base_desc, (__bridge CFDictionaryRef)attrs);
                     CFRelease(cascade);
-                    CFRelease(sys_desc);
+                    CFRelease(fb_desc);
                     if (with_fb) {
                         CTFontRef out = CTFontCreateWithFontDescriptor(with_fb, font_px, nullptr);
                         CFRelease(with_fb);
-                        if (out) {
-                            CFRelease(sys);
-                            return out;
-                        }
+                        if (out) return out;
                     }
                 } else {
-                    CFRelease(sys_desc);
+                    CFRelease(fb_desc);
                 }
             }
         }
-        CTFontRef out = CTFontCreateWithFontDescriptor(base_desc, font_px, nullptr);
-        if (out) {
-            if (sys) CFRelease(sys);
-            return out;
+        return CTFontCreateWithFontDescriptor(base_desc, font_px, nullptr);
+    }
+
+    CTFontRef create_font(const std::string& preferred_name, CGFloat font_px) const {
+        CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, font_px, nullptr);
+        if (!sys) sys = CTFontCreateWithName(CFSTR("Helvetica"), font_px, nullptr);
+        if (preferred_name.empty()) return sys;
+        const std::string norm = normalize_font_key(preferred_name);
+        auto it = by_key.find(norm);
+        if (it == by_key.end()) {
+            try_load_matching_font_bundle(norm);
+            it = by_key.find(norm);
+        }
+        if (it != by_key.end()) {
+            if (CTFontRef out = create_font_with_cascade(it->second, sys, font_px)) {
+                if (sys) CFRelease(sys);
+                return out;
+            }
+            return sys;
+        }
+        // Serif / Mincho system fallback (e.g. TsukushiMincho / SourceHanSerifSC / ShipporiMincho)
+        // when no embedded TTF is present in static assets or StreamingAssets font bundles.
+        const bool want_serif =
+            norm.find("mincho") != std::string::npos || norm.find("serif") != std::string::npos ||
+            norm.find("song") != std::string::npos || norm.find("ming") != std::string::npos ||
+            norm.find("myungjo") != std::string::npos;
+        if (want_serif) {
+            static const CFStringRef kSerifCandidates[] = {
+                CFSTR("HiraMinProN-W3"),
+                CFSTR("YuMin-Medium"),
+                CFSTR("Times-Roman"),
+            };
+            for (CFStringRef cand : kSerifCandidates) {
+                CTFontDescriptorRef sdesc = CTFontDescriptorCreateWithNameAndSize(cand, font_px);
+                if (!sdesc) continue;
+                CTFontRef out = create_font_with_cascade(sdesc, sys, font_px);
+                CFRelease(sdesc);
+                if (out) {
+                    if (sys) CFRelease(sys);
+                    return out;
+                }
+            }
         }
         return sys;
     }
@@ -230,11 +339,15 @@ struct PlatformMediaAdapter::Impl {
                 suggested = CTFramesetterSuggestFrameSizeWithConstraints(
                     framesetter, CFRangeMake(0, total_len), nullptr, CGSizeMake(avail_w, avail_h),
                     &fit_range);
-                min_line_h = CTFontGetAscent(font) + CTFontGetDescent(font) +
-                             std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+                const CGFloat font_leading = std::max<CGFloat>(CTFontGetLeading(font), 0.0);
+                min_line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + font_leading;
+                // Japanese OTF fonts (e.g. TsukushiMincho) can carry ~1em trailing leading on the
+                // last line; discount one trailing leading when checking vertical fit.
+                const CGFloat eff_h =
+                    std::max<CGFloat>(suggested.height - font_leading,
+                                      CTFontGetAscent(font) + CTFontGetDescent(font));
                 const bool fits = (fit_range.length >= total_len) &&
-                                  (suggested.width <= avail_w + 0.5) &&
-                                  (std::max(suggested.height, min_line_h) <= avail_h + 0.5);
+                                  (suggested.width <= avail_w + 0.5) && (eff_h <= avail_h + 0.5);
                 if (fits || cur_px <= 10.5) break;
                 cur_px = std::max<CGFloat>(10.0, cur_px * 0.88);
             }
@@ -250,15 +363,50 @@ struct PlatformMediaAdapter::Impl {
             CFRange final_fit = CFRangeMake(0, 0);
             const CGSize final_sz = CTFramesetterSuggestFrameSizeWithConstraints(
                 framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), nullptr,
-                CGSizeMake(avail_w, std::max(avail_h, min_line_h)), &final_fit);
+                CGSizeMake(avail_w, std::max(avail_h, min_line_h) + 64.0), &final_fit);
 
             const uint32_t w = static_cast<uint32_t>(std::clamp<CGFloat>(
                 std::ceil(std::max<CGFloat>(final_sz.width + kPad * 2.0, 12.0)), 12.0,
                 static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w))));
+            const CGFloat draw_w = std::max<CGFloat>(1.0, static_cast<CGFloat>(w) - kPad * 2.0);
+            const CGFloat layout_h = std::max<CGFloat>(final_sz.height, min_line_h) + 64.0;
+
+            CGMutablePathRef layout_path = CGPathCreateMutable();
+            CGPathAddRect(layout_path, nullptr, CGRectMake(0.0, 0.0, draw_w, layout_h));
+            CTFrameRef frame = CTFramesetterCreateFrame(
+                framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), layout_path,
+                nullptr);
+            CGPathRelease(layout_path);
+
+            CGFloat tight_h = std::max<CGFloat>(final_sz.height, min_line_h);
+            CGFloat bot_y = 0.0;
+            bool have_tight_bounds = false;
+            if (frame) {
+                CFArrayRef lines = CTFrameGetLines(frame);
+                const CFIndex n_lines = lines ? CFArrayGetCount(lines) : 0;
+                if (n_lines > 0) {
+                    std::vector<CGPoint> origins(static_cast<size_t>(n_lines));
+                    CTFrameGetLineOrigins(frame, CFRangeMake(0, n_lines), origins.data());
+                    CGFloat first_ascent = 0.0, first_descent = 0.0, first_leading = 0.0;
+                    CTLineGetTypographicBounds(
+                        static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, 0)), &first_ascent,
+                        &first_descent, &first_leading);
+                    CGFloat last_ascent = 0.0, last_descent = 0.0, last_leading = 0.0;
+                    CTLineGetTypographicBounds(
+                        static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, n_lines - 1)),
+                        &last_ascent, &last_descent, &last_leading);
+                    const CGFloat top_y = origins[0].y + first_ascent;
+                    bot_y = origins[static_cast<size_t>(n_lines - 1)].y - last_descent;
+                    if (top_y > bot_y + 0.5) {
+                        tight_h = top_y - bot_y;
+                        have_tight_bounds = true;
+                    }
+                }
+            }
+
             const uint32_t h = static_cast<uint32_t>(std::clamp<CGFloat>(
-                std::ceil(
-                    std::max<CGFloat>(std::max(final_sz.height, min_line_h) + kPad * 2.0, 16.0)),
-                16.0, static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h))));
+                std::ceil(std::max<CGFloat>(tight_h + kPad * 2.0, 16.0)), 16.0,
+                static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h))));
 
             out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -270,20 +418,20 @@ struct PlatformMediaAdapter::Impl {
                 CGContextSetAllowsAntialiasing(ctx, true);
                 CGContextSetShouldAntialias(ctx, true);
                 CGContextSetShouldSmoothFonts(ctx, false);
-                const CGFloat draw_w = std::max<CGFloat>(1.0, static_cast<CGFloat>(w) - kPad * 2.0);
-                const CGFloat draw_h = std::max<CGFloat>(1.0, static_cast<CGFloat>(h) - kPad * 2.0);
-                CGMutablePathRef path = CGPathCreateMutable();
-                CGPathAddRect(path, nullptr, CGRectMake(kPad, kPad, draw_w, draw_h));
-                CTFrameRef frame = CTFramesetterCreateFrame(
-                    framesetter, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), path,
-                    nullptr);
                 if (frame) {
+                    if (have_tight_bounds) {
+                        // Align top of first line's ascent to (h - kPad) and bottom of last
+                        // line's descent to kPad, stripping trailing inter-line leading.
+                        CGContextTranslateCTM(ctx, kPad, kPad - bot_y);
+                    } else {
+                        CGContextTranslateCTM(ctx, kPad,
+                                              static_cast<CGFloat>(h) - kPad - layout_h);
+                    }
                     CTFrameDraw(frame, ctx);
-                    CFRelease(frame);
                 }
-                CGPathRelease(path);
                 CGContextRelease(ctx);
             }
+            if (frame) CFRelease(frame);
             if (use_rgba) {
                 // Convert premultiplied RGBA8 output from CGBitmapContext into straight-alpha RGBA8.
                 for (size_t i = 0; i < out_pixels.size(); i += 4u) {
@@ -340,41 +488,22 @@ size_t PlatformMediaAdapter::load_embedded_fonts(AssetDatabase& assets) {
                 if (!pl_r) continue;
                 auto fr = decode_font(pl_r.value(), sf->file.header.big_endian);
                 if (!fr || fr.value().font_data.empty()) continue;
-                const auto& fa = fr.value();
-                CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, fa.font_data.data(),
-                                                 static_cast<CFIndex>(fa.font_data.size()));
-                if (!cf_data) continue;
-                CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(cf_data);
-                CFRelease(cf_data);
-                if (!descs || CFArrayGetCount(descs) <= 0) {
-                    if (descs) CFRelease(descs);
-                    continue;
+                impl_->register_font_bytes(fr.value());
+            }
+        }
+        // Index StreamingAssets *font*.bundle files for lazy embedded TTF loading on demand.
+        const fs::path sa_dir = fs::path(assets.data_dir()) / "StreamingAssets";
+        std::error_code sa_ec;
+        if (fs::is_directory(sa_dir, sa_ec)) {
+            for (const auto& entry :
+                 fs::recursive_directory_iterator(sa_dir, fs::directory_options::skip_permission_denied,
+                                                  sa_ec)) {
+                if (sa_ec || !entry.is_regular_file()) continue;
+                const std::string fname = entry.path().filename().string();
+                const std::string norm = normalize_font_key(fname);
+                if (fname.ends_with(".bundle") && norm.find("font") != std::string::npos) {
+                    impl_->pending_font_bundles.emplace_back(norm, entry.path().string());
                 }
-                auto desc = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, 0));
-                if (desc) {
-                    CFRetain(desc);
-                    impl_->owned_descs.push_back(desc);
-                    impl_->add_key(fa.name, desc);
-                    std::printf("[FONT] embedded font name=\"%s\"\n", fa.name.c_str());
-                    for (const auto& fn : fa.font_names) impl_->add_key(fn, desc);
-                    if (auto ps = static_cast<CFStringRef>(
-                            CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute))) {
-                        char buf[256] = {};
-                        if (CFStringGetCString(ps, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                            impl_->add_key(buf, desc);
-                        }
-                        CFRelease(ps);
-                    }
-                    if (auto fam = static_cast<CFStringRef>(
-                            CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute))) {
-                        char buf[256] = {};
-                        if (CFStringGetCString(fam, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                            impl_->add_key(buf, desc);
-                        }
-                        CFRelease(fam);
-                    }
-                }
-                CFRelease(descs);
             }
         }
     }
@@ -389,7 +518,10 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
     TextRasterizerOps ops{};
     const Impl* impl_ptr = impl_.get();
     ops.has_embedded_font = [impl_ptr](std::string_view norm_key) -> bool {
-        return impl_ptr->by_key.contains(std::string(norm_key));
+        const std::string key(norm_key);
+        if (impl_ptr->by_key.contains(key)) return true;
+        impl_ptr->try_load_matching_font_bundle(key);
+        return impl_ptr->by_key.contains(key);
     };
     ops.measure = [impl_ptr](std::string_view clean_utf8, float px_size, float max_w,
                              std::string_view font_name, Vec2& out_size) -> bool {
