@@ -1008,7 +1008,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
         const float ratio =
             std::max(src_aspect, dst_aspect) / std::max(0.01f, std::min(src_aspect, dst_aspect));
-        const bool use_cover = config_.bg_cover_close_aspect && ratio <= 1.6f;
+        // Unity 2:1 power-of-two backgrounds (e.g. 4096x2048 / 2048x1024 CGs) preserve their true
+        // 2:1 aspect ratio and height-fit ("Cover") across 16:9 viewports (8/9 horizontal crop),
+        // matching Unity ortho-camera height-fit without 80px letterbox bars or vertical stretch.
+        const bool is_pot_2x1 = (tex.width & (tex.width - 1u)) == 0u &&
+                                (tex.height & (tex.height - 1u)) == 0u &&
+                                tex.width == tex.height * 2u && tex.width >= 1024u;
+        const bool use_cover =
+            (config_.bg_cover_close_aspect && ratio <= 1.6f) || (is_pot_2x1 && ratio <= 1.25f);
         if (use_cover ? (src_aspect < dst_aspect) : (src_aspect > dst_aspect)) {
             qh = vw / src_aspect;
             qy = (vh - qh) * 0.5f;
@@ -1389,6 +1396,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         bool has_rect_mask_2d = false;
         bool go_has_button = false;
         bool go_has_canvas = false;
+        bool go_has_disabled_canvas = false;
         bool cr_cull = false;
         float cr_alpha = 1.0f;
         Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -1396,7 +1404,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         int32_t fit_h = 0, fit_v = 0;
 
         for (const auto* comp : go->components) {
-            if (!comp || !comp->enabled) continue;
+            if (!comp) continue;
+            if (comp->class_id == 223 && !comp->enabled) {
+                go_has_disabled_canvas = true;
+                continue;
+            }
+            if (!comp->enabled) continue;
             if (comp->class_id == 223) go_has_canvas = true;
             if (comp->class_id == 222) {
                 cr_cull = comp->cr_cull;
@@ -1428,7 +1441,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 go_has_button = true;
             }
         }
-        if (eff_alpha <= 0.01f && !dump_tree) return;
+        if ((eff_alpha <= 0.01f || go_has_disabled_canvas) && !dump_tree) return;
 
         Rect rect = override_rect
                         ? *override_rect
@@ -1485,7 +1498,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             if (has_rect_mask_2d) info += " [RM2D]";
             for (const auto* c : go->components) {
                 if (!c) continue;
-                if (c->class_id == 223) info += " [Canvas]";
+                if (c->class_id == 223) {
+                    info += c->enabled ? " [Canvas en=1]" : " [Canvas en=0]";
+                }
                 if (c->class_id == 95) info += " [Anim95]";
                 if (c->class_id == 111) info += " [Anim111]";
                 if (c->class_id == 225) {
@@ -1842,17 +1857,40 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     if (draw_txt_col.a <= 0.01f) continue;
                     const std::string live = bridge_.read_live_ui_text(host, *comp);
                     if (!live.empty()) {
+                        Rect text_rect = rect;
+                        if (is_tmp && host && host->vtable && host->vtable->resolve_handle &&
+                            host->vtable->get_field_bytes &&
+                            comp->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                            proscenia_vm_object_t tobj = PROSCENIA_VM_HANDLE_NULL;
+                            Vec4 margin{0.0f, 0.0f, 0.0f, 0.0f};
+                            size_t msz = 0;
+                            if (host->vtable->resolve_handle(host, comp->gc_handle, &tobj) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                tobj != PROSCENIA_VM_HANDLE_NULL &&
+                                host->vtable->get_field_bytes(host, tobj, "m_margin", &margin,
+                                                              sizeof(margin), &msz) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                msz == sizeof(margin)) {
+                                // Public TMPro.TMP_Text.margin = Vector4(left, top, right, bottom).
+                                text_rect.x += margin.x * eff_sx;
+                                text_rect.y += margin.y * eff_sy;
+                                text_rect.width =
+                                    std::max(0.0f, text_rect.width - (margin.x + margin.z) * eff_sx);
+                                text_rect.height =
+                                    std::max(0.0f, text_rect.height - (margin.y + margin.w) * eff_sy);
+                            }
+                        }
                         const float live_fs = bridge_.read_live_ui_font_size(host, *comp);
                         const int32_t live_al = bridge_.read_live_ui_alignment(host, *comp);
                         const float raw_px = live_fs * ui_scale;
                         const float px =
                             allow_overflow_v
                                 ? std::clamp(raw_px, 10.0f, 160.0f)
-                                : std::clamp(raw_px, 10.0f, std::max(14.0f, rect.height * 0.85f));
+                                : std::clamp(raw_px, 10.0f, std::max(14.0f, text_rect.height * 0.85f));
                         const float box_w =
-                            allow_overflow_h ? std::max(rect.width, vw) : rect.width;
+                            allow_overflow_h ? std::max(text_rect.width, vw) : text_rect.width;
                         const float box_h =
-                            allow_overflow_v ? std::max(rect.height, px * 2.5f) : rect.height;
+                            allow_overflow_v ? std::max(text_rect.height, px * 2.5f) : text_rect.height;
                         const UiTextAlign align = map_text_alignment_full(live_al, is_tmp);
                         const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
                         bool baked_rgb = false;
@@ -1875,20 +1913,20 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             float tw = static_cast<float>(te->width);
                             float th = static_cast<float>(te->height);
                             float fit_s = 1.0f;
-                            if (!allow_overflow_h && rect.width >= 1.0f && tw > rect.width) {
-                                fit_s = std::min(fit_s, rect.width / std::max(1.0f, tw));
+                            if (!allow_overflow_h && text_rect.width >= 1.0f && tw > text_rect.width) {
+                                fit_s = std::min(fit_s, text_rect.width / std::max(1.0f, tw));
                             }
-                            if (!allow_overflow_v && rect.height >= 1.0f && th > rect.height) {
-                                fit_s = std::min(fit_s, rect.height / std::max(1.0f, th));
+                            if (!allow_overflow_v && text_rect.height >= 1.0f && th > text_rect.height) {
+                                fit_s = std::min(fit_s, text_rect.height / std::max(1.0f, th));
                             }
                             tw *= fit_s;
                             th *= fit_s;
-                            float tx = rect.x + (rect.width - tw) * 0.5f;
-                            if (align.horiz == 0) tx = rect.x;
-                            else if (align.horiz == 2) tx = rect.x + rect.width - tw;
-                            float ty = rect.y + (rect.height - th) * 0.5f;
-                            if (align.vert == 0) ty = rect.y;
-                            else if (align.vert == 2) ty = rect.y + rect.height - th;
+                            float tx = text_rect.x + (text_rect.width - tw) * 0.5f;
+                            if (align.horiz == 0) tx = text_rect.x;
+                            else if (align.horiz == 2) tx = text_rect.x + text_rect.width - tw;
+                            float ty = text_rect.y + (text_rect.height - th) * 0.5f;
+                            if (align.vert == 0) ty = text_rect.y;
+                            else if (align.vert == 2) ty = text_rect.y + text_rect.height - th;
                             if (diag.diag_ui && (frame_idx == 35 || diag.dump_diag_go)) {
                                 std::printf("[TXT-DRAW] go=\"%s\" text=\"%s\" raw_al=%d tmp=%d "
                                             "px=%.1f te=(%u,%u) box=(%.0f,%.0f) "
@@ -1904,6 +1942,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                             align.vert, eff_alpha,
                                             font_nat ? font_nat->name_utf8.c_str() : "");
                             }
+                            bool drew_ui_shadow = false;
                             for (const auto* fx : go->components) {
                                 if (!fx || !fx->enabled || !fx->ui_has_shadow) continue;
                                 const float sdx = fx->ui_effect_distance.x * ui_scale;
@@ -1912,6 +1951,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 scol.a *= fx->ui_use_graphic_alpha ? draw_txt_col.a
                                                                    : (cr_color.a * cr_alpha);
                                 if (scol.a <= 0.01f) continue;
+                                drew_ui_shadow = true;
                                 if (fx->ui_is_outline) {
                                     const float ox[4]{sdx, sdx, -sdx, -sdx};
                                     const float oy[4]{sdy, -sdy, sdy, -sdy};
@@ -1925,6 +1965,72 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                     ui_quads.push_back(UiQuadItem{
                                         te->handle, Rect{tx + sdx, ty + sdy, tw, th},
                                         Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha, eff_rot});
+                                }
+                            }
+                            // TMP SDF material presets (e.g. "*@Outline_Shadow", "*@Shadow*")
+                            // bake outline/underlay in shader; emulate with subtle dark shadow/outline.
+                            if (!drew_ui_shadow && is_tmp && host && host->vtable &&
+                                host->vtable->resolve_handle && host->vtable->get_field_ptr &&
+                                comp->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                                proscenia_vm_object_t tobj = PROSCENIA_VM_HANDLE_NULL;
+                                if (host->vtable->resolve_handle(host, comp->gc_handle, &tobj) ==
+                                        PROSCENIA_SCRIPT_OK &&
+                                    tobj != PROSCENIA_VM_HANDLE_NULL) {
+                                    const NativeAssetObject* mat_nat = nullptr;
+                                    for (const char* mfield :
+                                         {"m_sharedMaterial", "m_fontMaterial", "m_Material"}) {
+                                        void* mobj_raw = nullptr;
+                                        if (host->vtable->get_field_ptr(host, tobj, mfield,
+                                                                        &mobj_raw) ==
+                                                PROSCENIA_SCRIPT_OK &&
+                                            mobj_raw) {
+                                            if (const auto* mn = bridge_.find_native(mobj_raw)) {
+                                                mat_nat = mn;
+                                                break;
+                                            }
+                                            void* cptr = nullptr;
+                                            if (host->vtable->get_field_ptr(
+                                                    host,
+                                                    reinterpret_cast<proscenia_vm_object_t>(
+                                                        mobj_raw),
+                                                    "m_CachedPtr", &cptr) == PROSCENIA_SCRIPT_OK &&
+                                                cptr) {
+                                                mat_nat = bridge_.find_native(cptr);
+                                                if (mat_nat) break;
+                                            }
+                                        }
+                                    }
+                                    if (mat_nat && !mat_nat->name_utf8.empty()) {
+                                        const std::string mlow = to_lower_ascii(mat_nat->name_utf8);
+                                        const bool has_outline =
+                                            mlow.find("outline") != std::string::npos;
+                                        const bool has_shadow =
+                                            mlow.find("shadow") != std::string::npos;
+                                        if (has_outline) {
+                                            const float d = std::max(1.0f, 1.25f * ui_scale);
+                                            const Color ocol{0.0f, 0.0f, 0.0f,
+                                                             0.55f * draw_txt_col.a};
+                                            const float ox[4]{d, d, -d, -d};
+                                            const float oy[4]{d, -d, d, -d};
+                                            for (int oi = 0; oi < 4; ++oi) {
+                                                ui_quads.push_back(UiQuadItem{
+                                                    te->handle,
+                                                    Rect{tx + ox[oi], ty + oy[oi], tw, th},
+                                                    Rect{0.0f, 0.0f, 1.0f, 1.0f}, ocol, eff_alpha,
+                                                    eff_rot});
+                                            }
+                                        }
+                                        if (has_shadow) {
+                                            const float sdx = std::max(1.5f, 2.0f * ui_scale);
+                                            const float sdy = std::max(2.0f, 2.5f * ui_scale);
+                                            const Color scol{0.0f, 0.0f, 0.0f,
+                                                             0.60f * draw_txt_col.a};
+                                            ui_quads.push_back(UiQuadItem{
+                                                te->handle, Rect{tx + sdx, ty + sdy, tw, th},
+                                                Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha,
+                                                eff_rot});
+                                        }
+                                    }
                                 }
                             }
                             ui_quads.push_back(UiQuadItem{te->handle, Rect{tx, ty, tw, th},

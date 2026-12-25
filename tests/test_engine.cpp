@@ -960,4 +960,110 @@ void register_engine_tests() {
 
         renderer.destroy_gpu_resources(backend);
     });
+
+    proscenia::test::register_test("engine.player_frame_renderer_culls_disabled_nested_canvas", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets{""};
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        proscenia::NullRenderBackend backend;
+
+        proscenia_vm_object_t next_obj = 7000u;
+        auto create_go = [&](const char* name) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t go_args[2]{};
+            go_args[0].kind = PROSCENIA_VAL_OBJECT;
+            go_args[0].as.obj = next_obj++;
+            go_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            go_args[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2,
+                                 go_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+
+        // Root OptionsUI Canvas (enabled) with two nested page Canvases:
+        // Page_Active (Canvas enabled=true) and Page_Hidden (Canvas enabled=false).
+        auto* root_go = create_go("OptionsUI");
+        auto* root_cv_holder = create_go("RootCv");
+        auto* root_rt = root_go->transform;
+        root_rt->class_id = 224;
+        auto* root_cv = root_cv_holder->transform;
+        root_cv->class_id = 223;
+        root_cv->owner_go = root_go;
+        root_cv->enabled = true;
+        root_cv->canvas_render_mode = 0;
+        root_go->components.push_back(root_cv);
+
+        auto add_page = [&](const char* name, bool canvas_enabled) {
+            auto* pg_go = create_go(name);
+            auto* pg_cv_holder = create_go("PgCv");
+            auto* pg_rt = pg_go->transform;
+            pg_rt->class_id = 224;
+            pg_rt->parent = root_rt;
+            pg_rt->anchor_min = {0.0f, 0.0f};
+            pg_rt->anchor_max = {1.0f, 1.0f};
+            pg_rt->size_delta = {0.0f, 0.0f};
+            auto* pg_cv = pg_cv_holder->transform;
+            pg_cv->class_id = 223;
+            pg_cv->owner_go = pg_go;
+            pg_cv->enabled = canvas_enabled;
+            pg_go->components.push_back(pg_cv);
+            root_rt->children.push_back(pg_rt);
+
+            auto* btn_go = create_go("TabButton");
+            auto* btn_img_holder = create_go("TabBtnImg");
+            auto* btn_rt = btn_go->transform;
+            btn_rt->class_id = 224;
+            btn_rt->parent = pg_rt;
+            btn_rt->anchor_min = {0.0f, 0.0f};
+            btn_rt->anchor_max = {0.0f, 0.0f};
+            btn_rt->size_delta = {200.0f, 60.0f};
+            auto* btn_img = btn_img_holder->transform;
+            btn_img->class_id = 114;
+            btn_img->owner_go = btn_go;
+            btn_img->enabled = true;
+            btn_img->is_button = true;
+            btn_img->ui_has_graphic = true;
+            btn_img->ui_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            btn_go->components.push_back(btn_img);
+            pg_rt->children.push_back(btn_rt);
+        };
+        add_page("Page_Active", true);
+        add_page("Page_Hidden", false);
+
+        proscenia::PlayerFrameRenderer renderer(assets, bridge);
+        std::vector<proscenia::UiHitEntry> hits;
+        const auto stats = renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 1,
+                                                 16, hits);
+        // Only the active nested Canvas tab should draw its quad and register its button.
+        PROSCENIA_EXPECT(stats.ui_quads == 1u);
+        PROSCENIA_EXPECT(stats.ui_buttons == 1u);
+        PROSCENIA_EXPECT(hits.size() == 1u);
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

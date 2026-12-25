@@ -1841,4 +1841,363 @@ void register_script_abi_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.nested_root_canvas_pivot_and_act1_graphics_icalls", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        const auto test_storage_root =
+            std::filesystem::temp_directory_path() / "proscenia_test_act1_gfx";
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        bridge.set_screen_size(2560, 1440);
+        bridge.set_storage_dirs((test_storage_root / "persistent").string(),
+                                (test_storage_root / "cache").string(),
+                                (test_storage_root / "logs" / "Player.log").string());
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(test_storage_root, rm_ec);
+
+        proscenia_vm_object_t next_obj = 5000u;
+        auto create_go = [&](const char* name) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t go_args[2]{};
+            go_args[0].kind = PROSCENIA_VAL_OBJECT;
+            go_args[0].as.obj = next_obj++;
+            go_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            go_args[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2,
+                                 go_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+
+        // 1. Nested root Screen Space Canvas pivot (e.g. Naninovel<Runtime>/TextPrinter/NormalPrinter
+        //    under a plain Transform container with serialized m_Pivot = (0, 0)):
+        //    anchor ref for its RectTransform child must use root pivot (0.5, 0.5), not (0, 0).
+        auto* container_go = create_go("TextPrinter");
+        auto* canvas_go = create_go("NormalPrinter");
+        auto* canvas_holder = create_go("CanvasHolder");
+        auto* child_go = create_go("MessageLabel");
+        PROSCENIA_EXPECT(container_go && container_go->transform && canvas_go &&
+                         canvas_go->transform && canvas_holder && canvas_holder->transform &&
+                         child_go && child_go->transform);
+
+        auto* container_tr = container_go->transform;
+        container_tr->class_id = 4; // plain Transform container
+
+        auto* canvas_rt = canvas_go->transform;
+        canvas_rt->class_id = 224; // RectTransform
+        canvas_rt->parent = container_tr;
+        canvas_rt->pivot = {0.0f, 0.0f}; // serialized prefab pivot (0, 0)
+        canvas_rt->size_delta = {100.0f, 100.0f};
+        container_tr->children.push_back(canvas_rt);
+
+        auto* canvas_comp = canvas_holder->transform;
+        canvas_comp->class_id = 223; // Canvas
+        canvas_comp->owner_go = canvas_go;
+        canvas_comp->enabled = true;
+        canvas_comp->canvas_render_mode = 0; // ScreenSpaceOverlay
+        canvas_go->components.push_back(canvas_comp);
+
+        auto* child_rt = child_go->transform;
+        child_rt->class_id = 224;
+        child_rt->parent = canvas_rt;
+        child_rt->anchor_min = {0.5f, 0.5f};
+        child_rt->anchor_max = {0.5f, 0.5f};
+        child_rt->pivot = {0.5f, 0.5f};
+        child_rt->anchored_position = {0.0f, -100.0f};
+        child_rt->size_delta = {1400.0f, 200.0f};
+        canvas_rt->children.push_back(child_rt);
+
+        // Root canvas rect should reflect viewport logical size (1920x1080 default scale on
+        // 2560x1440 without an explicit CanvasScaler), not serialized size_delta (100x100).
+        proscenia::Rect c_rect{};
+        proscenia_value_t rect_args[2]{};
+        rect_args[0].kind = PROSCENIA_VAL_PTR;
+        rect_args[0].as.ptr = canvas_rt;
+        rect_args[1].kind = PROSCENIA_VAL_PTR;
+        rect_args[1].as.ptr = &c_rect;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectTransform::get_rect_Injected",
+                                                    2, rect_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(c_rect.width, 1920.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_rect.height, 1080.0f, 1e-3f);
+
+        // Child anchored at (0.5, 0.5) with anchoredPosition (0, -100) must sit at world (0, -100)
+        // because nested root Screen Space Canvas treats parent pivot as (0.5, 0.5), NOT (0, 0)
+        // which would have shifted it by (+1280, +720).
+        proscenia::Vec3 child_pos{};
+        proscenia_value_t pos_args[2]{};
+        pos_args[0].kind = PROSCENIA_VAL_PTR;
+        pos_args[0].as.ptr = child_rt;
+        pos_args[1].kind = PROSCENIA_VAL_PTR;
+        pos_args[1].as.ptr = &child_pos;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Transform::get_position_Injected",
+                                                    2, pos_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(child_pos.x, 0.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(child_pos.y, -100.0f, 1e-3f);
+
+        // 2. Texture2D::ReinitializeImpl_Injected + WithFormat + WithTextureFormat.
+        proscenia_value_t tc_args[4]{};
+        tc_args[0].kind = PROSCENIA_VAL_OBJECT;
+        tc_args[0].as.obj = next_obj++;
+        tc_args[1].kind = PROSCENIA_VAL_I32;
+        tc_args[1].as.i32 = 64;
+        tc_args[2].kind = PROSCENIA_VAL_I32;
+        tc_args[2].as.i32 = 64;
+        tc_args[3].kind = PROSCENIA_VAL_I32;
+        tc_args[3].as.i32 = 8; // R8G8B8A8_UNorm
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Texture2D::Internal_CreateImpl",
+                                                    4, tc_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        auto* tex = bridge.find_native_mut(bridge.objects().back().get());
+        PROSCENIA_EXPECT(tex != nullptr && tex->class_id == 28);
+        tex->runtime_rgba.assign(64u * 64u * 4u, 255u);
+        const uint32_t gen0 = tex->runtime_tex_gen;
+
+        proscenia_value_t r_args[3]{};
+        r_args[0].kind = PROSCENIA_VAL_PTR;
+        r_args[0].as.ptr = tex;
+        r_args[1].kind = PROSCENIA_VAL_I32;
+        r_args[1].as.i32 = 1024;
+        r_args[2].kind = PROSCENIA_VAL_I32;
+        r_args[2].as.i32 = 512;
+        proscenia_value_t r_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Texture2D::ReinitializeImpl_Injected", 3, r_args,
+                             &r_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(r_res.kind == PROSCENIA_VAL_BOOL && r_res.as.b == 1);
+        PROSCENIA_EXPECT(tex->rt_width == 1024 && tex->rt_height == 512);
+        PROSCENIA_EXPECT(tex->runtime_rgba.empty() && tex->runtime_tex_gen == gen0 + 1u);
+
+        proscenia_value_t rf_args[5]{};
+        rf_args[0] = r_args[0];
+        rf_args[1].kind = PROSCENIA_VAL_I32;
+        rf_args[1].as.i32 = 256;
+        rf_args[2].kind = PROSCENIA_VAL_I32;
+        rf_args[2].as.i32 = 256;
+        rf_args[3].kind = PROSCENIA_VAL_I32;
+        rf_args[3].as.i32 = 7; // GraphicsFormat.R8G8B8_UNorm
+        rf_args[4].kind = PROSCENIA_VAL_BOOL;
+        rf_args[4].as.b = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Texture2D::ReinitializeWithFormatImpl_Injected", 5,
+                             rf_args, &r_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(r_res.as.b == 1 && tex->rt_width == 256 && tex->rt_height == 256 &&
+                         tex->runtime_rgb24);
+
+        rf_args[3].as.i32 = 4; // TextureFormat.RGBA32
+        PROSCENIA_EXPECT(
+            host->vtable->invoke_icall(
+                host, "UnityEngine.Texture2D::ReinitializeWithTextureFormatImpl_Injected", 5,
+                rf_args, &r_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(r_res.as.b == 1 && !tex->runtime_rgb24);
+
+        // 3. FontEngine _Injected marshalling icalls: Populate* zeroes out recordCount and returns 0,
+        //    and TryAddGlyphsToTexture_Internal_Injected accepts ManagedSpanWrapper buffers.
+        struct Span {
+            const void* begin = nullptr;
+            int32_t length = 0;
+        };
+        uint32_t glyph_ids[2]{0x3053u, 0x0041u};
+        Span id_span{glyph_ids, 2};
+        int32_t rec_count = 777;
+        proscenia_value_t pop_args[2]{};
+        pop_args[0].kind = PROSCENIA_VAL_PTR;
+        pop_args[0].as.ptr = &id_span;
+        pop_args[1].kind = PROSCENIA_VAL_PTR;
+        pop_args[1].as.ptr = &rec_count;
+        proscenia_value_t pop_res{};
+        PROSCENIA_EXPECT(
+            host->vtable->invoke_icall(
+                host,
+                "UnityEngine.TextCore.LowLevel.FontEngine::"
+                "PopulateLigatureSubstitutionRecordMarshallingArray_Injected",
+                2, pop_args, &pop_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(pop_res.kind == PROSCENIA_VAL_I32 && pop_res.as.i32 == 0 && rec_count == 0);
+
+        rec_count = 999;
+        PROSCENIA_EXPECT(
+            host->vtable->invoke_icall(
+                host,
+                "UnityEngine.TextCore.LowLevel.FontEngine::"
+                "PopulatePairAdjustmentRecordMarshallingArray_Injected",
+                2, pop_args, &pop_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(pop_res.kind == PROSCENIA_VAL_I32 && pop_res.as.i32 == 0 && rec_count == 0);
+
+        struct GlyphMarshalling {
+            uint32_t index;
+            float width, height, bearing_x, bearing_y, advance;
+            int32_t rect_x, rect_y, rect_w, rect_h;
+            float scale;
+            int32_t atlas_index;
+            uint32_t class_def_type;
+        } out_glyphs[2]{};
+        Span out_span{out_glyphs, 2};
+        int32_t added_count = 0;
+        proscenia_value_t add_args[11]{};
+        add_args[0].kind = PROSCENIA_VAL_PTR;
+        add_args[0].as.ptr = &id_span;
+        add_args[9].kind = PROSCENIA_VAL_PTR;
+        add_args[9].as.ptr = &out_span;
+        add_args[10].kind = PROSCENIA_VAL_PTR;
+        add_args[10].as.ptr = &added_count;
+        proscenia_value_t add_res{};
+        PROSCENIA_EXPECT(
+            host->vtable->invoke_icall(
+                host, "UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal_Injected",
+                11, add_args, &add_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(add_res.kind == PROSCENIA_VAL_BOOL && add_res.as.b == 1 && added_count == 2);
+        PROSCENIA_EXPECT(out_glyphs[0].index == 0x3053u && out_glyphs[0].advance > 25.0f);
+        PROSCENIA_EXPECT(out_glyphs[1].index == 0x0041u && out_glyphs[1].advance == 20.0f);
+
+        // 4. Modern Mesh buffer icalls (SetVertexBufferParamsFromArray_Injected,
+        //    InternalSetVertexBufferData_Injected, SetIndexBufferParams_Injected,
+        //    InternalSetIndexBufferData_Injected, SetSubMesh_Injected, HasVertexAttribute_Injected).
+        proscenia_value_t mc_arg{};
+        mc_arg.kind = PROSCENIA_VAL_OBJECT;
+        mc_arg.as.obj = next_obj++;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Mesh::Internal_Create", 1,
+                                                    &mc_arg, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        auto* mesh = bridge.find_native_mut(bridge.objects().back().get());
+        PROSCENIA_EXPECT(mesh != nullptr && mesh->class_id == 43);
+
+        struct VertexAttrDesc {
+            int32_t attribute, format, dimension, stream;
+        } attrs[3]{
+            {0, 0, 3, 0}, // Position Float32x3 (offset 0)
+            {3, 2, 4, 0}, // Color UNorm8x4     (offset 12)
+            {4, 0, 2, 0}, // TexCoord0 Float32x2 (offset 16)
+        };
+        Span attr_span{attrs, 3};
+        proscenia_value_t vbp_args[3]{};
+        vbp_args[0].kind = PROSCENIA_VAL_PTR;
+        vbp_args[0].as.ptr = mesh;
+        vbp_args[1].kind = PROSCENIA_VAL_I32;
+        vbp_args[1].as.i32 = 3;
+        vbp_args[2].kind = PROSCENIA_VAL_PTR;
+        vbp_args[2].as.ptr = &attr_span;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected", 3,
+                             vbp_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        struct InterleavedVert {
+            float px, py, pz;
+            uint8_t r, g, b, a;
+            float u, v;
+        } verts[3]{
+            {0.0f, 0.0f, 0.0f, 255, 0, 0, 255, 0.0f, 0.0f},
+            {1.0f, 0.0f, 0.0f, 0, 255, 0, 255, 0.5f, 0.25f},
+            {0.0f, 2.0f, 0.0f, 0, 0, 255, 128, 1.0f, 0.75f},
+        };
+        proscenia_value_t vbd_args[8]{};
+        vbd_args[0].kind = PROSCENIA_VAL_PTR;
+        vbd_args[0].as.ptr = mesh;
+        vbd_args[1].kind = PROSCENIA_VAL_I32;
+        vbd_args[1].as.i32 = 0; // stream 0
+        vbd_args[2].kind = PROSCENIA_VAL_PTR;
+        vbd_args[2].as.ptr = verts;
+        vbd_args[3].kind = PROSCENIA_VAL_I32;
+        vbd_args[3].as.i32 = 0;
+        vbd_args[4].kind = PROSCENIA_VAL_I32;
+        vbd_args[4].as.i32 = 0;
+        vbd_args[5].kind = PROSCENIA_VAL_I32;
+        vbd_args[5].as.i32 = 3;
+        vbd_args[6].kind = PROSCENIA_VAL_I32;
+        vbd_args[6].as.i32 = static_cast<int32_t>(sizeof(InterleavedVert));
+        vbd_args[7].kind = PROSCENIA_VAL_I32;
+        vbd_args[7].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::InternalSetVertexBufferData_Injected", 8,
+                             vbd_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia_value_t ibp_args[3]{};
+        ibp_args[0] = vbp_args[0];
+        ibp_args[1].kind = PROSCENIA_VAL_I32;
+        ibp_args[1].as.i32 = 6;
+        ibp_args[2].kind = PROSCENIA_VAL_I32;
+        ibp_args[2].as.i32 = 0; // IndexFormat.UInt16
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::SetIndexBufferParams_Injected", 3, ibp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        uint16_t raw_indices[6]{0, 1, 2, 2, 1, 0};
+        proscenia_value_t ibd_args[7]{};
+        ibd_args[0] = vbp_args[0];
+        ibd_args[1].kind = PROSCENIA_VAL_PTR;
+        ibd_args[1].as.ptr = raw_indices;
+        ibd_args[2].kind = PROSCENIA_VAL_I32;
+        ibd_args[2].as.i32 = 0;
+        ibd_args[3].kind = PROSCENIA_VAL_I32;
+        ibd_args[3].as.i32 = 0;
+        ibd_args[4].kind = PROSCENIA_VAL_I32;
+        ibd_args[4].as.i32 = 6;
+        ibd_args[5].kind = PROSCENIA_VAL_I32;
+        ibd_args[5].as.i32 = 2;
+        ibd_args[6].kind = PROSCENIA_VAL_I32;
+        ibd_args[6].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::InternalSetIndexBufferData_Injected", 7,
+                             ibd_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        struct SubMeshDesc {
+            float bounds[6];
+            int32_t topology, index_start, index_count, base_vertex, first_vertex, vertex_count;
+        } sm_desc{{}, 0, 0, 3, 0, 0, 3};
+        proscenia_value_t sm_args[4]{};
+        sm_args[0] = vbp_args[0];
+        sm_args[1].kind = PROSCENIA_VAL_I32;
+        sm_args[1].as.i32 = 0;
+        sm_args[2].kind = PROSCENIA_VAL_PTR;
+        sm_args[2].as.ptr = &sm_desc;
+        sm_args[3].kind = PROSCENIA_VAL_I32;
+        sm_args[3].as.i32 = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Mesh::SetSubMesh_Injected",
+                                                    4, sm_args, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+
+        const auto* md = bridge.get_mesh_data(mesh);
+        PROSCENIA_EXPECT(md != nullptr && md->positions.size() == 3u && md->uvs.size() == 3u &&
+                         md->colors.size() == 3u && md->indices.size() == 3u);
+        PROSCENIA_EXPECT_NEAR(md->positions[2].y, 2.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(md->uvs[1].x, 0.5f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(md->uvs[1].y, 0.25f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(md->colors[0].r, 1.0f, 1e-4f);
+        PROSCENIA_EXPECT(md->indices[0] == 0u && md->indices[1] == 1u && md->indices[2] == 2u);
+
+        proscenia_value_t hva_args[2]{vbp_args[0], {}};
+        hva_args[1].kind = PROSCENIA_VAL_I32;
+        hva_args[1].as.i32 = 4; // TexCoord0
+        proscenia_value_t hva_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Mesh::HasVertexAttribute_Injected", 2, hva_args,
+                             &hva_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(hva_res.kind == PROSCENIA_VAL_BOOL && hva_res.as.b == 1);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }
