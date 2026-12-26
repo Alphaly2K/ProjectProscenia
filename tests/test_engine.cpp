@@ -2134,4 +2134,262 @@ void register_engine_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("engine.ui_canvas_group_alpha_zero_hit_testing", [] {
+        // Basis: public Unity CanvasGroup documentation — alpha == 0 hides visuals while
+        // elements retain interactability and raycast participation when blocksRaycasts == true;
+        // Canvas.enabled == false disables both visuals and GraphicRaycaster hit-testing.
+        class QuadCountingBackend final : public proscenia::RenderBackend {
+          public:
+            proscenia::TextureHandle next_tex = 1u;
+            std::vector<proscenia::QuadDrawCmd> quads;
+            [[nodiscard]] std::string_view name() const noexcept override { return "QuadCount"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(next_tex++);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override { quads.push_back(cmd); }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 9500u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_comp = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            g->active_self = false;
+            return n;
+        };
+        auto mk_rt_go = [&](const char* name, proscenia::NativeAssetObject* parent_tr,
+                            proscenia::Vec2 amin, proscenia::Vec2 amax, proscenia::Vec2 pos,
+                            proscenia::Vec2 sd, proscenia::Vec2 piv = {0.5f, 0.5f},
+                            proscenia::Vec3 ls = {1.0f, 1.0f, 1.0f}) {
+            auto* go = spawn_go(name);
+            auto* tr = bridge.find_native_mut(go->transform);
+            tr->class_id = 224;
+            tr->owner_go = go;
+            tr->anchor_min = amin;
+            tr->anchor_max = amax;
+            tr->anchored_position = pos;
+            tr->size_delta = sd;
+            tr->pivot = piv;
+            tr->local_scale = ls;
+            if (parent_tr) {
+                tr->parent = parent_tr;
+                parent_tr->children.push_back(tr);
+            }
+            return std::pair{go, tr};
+        };
+
+        auto [root_go, root_tr] =
+            mk_rt_go("RootCanvas", nullptr, {0, 0}, {1, 1}, {0, 0}, {0, 0});
+        auto* root_cv = alloc_comp("RootCanvas", 223);
+        root_cv->enabled = true;
+        root_cv->owner_go = root_go;
+        root_go->components.push_back(root_cv);
+
+        // 1. Alpha=0 CanvasGroup with blocksRaycasts=true & interactable=true:
+        //    invisible visually (0 quads), but clickable in ui_hits.
+        auto [btn_go, btn_tr] =
+            mk_rt_go("FocusBtn", root_tr, {0, 1}, {0, 1}, {100, -100}, {200, 100}, {0, 1});
+        (void)btn_tr;
+        auto* cg_hit = alloc_comp("FocusCG", 225);
+        cg_hit->enabled = true;
+        cg_hit->owner_go = btn_go;
+        cg_hit->canvas_alpha = 0.0f;
+        cg_hit->canvas_alpha_touched = true;
+        cg_hit->canvas_interactable = true;
+        cg_hit->canvas_blocks_raycasts = true;
+        auto* gfx_hit = alloc_comp("FocusImg", 114);
+        gfx_hit->enabled = true;
+        gfx_hit->owner_go = btn_go;
+        gfx_hit->ui_has_graphic = true;
+        gfx_hit->ui_raycast_target = true;
+        auto* btn_comp = alloc_comp("FocusButton", 114);
+        btn_comp->enabled = true;
+        btn_comp->owner_go = btn_go;
+        btn_comp->is_button = true;
+        btn_go->components.push_back(cg_hit);
+        btn_go->components.push_back(gfx_hit);
+        btn_go->components.push_back(btn_comp);
+
+        // 2. Alpha=0 CanvasGroup with blocksRaycasts=false: neither drawn nor clickable.
+        auto [noblock_go, noblock_tr] =
+            mk_rt_go("HiddenPanelBtn", root_tr, {0, 1}, {0, 1}, {400, -100}, {200, 100}, {0, 1});
+        (void)noblock_tr;
+        auto* cg_nb = alloc_comp("HiddenCG", 225);
+        cg_nb->enabled = true;
+        cg_nb->owner_go = noblock_go;
+        cg_nb->canvas_alpha = 0.0f;
+        cg_nb->canvas_alpha_touched = true;
+        cg_nb->canvas_interactable = true;
+        cg_nb->canvas_blocks_raycasts = false;
+        auto* btn_nb = alloc_comp("HiddenButton", 114);
+        btn_nb->enabled = true;
+        btn_nb->owner_go = noblock_go;
+        btn_nb->is_button = true;
+        noblock_go->components.push_back(cg_nb);
+        noblock_go->components.push_back(btn_nb);
+
+        // 3. Disabled nested Canvas: neither drawn nor clickable.
+        auto [dis_go, dis_tr] =
+            mk_rt_go("DisabledFloor", root_tr, {0, 1}, {0, 1}, {700, -100}, {200, 100}, {0, 1});
+        (void)dis_tr;
+        auto* dis_cv = alloc_comp("DisabledCanvas", 223);
+        dis_cv->enabled = false;
+        dis_cv->owner_go = dis_go;
+        auto* btn_dis = alloc_comp("DisabledButton", 114);
+        btn_dis->enabled = true;
+        btn_dis->owner_go = dis_go;
+        btn_dis->is_button = true;
+        dis_go->components.push_back(dis_cv);
+        dis_go->components.push_back(btn_dis);
+
+        // 4. Visible graphic with negative local_scale.x = -1: mirrors rect & flips UV.width < 0.
+        auto [mir_go, mir_tr] = mk_rt_go("MirroredImg", root_tr, {0, 1}, {0, 1}, {300, -300},
+                                         {150, 90}, {0, 1}, {-1.0f, 1.0f, 1.0f});
+        (void)mir_tr;
+        auto* mir_gfx = alloc_comp("MirroredGraphic", 114);
+        mir_gfx->enabled = true;
+        mir_gfx->owner_go = mir_go;
+        mir_gfx->ui_has_graphic = true;
+        mir_gfx->ui_raycast_target = false;
+        mir_go->components.push_back(mir_gfx);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        QuadCountingBackend backend;
+        std::vector<proscenia::UiHitEntry> hits;
+        const auto stats =
+            renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 1, 16, hits);
+
+        // Only MirroredImg draws (FocusBtn is alpha=0, HiddenPanelBtn & DisabledFloor culled).
+        PROSCENIA_EXPECT(stats.ui_quads == 1u);
+        PROSCENIA_EXPECT(backend.quads.size() == 1u);
+        if (backend.quads.size() == 1u) {
+            PROSCENIA_EXPECT(backend.quads[0].uv.width < 0.0f);
+            // At 1280x720 (ui_scale = 720/1080 = 2/3): pivot x = 300*2/3 = 200, w = 150*2/3 = 100
+            // -> mirrored across x=200 to [100..200].
+            PROSCENIA_EXPECT(std::fabs(backend.quads[0].rect.x - 100.0f) < 1.0f);
+            PROSCENIA_EXPECT(std::fabs(backend.quads[0].rect.width - 100.0f) < 1.0f);
+        }
+        PROSCENIA_EXPECT(stats.ui_buttons == 1u);
+
+        const auto hit_focus = proscenia::resolve_ui_click_target(hits, 100.0f, 100.0f);
+        PROSCENIA_EXPECT(hit_focus.hit && !hit_focus.blocked &&
+                         hit_focus.primary_comp == btn_comp);
+        const auto hit_hidden = proscenia::resolve_ui_click_target(hits, 300.0f, 100.0f);
+        PROSCENIA_EXPECT(!hit_hidden.hit);
+        const auto hit_dis = proscenia::resolve_ui_click_target(hits, 500.0f, 100.0f);
+        PROSCENIA_EXPECT(!hit_dis.hit);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.ui_negative_local_scale_mirroring", [] {
+        // Basis: public Unity RectTransform pivot + negative Transform.localScale mirroring.
+        const proscenia::Rect parent{0.0f, 0.0f, 400.0f, 200.0f};
+        // Asymmetric pivot (0, 1) = top-left: rect [100..140, 20..50], ls=(-1, 1) flips X across x=100 -> [60..100].
+        const auto fx = proscenia::apply_ui_rect_local_scale(
+            {100.0f, 20.0f, 40.0f, 30.0f}, parent, {0.0f, 1.0f}, {-1.0f, 1.0f, 1.0f}, false, false);
+        PROSCENIA_EXPECT(fx.flip_x && !fx.flip_y);
+        PROSCENIA_EXPECT(std::fabs(fx.rect.x - 60.0f) < 1e-3f);
+        PROSCENIA_EXPECT(std::fabs(fx.rect.y - 20.0f) < 1e-3f);
+        PROSCENIA_EXPECT(std::fabs(fx.rect.width - 40.0f) < 1e-3f);
+        PROSCENIA_EXPECT(std::fabs(fx.rect.height - 30.0f) < 1e-3f);
+
+        // Negative Y scale (-2) around Unity bottom pivot (pivot.y=0 -> bottom edge y=50):
+        // height doubles to 60 and flips below y=50 -> [50..110].
+        const auto fy = proscenia::apply_ui_rect_local_scale(
+            {100.0f, 20.0f, 40.0f, 30.0f}, parent, {0.5f, 0.0f}, {1.0f, -2.0f, 1.0f}, false, false);
+        PROSCENIA_EXPECT(!fy.flip_x && fy.flip_y);
+        PROSCENIA_EXPECT(std::fabs(fy.rect.x - 100.0f) < 1e-3f);
+        PROSCENIA_EXPECT(std::fabs(fy.rect.y - 50.0f) < 1e-3f);
+        PROSCENIA_EXPECT(std::fabs(fy.rect.height - 60.0f) < 1e-3f);
+
+        // Parent horizontally mirrored (parent=[-100..0], child unflipped at [-100..-80]):
+        // positive child reflects to [-20..0] with flip_x=true; negative child cancels flip_x.
+        const proscenia::Rect mparent{-100.0f, 0.0f, 100.0f, 100.0f};
+        const auto ch_pos = proscenia::apply_ui_rect_local_scale(
+            {-100.0f, 10.0f, 20.0f, 20.0f}, mparent, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}, true, false);
+        PROSCENIA_EXPECT(ch_pos.flip_x && !ch_pos.flip_y);
+        PROSCENIA_EXPECT(std::fabs(ch_pos.rect.x - (-20.0f)) < 1e-3f);
+        const auto ch_neg = proscenia::apply_ui_rect_local_scale(
+            {-100.0f, 10.0f, 20.0f, 20.0f}, mparent, {0.0f, 1.0f}, {-1.0f, 1.0f, 1.0f}, true,
+            false);
+        PROSCENIA_EXPECT(!ch_neg.flip_x && !ch_neg.flip_y);
+        PROSCENIA_EXPECT(std::fabs(ch_neg.rect.x - 0.0f) < 1e-3f);
+
+        // UV flip helper + 9-slice mirrored borders.
+        const auto uv_f = proscenia::apply_ui_uv_flip({0.25f, 0.1f, 0.5f, 0.4f}, true, true);
+        PROSCENIA_EXPECT(std::fabs(uv_f.x - 0.75f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(uv_f.width - (-0.5f)) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(uv_f.y - 0.5f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(uv_f.height - (-0.4f)) < 1e-4f);
+
+        std::vector<proscenia::UiQuadItem> ns;
+        proscenia::append_nine_slice_quads(ns, 1u, {0.0f, 0.0f, 100.0f, 50.0f},
+                                           {0.0f, 0.0f, 64.0f, 64.0f}, {10.0f, 0.0f, 20.0f, 0.0f},
+                                           64u, 64u, 1.0f, {1, 1, 1, 1}, 1.0f, 0.0f, true, false);
+        PROSCENIA_EXPECT(ns.size() == 3u);
+        if (ns.size() == 3u) {
+            // Original left border (width 10) mirrors to right edge [90..100] with negative UV width.
+            PROSCENIA_EXPECT(std::fabs(ns[0].screen_rect.x - 90.0f) < 1e-3f);
+            PROSCENIA_EXPECT(std::fabs(ns[0].screen_rect.width - 10.0f) < 1e-3f);
+            PROSCENIA_EXPECT(ns[0].uv.width < 0.0f);
+            // Original right border (width 20) mirrors to left edge [0..20].
+            PROSCENIA_EXPECT(std::fabs(ns[2].screen_rect.x - 0.0f) < 1e-3f);
+            PROSCENIA_EXPECT(std::fabs(ns[2].screen_rect.width - 20.0f) < 1e-3f);
+        }
+    });
 }

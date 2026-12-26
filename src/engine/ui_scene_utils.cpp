@@ -954,6 +954,44 @@ Rect compute_rect_transform_scaled(const NativeAssetObject* tr, const Rect& pare
     return solve_rect_transform(parent_rect, ri);
 }
 
+UiTransformScaleResult apply_ui_rect_local_scale(const Rect& unscaled_rect, const Rect& parent_rect,
+                                                 const Vec2& pivot, const Vec3& local_scale,
+                                                 bool parent_flip_x, bool parent_flip_y) noexcept {
+    Rect rect = unscaled_rect;
+    const bool neg_x = local_scale.x < 0.0f;
+    const bool neg_y = local_scale.y < 0.0f;
+    if (std::fabs(local_scale.x - 1.0f) > 1e-3f || std::fabs(local_scale.y - 1.0f) > 1e-3f) {
+        const float sx = std::fabs(local_scale.x);
+        const float sy = std::fabs(local_scale.y);
+        const float px = rect.x + rect.width * pivot.x;
+        const float py = rect.y + rect.height * (1.0f - pivot.y);
+        rect.width *= sx;
+        rect.height *= sy;
+        rect.x = px - rect.width * (neg_x ? (1.0f - pivot.x) : pivot.x);
+        rect.y = py - rect.height * (neg_y ? pivot.y : (1.0f - pivot.y));
+    }
+    if (parent_flip_x) {
+        rect.x = parent_rect.x + parent_rect.width - (rect.x - parent_rect.x + rect.width);
+    }
+    if (parent_flip_y) {
+        rect.y = parent_rect.y + parent_rect.height - (rect.y - parent_rect.y + rect.height);
+    }
+    return UiTransformScaleResult{rect, parent_flip_x != neg_x, parent_flip_y != neg_y};
+}
+
+Rect apply_ui_uv_flip(const Rect& uv, bool flip_x, bool flip_y) noexcept {
+    Rect out = uv;
+    if (flip_x) {
+        out.x += out.width;
+        out.width = -out.width;
+    }
+    if (flip_y) {
+        out.y += out.height;
+        out.height = -out.height;
+    }
+    return out;
+}
+
 LayoutElementSpec get_game_object_layout_element(const NativeAssetObject* go) noexcept {
     if (!go) return {};
     for (const auto* c : go->components) {

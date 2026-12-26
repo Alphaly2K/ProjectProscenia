@@ -139,8 +139,8 @@ void UnityObjectBridge::deserialize_managed_fields(
         custom_data_offset >= ref.payload.size()) {
         return;
     }
-    const bool track_ui = owner_nat && (type_label == "UnityEngine.UI.Image" ||
-                                        type_label == "UnityEngine.UI.RawImage");
+    bool track_ui = owner_nat && (type_label == "UnityEngine.UI.Image" ||
+                                  type_label == "UnityEngine.UI.RawImage");
     if (track_ui) {
         owner_nat->ui_has_graphic = true;
         owner_nat->ui_is_raw_image = (type_label == "UnityEngine.UI.RawImage");
@@ -303,6 +303,31 @@ void UnityObjectBridge::deserialize_managed_fields(
                 PROSCENIA_SCRIPT_OK &&
             probe_m != PROSCENIA_VM_HANDLE_NULL) {
             track_text = true;
+        }
+        // Detect subclasses of UnityEngine.UI.RawImage, Image, or MaskableGraphic/Graphic
+        // (e.g. custom polygon/shape UI graphics) via public UGUI property getters so their
+        // raycastTarget, sprite/texture, and rendering are handled uniformly.
+        if (!track_ui && !track_text) {
+            auto has_m = [&](const char* name, uint32_t argc) {
+                proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+                return host->vtable->find_method(host, root_cls, name, argc, &m) ==
+                           PROSCENIA_SCRIPT_OK &&
+                       m != PROSCENIA_VM_HANDLE_NULL;
+            };
+            if (has_m("get_uvRect", 0u) && has_m("set_texture", 1u)) {
+                track_ui = true;
+                owner_nat->ui_has_graphic = true;
+                owner_nat->ui_is_raw_image = true;
+            } else if (has_m("get_sprite", 0u) && has_m("get_type", 0u)) {
+                track_ui = true;
+                owner_nat->ui_has_graphic = true;
+                owner_nat->ui_is_raw_image = false;
+            } else if (has_m("get_raycastTarget", 0u) && has_m("get_canvasRenderer", 0u) &&
+                       has_m("get_mainTexture", 0u)) {
+                track_ui = true;
+                owner_nat->ui_has_graphic = true;
+                owner_nat->ui_is_raw_image = false;
+            }
         }
         // Detect custom UnityEngine.UI.ILayoutElement implementations / LayoutElement subclasses
         // (distinct from built-in Image/RawImage/Text/LayoutGroup/LayoutElement/ContentSizeFitter)
@@ -1904,6 +1929,27 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                                 ref.payload.data() + r.position(),
                                                 static_cast<size_t>(cc_cnt.value()) * 4u);
                                     (void)r.skip(static_cast<size_t>(cc_cnt.value()) * 4u);
+                                    // Unity < 2018.3 serialized Clip.m_Binding (ValueArrayConstant:
+                                    // u32 count + count * 16B) immediately after m_ConstantClip
+                                    // before ClipMuscleConstant.m_StartTime.
+                                    const auto& ver = ref.file->file.unity_version;
+                                    const bool has_clip_binding =
+                                        (ver.major > 0u) &&
+                                        (ver.major < 2018u || (ver.major == 2018u && ver.minor < 3u));
+                                    bool clip_binding_ok = true;
+                                    if (has_clip_binding) {
+                                        auto b_cnt = r.read_u32();
+                                        if (b_cnt && b_cnt.value() <= 65536u &&
+                                            r.remaining() >=
+                                                static_cast<size_t>(b_cnt.value()) * 16u) {
+                                            (void)r.skip(static_cast<size_t>(b_cnt.value()) * 16u);
+                                        } else {
+                                            clip_binding_ok = false;
+                                        }
+                                    }
+                                    if (!clip_binding_ok) {
+                                        // Skip malformed Clip.m_Binding rather than misaligning.
+                                    } else {
                                     auto t0 = r.read_f32();
                                     auto t1 = r.read_f32();
                                     if (t0) clip.start_time = t0.value();
@@ -1954,6 +2000,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                                 clip.bindings.push_back(gb);
                                             }
                                         }
+                                    }
                                     }
                                 }
                             }

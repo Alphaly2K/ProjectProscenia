@@ -1495,6 +1495,10 @@ void register_steamworks_pinvokes() {
     };
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_Init", nullptr,
                                   steam_init_inv);
+    leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_InitSafe", nullptr,
+                                  steam_init_inv);
+    leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_InitFlat", nullptr,
+                                  steam_init_ex_inv);
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamInternal_SteamAPI_Init", nullptr,
                                   steam_init_ex_inv);
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_Shutdown", nullptr,
@@ -1533,8 +1537,22 @@ void register_steamworks_pinvokes() {
     leanclr_register_pinvoke_func("Steamworks.NativeMethods::SteamAPI_RestartAppIfNecessary",
                                   nullptr, steam_restart_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_Init", nullptr, steam_init_inv);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_InitSafe", nullptr, steam_init_inv);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_InitFlat", nullptr, steam_init_ex_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_Shutdown", nullptr, steam_shutdown_inv);
     leanclr_register_pinvoke_func("steam_api::SteamAPI_RunCallbacks", nullptr, steam_run_cb_inv);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_IsSteamRunning", nullptr, steam_running_inv);
+    leanclr_register_pinvoke_func("steam_api::SteamAPI_RestartAppIfNecessary", nullptr,
+                                  steam_restart_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_Init", nullptr, steam_init_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_InitSafe", nullptr, steam_init_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_InitFlat", nullptr, steam_init_ex_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_Shutdown", nullptr, steam_shutdown_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_RunCallbacks", nullptr, steam_run_cb_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_IsSteamRunning", nullptr,
+                                  steam_running_inv);
+    leanclr_register_pinvoke_func("steam_api64::SteamAPI_RestartAppIfNecessary", nullptr,
+                                  steam_restart_inv);
 }
 
 proscenia_script_status_t lc_init(proscenia_script_host_t* host,
@@ -2525,7 +2543,7 @@ bool is_builtin_unity_struct(const leanclr::metadata::RtClass* k) {
            std::strcmp(k->name, "Rect") == 0 || std::strcmp(k->name, "RectInt") == 0 ||
            std::strcmp(k->name, "Vector2Int") == 0 || std::strcmp(k->name, "Vector3Int") == 0 ||
            std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0 ||
-           std::strcmp(k->name, "Matrix4x4") == 0;
+           std::strcmp(k->name, "BoundsInt") == 0 || std::strcmp(k->name, "Matrix4x4") == 0;
 }
 
 bool is_list_generic_inst(const leanclr::metadata::RtClass* k,
@@ -2613,7 +2631,8 @@ void classify_type_sig(LeanClrImpl* impl, const leanclr::metadata::RtTypeSig* ts
 
     if (klass->namespaze && klass->name &&
         std::strcmp(klass->namespaze, "UnityEngine") == 0 &&
-        std::strcmp(klass->name, "AnimationCurve") == 0) {
+        (std::strcmp(klass->name, "AnimationCurve") == 0 ||
+         std::strcmp(klass->name, "Gradient") == 0)) {
         out_kind = PROSCENIA_FIELD_SERIALIZABLE_CLASS;
         out_class = intern_class_handle(impl, klass);
         return;
@@ -2697,14 +2716,16 @@ proscenia_script_status_t lc_get_serializable_fields(proscenia_script_host_t* ho
                     if (r.is_ok()) has_ser_ref = r.unwrap();
                 }
             }
-            // Built-in Unity sequential structs (e.g. Rect, LayerMask, Vector2Int, Bounds)
-            // serialize their private backing fields directly without [SerializeField].
+            // Built-in Unity sequential structs (e.g. Rect, LayerMask, Vector2Int, Bounds,
+            // BoundsInt) serialize their private backing fields directly without [SerializeField].
+            // RectOffset is intentionally excluded: its managed backing field is private IntPtr
+            // m_Ptr and Unity serializes it as 4 int32s via bridge_materialize's RectOffset path.
             const bool is_builtin_fields =
                 k->namespaze && std::strcmp(k->namespaze, "UnityEngine") == 0 && k->name &&
                 (std::strcmp(k->name, "Rect") == 0 || std::strcmp(k->name, "RectInt") == 0 ||
-                 std::strcmp(k->name, "RectOffset") == 0 ||
                  std::strcmp(k->name, "Vector2Int") == 0 || std::strcmp(k->name, "Vector3Int") == 0 ||
-                 std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0);
+                 std::strcmp(k->name, "LayerMask") == 0 || std::strcmp(k->name, "Bounds") == 0 ||
+                 std::strcmp(k->name, "BoundsInt") == 0);
             if (!is_builtin_fields && !is_public && !has_ser_field && !has_ser_ref) {
                 continue;
             }

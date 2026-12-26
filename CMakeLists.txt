@@ -484,6 +484,34 @@ if(PROSCENIA_BUILD_TESTS)
         add_test(NAME il2cpp_wire COMMAND test_il2cpp_wire)
     endif()
 
+    if(NOT WIN32)
+        add_library(steam_stub_158 SHARED tests/steamworks_stub.c)
+        target_compile_definitions(steam_stub_158 PRIVATE STEAM_STUB_ERA=158)
+        proscenia_apply_warnings(steam_stub_158)
+
+        add_library(steam_stub_159 SHARED tests/steamworks_stub.c)
+        target_compile_definitions(steam_stub_159 PRIVATE STEAM_STUB_ERA=159)
+        proscenia_apply_warnings(steam_stub_159)
+
+        add_library(steam_stub_161 SHARED tests/steamworks_stub.c)
+        target_compile_definitions(steam_stub_161 PRIVATE STEAM_STUB_ERA=161)
+        proscenia_apply_warnings(steam_stub_161)
+
+        add_executable(test_steamworks_provider
+            tools/proscenia_player/steamworks_dylib_provider.cpp
+            tests/test_steamworks_provider.cpp)
+        target_include_directories(test_steamworks_provider PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player)
+        target_link_libraries(test_steamworks_provider PRIVATE
+            proscenia_script_abi ${CMAKE_DL_LIBS})
+        proscenia_apply_warnings(test_steamworks_provider)
+        add_test(NAME steamworks_provider
+            COMMAND test_steamworks_provider
+                $<TARGET_FILE:steam_stub_158>
+                $<TARGET_FILE:steam_stub_159>
+                $<TARGET_FILE:steam_stub_161>)
+    endif()
+
     set(PROSCENIA_WIRE_DLLHOST_LIB "" CACHE FILEPATH "Optional path to libwire_dllhost.{dylib,so} for ctest")
     set(PROSCENIA_WIRE_TEST_DLL "" CACHE FILEPATH "Optional path to PE32+ test DLL for wire_dllhost ctest")
     if(PROSCENIA_WIRE_DLLHOST_LIB AND PROSCENIA_WIRE_TEST_DLL)

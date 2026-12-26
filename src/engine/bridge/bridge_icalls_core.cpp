@@ -1328,6 +1328,10 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 } else if (has_m("get_text", 0u) && has_m("set_text", 1u)) {
                     comp_nat->ui_has_text = true;
                     comp_nat->ui_is_tmp = has_m("get_fontSizeMax", 0u);
+                } else if (has_m("get_raycastTarget", 0u) && has_m("get_canvasRenderer", 0u) &&
+                           has_m("get_mainTexture", 0u)) {
+                    comp_nat->ui_has_graphic = true;
+                    comp_nat->ui_is_raw_image = false;
                 }
                 if (has_m("get_showMaskGraphic", 0u)) {
                     comp_nat->ui_has_mask = true;
@@ -2297,13 +2301,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto tr_get_sibling_index = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto tr_get_sibling_index = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         int32_t idx = 0;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr); nat && nat->parent) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+                nat && nat->parent) {
                 for (size_t i = 0; i < nat->parent->children.size(); ++i) {
                     if (nat->parent->children[i] == nat) {
                         idx = static_cast<int32_t>(i);
@@ -2318,6 +2323,30 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto tr_get_root_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        if (!self || !h || argc < 1 || !h->vtable->resolve_handle || !out_res) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* cur = self->find_native(extract_native_ptr(h, argv[0]));
+        int guard = 0;
+        while (cur && cur->parent && guard++ < 256) {
+            cur = cur->parent;
+        }
+        if (cur && cur->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, cur->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto tr_get_root = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                           const proscenia_value_t* argv, proscenia_value_t* out_res,
                           proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -2326,14 +2355,15 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr = nullptr;
         }
-        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR) return PROSCENIA_SCRIPT_OK;
-        const auto* cur = self->find_native(argv[0].as.ptr);
+        if (!self || !h || argc < 1 || !h->vtable->get_gc_handle_intptr || !out_res) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* cur = self->find_native(extract_native_ptr(h, argv[0]));
         int guard = 0;
         while (cur && cur->parent && guard++ < 256) {
             cur = cur->parent;
         }
-        if (cur && cur->gc_handle != PROSCENIA_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr &&
-            out_res) {
+        if (cur && cur->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
             void* ptr = nullptr;
             if (h->vtable->get_gc_handle_intptr(h, cur->gc_handle, &ptr) == PROSCENIA_SCRIPT_OK) {
                 out_res->as.ptr = ptr;
@@ -3852,26 +3882,25 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto go_set_layer = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto go_set_layer = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                            const proscenia_value_t* argv, proscenia_value_t*,
                            proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (auto* n = self->find_native_mut(argv[0].as.ptr)) {
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 n->layer = static_cast<uint32_t>(argv[1].as.i32);
             }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto go_get_layer = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto go_get_layer = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                            const proscenia_value_t* argv, proscenia_value_t* out_res,
                            proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
-            const auto* n = (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR)
-                                ? self->find_native(argv[0].as.ptr)
-                                : nullptr;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
             out_res->as.i32 = n ? static_cast<int32_t>(n->layer) : 0;
         }
         return PROSCENIA_SCRIPT_OK;
@@ -5464,13 +5493,13 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto motion_is_looping = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto motion_is_looping = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         bool loop = true;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 if (auto it = self->anim_clips_.find(nat); it != self->anim_clips_.end()) {
                     loop = it->second.looping;
                 }
@@ -5626,7 +5655,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.GameObject::get_activeSelf_Injected", go_get_active},
         {"UnityEngine.GameObject::get_activeInHierarchy", go_get_active},
         {"UnityEngine.GameObject::get_activeInHierarchy_Injected", go_get_active},
+        {"UnityEngine.GameObject::set_layer", go_set_layer},
         {"UnityEngine.GameObject::set_layer_Injected", go_set_layer},
+        {"UnityEngine.GameObject::get_layer", go_get_layer},
         {"UnityEngine.GameObject::get_layer_Injected", go_get_layer},
         {"UnityEngine.GameObject::set_tag", go_set_tag},
         {"UnityEngine.GameObject::set_tag_Injected", go_set_tag},
@@ -5751,6 +5782,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Transform::DetachChildren_Injected", tr_detach_children},
         {"UnityEngine.Transform::FindRelativeTransformWithPath", tr_find_relative_obj},
         {"UnityEngine.Transform::FindRelativeTransformWithPath_Injected", tr_find_relative_inj},
+        {"UnityEngine.Transform::GetSiblingIndex", tr_get_sibling_index},
         {"UnityEngine.Transform::GetSiblingIndex_Injected", tr_get_sibling_index},
         {"UnityEngine.Transform::SetSiblingIndex", tr_set_sibling_index},
         {"UnityEngine.Transform::SetSiblingIndex_Injected", tr_set_sibling_index},
@@ -5758,6 +5790,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Transform::SetAsFirstSibling_Injected", tr_set_as_first_sibling},
         {"UnityEngine.Transform::SetAsLastSibling", tr_set_as_last_sibling},
         {"UnityEngine.Transform::SetAsLastSibling_Injected", tr_set_as_last_sibling},
+        {"UnityEngine.Transform::get_root", tr_get_root_obj},
         {"UnityEngine.Transform::get_root_Injected", tr_get_root},
         {"UnityEngine.Transform::set_localPosition", tr_set_local_pos},
         {"UnityEngine.Transform::set_localPosition_Injected", tr_set_local_pos},

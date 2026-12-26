@@ -614,4 +614,55 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
     return ops;
 }
 
+int PlatformMediaAdapter::decode_image_rgba8(const uint8_t* raw_data, size_t raw_len,
+                                             uint8_t* out_buf, int32_t out_len, int32_t stride,
+                                             int32_t* out_w, int32_t* out_h) {
+    if (!raw_data || raw_len == 0u) return 0;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(raw_data)
+                                            length:raw_len
+                                      freeWhenDone:NO];
+        NSImage* img = [[NSImage alloc] initWithData:data];
+        if (!img) return 0;
+        CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
+        if (!cg) return 0;
+        const size_t w = CGImageGetWidth(cg);
+        const size_t h = CGImageGetHeight(cg);
+        if (w == 0u || h == 0u || w > 8192u || h > 8192u) return 0;
+        if (out_w) *out_w = static_cast<int32_t>(w);
+        if (out_h) *out_h = static_cast<int32_t>(h);
+        if (!out_buf) return 1;
+        const int64_t row_bytes = static_cast<int64_t>(w) * 4;
+        const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
+        if (abs_stride < row_bytes || out_len <= 0) return 0;
+        std::vector<uint8_t> tmp(w * h * 4u, 0u);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            tmp.data(), w, h, 8, w * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return 0;
+        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)),
+                           cg);
+        CGContextRelease(ctx);
+        for (size_t i = 0; i < tmp.size(); i += 4u) {
+            const uint32_t a = tmp[i + 3u];
+            if (a > 0u && a < 255u) {
+                tmp[i + 0u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 0u] * 255u + a / 2u) / a));
+                tmp[i + 1u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 1u] * 255u + a / 2u) / a));
+                tmp[i + 2u] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255u, (tmp[i + 2u] * 255u + a / 2u) / a));
+            }
+        }
+        for (size_t y = 0; y < h; ++y) {
+            uint8_t* dst = out_buf + static_cast<int64_t>(y) * stride;
+            std::memcpy(dst, tmp.data() + y * static_cast<size_t>(row_bytes),
+                        static_cast<size_t>(row_bytes));
+        }
+        return 1;
+    }
+}
+
 } // namespace proscenia

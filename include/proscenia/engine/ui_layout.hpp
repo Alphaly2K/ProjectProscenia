@@ -76,7 +76,8 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
                              const Rect& dest_rect, const Rect& sprite_rect,
                              const Vec4& sprite_border, uint32_t texture_width,
                              uint32_t texture_height, float scale_factor,
-                             const Color& tint, float group_alpha, float rotation_rad = 0.0f);
+                             const Color& tint, float group_alpha, float rotation_rad = 0.0f,
+                             bool flip_x = false, bool flip_y = false);
 
 // Solves a Unity-style RectTransform against its parent pixel rectangle.
 // Output uses top-left origin suitable for RenderBackend::draw_quad (y increases downward).

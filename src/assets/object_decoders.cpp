@@ -124,6 +124,50 @@ bool version_at_least(const UnityVersion& v, uint32_t major, uint32_t minor = 0,
     return v.patch >= patch;
 }
 
+// Skips the version-dependent Renderer base class uint8 flags (after m_GameObject + m_Enabled),
+// aligns to 4 bytes, and skips m_RenderingLayerMask (2018.1+) and m_RendererPriority (2018.3+).
+// Version tiers (derived from public Unity Renderer serialization layout and verified black-box
+// on 2018.2.19f1 and 6000.0.48f1 fixtures):
+//   < 2018.1       : 7 u8 flags, 0B mask/priority
+//   2018.1..2018.2 : 6 u8 flags, 4B (m_RenderingLayerMask)
+//   2018.3..2019.2 : 6 u8 flags, 8B (m_RenderingLayerMask + m_RendererPriority)
+//   2019.3..2019.4 : 7 u8 flags, 8B
+//   2020.1..2021.1 : 8 u8 flags, 8B
+//   2021.2..2022.x : 9 u8 flags, 8B
+//   2023.x         : 11 u8 flags, 8B
+//   >= 6000.0      : 12 u8 flags, 8B
+bool skip_renderer_flags_and_mask(BinaryReader& r, const UnityVersion& version) {
+    size_t u8_flags = 9u;
+    size_t mask_and_priority_bytes = 0u;
+    if (version.major >= 6000u) {
+        u8_flags = 12u;
+        mask_and_priority_bytes = 8u;
+    } else if (version.major >= 2023u) {
+        u8_flags = 11u;
+        mask_and_priority_bytes = 8u;
+    } else if (version_at_least(version, 2021u, 2u)) {
+        u8_flags = 9u;
+        mask_and_priority_bytes = 8u;
+    } else if (version_at_least(version, 2020u, 1u)) {
+        u8_flags = 8u;
+        mask_and_priority_bytes = 8u;
+    } else if (version_at_least(version, 2019u, 3u)) {
+        u8_flags = 7u;
+        mask_and_priority_bytes = 8u;
+    } else if (version_at_least(version, 2018u, 3u)) {
+        u8_flags = 6u;
+        mask_and_priority_bytes = 8u;
+    } else if (version_at_least(version, 2018u, 1u)) {
+        u8_flags = 6u;
+        mask_and_priority_bytes = 4u;
+    } else {
+        u8_flags = 7u;
+        mask_and_priority_bytes = 0u;
+    }
+    return static_cast<bool>(r.skip(u8_flags)) && static_cast<bool>(r.align(4u)) &&
+           static_cast<bool>(r.skip(mask_and_priority_bytes));
+}
+
 } // namespace
 
 Result<GameObjectAsset> decode_game_object(std::span<const uint8_t> payload, bool big_endian) {
@@ -524,30 +568,9 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
                                                  "Truncated SpriteRenderer header");
     }
-    // Count trailing uint8 flags in Renderer base class before 4-byte alignment, followed by
-    // m_RenderingLayerMask (u32, added in 2018.1) and m_RendererPriority (i32, added in 2018.3).
-    // Verified black-box on 2018.2.19f1 level0 (188B, 6 u8 + align + 4B mask) and
-    // 6000.0.48f1 SpriteRenderer bundles (200B, 12 u8 + align + 4B mask + 4B priority).
-    if (version.major == 2018 && version.minor <= 2) {
-        if (!r.skip(6u) || !r.align(4u) || !r.skip(4u)) {
-            return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
-                                                     "Truncated SpriteRenderer flags/mask");
-        }
-    } else {
-        size_t u8_flags = 9u; // 2018.3-2022: cast..rayTraceProcedural
-        if (version.major >= 6000) {
-            u8_flags = 12u; // +accelStructOverride, accelStructFlags, smallMeshCulling
-        } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
-            u8_flags = 11u;
-        } else if (version.major < 2018) {
-            u8_flags = 7u;
-        }
-        const size_t mask_and_priority_bytes =
-            version_at_least(version, 2018, 3) ? 8u : 0u;
-        if (!r.skip(u8_flags) || !r.align(4u) || !r.skip(mask_and_priority_bytes)) {
-            return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
-                                                     "Truncated SpriteRenderer flags");
-        }
+    if (!skip_renderer_flags_and_mask(r, version)) {
+        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteRenderer flags/mask");
     }
     // m_LightmapIndex(2) + m_LightmapIndexDynamic(2) + 2*Vec4(32).
     if (!r.skip(36u)) {
@@ -636,26 +659,9 @@ Result<SpriteMaskAsset> decode_sprite_mask(std::span<const uint8_t> payload,
         return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
                                              "Truncated SpriteMask header");
     }
-    if (version.major == 2018 && version.minor <= 2) {
-        if (!r.skip(6u) || !r.align(4u) || !r.skip(4u)) {
-            return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
-                                                 "Truncated SpriteMask flags/mask");
-        }
-    } else {
-        size_t u8_flags = 9u;
-        if (version.major >= 6000) {
-            u8_flags = 12u;
-        } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
-            u8_flags = 11u;
-        } else if (version.major < 2018) {
-            u8_flags = 7u;
-        }
-        const size_t mask_and_priority_bytes =
-            version_at_least(version, 2018, 3) ? 8u : 0u;
-        if (!r.skip(u8_flags) || !r.align(4u) || !r.skip(mask_and_priority_bytes)) {
-            return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
-                                                 "Truncated SpriteMask flags");
-        }
+    if (!skip_renderer_flags_and_mask(r, version)) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask flags/mask");
     }
     // m_LightmapIndex(2) + m_LightmapIndexDynamic(2) + 2*Vec4(32).
     if (!r.skip(36u)) {

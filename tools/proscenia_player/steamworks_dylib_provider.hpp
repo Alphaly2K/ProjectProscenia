@@ -29,16 +29,17 @@ public:
     }
 
 private:
-    using InitFn = int (*)(void);
-    using IsRunningFn = int (*)(void);
-    using RestartFn = int (*)(uint32_t);
+    using InitFn = uint8_t (*)(void);
+    using InitFlatFn = int32_t (*)(char*);
+    using IsRunningFn = uint8_t (*)(void);
+    using RestartFn = uint8_t (*)(uint32_t);
     using ShutdownFn = void (*)(void);
     using RunCallbacksFn = void (*)(void);
     using GetHandleFn = int32_t (*)(void);
     using CreateInterfaceFn = void* (*)(const char*);
     using ClientGet4Fn = void* (*)(void*, int32_t, int32_t, const char*);
     using ClientGet3Fn = void* (*)(void*, int32_t, const char*);
-    using ReqStatsFn = int (*)(void*);
+    using ReqStatsFn = uint8_t (*)(void*);
 
     static int32_t cb_init(void* ctx);
     static int32_t cb_is_running(void* ctx);
@@ -57,6 +58,8 @@ private:
 
     void* dylib_ = nullptr;
     InitFn fn_init_ = nullptr;
+    InitFlatFn fn_init_flat_ = nullptr;
+    InitFn fn_init_safe_ = nullptr;
     IsRunningFn fn_is_running_ = nullptr;
     RestartFn fn_restart_ = nullptr;
     ShutdownFn fn_shutdown_ = nullptr;
@@ -64,8 +67,14 @@ private:
     GetHandleFn fn_get_pipe_ = nullptr;
     GetHandleFn fn_get_user_ = nullptr;
     CreateInterfaceFn fn_create_iface_ = nullptr;
+    ClientGet4Fn fn_generic_iface_ = nullptr;
     ClientGet3Fn fn_client_utils_ = nullptr;
     ReqStatsFn fn_req_stats_ = nullptr;
+    bool sdk_modern_init_ = false;
+    bool sdk_modern_client_vtable_ = false;
+    bool sdk_stats_auto_synced_ = false;
+    bool initialized_ = false;
+    bool trace_calls_ = false;
     std::unordered_map<std::string, ClientGet4Fn> client_getters_;
     proscenia_steamworks_provider_t provider_{};
 };

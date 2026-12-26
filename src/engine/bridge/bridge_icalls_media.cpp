@@ -36,37 +36,63 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         (void)self->attach_native(h, argv[0].as.obj, 74, {});
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_create = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
-                                proscenia_value_t* out_res,
+    auto anim_curve_create = [](void*, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* c = new NativeAnimCurve();
+        if (argc >= 1) {
+            if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                const auto* span = static_cast<const ManagedSpanWrapper*>(argv[0].as.ptr);
+                if (span->begin && span->length > 0 && span->length <= 100000) {
+                    c->keys.resize(static_cast<size_t>(span->length));
+                    std::memcpy(c->keys.data(), span->begin,
+                                static_cast<size_t>(span->length) * sizeof(NativeAnimCurve::Key));
+                }
+            } else if (argv[0].kind == PROSCENIA_VAL_OBJECT &&
+                       argv[0].as.obj != PROSCENIA_VM_HANDLE_NULL && h && h->vtable &&
+                       h->vtable->get_array_data) {
+                const void* raw = nullptr;
+                size_t len = 0, esz = 0;
+                if (h->vtable->get_array_data(h, argv[0].as.obj, &raw, &len, &esz) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    raw && len > 0 && len <= 100000u && esz == sizeof(NativeAnimCurve::Key)) {
+                    c->keys.resize(len);
+                    std::memcpy(c->keys.data(), raw, len * sizeof(NativeAnimCurve::Key));
+                }
+            }
+        }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_PTR;
-            out_res->as.ptr = new NativeAnimCurve();
+            out_res->as.ptr = c;
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_destroy = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_destroy = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                  const proscenia_value_t* argv, proscenia_value_t*,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            delete static_cast<NativeAnimCurve*>(argv[0].as.ptr);
+        if (argc >= 1) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                delete static_cast<NativeAnimCurve*>(p);
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_add_key_fv = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_add_key_fv = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         int32_t idx = -1;
-        if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
-            NativeAnimCurve::Key k{};
-            k.time = argv[1].as.f32;
-            k.value = argv[2].as.f32;
-            auto it = std::lower_bound(
-                c->keys.begin(), c->keys.end(), k.time,
-                [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
-            idx = static_cast<int32_t>(it - c->keys.begin());
-            c->keys.insert(it, k);
+        if (argc >= 3) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                auto* c = static_cast<NativeAnimCurve*>(p);
+                NativeAnimCurve::Key k{};
+                k.time = argv[1].as.f32;
+                k.value = argv[2].as.f32;
+                auto it = std::lower_bound(
+                    c->keys.begin(), c->keys.end(), k.time,
+                    [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
+                idx = static_cast<int32_t>(it - c->keys.begin());
+                c->keys.insert(it, k);
+            }
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
@@ -74,20 +100,21 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_add_key_kf = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_add_key_kf = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         int32_t idx = -1;
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
-            NativeAnimCurve::Key k{};
-            std::memcpy(&k, argv[1].as.ptr, sizeof(NativeAnimCurve::Key));
-            auto it = std::lower_bound(
-                c->keys.begin(), c->keys.end(), k.time,
-                [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
-            idx = static_cast<int32_t>(it - c->keys.begin());
-            c->keys.insert(it, k);
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                auto* c = static_cast<NativeAnimCurve*>(p);
+                NativeAnimCurve::Key k{};
+                std::memcpy(&k, argv[1].as.ptr, sizeof(NativeAnimCurve::Key));
+                auto it = std::lower_bound(
+                    c->keys.begin(), c->keys.end(), k.time,
+                    [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
+                idx = static_cast<int32_t>(it - c->keys.begin());
+                c->keys.insert(it, k);
+            }
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
@@ -95,12 +122,14 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_len = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_len = [](void*, proscenia_script_host_t* h, uint32_t argc,
                              const proscenia_value_t* argv, proscenia_value_t* out_res,
                              proscenia_error_buf_t*) -> proscenia_script_status_t {
         int32_t len = 0;
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            len = static_cast<int32_t>(static_cast<NativeAnimCurve*>(argv[0].as.ptr)->keys.size());
+        if (argc >= 1) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                len = static_cast<int32_t>(static_cast<NativeAnimCurve*>(p)->keys.size());
+            }
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
@@ -108,38 +137,40 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_get_key = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_get_key = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                  const proscenia_value_t* argv, proscenia_value_t*,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-            argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
-            const auto* c = static_cast<const NativeAnimCurve*>(argv[0].as.ptr);
-            const int32_t idx = argv[1].as.i32;
-            if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
-                std::memcpy(argv[2].as.ptr, &c->keys[static_cast<size_t>(idx)],
-                            sizeof(NativeAnimCurve::Key));
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                const auto* c = static_cast<const NativeAnimCurve*>(p);
+                const int32_t idx = argv[1].as.i32;
+                if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
+                    std::memcpy(argv[2].as.ptr, &c->keys[static_cast<size_t>(idx)],
+                                sizeof(NativeAnimCurve::Key));
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_move_key = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_move_key = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
         int32_t new_idx = -1;
-        if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-            argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
-            const int32_t idx = argv[1].as.i32;
-            if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
-                c->keys.erase(c->keys.begin() + idx);
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                auto* c = static_cast<NativeAnimCurve*>(p);
+                const int32_t idx = argv[1].as.i32;
+                if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
+                    c->keys.erase(c->keys.begin() + idx);
+                }
+                NativeAnimCurve::Key k{};
+                std::memcpy(&k, argv[2].as.ptr, sizeof(NativeAnimCurve::Key));
+                auto it = std::lower_bound(
+                    c->keys.begin(), c->keys.end(), k.time,
+                    [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
+                new_idx = static_cast<int32_t>(it - c->keys.begin());
+                c->keys.insert(it, k);
             }
-            NativeAnimCurve::Key k{};
-            std::memcpy(&k, argv[2].as.ptr, sizeof(NativeAnimCurve::Key));
-            auto it = std::lower_bound(
-                c->keys.begin(), c->keys.end(), k.time,
-                [](const NativeAnimCurve::Key& a, float t) { return a.time < t; });
-            new_idx = static_cast<int32_t>(it - c->keys.begin());
-            c->keys.insert(it, k);
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
@@ -147,100 +178,150 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_remove_key = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_remove_key = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t*,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
-            const int32_t idx = argv[1].as.i32;
-            if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
-                c->keys.erase(c->keys.begin() + idx);
+        if (argc >= 2) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                auto* c = static_cast<NativeAnimCurve*>(p);
+                const int32_t idx = argv[1].as.i32;
+                if (idx >= 0 && static_cast<size_t>(idx) < c->keys.size()) {
+                    c->keys.erase(c->keys.begin() + idx);
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_clear_keys = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_clear_keys = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t*,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            static_cast<NativeAnimCurve*>(argv[0].as.ptr)->keys.clear();
+        if (argc >= 1) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                static_cast<NativeAnimCurve*>(p)->keys.clear();
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_get_keys = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_get_keys = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                   const proscenia_value_t* argv, proscenia_value_t*,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
-            auto* wrap = static_cast<BlittableArrayWrapper*>(argv[1].as.ptr);
-            wrap->data = c->keys.empty() ? nullptr : c->keys.data();
-            wrap->size = static_cast<int32_t>(c->keys.size());
-            wrap->update_flags = c->keys.empty() ? 0 : 1; // SizeChanged -> allocate and copy managed Keyframe[]
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                auto* c = static_cast<NativeAnimCurve*>(p);
+                auto* wrap = static_cast<BlittableArrayWrapper*>(argv[1].as.ptr);
+                wrap->data = c->keys.empty() ? nullptr : c->keys.data();
+                wrap->size = static_cast<int32_t>(c->keys.size());
+                wrap->update_flags = c->keys.empty() ? 0 : 1; // SizeChanged -> allocate and copy managed Keyframe[]
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_set_keys_span = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_get_keys_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->create_object_array ||
+            !h->vtable->write_array_data) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* c = static_cast<const NativeAnimCurve*>(uwr_extract_ptr(h, argv[0]));
+        const auto cls_kf =
+            self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Keyframe");
+        if (cls_kf == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+        const size_t n = c ? c->keys.size() : 0u;
+        proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+        if (h->vtable->create_object_array(h, cls_kf, nullptr, n, &arr, out_err) ==
+                PROSCENIA_SCRIPT_OK &&
+            arr != PROSCENIA_VM_HANDLE_NULL) {
+            if (n > 0u) {
+                (void)h->vtable->write_array_data(h, arr, 0u, c->keys.data(),
+                                                  n * sizeof(NativeAnimCurve::Key));
+            }
+            if (out_res) out_res->as.obj = arr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto anim_curve_set_keys_span = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                        const proscenia_value_t* argv, proscenia_value_t*,
                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-            argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            auto* c = static_cast<NativeAnimCurve*>(argv[0].as.ptr);
+        if (argc < 2) return PROSCENIA_SCRIPT_OK;
+        void* p = uwr_extract_ptr(h, argv[0]);
+        if (!p) return PROSCENIA_SCRIPT_OK;
+        auto* c = static_cast<NativeAnimCurve*>(p);
+        c->keys.clear();
+        if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
-            c->keys.clear();
             if (span->begin && span->length > 0 && span->length <= 100000) {
                 c->keys.resize(static_cast<size_t>(span->length));
                 std::memcpy(c->keys.data(), span->begin,
                             static_cast<size_t>(span->length) * sizeof(NativeAnimCurve::Key));
             }
+        } else if (argv[1].kind == PROSCENIA_VAL_OBJECT &&
+                   argv[1].as.obj != PROSCENIA_VM_HANDLE_NULL && h && h->vtable &&
+                   h->vtable->get_array_data) {
+            const void* raw = nullptr;
+            size_t len = 0, esz = 0;
+            if (h->vtable->get_array_data(h, argv[1].as.obj, &raw, &len, &esz) ==
+                    PROSCENIA_SCRIPT_OK &&
+                raw && len > 0 && len <= 100000u && esz == sizeof(NativeAnimCurve::Key)) {
+                c->keys.resize(len);
+                std::memcpy(c->keys.data(), raw, len * sizeof(NativeAnimCurve::Key));
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_get_pre_wrap = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_get_pre_wrap = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                       const proscenia_value_t* argv, proscenia_value_t* out_res,
                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        void* p = (argc >= 1) ? uwr_extract_ptr(h, argv[0]) : nullptr;
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
-            out_res->as.i32 = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
-                                  ? static_cast<const NativeAnimCurve*>(argv[0].as.ptr)->pre_wrap
-                                  : 0;
+            out_res->as.i32 = p ? static_cast<const NativeAnimCurve*>(p)->pre_wrap : 0;
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_set_pre_wrap = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_set_pre_wrap = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                       const proscenia_value_t* argv, proscenia_value_t*,
                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            static_cast<NativeAnimCurve*>(argv[0].as.ptr)->pre_wrap = argv[1].as.i32;
+        if (argc >= 2) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                static_cast<NativeAnimCurve*>(p)->pre_wrap = argv[1].as.i32;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_get_post_wrap = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_get_post_wrap = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        void* p = (argc >= 1) ? uwr_extract_ptr(h, argv[0]) : nullptr;
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_I32;
-            out_res->as.i32 = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
-                                  ? static_cast<const NativeAnimCurve*>(argv[0].as.ptr)->post_wrap
-                                  : 0;
+            out_res->as.i32 = p ? static_cast<const NativeAnimCurve*>(p)->post_wrap : 0;
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_set_post_wrap = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_set_post_wrap = [](void*, proscenia_script_host_t* h, uint32_t argc,
                                        const proscenia_value_t* argv, proscenia_value_t*,
                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            static_cast<NativeAnimCurve*>(argv[0].as.ptr)->post_wrap = argv[1].as.i32;
+        if (argc >= 2) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                static_cast<NativeAnimCurve*>(p)->post_wrap = argv[1].as.i32;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_curve_eval = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto anim_curve_eval = [](void*, proscenia_script_host_t* h, uint32_t argc,
                               const proscenia_value_t* argv, proscenia_value_t* out_res,
                               proscenia_error_buf_t*) -> proscenia_script_status_t {
         float val = (argc >= 2) ? argv[1].as.f32 : 0.0f;
-        if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            val = eval_anim_curve(*static_cast<const NativeAnimCurve*>(argv[0].as.ptr),
-                                  argv[1].as.f32);
+        if (argc >= 2) {
+            if (void* p = uwr_extract_ptr(h, argv[0])) {
+                val = eval_anim_curve(*static_cast<const NativeAnimCurve*>(p), argv[1].as.f32);
+            }
         }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_F32;
@@ -525,10 +606,10 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr = nullptr;
         }
-        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr) {
+        if (!self || !h || argc < 1) {
             return PROSCENIA_SCRIPT_OK;
         }
-        const auto* src = self->find_native(argv[0].as.ptr);
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
         if (src && src->bound_clip && src->bound_clip->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
             h->vtable->get_gc_handle_intptr && out_res) {
             void* gc_ptr = nullptr;
@@ -878,6 +959,30 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto anim_get_controller_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->resolve_handle || !out_res) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+        auto it = nat ? self->animators_.find(nat) : self->animators_.end();
+        if (it == self->animators_.end() || !it->second.controller ||
+            it->second.controller->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (h->vtable->resolve_handle(h, it->second.controller->gc_handle, &obj) ==
+            PROSCENIA_SCRIPT_OK) {
+            out_res->as.obj = obj;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto anim_get_controller = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -886,11 +991,10 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             out_res->as.ptr = nullptr;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
-            !h->vtable->get_gc_handle_intptr || !out_res) {
+        if (!self || !h || argc < 1 || !h->vtable->get_gc_handle_intptr || !out_res) {
             return PROSCENIA_SCRIPT_OK;
         }
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
         auto it = nat ? self->animators_.find(nat) : self->animators_.end();
         if (it == self->animators_.end() || !it->second.controller ||
             it->second.controller->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
@@ -957,13 +1061,13 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_get_layer_count = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto anim_get_layer_count = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         int32_t lc = 1;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
                     lc = std::max<int32_t>(1, static_cast<int32_t>(it->second.layer_weights.size()));
                 }
@@ -975,13 +1079,13 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_get_layer_weight = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto anim_get_layer_weight = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         float w = 1.0f;
-        if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 2) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
                     const int32_t li = argv[1].as.i32;
                     if (li >= 0 && static_cast<size_t>(li) < it->second.layer_weights.size()) {
@@ -1057,35 +1161,31 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             }
             std::memcpy(out_ptr, &raw, sizeof(raw));
         }
-        static proscenia_script_status_t get_state_info(void* ud, proscenia_script_host_t*,
+        static proscenia_script_status_t get_state_info(void* ud, proscenia_script_host_t* h,
                                                         uint32_t argc,
                                                         const proscenia_value_t* argv,
                                                         proscenia_value_t*,
                                                         proscenia_error_buf_t*) {
-            // Animator.GetAnimatorStateInfo_Injected(IntPtr self, int layerIndex, int index, out AnimatorStateInfo info)
+            // Animator.GetAnimatorStateInfo[_Injected](self, int layerIndex, int index, out AnimatorStateInfo info)
             if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
                 auto* self = static_cast<UnityObjectBridge*>(ud);
                 const NativeAssetObject* nat =
-                    (self && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
-                        ? self->find_native(argv[0].as.ptr)
-                        : nullptr;
+                    self ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
                 const int32_t layer = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
                 fill(self, nat, layer, argv[3].as.ptr);
             }
             return PROSCENIA_SCRIPT_OK;
         }
-        static proscenia_script_status_t get_state_info_ret(void* ud, proscenia_script_host_t*,
+        static proscenia_script_status_t get_state_info_ret(void* ud, proscenia_script_host_t* h,
                                                             uint32_t argc,
                                                             const proscenia_value_t* argv,
                                                             proscenia_value_t*,
                                                             proscenia_error_buf_t*) {
-            // Fallback for 3-arg GetCurrentAnimatorStateInfo_Injected(self, layerIndex, out info).
+            // Fallback for 3-arg GetCurrentAnimatorStateInfo[_Injected](self, layerIndex, out info).
             if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
                 auto* self = static_cast<UnityObjectBridge*>(ud);
                 const NativeAssetObject* nat =
-                    (self && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr)
-                        ? self->find_native(argv[0].as.ptr)
-                        : nullptr;
+                    self ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
                 const int32_t layer = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
                 fill(self, nat, layer, argv[2].as.ptr);
             }
@@ -1538,20 +1638,18 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
         const NativeAssetObject* clip_nat = nullptr;
-        if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
-                if (auto it = self->animators_.find(nat);
-                    it != self->animators_.end() && it->second.controller) {
-                    if (auto cit = self->anim_controllers_.find(it->second.controller);
-                        cit != self->anim_controllers_.end() && !cit->second.clips.empty()) {
-                        const size_t idx =
-                            (it->second.cur_state_index >= 0 &&
-                             static_cast<size_t>(it->second.cur_state_index) <
-                                 cit->second.clips.size())
-                                ? static_cast<size_t>(it->second.cur_state_index)
-                                : 0u;
-                        clip_nat = cit->second.clips[idx];
-                    }
+        if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+            if (auto it = self->animators_.find(nat);
+                it != self->animators_.end() && it->second.controller) {
+                if (auto cit = self->anim_controllers_.find(it->second.controller);
+                    cit != self->anim_controllers_.end() && !cit->second.clips.empty()) {
+                    const size_t idx =
+                        (it->second.cur_state_index >= 0 &&
+                         static_cast<size_t>(it->second.cur_state_index) <
+                             cit->second.clips.size())
+                            ? static_cast<size_t>(it->second.cur_state_index)
+                            : 0u;
+                    clip_nat = cit->second.clips[idx];
                 }
             }
         }
@@ -1593,6 +1691,27 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto anim_clip_info_resolve_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !h->vtable->resolve_handle || !out_res) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const int32_t iid = argv[0].as.i32;
+        if (const auto* nat = self->find_by_instance_id(iid);
+            nat && nat->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, nat->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto anim_clip_info_resolve = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -1614,13 +1733,13 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto anim_clip_get_length = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto anim_clip_get_length = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         float len = 0.0f;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 if (auto it = self->anim_clips_.find(nat); it != self->anim_clips_.end()) {
                     if (it->second.stop_time > it->second.start_time) {
                         len = it->second.stop_time - it->second.start_time;
@@ -1642,12 +1761,12 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
-            !h->vtable->create_object || !h->vtable->create_object_array ||
+        if (!self || !h || argc < 1 || !h->vtable->create_object ||
+            !h->vtable->create_object_array ||
             self->cls_animation_event_ == PROSCENIA_VM_HANDLE_NULL) {
             return PROSCENIA_SCRIPT_OK;
         }
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
         auto it = nat ? self->anim_clips_.find(nat) : self->anim_clips_.end();
         std::vector<proscenia_vm_object_t> items;
         std::vector<proscenia_vm_gc_handle_t> pins;
@@ -1826,6 +1945,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.Video.VideoPlayer::EnableAudioTrack_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::IsAudioTrackEnabled", rt_false},
         {"UnityEngine.Video.VideoPlayer::IsAudioTrackEnabled_Injected", rt_false},
+        {"UnityEngine.AudioSource::set_playOnAwake", tr_noop},
         {"UnityEngine.AudioSource::set_playOnAwake_Injected", tr_noop},
         {"UnityEngine.AudioSource::set_loop", audio_set_loop},
         {"UnityEngine.AudioSource::set_loop_Injected", audio_set_loop},
@@ -1837,6 +1957,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::get_volume_Injected", audio_get_volume},
         {"UnityEngine.AudioSource::set_pitch", audio_set_pitch},
         {"UnityEngine.AudioSource::set_pitch_Injected", audio_set_pitch},
+        {"UnityEngine.AudioSource::get_pitch", audio_get_pitch},
         {"UnityEngine.AudioSource::SetPitch_Injected", audio_set_pitch},
         {"UnityEngine.AudioSource::GetPitch_Injected", audio_get_pitch},
         {"UnityEngine.AudioSource::set_time", audio_set_time},
@@ -1845,8 +1966,11 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::get_time_Injected", audio_get_time},
         {"UnityEngine.AudioSource::set_panStereo", tr_noop},
         {"UnityEngine.AudioSource::get_panStereo", shader_zero_f32},
+        {"UnityEngine.AudioSource::set_spatialBlend", tr_noop},
         {"UnityEngine.AudioSource::set_spatialBlend_Injected", tr_noop},
+        {"UnityEngine.AudioSource::set_outputAudioMixerGroup", tr_noop},
         {"UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected", tr_noop},
+        {"UnityEngine.AudioSource::get_outputAudioMixerGroup", null_obj},
         {"UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected", null_ptr},
         {"UnityEngine.AudioSettings::get_dspTime", zero_f64},
         {"UnityEngine.AudioListener::get_volume", one_f32},
@@ -1864,8 +1988,11 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::set_mute_Injected", audio_set_mute},
         {"UnityEngine.AudioSource::get_mute", audio_get_mute},
         {"UnityEngine.AudioSource::get_mute_Injected", audio_get_mute},
+        {"UnityEngine.AudioSource::set_bypassEffects", tr_noop},
         {"UnityEngine.AudioSource::set_bypassEffects_Injected", tr_noop},
+        {"UnityEngine.AudioSource::set_bypassListenerEffects", tr_noop},
         {"UnityEngine.AudioSource::set_bypassListenerEffects_Injected", tr_noop},
+        {"UnityEngine.AudioSource::set_bypassReverbZones", tr_noop},
         {"UnityEngine.AudioSource::set_bypassReverbZones_Injected", tr_noop},
         {"UnityEngine.AudioSource::Stop", audio_stop},
         {"UnityEngine.AudioSource::Stop_Injected", audio_stop},
@@ -1919,29 +2046,45 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioClip::get_loadType_Injected", zero_i32},
         {"UnityEngine.AudioClip::get_ambisonic", rt_false},
         {"UnityEngine.AudioClip::get_ambisonic_Injected", rt_false},
+        {"UnityEngine.AnimationCurve::Internal_Create", anim_curve_create},
         {"UnityEngine.AnimationCurve::Internal_Create_Injected", anim_curve_create},
         {"UnityEngine.AnimationCurve::Internal_Destroy", anim_curve_destroy},
+        {"UnityEngine.AnimationCurve::Evaluate", anim_curve_eval},
         {"UnityEngine.AnimationCurve::Evaluate_Injected", anim_curve_eval},
+        {"UnityEngine.AnimationCurve::AddKey", anim_curve_add_key_fv},
         {"UnityEngine.AnimationCurve::AddKey_Injected", anim_curve_add_key_fv},
+        {"UnityEngine.AnimationCurve::AddKey_Internal", anim_curve_add_key_kf},
         {"UnityEngine.AnimationCurve::AddKey_Internal_Injected", anim_curve_add_key_kf},
+        {"UnityEngine.AnimationCurve::get_length", anim_curve_len},
         {"UnityEngine.AnimationCurve::get_length_Injected", anim_curve_len},
+        {"UnityEngine.AnimationCurve::GetKey", anim_curve_get_key},
         {"UnityEngine.AnimationCurve::GetKey_Injected", anim_curve_get_key},
+        {"UnityEngine.AnimationCurve::MoveKey", anim_curve_move_key},
         {"UnityEngine.AnimationCurve::MoveKey_Injected", anim_curve_move_key},
+        {"UnityEngine.AnimationCurve::RemoveKey", anim_curve_remove_key},
         {"UnityEngine.AnimationCurve::RemoveKey_Injected", anim_curve_remove_key},
+        {"UnityEngine.AnimationCurve::ClearKeys", anim_curve_clear_keys},
         {"UnityEngine.AnimationCurve::ClearKeys_Injected", anim_curve_clear_keys},
+        {"UnityEngine.AnimationCurve::get_keys", anim_curve_get_keys_obj},
         {"UnityEngine.AnimationCurve::get_keys_Injected", anim_curve_get_keys},
+        {"UnityEngine.AnimationCurve::set_keys", anim_curve_set_keys_span},
         {"UnityEngine.AnimationCurve::set_keys_Injected", anim_curve_set_keys_span},
         {"UnityEngine.AnimationCurve::SmoothTangents_Injected", tr_noop},
         {"UnityEngine.AnimationCurve::SmoothTangents", tr_noop},
+        {"UnityEngine.AnimationCurve::SetKeys", anim_curve_set_keys_span},
         {"UnityEngine.AnimationCurve::SetKeys_Injected", anim_curve_set_keys_span},
         {"UnityEngine.AnimationCurve::SetKeysWithSpan_Injected", anim_curve_set_keys_span},
+        {"UnityEngine.AnimationCurve::set_postWrapMode", anim_curve_set_post_wrap},
         {"UnityEngine.AnimationCurve::set_postWrapMode_Injected", anim_curve_set_post_wrap},
+        {"UnityEngine.AnimationCurve::set_preWrapMode", anim_curve_set_pre_wrap},
         {"UnityEngine.AnimationCurve::set_preWrapMode_Injected", anim_curve_set_pre_wrap},
+        {"UnityEngine.AnimationCurve::get_postWrapMode", anim_curve_get_post_wrap},
         {"UnityEngine.AnimationCurve::get_postWrapMode_Injected", anim_curve_get_post_wrap},
+        {"UnityEngine.AnimationCurve::get_preWrapMode", anim_curve_get_pre_wrap},
         {"UnityEngine.AnimationCurve::get_preWrapMode_Injected", anim_curve_get_pre_wrap},
         {"UnityEngine.Animator::StringToHash", anim_string_to_hash},
         {"UnityEngine.Animator::StringToHash_Injected", anim_string_to_hash},
-        {"UnityEngine.Animator::get_runtimeAnimatorController", anim_get_controller},
+        {"UnityEngine.Animator::get_runtimeAnimatorController", anim_get_controller_obj},
         {"UnityEngine.Animator::get_runtimeAnimatorController_Injected", anim_get_controller},
         {"UnityEngine.Animator::GetBehaviours", anim_get_behaviours},
         {"UnityEngine.Animator::GetBehaviours_Injected", anim_get_behaviours},
@@ -2019,10 +2162,11 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.Animator::get_speed_Injected", &AnimStateOps::get_speed},
         {"UnityEngine.Animator::Update", &AnimStateOps::update_now},
         {"UnityEngine.Animator::Update_Injected", &AnimStateOps::update_now},
-        {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr", anim_clip_info_resolve},
+        {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr",
+         anim_clip_info_resolve_obj},
         {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr_Injected",
          anim_clip_info_resolve},
-        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer", canvas_null_ptr},
+        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer", null_obj},
         {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected", canvas_null_ptr},
         {"UnityEngine.Audio.AudioMixer::SetFloat", rt_true},
         {"UnityEngine.Audio.AudioMixer::SetFloat_Injected", rt_true},

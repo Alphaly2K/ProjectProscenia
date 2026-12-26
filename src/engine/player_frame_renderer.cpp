@@ -2124,6 +2124,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
         return true;
     };
+    auto is_graphic_raycast_target = [&](const NativeAssetObject& comp) -> bool {
+        if (!host || !host->vtable || !host->vtable->resolve_handle ||
+            !host->vtable->get_field_bytes || comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+            return comp.ui_raycast_target;
+        }
+        proscenia_vm_object_t gobj = PROSCENIA_VM_HANDLE_NULL;
+        uint8_t rt = comp.ui_raycast_target ? 1u : 0u;
+        size_t rsz = 0u;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &gobj) == PROSCENIA_SCRIPT_OK &&
+            gobj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_field_bytes(host, gobj, "m_RaycastTarget", &rt, sizeof(rt), &rsz) ==
+                PROSCENIA_SCRIPT_OK &&
+            rsz == sizeof(rt)) {
+            return rt != 0u;
+        }
+        return comp.ui_raycast_target;
+    };
 
     std::unordered_map<const NativeAssetObject*, Vec2> pref_memo;
     auto measure_preferred = [&](auto&& fn, const NativeAssetObject* go, const Rect& fallback_rect,
@@ -2305,7 +2322,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                        float parent_alpha, bool parent_interactable, bool parent_blocks,
                        const Rect* override_rect, float accum_rot, int depth, bool dump_tree,
                        bool inside_interactive, bool allow_override_canvas, float parent_sx,
-                       float parent_sy) -> void {
+                       float parent_sy, bool parent_flip_x, bool parent_flip_y) -> void {
         if (!go || !go->active_self || depth > 24) return;
         const NativeAssetObject* tr = go->transform;
         if (!tr || tr->class_id != 224) return;
@@ -2325,7 +2342,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             : compute_rect_transform_scaled(tr, parent_rect, parent_sx, parent_sy);
                     deferred_overlays.push_back(DeferredOverlayCanvas{
                         go, parent_rect, ov_rect, comp->canvas_sorting_order, parent_alpha,
-                        parent_interactable, parent_blocks, accum_rot, parent_sx, parent_sy});
+                        parent_interactable, parent_blocks, accum_rot, parent_sx, parent_sy,
+                        parent_flip_x, parent_flip_y});
                     return;
                 }
             }
@@ -2388,7 +2406,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 go_has_button = true;
             }
         }
-        if ((eff_alpha <= 0.01f || go_has_disabled_canvas) && !dump_tree) return;
+        // Per Unity Canvas & CanvasGroup documentation:
+        // - Canvas.enabled == false disables both rendering and GraphicRaycaster hit-testing.
+        // - CanvasGroup.alpha == 0 hides visuals, but elements retain interactability and
+        //   raycast participation while blocksRaycasts == true (e.g. hover-highlighted buttons).
+        if (go_has_disabled_canvas && !dump_tree) return;
+        if (eff_alpha <= 0.01f && !eff_blocks && !dump_tree) return;
 
         Rect rect = override_rect
                         ? *override_rect
@@ -2410,25 +2433,30 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
         float eff_sx = parent_sx;
         float eff_sy = parent_sy;
-        if (depth > 0 && (std::fabs(tr->local_scale.x - 1.0f) > 1e-3f ||
-                          std::fabs(tr->local_scale.y - 1.0f) > 1e-3f)) {
-            const float sx = std::fabs(tr->local_scale.x);
-            const float sy = std::fabs(tr->local_scale.y);
-            const float px = rect.x + rect.width * tr->pivot.x;
-            const float py = rect.y + rect.height * (1.0f - tr->pivot.y);
-            rect.width *= sx;
-            rect.height *= sy;
-            rect.x = px - rect.width * tr->pivot.x;
-            rect.y = py - rect.height * (1.0f - tr->pivot.y);
-            eff_sx *= sx;
-            eff_sy *= sy;
+        bool eff_flip_x = parent_flip_x;
+        bool eff_flip_y = parent_flip_y;
+        if (depth > 0) {
+            const UiTransformScaleResult scaled = apply_ui_rect_local_scale(
+                rect, parent_rect, tr->pivot, tr->local_scale, parent_flip_x, parent_flip_y);
+            rect = scaled.rect;
+            eff_flip_x = scaled.flip_x;
+            eff_flip_y = scaled.flip_y;
+            if (std::fabs(tr->local_scale.x - 1.0f) > 1e-3f ||
+                std::fabs(tr->local_scale.y - 1.0f) > 1e-3f) {
+                eff_sx *= std::fabs(tr->local_scale.x);
+                eff_sy *= std::fabs(tr->local_scale.y);
+            }
         }
         // When an ancestor RectTransform is rotated (e.g. tilted Smartphone pause menu), rotate
         // this child's position around its parent's pivot so corner buttons (e.g. top-right X)
         // stay anchored to the rotated bezel.
         if (depth > 0 && std::fabs(accum_rot) > 1e-4f && tr->parent && tr->parent->class_id == 224) {
-            const float ppx = parent_rect.x + parent_rect.width * tr->parent->pivot.x;
-            const float ppy = parent_rect.y + parent_rect.height * (1.0f - tr->parent->pivot.y);
+            const float ppiv_x =
+                parent_flip_x ? (1.0f - tr->parent->pivot.x) : tr->parent->pivot.x;
+            const float ppiv_y =
+                parent_flip_y ? tr->parent->pivot.y : (1.0f - tr->parent->pivot.y);
+            const float ppx = parent_rect.x + parent_rect.width * ppiv_x;
+            const float ppy = parent_rect.y + parent_rect.height * ppiv_y;
             const float cx = rect.x + rect.width * 0.5f;
             const float cy = rect.y + rect.height * 0.5f;
             const float dx = cx - ppx;
@@ -2440,7 +2468,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             rect.x = rx - rect.width * 0.5f;
             rect.y = ry - rect.height * 0.5f;
         }
-        const float eff_rot = accum_rot + quat_to_screen_rotation_rad(tr->local_rotation);
+        const float local_rot = quat_to_screen_rotation_rad(tr->local_rotation);
+        const float eff_rot =
+            accum_rot + ((parent_flip_x != parent_flip_y) ? -local_rot : local_rot);
 
         if (dump_tree && depth <= 9) {
             std::string indent(static_cast<size_t>(depth * 2), ' ');
@@ -2469,7 +2499,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 if (c->class_id == 111) info += " [Anim111]";
                 if (c->class_id == 225) {
                     info += " [CG a=" + std::to_string(c->canvas_alpha) +
-                            " t=" + (c->canvas_alpha_touched ? "1" : "0") + "]";
+                            " t=" + (c->canvas_alpha_touched ? "1" : "0") +
+                            " i=" + (c->canvas_interactable ? "1" : "0") +
+                            " br=" + (c->canvas_blocks_raycasts ? "1" : "0") + "]";
                 }
                 if (c->ui_has_graphic) {
                     const auto* dsp = c->ui_is_raw_image ? bridge_.read_live_ui_texture(host, *c)
@@ -2479,7 +2511,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             " en=" + (c->enabled ? "1" : "0") +
                             " raw=" + (c->ui_is_raw_image ? "1" : "0") +
                             " pa=" + (c->ui_preserve_aspect ? "1" : "0") +
-                            " rt=" + (c->ui_raycast_target ? "1" : "0") +
+                            " rt=" + (is_graphic_raycast_target(*c) ? "1" : "0") +
                             " a=" + std::to_string(dc.a) +
                             " sp=\"" + (dsp ? dsp->name_utf8 : "") + "\"";
                     if (dsp && !c->ui_is_raw_image && dsp->class_id == 213) {
@@ -2530,7 +2562,10 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     info += " [MB:" + c->script_full_name +
                             (c->enabled ? "" : ":OFF") + "]";
                 }
-                if (c->is_button) info += " [Btn]";
+                if (c->is_button) {
+                    info += " [Btn en=" + std::string(c->enabled ? "1" : "0") +
+                            " i=" + (bridge_.is_selectable_interactable(host, c) ? "1" : "0") + "]";
+                }
                 if (c->is_toggle) info += " [Tgl]";
                 if (c->is_dropdown) info += " [Drp]";
                 if (c->ui_has_text) {
@@ -2663,7 +2698,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 const auto comps_snapshot = go->components;
             for (const auto* comp : comps_snapshot) {
                     if (!comp || !comp->enabled || !comp->ui_has_graphic ||
-                        !comp->ui_raycast_target) {
+                        !is_graphic_raycast_target(*comp)) {
                         continue;
                     }
                     if (has_mask && !show_mask_graphic) continue;
@@ -2758,7 +2793,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     }
                 }
 
-                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
+                if (eff_alpha > 0.01f && !cr_cull && cr_alpha > 0.01f && comp->ui_has_graphic &&
                     !(has_mask && !show_mask_graphic)) {
                     Color live_col = bridge_.read_live_ui_color(host, *comp, false, false);
                     const NativeAssetObject* raw_live_tex = nullptr;
@@ -2869,10 +2904,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             const float oh = draw_rect.height;
                             const float nw = trim_pad->w_frac * ow;
                             const float nh = trim_pad->h_frac * oh;
-                            const float dcx =
+                            float dcx =
                                 (trim_pad->left_frac + trim_pad->w_frac * 0.5f - 0.5f) * ow;
-                            const float dcy =
+                            float dcy =
                                 (trim_pad->top_frac + trim_pad->h_frac * 0.5f - 0.5f) * oh;
+                            if (eff_flip_x) dcx = -dcx;
+                            if (eff_flip_y) dcy = -dcy;
                             const float ocx = draw_rect.x + ow * 0.5f;
                             const float ocy = draw_rect.y + oh * 0.5f;
                             float rcx = ocx + dcx;
@@ -2911,7 +2948,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             const size_t before = ui_quads.size();
                             append_nine_slice_quads(ui_quads, th, draw_rect, sp->sprite_rect,
                                                     sp->sprite_border, tex_w, tex_h, ui_scale,
-                                                    draw_col, eff_alpha, eff_rot);
+                                                    draw_col, eff_alpha, eff_rot, eff_flip_x,
+                                                    eff_flip_y);
                             if (ui_quads.size() > before + 1u) ++stats.ui_nine_slices;
                         } else {
                             bool skip_fill = false;
@@ -2956,19 +2994,24 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 } else if (f < 0.999f) {
                                     if (fill_method == 1) {
                                         // Image.FillMethod.Vertical: origin 0=Bottom, 1=Top
+                                        const float cut = 1.0f - f;
                                         if (fill_origin == 0) {
-                                            const float cut = 1.0f - f;
-                                            draw_rect.y += draw_rect.height * cut;
                                             uv.y += uv.height * cut;
+                                        }
+                                        if ((fill_origin == 0) != eff_flip_y) {
+                                            draw_rect.y += draw_rect.height * cut;
                                         }
                                         draw_rect.height *= f;
                                         uv.height *= f;
                                     } else {
                                         // Image.FillMethod.Horizontal (0=Left, 1=Right) + fallback
-                                        if (fill_method == 0 && fill_origin == 1) {
-                                            const float cut = 1.0f - f;
-                                            draw_rect.x += draw_rect.width * cut;
+                                        const float cut = 1.0f - f;
+                                        const bool from_right = (fill_method == 0 && fill_origin == 1);
+                                        if (from_right) {
                                             uv.x += uv.width * cut;
+                                        }
+                                        if (from_right != eff_flip_x) {
+                                            draw_rect.x += draw_rect.width * cut;
                                         }
                                         draw_rect.width *= f;
                                         uv.width *= f;
@@ -2976,6 +3019,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 }
                             }
                             if (!skip_fill) {
+                                uv = apply_ui_uv_flip(uv, eff_flip_x, eff_flip_y);
                                 ui_quads.push_back(
                                     UiQuadItem{th, draw_rect, uv, draw_col, eff_alpha, eff_rot});
                             }
@@ -2986,7 +3030,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         }
                     }
                 }
-                if (!cr_cull && cr_alpha > 0.01f && comp->ui_has_text) {
+                if (eff_alpha > 0.01f && !cr_cull && cr_alpha > 0.01f && comp->ui_has_text) {
                     const bool is_tmp = is_tmp_text_component(*comp);
                     const bool allow_overflow_h =
                         is_tmp ? (comp->ui_text_overflow_h == 0 && !comp->ui_text_wrap)
@@ -3162,6 +3206,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 flush_ui_quads();
                                 backend.set_scissor_rect(nullptr);
                             }
+                            const Rect text_uv = apply_ui_uv_flip(
+                                Rect{0.0f, 0.0f, 1.0f, 1.0f}, eff_flip_x, eff_flip_y);
                             bool drew_ui_shadow = false;
                             for (const auto* fx : go->components) {
                                 if (!fx || !fx->enabled || !fx->ui_has_shadow) continue;
@@ -3178,13 +3224,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                     for (int oi = 0; oi < 4; ++oi) {
                                         ui_quads.push_back(UiQuadItem{
                                             te->handle, Rect{tx + ox[oi], ty + oy[oi], tw, th},
-                                            Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha,
-                                            eff_rot});
+                                            text_uv, scol, eff_alpha, eff_rot});
                                     }
                                 } else {
                                     ui_quads.push_back(UiQuadItem{
                                         te->handle, Rect{tx + sdx, ty + sdy, tw, th},
-                                        Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha, eff_rot});
+                                        text_uv, scol, eff_alpha, eff_rot});
                                 }
                             }
                             // TMP SDF material presets (e.g. "*@Outline_Shadow", "*@Shadow*")
@@ -3236,8 +3281,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                                 ui_quads.push_back(UiQuadItem{
                                                     te->handle,
                                                     Rect{tx + ox[oi], ty + oy[oi], tw, th},
-                                                    Rect{0.0f, 0.0f, 1.0f, 1.0f}, ocol, eff_alpha,
-                                                    eff_rot});
+                                                    text_uv, ocol, eff_alpha, eff_rot});
                                             }
                                         }
                                         if (has_shadow) {
@@ -3247,15 +3291,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                                              0.60f * draw_txt_col.a};
                                             ui_quads.push_back(UiQuadItem{
                                                 te->handle, Rect{tx + sdx, ty + sdy, tw, th},
-                                                Rect{0.0f, 0.0f, 1.0f, 1.0f}, scol, eff_alpha,
-                                                eff_rot});
+                                                text_uv, scol, eff_alpha, eff_rot});
                                         }
                                     }
                                 }
                             }
                             ui_quads.push_back(UiQuadItem{te->handle, Rect{tx, ty, tw, th},
-                                                          Rect{0.0f, 0.0f, 1.0f, 1.0f},
-                                                          main_txt_col, eff_alpha, eff_rot});
+                                                          text_uv, main_txt_col, eff_alpha,
+                                                          eff_rot});
                             ++stats.ui_texts;
                             if (unmasked_text) {
                                 flush_ui_quads();
@@ -3309,18 +3352,20 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 solve_layout_group_children(rect, scaled_spec, child_sizes, child_flex);
             for (const auto* fgo : free_children) {
                 fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr, eff_rot, depth + 1,
-                   dump_tree, next_inside_interactive, false, eff_sx, eff_sy);
+                   dump_tree, next_inside_interactive, false, eff_sx, eff_sy, eff_flip_x,
+                   eff_flip_y);
             }
             for (size_t ci = 0; ci < layout_children.size(); ++ci) {
                 fn(fn, layout_children[ci], rect, eff_alpha, eff_interact, eff_blocks, &solved[ci],
-                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx, eff_sy);
+                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx, eff_sy,
+                   eff_flip_x, eff_flip_y);
             }
         } else {
             for (const auto* ch_tr : children_snapshot) {
                 if (ch_tr && ch_tr->owner_go) {
                     fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
                        eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx,
-                       eff_sy);
+                       eff_sy, eff_flip_x, eff_flip_y);
                 }
             }
         }
@@ -3391,7 +3436,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         pref_memo.clear();
         canvas_hits_start = out_ui_hits.size();
         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
-                &root_rect, 0.0f, 0, /*dump_tree=*/false, false, true, ui_scale, ui_scale);
+                &root_rect, 0.0f, 0, /*dump_tree=*/false, false, true, ui_scale, ui_scale, false,
+                false);
     }
     draw_world_items_before_canvas(nullptr);
     if (!deferred_overlays.empty()) {
@@ -3404,7 +3450,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             pref_memo.clear();
             canvas_hits_start = out_ui_hits.size();
             walk_ui(walk_ui, ov.go, ov.parent_rect, ov.alpha, ov.interact, ov.blocks, &ov.rect,
-                    ov.rot, 1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y);
+                    ov.rot, 1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y, ov.flip_x,
+                    ov.flip_y);
         }
     }
     flush_ui_quads();
@@ -3543,14 +3590,15 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
                 pref_memo.clear();
                 walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
-                        &root_rect, 0.0f, 0, /*dump_tree=*/true, false, true, ui_scale, ui_scale);
+                        &root_rect, 0.0f, 0, /*dump_tree=*/true, false, true, ui_scale, ui_scale,
+                        false, false);
             }
         } else if (const auto* target = bridge_.find_go_by_name(std::string(diag.diag_go_name))) {
             ui_scale = compute_canvas_scale_factor(target, vw, vh);
             canvas_ref_ppu = compute_canvas_ref_ppu(target);
             pref_memo.clear();
             walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f, 0,
-                    /*dump_tree=*/true, false, true, ui_scale, ui_scale);
+                    /*dump_tree=*/true, false, true, ui_scale, ui_scale, false, false);
         }
     }
 

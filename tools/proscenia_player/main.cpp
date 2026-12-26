@@ -688,14 +688,50 @@ int main(int argc, char** argv) {
     render_cfg.bg_cover_close_aspect = false;
     render_cfg.min_loading_ms = min_loading_ms;
 
-    proscenia_leanclr_set_image_decoder(proscenia::decode_image_rgba8_strided);
     proscenia::TextRasterizerOps text_ops{};
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
+    // Prefer cross-platform stb_image for PNG/JPG, falling back to Apple NSImage/CGImage for
+    // formats stb_image does not decode (e.g. WebP CGs/sprites in Aokana).
+    proscenia_leanclr_set_image_decoder(
+        [](const uint8_t* raw_data, size_t raw_len, uint8_t* out_buf, int32_t out_len,
+           int32_t stride, int32_t* out_w, int32_t* out_h) -> int {
+            if (proscenia::decode_image_rgba8_strided(raw_data, raw_len, out_buf, out_len, stride,
+                                                      out_w, out_h)) {
+                return 1;
+            }
+            return proscenia::PlatformMediaAdapter::decode_image_rgba8(
+                raw_data, raw_len, out_buf, out_len, stride, out_w, out_h);
+        });
+    obj_bridge.set_image_decode_callback(
+        [](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w, uint32_t& out_h,
+           std::vector<uint8_t>& out_rgba) -> bool {
+            if (proscenia::decode_image_rgba8(raw_data, raw_len, out_w, out_h, out_rgba)) {
+                return true;
+            }
+            int32_t w = 0, h = 0;
+            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
+                    raw_data, raw_len, nullptr, 0, 0, &w, &h) ||
+                w <= 0 || h <= 0) {
+                return false;
+            }
+            out_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
+                    raw_data, raw_len, out_rgba.data(), static_cast<int32_t>(out_rgba.size()),
+                    w * 4, &w, &h)) {
+                out_rgba.clear();
+                return false;
+            }
+            out_w = static_cast<uint32_t>(w);
+            out_h = static_cast<uint32_t>(h);
+            return true;
+        });
     proscenia::PlatformMediaAdapter platform_media;
     const size_t font_count = platform_media.load_embedded_fonts(assets);
     std::printf("[FONT] registered %zu embedded font descriptors (%zu keys)\n", font_count,
                 platform_media.registered_font_key_count());
     text_ops = platform_media.make_text_ops();
+#else
+    proscenia_leanclr_set_image_decoder(proscenia::decode_image_rgba8_strided);
 #endif
 
     proscenia::PlayerFrameRenderer frame_renderer(assets, obj_bridge, render_cfg,

@@ -197,7 +197,8 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
                              const Rect& dest_rect, const Rect& sprite_rect,
                              const Vec4& sprite_border, uint32_t texture_width,
                              uint32_t texture_height, float scale_factor,
-                             const Color& tint, float group_alpha, float rotation_rad) {
+                             const Color& tint, float group_alpha, float rotation_rad,
+                             bool flip_x, bool flip_y) {
     if (texture == kNullTextureHandle || dest_rect.width <= 0.0f || dest_rect.height <= 0.0f) {
         return;
     }
@@ -209,7 +210,16 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
     const float bt_src = std::max(0.0f, sprite_border.w);
     if ((bl_src + br_src <= 0.01f && bt_src + bb_src <= 0.01f) ||
         sprite_rect.width <= 0.0f || sprite_rect.height <= 0.0f) {
-        out.push_back(UiQuadItem{texture, dest_rect, base_uv, tint, group_alpha, rotation_rad});
+        Rect uv = base_uv;
+        if (flip_x) {
+            uv.x += uv.width;
+            uv.width = -uv.width;
+        }
+        if (flip_y) {
+            uv.y += uv.height;
+            uv.height = -uv.height;
+        }
+        out.push_back(UiQuadItem{texture, dest_rect, uv, tint, group_alpha, rotation_rad});
         return;
     }
 
@@ -254,11 +264,22 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
         for (int col = 0; col < 3; ++col) {
             const float w = xs[col + 1] - xs[col];
             if (w <= 0.01f) continue;
-            float rx = xs[col];
-            float ry = ys[row];
+            float rx = flip_x ? (dest_rect.x + dest_rect.width - (xs[col] - dest_rect.x + w))
+                              : xs[col];
+            float ry = flip_y ? (dest_rect.y + dest_rect.height - (ys[row] - dest_rect.y + h))
+                              : ys[row];
+            Rect quv{us[col], vs[row], us[col + 1] - us[col], vs[row + 1] - vs[row]};
+            if (flip_x) {
+                quv.x += quv.width;
+                quv.width = -quv.width;
+            }
+            if (flip_y) {
+                quv.y += quv.height;
+                quv.height = -quv.height;
+            }
             if (rotated) {
-                const float dx = (xs[col] + w * 0.5f) - dest_cx;
-                const float dy = (ys[row] + h * 0.5f) - dest_cy;
+                const float dx = (rx + w * 0.5f) - dest_cx;
+                const float dy = (ry + h * 0.5f) - dest_cy;
                 const float rcx = dest_cx + dx * cs - dy * sn;
                 const float rcy = dest_cy + dx * sn + dy * cs;
                 rx = rcx - w * 0.5f;
@@ -267,7 +288,7 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
             out.push_back(UiQuadItem{
                 texture,
                 Rect{rx, ry, w, h},
-                Rect{us[col], vs[row], us[col + 1] - us[col], vs[row + 1] - vs[row]},
+                quv,
                 tint,
                 group_alpha,
                 rotated ? rotation_rad : 0.0f,

@@ -709,6 +709,48 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         if (out_res) out_res->as.ptr = key;
         return PROSCENIA_SCRIPT_OK;
     };
+    struct UwrDhAbOps {
+        static UnityObjectBridge::DownloadHandlerState* resolve_ab_dh(
+            UnityObjectBridge* self, proscenia_script_host_t* h, uint32_t argc,
+            const proscenia_value_t* argv, proscenia_error_buf_t* out_err,
+            proscenia_vm_object_t* out_obj) {
+            if (out_obj) *out_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (!self || !h || argc < 1) return nullptr;
+            void* raw = uwr_extract_ptr(h, argv[0]);
+            auto it = raw ? self->download_handler_by_ptr_.find(raw)
+                          : self->download_handler_by_ptr_.end();
+            if (it == self->download_handler_by_ptr_.end() || !it->second ||
+                !it->second->is_asset_bundle) {
+                return nullptr;
+            }
+            auto* dh = it->second;
+            if (dh->asset_bundle_gc != PROSCENIA_VM_HANDLE_NULL && h->vtable &&
+                h->vtable->resolve_handle) {
+                proscenia_vm_object_t cached = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, dh->asset_bundle_gc, &cached) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    cached != PROSCENIA_VM_HANDLE_NULL) {
+                    if (out_obj) *out_obj = cached;
+                    return dh;
+                }
+            }
+            if (!dh->bundle_path.empty()) {
+                proscenia_vm_object_t ab_obj =
+                    AbLoadOps::load_or_reuse(self, h, dh->bundle_path, out_err);
+                if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    if (h->vtable && h->vtable->retain_handle) {
+                        proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
+                        if (h->vtable->retain_handle(h, ab_obj, 0, &gh) == PROSCENIA_SCRIPT_OK &&
+                            gh != PROSCENIA_VM_HANDLE_NULL) {
+                            dh->asset_bundle_gc = gh;
+                        }
+                    }
+                    if (out_obj) *out_obj = ab_obj;
+                }
+            }
+            return dh;
+        }
+    };
     auto uwr_dh_get_ab = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                             const proscenia_value_t* argv, proscenia_value_t* out_res,
                             proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -717,36 +759,26 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
-        void* raw = uwr_extract_ptr(h, argv[0]);
-        auto it = raw ? self->download_handler_by_ptr_.find(raw)
-                      : self->download_handler_by_ptr_.end();
-        if (it == self->download_handler_by_ptr_.end() || !it->second ||
-            !it->second->is_asset_bundle) {
-            return PROSCENIA_SCRIPT_OK;
+        proscenia_vm_object_t ab_obj = PROSCENIA_VM_HANDLE_NULL;
+        (void)UwrDhAbOps::resolve_ab_dh(self, h, argc, argv, out_err, &ab_obj);
+        if (out_res) out_res->as.obj = ab_obj;
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto uwr_dh_get_ab_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
         }
-        auto* dh = it->second;
-        if (dh->asset_bundle_gc != PROSCENIA_VM_HANDLE_NULL && h->vtable &&
-            h->vtable->resolve_handle) {
-            proscenia_vm_object_t cached = PROSCENIA_VM_HANDLE_NULL;
-            if (h->vtable->resolve_handle(h, dh->asset_bundle_gc, &cached) == PROSCENIA_SCRIPT_OK &&
-                cached != PROSCENIA_VM_HANDLE_NULL) {
-                if (out_res) out_res->as.obj = cached;
-                return PROSCENIA_SCRIPT_OK;
-            }
-        }
-        if (!dh->bundle_path.empty()) {
-            proscenia_vm_object_t ab_obj =
-                AbLoadOps::load_or_reuse(self, h, dh->bundle_path, out_err);
-            if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
-                if (h->vtable && h->vtable->retain_handle) {
-                    proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
-                    if (h->vtable->retain_handle(h, ab_obj, 0, &gh) == PROSCENIA_SCRIPT_OK &&
-                        gh != PROSCENIA_VM_HANDLE_NULL) {
-                        dh->asset_bundle_gc = gh;
-                    }
-                }
-                if (out_res) out_res->as.obj = ab_obj;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        auto* dh = UwrDhAbOps::resolve_ab_dh(self, h, argc, argv, out_err, nullptr);
+        if (dh && dh->asset_bundle_gc != PROSCENIA_VM_HANDLE_NULL && h && h->vtable &&
+            h->vtable->get_gc_handle_intptr && out_res) {
+            void* gc_ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, dh->asset_bundle_gc, &gc_ptr) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = gc_ptr;
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -886,109 +918,151 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct UwrBeginOps {
+        static void execute(UnityObjectBridge* self, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_error_buf_t* out_err) {
+            if (!self || argc < 1) return;
+            void* raw = uwr_extract_ptr(h, argv[0]);
+            auto it = raw ? self->web_request_by_ptr_.find(raw) : self->web_request_by_ptr_.end();
+            if (it == self->web_request_by_ptr_.end()) return;
+            auto* req = it->second;
+            req->started = true;
+            req->body.clear();
+            req->downloaded_bytes = 0;
+            const std::string& effective_url =
+                (!req->url.empty() || !req->download_handler) ? req->url
+                                                              : req->download_handler->bundle_url;
+            const auto local = uwr_decode_url_path(effective_url);
+            if (!local.has_value()) {
+                req->response_code = 0;
+                req->result = 2; // ConnectionError
+                req->error = "Non-local UnityWebRequest unsupported";
+            } else if (req->download_handler && req->download_handler->is_asset_bundle) {
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(*local, ec)) {
+                    req->response_code = 404;
+                    req->result = 3; // ProtocolError
+                    req->error = "File not found: " + *local;
+                } else {
+                    const uint64_t fsz = std::filesystem::file_size(*local, ec);
+                    req->downloaded_bytes = ec ? 0u : fsz;
+                    req->download_handler->bundle_path = *local;
+                    req->download_handler->is_complete = true;
+                    proscenia_vm_object_t ab_obj =
+                        AbLoadOps::load_or_reuse(self, h, *local, out_err);
+                    if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
+                        if (h && h->vtable && h->vtable->retain_handle) {
+                            if (req->download_handler->asset_bundle_gc !=
+                                    PROSCENIA_VM_HANDLE_NULL &&
+                                h->vtable->release_handle) {
+                                h->vtable->release_handle(h,
+                                                          req->download_handler->asset_bundle_gc);
+                                req->download_handler->asset_bundle_gc = PROSCENIA_VM_HANDLE_NULL;
+                            }
+                            proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
+                            if (h->vtable->retain_handle(h, ab_obj, 0, &gh) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                gh != PROSCENIA_VM_HANDLE_NULL) {
+                                req->download_handler->asset_bundle_gc = gh;
+                            }
+                        }
+                        req->response_code = 200;
+                        req->result = 1; // Success
+                        req->error.clear();
+                    } else {
+                        req->response_code = 200;
+                        req->result = 4; // DataProcessingError
+                        req->error = "Failed to load AssetBundle: " + *local;
+                    }
+                }
+            } else {
+                std::ifstream ifs(*local, std::ios::binary | std::ios::ate);
+                if (!ifs.is_open()) {
+                    req->response_code = 404;
+                    req->result = 3; // ProtocolError
+                    req->error = "File not found: " + *local;
+                } else {
+                    const std::streampos end_pos = ifs.tellg();
+                    constexpr std::streamoff kMaxBytes = 64 * 1024 * 1024;
+                    if (end_pos >= 0 && end_pos <= kMaxBytes) {
+                        const size_t sz = static_cast<size_t>(end_pos);
+                        req->body.resize(sz);
+                        ifs.seekg(0, std::ios::beg);
+                        if (sz > 0) {
+                            ifs.read(reinterpret_cast<char*>(req->body.data()),
+                                     static_cast<std::streamsize>(sz));
+                        }
+                        req->downloaded_bytes = sz;
+                        req->response_code = 200;
+                        req->result = 1; // Success
+                        req->error.clear();
+                        if (req->download_handler) {
+                            req->download_handler->is_complete = true;
+                            req->download_handler->bytes = req->body;
+                            req->download_handler->text_u16 = utf8_to_utf16_basic(
+                                std::string(reinterpret_cast<const char*>(req->body.data()),
+                                            req->body.size()));
+                        }
+                    } else {
+                        req->response_code = 413;
+                        req->result = 4; // DataProcessingError
+                        req->error = "File exceeds 64 MiB limit";
+                    }
+                }
+            }
+            req->error_u16 = utf8_to_utf16_basic(req->error);
+            req->done = true;
+            log_message(LogLevel::Info,
+                        "[UWR] " + req->method + " " + effective_url + " -> code=" +
+                            std::to_string(req->response_code) +
+                            " bytes=" + std::to_string(req->downloaded_bytes));
+        }
+    };
+    auto uwr_begin_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        UwrBeginOps::execute(self, h, argc, argv, out_err);
+        if (self && h && h->vtable && h->vtable->create_object && out_res) {
+            proscenia_vm_class_t cls_op = self->resolve_class(
+                h, "UnityEngine.UnityWebRequestModule", "UnityEngine.Networking",
+                "UnityWebRequestAsyncOperation");
+            if (cls_op == PROSCENIA_VM_HANDLE_NULL) {
+                cls_op = self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine.Networking",
+                                             "UnityWebRequestAsyncOperation");
+            }
+            if (cls_op == PROSCENIA_VM_HANDLE_NULL) {
+                cls_op = self->resolve_class(h, "UnityEngine", "UnityEngine.Networking",
+                                             "UnityWebRequestAsyncOperation");
+            }
+            if (cls_op == PROSCENIA_VM_HANDLE_NULL) {
+                cls_op = self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine",
+                                             "AsyncOperation");
+            }
+            if (cls_op != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t op_obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->create_object(h, cls_op, &op_obj, out_err) == PROSCENIA_SCRIPT_OK &&
+                    op_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    NativeAssetObject* op_nat =
+                        self->attach_native(h, op_obj, 0, "UnityWebRequestAsyncOperation");
+                    if (h->vtable->set_field_ptr) {
+                        (void)h->vtable->set_field_ptr(h, op_obj, "m_Ptr", op_nat);
+                    }
+                    out_res->as.obj = op_obj;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto uwr_begin = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                         const proscenia_value_t* argv, proscenia_value_t* out_res,
                         proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && argc >= 1) {
-            void* raw = uwr_extract_ptr(h, argv[0]);
-            if (auto it = self->web_request_by_ptr_.find(raw);
-                raw && it != self->web_request_by_ptr_.end()) {
-                auto* req = it->second;
-                req->started = true;
-                req->body.clear();
-                req->downloaded_bytes = 0;
-                const std::string& effective_url =
-                    (!req->url.empty() || !req->download_handler)
-                        ? req->url
-                        : req->download_handler->bundle_url;
-                const auto local = uwr_decode_url_path(effective_url);
-                if (!local.has_value()) {
-                    req->response_code = 0;
-                    req->result = 2; // ConnectionError
-                    req->error = "Non-local UnityWebRequest unsupported";
-                } else if (req->download_handler && req->download_handler->is_asset_bundle) {
-                    std::error_code ec;
-                    if (!std::filesystem::is_regular_file(*local, ec)) {
-                        req->response_code = 404;
-                        req->result = 3; // ProtocolError
-                        req->error = "File not found: " + *local;
-                    } else {
-                        const uint64_t fsz = std::filesystem::file_size(*local, ec);
-                        req->downloaded_bytes = ec ? 0u : fsz;
-                        req->download_handler->bundle_path = *local;
-                        req->download_handler->is_complete = true;
-                        proscenia_vm_object_t ab_obj =
-                            AbLoadOps::load_or_reuse(self, h, *local, out_err);
-                        if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
-                            if (h && h->vtable && h->vtable->retain_handle) {
-                                if (req->download_handler->asset_bundle_gc !=
-                                        PROSCENIA_VM_HANDLE_NULL &&
-                                    h->vtable->release_handle) {
-                                    h->vtable->release_handle(
-                                        h, req->download_handler->asset_bundle_gc);
-                                    req->download_handler->asset_bundle_gc =
-                                        PROSCENIA_VM_HANDLE_NULL;
-                                }
-                                proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
-                                if (h->vtable->retain_handle(h, ab_obj, 0, &gh) ==
-                                        PROSCENIA_SCRIPT_OK &&
-                                    gh != PROSCENIA_VM_HANDLE_NULL) {
-                                    req->download_handler->asset_bundle_gc = gh;
-                                }
-                            }
-                            req->response_code = 200;
-                            req->result = 1; // Success
-                            req->error.clear();
-                        } else {
-                            req->response_code = 200;
-                            req->result = 4; // DataProcessingError
-                            req->error = "Failed to load AssetBundle: " + *local;
-                        }
-                    }
-                } else {
-                    std::ifstream ifs(*local, std::ios::binary | std::ios::ate);
-                    if (!ifs.is_open()) {
-                        req->response_code = 404;
-                        req->result = 3; // ProtocolError
-                        req->error = "File not found: " + *local;
-                    } else {
-                        const std::streampos end_pos = ifs.tellg();
-                        constexpr std::streamoff kMaxBytes = 64 * 1024 * 1024;
-                        if (end_pos >= 0 && end_pos <= kMaxBytes) {
-                            const size_t sz = static_cast<size_t>(end_pos);
-                            req->body.resize(sz);
-                            ifs.seekg(0, std::ios::beg);
-                            if (sz > 0) {
-                                ifs.read(reinterpret_cast<char*>(req->body.data()),
-                                         static_cast<std::streamsize>(sz));
-                            }
-                            req->downloaded_bytes = sz;
-                            req->response_code = 200;
-                            req->result = 1; // Success
-                            req->error.clear();
-                            if (req->download_handler) {
-                                req->download_handler->is_complete = true;
-                                req->download_handler->bytes = req->body;
-                                req->download_handler->text_u16 = utf8_to_utf16_basic(
-                                    std::string(reinterpret_cast<const char*>(req->body.data()),
-                                                req->body.size()));
-                            }
-                        } else {
-                            req->response_code = 413;
-                            req->result = 4; // DataProcessingError
-                            req->error = "File exceeds 64 MiB limit";
-                        }
-                    }
-                }
-                req->error_u16 = utf8_to_utf16_basic(req->error);
-                req->done = true;
-                log_message(LogLevel::Info,
-                            "[UWR] " + req->method + " " + effective_url + " -> code=" +
-                                std::to_string(req->response_code) +
-                                " bytes=" + std::to_string(req->downloaded_bytes));
-            }
-        }
+        UwrBeginOps::execute(self, h, argc, argv, out_err);
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr =
@@ -1290,10 +1364,10 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
          uwr_dh_create_ab},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::GetAssetBundle", uwr_dh_get_ab},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::GetAssetBundle_Injected",
-         uwr_dh_get_ab},
+         uwr_dh_get_ab_inj},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::get_assetBundle", uwr_dh_get_ab},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::get_assetBundle_Injected",
-         uwr_dh_get_ab},
+         uwr_dh_get_ab_inj},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::get_autoLoadAssetBundle",
          uwr_dh_get_auto_load},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::get_autoLoadAssetBundle_Injected",
@@ -1344,7 +1418,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         {"UnityEngine.Networking.UnityWebRequest::SetTimeoutMsec_Injected", uwr_ok_i32},
         {"UnityEngine.Networking.UnityWebRequest::SetRedirectLimitFromScripting", tr_noop},
         {"UnityEngine.Networking.UnityWebRequest::SetRedirectLimitFromScripting_Injected", tr_noop},
-        {"UnityEngine.Networking.UnityWebRequest::BeginWebRequest", uwr_begin},
+        {"UnityEngine.Networking.UnityWebRequest::BeginWebRequest", uwr_begin_obj},
         {"UnityEngine.Networking.UnityWebRequest::BeginWebRequest_Injected", uwr_begin},
         {"UnityEngine.Networking.UnityWebRequest::IsDone", uwr_is_done},
         {"UnityEngine.Networking.UnityWebRequest::IsDone_Injected", uwr_is_done},

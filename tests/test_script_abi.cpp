@@ -3446,4 +3446,495 @@ void register_script_abi_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.cross_version_plain_vs_injected_abi_split", [] {
+        const auto* desc = proscenia_mock_backend_descriptor();
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(desc->create_host(&host, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize({}).has_value());
+
+        struct MockPtrState {
+            const proscenia_script_host_vtable_t* base = nullptr;
+            std::unordered_map<std::string, proscenia_vm_assembly_t> loaded_asms;
+            std::unordered_map<proscenia_vm_object_t, void*> cached_ptrs;
+            std::unordered_map<proscenia_vm_object_t, void*> m_ptrs;
+            proscenia_vm_class_t cls_canvas = 0;
+            proscenia_vm_class_t cls_cam = 0;
+        };
+        static MockPtrState s_state;
+        s_state = {};
+        const auto* orig_vt = host->vtable;
+        s_state.base = orig_vt;
+        proscenia_script_host_vtable_t vt_copy = *orig_vt;
+        vt_copy.load_assembly_bytes =
+            [](proscenia_script_host_t* h, const char* name, const uint8_t* bytes, size_t sz,
+               proscenia_vm_assembly_t* out_asm, proscenia_error_buf_t* out_err) {
+                if (name) {
+                    if (auto it = s_state.loaded_asms.find(name);
+                        it != s_state.loaded_asms.end()) {
+                        if (out_asm) *out_asm = it->second;
+                        return PROSCENIA_SCRIPT_OK;
+                    }
+                }
+                const auto st =
+                    s_state.base->load_assembly_bytes(h, name, bytes, sz, out_asm, out_err);
+                if (st == PROSCENIA_SCRIPT_OK && name && out_asm) {
+                    s_state.loaded_asms.emplace(name, *out_asm);
+                }
+                return st;
+            };
+        vt_copy.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void* ptr) {
+            if (!name) return PROSCENIA_SCRIPT_OK;
+            if (std::strcmp(name, "m_CachedPtr") == 0) s_state.cached_ptrs[obj] = ptr;
+            else if (std::strcmp(name, "m_Ptr") == 0) s_state.m_ptrs[obj] = ptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                   const char* name, void** out_ptr) {
+            if (!out_ptr) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            *out_ptr = nullptr;
+            if (!name) return PROSCENIA_SCRIPT_OK;
+            if (std::strcmp(name, "m_CachedPtr") == 0) {
+                if (auto it = s_state.cached_ptrs.find(obj); it != s_state.cached_ptrs.end()) {
+                    *out_ptr = it->second;
+                }
+            } else if (std::strcmp(name, "m_Ptr") == 0) {
+                if (auto it = s_state.m_ptrs.find(obj); it != s_state.m_ptrs.end()) {
+                    *out_ptr = it->second;
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.get_gc_handle_intptr = [](proscenia_script_host_t*,
+                                          proscenia_vm_gc_handle_t gh, void** out_ptr) {
+            if (!out_ptr) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+            *out_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(gh));
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt_copy.create_object_from_type = [](proscenia_script_host_t* h,
+                                             proscenia_vm_object_t type_obj,
+                                             proscenia_vm_object_t* out_obj,
+                                             proscenia_error_buf_t* err) {
+            const auto cls = (type_obj == 2u) ? s_state.cls_cam : s_state.cls_canvas;
+            return h->vtable->create_object(h, cls, out_obj, err);
+        };
+        host->vtable = &vt_copy;
+
+        proscenia_vm_assembly_t asm_core = 0;
+        proscenia_vm_assembly_t asm_ui = 0;
+        proscenia_vm_assembly_t asm_uwr = 0;
+        proscenia_vm_assembly_t asm_ab = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.UIModule", nullptr, 0,
+                                                           &asm_ui, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(
+                             host, "UnityEngine.UnityWebRequestModule", nullptr, 0, &asm_uwr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(
+                             host, "UnityEngine.AssetBundleModule", nullptr, 0, &asm_ab,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0, cls_rt = 0, cls_canvas = 0, cls_mat = 0,
+                             cls_cam = 0, cls_ab = 0, cls_uwr_op = 0, cls_ro = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(
+                             host, asm_core, "UnityEngine", "RectTransform", &cls_rt) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_ui, "UnityEngine", "Canvas",
+                                                       &cls_canvas) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Material",
+                                                       &cls_mat) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Camera",
+                                                       &cls_cam) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_ab, "UnityEngine", "AssetBundle",
+                                                       &cls_ab) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(
+                             host, asm_uwr, "UnityEngine.Networking",
+                             "UnityWebRequestAsyncOperation", &cls_uwr_op) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "RectOffset",
+                                                       &cls_ro) == PROSCENIA_SCRIPT_OK);
+        s_state.cls_canvas = cls_canvas;
+        s_state.cls_cam = cls_cam;
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        auto make_go = [&](const char* name) -> std::pair<proscenia_vm_object_t, proscenia::NativeAssetObject*> {
+            proscenia_vm_object_t go_obj = 0;
+            PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = go_obj;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            void* raw = nullptr;
+            (void)host->vtable->get_field_ptr(host, go_obj, "m_CachedPtr", &raw);
+            return {go_obj, bridge.find_native_mut(raw)};
+        };
+
+        // 1. Canvas::get_rootCanvas (plain -> PROSCENIA_VAL_OBJECT) vs _Injected (PROSCENIA_VAL_PTR).
+        auto [root_go_obj, root_go] = make_go("RootCanvasGO");
+        auto [child_go_obj, child_go] = make_go("ChildCanvasGO");
+        PROSCENIA_EXPECT(root_go != nullptr && root_go->transform != nullptr);
+        PROSCENIA_EXPECT(child_go != nullptr && child_go->transform != nullptr);
+        root_go->transform->class_id = 224;
+        child_go->transform->class_id = 224;
+        child_go->transform->parent = root_go->transform;
+        root_go->transform->children.push_back(child_go->transform);
+
+        proscenia_value_t add_args[2]{};
+        add_args[0].kind = PROSCENIA_VAL_OBJECT;
+        add_args[0].as.obj = root_go_obj;
+        add_args[1].kind = PROSCENIA_VAL_OBJECT;
+        add_args[1].as.obj = 1u; // Canvas
+        proscenia_value_t root_c_val{}, child_c_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &root_c_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        add_args[0].as.obj = child_go_obj;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &child_c_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(root_c_val.kind == PROSCENIA_VAL_OBJECT &&
+                         root_c_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(child_c_val.kind == PROSCENIA_VAL_OBJECT &&
+                         child_c_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        void* rc_raw = nullptr;
+        void* cc_raw = nullptr;
+        (void)host->vtable->get_field_ptr(host, root_c_val.as.obj, "m_CachedPtr", &rc_raw);
+        (void)host->vtable->get_field_ptr(host, child_c_val.as.obj, "m_CachedPtr", &cc_raw);
+        auto* root_canvas_nat = bridge.find_native_mut(rc_raw);
+        auto* child_canvas_nat = bridge.find_native_mut(cc_raw);
+        PROSCENIA_EXPECT(root_canvas_nat != nullptr && child_canvas_nat != nullptr);
+        root_canvas_nat->class_id = 223;
+        child_canvas_nat->class_id = 223;
+
+        proscenia_value_t root_plain_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Canvas::get_rootCanvas", 1,
+                                                    &child_c_val, &root_plain_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(root_plain_res.kind == PROSCENIA_VAL_OBJECT &&
+                         root_plain_res.as.obj == root_c_val.as.obj);
+
+        proscenia_value_t c_ptr_arg{};
+        c_ptr_arg.kind = PROSCENIA_VAL_PTR;
+        c_ptr_arg.as.ptr = child_canvas_nat;
+        proscenia_value_t root_inj_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Canvas::get_rootCanvas_Injected", 1, &c_ptr_arg,
+                             &root_inj_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(root_inj_res.kind == PROSCENIA_VAL_PTR &&
+                         root_inj_res.as.ptr ==
+                             reinterpret_cast<void*>(
+                                 static_cast<uintptr_t>(root_canvas_nat->gc_handle)));
+
+        // 2. DownloadHandlerAssetBundle::GetAssetBundle_Injected & get_assetBundle_Injected
+        //    must return PROSCENIA_VAL_PTR (GCHandle IntPtr), while plain returns PROSCENIA_VAL_OBJECT.
+        //    Build a minimal valid UnityFS bundle on disk so dh->asset_bundle_gc is non-null.
+        auto push_be32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        auto push_be64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+            push_be32(b, static_cast<uint32_t>(v >> 32));
+            push_be32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+        };
+        auto push_le32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        };
+        auto push_cstr = [](std::vector<uint8_t>& b, const char* s) {
+            while (*s) b.push_back(static_cast<uint8_t>(*s++));
+            b.push_back(0u);
+        };
+        std::vector<uint8_t> sf_meta;
+        push_cstr(sf_meta, "6000.0.48f1");
+        push_le32(sf_meta, 5u);
+        sf_meta.push_back(0u);
+        push_le32(sf_meta, 0u);
+        push_le32(sf_meta, 0u);
+        push_le32(sf_meta, 0u);
+        push_le32(sf_meta, 0u);
+        push_cstr(sf_meta, "");
+        std::vector<uint8_t> sf_bytes;
+        push_be32(sf_bytes, static_cast<uint32_t>(sf_meta.size()));
+        push_be32(sf_bytes, 0u);
+        push_be32(sf_bytes, 17u);
+        push_be32(sf_bytes, 0u);
+        sf_bytes.push_back(0u);
+        sf_bytes.push_back(0u);
+        sf_bytes.push_back(0u);
+        sf_bytes.push_back(0u);
+        sf_bytes.insert(sf_bytes.end(), sf_meta.begin(), sf_meta.end());
+        const uint32_t sf_data_off = static_cast<uint32_t>(sf_bytes.size());
+        sf_bytes[4] = static_cast<uint8_t>((sf_data_off >> 24) & 0xFF);
+        sf_bytes[5] = static_cast<uint8_t>((sf_data_off >> 16) & 0xFF);
+        sf_bytes[6] = static_cast<uint8_t>((sf_data_off >> 8) & 0xFF);
+        sf_bytes[7] = static_cast<uint8_t>(sf_data_off & 0xFF);
+        sf_bytes[12] = sf_bytes[4];
+        sf_bytes[13] = sf_bytes[5];
+        sf_bytes[14] = sf_bytes[6];
+        sf_bytes[15] = sf_bytes[7];
+        std::vector<uint8_t> binfo(16u, 0u);
+        push_be32(binfo, 1u);
+        push_be32(binfo, static_cast<uint32_t>(sf_bytes.size()));
+        push_be32(binfo, static_cast<uint32_t>(sf_bytes.size()));
+        binfo.push_back(0u);
+        binfo.push_back(0u);
+        push_be32(binfo, 1u);
+        push_be64(binfo, 0u);
+        push_be64(binfo, static_cast<uint64_t>(sf_bytes.size()));
+        push_be32(binfo, 4u);
+        push_cstr(binfo, "cab-abi-split-test");
+        std::vector<uint8_t> bundle_bytes;
+        push_cstr(bundle_bytes, "UnityFS");
+        push_be32(bundle_bytes, 6u);
+        push_cstr(bundle_bytes, "5.x.x");
+        push_cstr(bundle_bytes, "6000.0.48f1");
+        const size_t btot_pos = bundle_bytes.size();
+        push_be64(bundle_bytes, 0u);
+        push_be32(bundle_bytes, static_cast<uint32_t>(binfo.size()));
+        push_be32(bundle_bytes, static_cast<uint32_t>(binfo.size()));
+        push_be32(bundle_bytes, 0x40u);
+        bundle_bytes.insert(bundle_bytes.end(), binfo.begin(), binfo.end());
+        bundle_bytes.insert(bundle_bytes.end(), sf_bytes.begin(), sf_bytes.end());
+        const uint64_t btot = static_cast<uint64_t>(bundle_bytes.size());
+        for (int i = 0; i < 8; ++i) {
+            bundle_bytes[btot_pos + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((btot >> ((7 - i) * 8)) & 0xFFu);
+        }
+        const auto tmp_dh_bundle =
+            std::filesystem::temp_directory_path() / "proscenia_dh_abi_split_test.bundle";
+        {
+            std::ofstream ofs(tmp_dh_bundle, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bundle_bytes.data()),
+                      static_cast<std::streamsize>(bundle_bytes.size()));
+        }
+        const std::string dh_url = "file://" + tmp_dh_bundle.string();
+        proscenia_value_t dh_args[3]{};
+        dh_args[0].kind = PROSCENIA_VAL_OBJECT;
+        dh_args[0].as.obj = PROSCENIA_VM_HANDLE_NULL;
+        dh_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        dh_args[1].as.utf8 = {dh_url.c_str(), dh_url.size()};
+        dh_args[2].kind = PROSCENIA_VAL_U32;
+        dh_args[2].as.u32 = 0u;
+        proscenia_value_t dh_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Networking.DownloadHandlerAssetBundle::Create", 3,
+                             dh_args, &dh_ptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // 3. UnityWebRequest::BeginWebRequest (plain -> PROSCENIA_VAL_OBJECT) vs _Injected (PTR),
+        //    also exercising DownloadHandlerAssetBundle completion.
+        proscenia_value_t uwr_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Networking.UnityWebRequest::Create", 0, nullptr,
+                             &uwr_ptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t set_dh_args[2]{uwr_ptr, dh_ptr};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Networking.UnityWebRequest::SetDownloadHandler", 2,
+                             set_dh_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t begin_plain{}, begin_inj{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Networking.UnityWebRequest::BeginWebRequest", 1,
+                             &uwr_ptr, &begin_plain, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(begin_plain.kind == PROSCENIA_VAL_OBJECT &&
+                         begin_plain.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host,
+                             "UnityEngine.Networking.UnityWebRequest::BeginWebRequest_Injected", 1,
+                             &uwr_ptr, &begin_inj, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(begin_inj.kind == PROSCENIA_VAL_PTR && begin_inj.as.ptr != nullptr);
+
+        proscenia_value_t dh_ab_plain{}, dh_ab_inj{}, dh_get_ab_inj{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host,
+                             "UnityEngine.Networking.DownloadHandlerAssetBundle::GetAssetBundle", 1,
+                             &dh_ptr, &dh_ab_plain, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(dh_ab_plain.kind == PROSCENIA_VAL_OBJECT &&
+                         dh_ab_plain.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host,
+                             "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                             "GetAssetBundle_Injected",
+                             1, &dh_ptr, &dh_ab_inj, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(dh_ab_inj.kind == PROSCENIA_VAL_PTR && dh_ab_inj.as.ptr != nullptr);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host,
+                             "UnityEngine.Networking.DownloadHandlerAssetBundle::"
+                             "get_assetBundle_Injected",
+                             1, &dh_ptr, &dh_get_ab_inj, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(dh_get_ab_inj.kind == PROSCENIA_VAL_PTR &&
+                         dh_get_ab_inj.as.ptr == dh_ab_inj.as.ptr);
+        std::error_code dh_rm_ec;
+        std::filesystem::remove(tmp_dh_bundle, dh_rm_ec);
+
+        // 4. RectTransformUtility::PointInRectangle with PROSCENIA_VAL_OBJECT & PROSCENIA_VAL_VEC2.
+        auto [hit_go_obj, hit_go] = make_go("HitButtonGO");
+        PROSCENIA_EXPECT(hit_go != nullptr && hit_go->transform != nullptr);
+        auto* rt_nat = hit_go->transform;
+        rt_nat->class_id = 224;
+        rt_nat->anchor_min = proscenia::Vec2{0.0f, 0.0f};
+        rt_nat->anchor_max = proscenia::Vec2{1.0f, 1.0f};
+        rt_nat->size_delta = proscenia::Vec2{0.0f, 0.0f};
+        rt_nat->pivot = proscenia::Vec2{0.5f, 0.5f};
+        proscenia_value_t hit_go_arg{};
+        hit_go_arg.kind = PROSCENIA_VAL_OBJECT;
+        hit_go_arg.as.obj = hit_go_obj;
+        proscenia_value_t rt_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.GameObject::get_transform",
+                                                    1, &hit_go_arg, &rt_val, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(rt_val.kind == PROSCENIA_VAL_OBJECT &&
+                         rt_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+
+        proscenia_value_t hit_args[3]{};
+        hit_args[0].kind = PROSCENIA_VAL_VEC2;
+        hit_args[0].as.v2 = {640.0f, 360.0f};
+        hit_args[1] = rt_val;
+        hit_args[2].kind = PROSCENIA_VAL_OBJECT;
+        hit_args[2].as.obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_value_t hit_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.RectTransformUtility::PointInRectangle", 3,
+                             hit_args, &hit_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(hit_res.kind == PROSCENIA_VAL_BOOL && hit_res.as.b == 1);
+
+        hit_args[0].as.v2 = {5000.0f, 5000.0f};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.RectTransformUtility::PointInRectangle", 3,
+                             hit_args, &hit_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(hit_res.kind == PROSCENIA_VAL_BOOL && hit_res.as.b == 0);
+
+        // 5. Material::SetFloatImpl / GetFloatImpl / SetColorImpl / GetColorImpl / HasProperty
+        //    with PROSCENIA_VAL_OBJECT `this` (Unity 2018.2 plain ABI).
+        proscenia_vm_object_t mat_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_mat, &mat_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t mat_create_arg{};
+        mat_create_arg.kind = PROSCENIA_VAL_OBJECT;
+        mat_create_arg.as.obj = mat_obj;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::CreateWithShader",
+                                                    1, &mat_create_arg, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        const char* prop_name = "_Alpha";
+        proscenia_value_t prop_arg{};
+        prop_arg.kind = PROSCENIA_VAL_UTF8_VIEW;
+        prop_arg.as.utf8 = {prop_name, std::strlen(prop_name)};
+        proscenia_value_t prop_id{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Shader::PropertyToID", 1,
+                                                    &prop_arg, &prop_id, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(prop_id.kind == PROSCENIA_VAL_I32 && prop_id.as.i32 > 0);
+
+        proscenia_value_t sf_args[3]{};
+        sf_args[0].kind = PROSCENIA_VAL_OBJECT;
+        sf_args[0].as.obj = mat_obj;
+        sf_args[1] = prop_id;
+        sf_args[2].kind = PROSCENIA_VAL_F32;
+        sf_args[2].as.f32 = 0.75f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::SetFloatImpl", 3,
+                                                    sf_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t gf_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::GetFloatImpl", 2,
+                                                    sf_args, &gf_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(gf_res.kind == PROSCENIA_VAL_F32);
+        PROSCENIA_EXPECT_NEAR(gf_res.as.f32, 0.75f, 1e-5f);
+
+        proscenia_value_t hp_args[2]{sf_args[0], prop_id};
+        proscenia_value_t hp_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::HasProperty", 2,
+                                                    hp_args, &hp_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(hp_res.kind == PROSCENIA_VAL_BOOL && hp_res.as.b == 1);
+
+        proscenia_value_t sc_args[3]{sf_args[0], prop_id, {}};
+        sc_args[2].kind = PROSCENIA_VAL_VEC4;
+        sc_args[2].as.v4 = {0.1f, 0.2f, 0.3f, 0.4f};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::SetColorImpl", 3,
+                                                    sc_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t gc_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::GetColorImpl", 2,
+                                                    sc_args, &gc_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(gc_res.kind == PROSCENIA_VAL_VEC4);
+        PROSCENIA_EXPECT_NEAR(gc_res.as.v4.y, 0.2f, 1e-5f);
+
+        // 6. Camera::set_backgroundColor / get_backgroundColor with PROSCENIA_VAL_VEC4 & out_res.
+        auto [cam_go_obj, cam_go] = make_go("MainCamera");
+        PROSCENIA_EXPECT(cam_go != nullptr);
+        add_args[0].as.obj = cam_go_obj;
+        add_args[1].as.obj = 2u; // Camera
+        proscenia_value_t cam_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_AddComponentWithType", 2,
+                             add_args, &cam_val, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(cam_val.kind == PROSCENIA_VAL_OBJECT &&
+                         cam_val.as.obj != PROSCENIA_VM_HANDLE_NULL);
+        proscenia_value_t bg_args[2]{};
+        bg_args[0] = cam_val;
+        bg_args[1].kind = PROSCENIA_VAL_VEC4;
+        bg_args[1].as.v4 = {0.25f, 0.5f, 0.75f, 1.0f};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Camera::set_backgroundColor",
+                                                    2, bg_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t bg_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Camera::get_backgroundColor",
+                                                    1, &bg_args[0], &bg_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bg_res.kind == PROSCENIA_VAL_VEC4);
+        PROSCENIA_EXPECT_NEAR(bg_res.as.v4.z, 0.75f, 1e-5f);
+
+        // 7. RectOffset plain get_left/set_left via m_Ptr on PROSCENIA_VAL_OBJECT.
+        proscenia_vm_object_t ro_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_ro, &ro_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t ro_ptr{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::InternalCreate",
+                                                    0, nullptr, &ro_ptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ro_ptr.kind == PROSCENIA_VAL_PTR && ro_ptr.as.ptr != nullptr);
+        PROSCENIA_EXPECT(host->vtable->set_field_ptr(host, ro_obj, "m_Ptr", ro_ptr.as.ptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t ro_set[2]{};
+        ro_set[0].kind = PROSCENIA_VAL_OBJECT;
+        ro_set[0].as.obj = ro_obj;
+        ro_set[1].kind = PROSCENIA_VAL_I32;
+        ro_set[1].as.i32 = 16;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::set_left", 2,
+                                                    ro_set, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t ro_get{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::get_left", 1,
+                                                    &ro_set[0], &ro_get, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(ro_get.kind == PROSCENIA_VAL_I32 && ro_get.as.i32 == 16);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.RectOffset::InternalDestroy",
+                                                    1, &ro_ptr, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
 }

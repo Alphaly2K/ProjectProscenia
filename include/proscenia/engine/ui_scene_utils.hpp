@@ -158,6 +158,8 @@ struct DeferredOverlayCanvas {
     float rot = 0.0f;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
+    bool flip_x = false;
+    bool flip_y = false;
 };
 
 // Collects active, visible root Canvases with CanvasGroup ancestor propagation and sorts them by
@@ -204,6 +206,22 @@ Vec2 compute_image_preferred_size(const NativeAssetObject* sprite, float ref_ppu
 
 Rect compute_rect_transform_scaled(const NativeAssetObject* tr, const Rect& parent_rect, float sx,
                                    float sy) noexcept;
+
+struct UiTransformScaleResult {
+    Rect rect{};
+    bool flip_x = false;
+    bool flip_y = false;
+};
+
+// Applies a RectTransform's local_scale (including negative-axis mirroring across its pivot) and
+// reflects the resulting rect inside `parent_rect` when an ancestor is already mirrored.
+// Basis: public UnityEngine.RectTransform pivot + Transform.localScale mirroring semantics.
+UiTransformScaleResult apply_ui_rect_local_scale(const Rect& unscaled_rect, const Rect& parent_rect,
+                                                 const Vec2& pivot, const Vec3& local_scale,
+                                                 bool parent_flip_x, bool parent_flip_y) noexcept;
+
+// Flips a top-down UV rect along X and/or Y while preserving texel coverage.
+Rect apply_ui_uv_flip(const Rect& uv, bool flip_x, bool flip_y) noexcept;
 
 LayoutElementSpec get_game_object_layout_element(const NativeAssetObject* go) noexcept;
 

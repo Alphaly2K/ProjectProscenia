@@ -1728,4 +1728,107 @@ void register_asset_tests() {
             }
         }
     });
+
+    proscenia::test::register_test("assets.sprite_renderer_and_mask_unity_2019_4_tier", [] {
+        auto push_f32_le = [](std::vector<uint8_t>& buf, float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            push_u32_le(buf, u);
+        };
+        auto push_pptr_le = [](std::vector<uint8_t>& buf, int32_t fid, int64_t pid) {
+            push_u32_le(buf, static_cast<uint32_t>(fid));
+            push_u64_le(buf, static_cast<uint64_t>(pid));
+        };
+        auto build_sr = [&](size_t u8_flags, size_t mask_prio_bytes) {
+            std::vector<uint8_t> buf;
+            push_pptr_le(buf, 0, 701); // m_GameObject
+            buf.push_back(1u);         // m_Enabled
+            push_zeros(buf, u8_flags);
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_zeros(buf, mask_prio_bytes);
+            push_zeros(buf, 36u);      // lightmap indices + 2 Vec4
+            push_u32_le(buf, 1u);      // 1 material
+            push_pptr_le(buf, 1, 888); // m_Materials[0]
+            push_zeros(buf, 40u);      // static batch + probe anchor + light probe override
+            push_u32_le(buf, 9u);      // m_SortingLayerID
+            buf.push_back(0u); buf.push_back(0u); // m_SortingLayer
+            buf.push_back(0x0Bu); buf.push_back(0x00u); // m_SortingOrder = 11
+            push_pptr_le(buf, 0, 909); // m_Sprite
+            push_f32_le(buf, 0.2f); push_f32_le(buf, 0.4f);
+            push_f32_le(buf, 0.6f); push_f32_le(buf, 0.8f); // m_Color
+            buf.push_back(0u);         // m_FlipX
+            buf.push_back(1u);         // m_FlipY
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_u32_le(buf, 2u);      // m_DrawMode = Tiled
+            push_f32_le(buf, 3.5f);
+            push_f32_le(buf, 4.25f);
+            return buf;
+        };
+        auto build_sm = [&](size_t u8_flags, size_t mask_prio_bytes) {
+            std::vector<uint8_t> buf;
+            push_pptr_le(buf, 0, 702); // m_GameObject
+            buf.push_back(1u);         // m_Enabled
+            push_zeros(buf, u8_flags);
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_zeros(buf, mask_prio_bytes + 36u);
+            push_u32_le(buf, 0u);      // 0 materials
+            push_zeros(buf, 40u + 8u); // batch/probe + sorting
+            push_pptr_le(buf, 0, 910); // m_Sprite
+            push_f32_le(buf, 0.35f);   // m_MaskAlphaCutoff
+            push_u32_le(buf, 3u);      // m_FrontSortingLayerID
+            push_u32_le(buf, 4u);      // m_BackSortingLayerID
+            push_zeros(buf, 4u);
+            buf.push_back(7u); buf.push_back(0u); // m_FrontSortingOrder = 7
+            buf.push_back(1u); buf.push_back(0u); // m_BackSortingOrder = 1
+            buf.push_back(1u);         // m_IsCustomRangeActive
+            return buf;
+        };
+
+        // Unity 2019.4 (7 u8 flags -> align4 = 20, + 8B mask/priority = 28).
+        const auto v2019_4 = proscenia::UnityVersion::parse("2019.4.40f1").value();
+        auto sr19 = proscenia::decode_sprite_renderer(build_sr(7u, 8u), v2019_4, false);
+        PROSCENIA_EXPECT(sr19.has_value());
+        if (sr19) {
+            PROSCENIA_EXPECT(sr19.value().game_object.path_id == 701);
+            PROSCENIA_EXPECT(sr19.value().sorting_layer_id == 9);
+            PROSCENIA_EXPECT(sr19.value().sorting_order == 11);
+            PROSCENIA_EXPECT(sr19.value().sprite.path_id == 909);
+            PROSCENIA_EXPECT(!sr19.value().flip_x && sr19.value().flip_y);
+            PROSCENIA_EXPECT(sr19.value().draw_mode == 2);
+            PROSCENIA_EXPECT_NEAR(sr19.value().size.x, 3.5f, 1e-4f);
+            PROSCENIA_EXPECT_NEAR(sr19.value().size.y, 4.25f, 1e-4f);
+            PROSCENIA_EXPECT(sr19.value().materials.size() == 1u &&
+                             sr19.value().materials[0].path_id == 888);
+        }
+        auto sm19 = proscenia::decode_sprite_mask(build_sm(7u, 8u), v2019_4, false);
+        PROSCENIA_EXPECT(sm19.has_value());
+        if (sm19) {
+            PROSCENIA_EXPECT(sm19.value().game_object.path_id == 702);
+            PROSCENIA_EXPECT(sm19.value().sprite.path_id == 910);
+            PROSCENIA_EXPECT_NEAR(sm19.value().alpha_cutoff, 0.35f, 1e-4f);
+            PROSCENIA_EXPECT(sm19.value().front_sorting_layer_id == 3);
+            PROSCENIA_EXPECT(sm19.value().back_sorting_layer_id == 4);
+            PROSCENIA_EXPECT(sm19.value().front_sorting_order == 7);
+            PROSCENIA_EXPECT(sm19.value().back_sorting_order == 1);
+            PROSCENIA_EXPECT(sm19.value().is_custom_range_active);
+        }
+
+        // Unity 2018.3..2019.2 (6 u8 flags -> align4 = 20, + 8B mask/priority = 28).
+        const auto v2018_4 = proscenia::UnityVersion::parse("2018.4.36f1").value();
+        auto sr18_4 = proscenia::decode_sprite_renderer(build_sr(6u, 8u), v2018_4, false);
+        PROSCENIA_EXPECT(sr18_4.has_value());
+        if (sr18_4) {
+            PROSCENIA_EXPECT(sr18_4.value().sprite.path_id == 909);
+            PROSCENIA_EXPECT(sr18_4.value().sorting_order == 11);
+        }
+
+        // Unity 2020.1..2021.1 (8 u8 flags -> align4 = 24, + 8B mask/priority = 32).
+        const auto v2020_3 = proscenia::UnityVersion::parse("2020.3.48f1").value();
+        auto sr20 = proscenia::decode_sprite_renderer(build_sr(8u, 8u), v2020_3, false);
+        PROSCENIA_EXPECT(sr20.has_value());
+        if (sr20) {
+            PROSCENIA_EXPECT(sr20.value().sprite.path_id == 909);
+            PROSCENIA_EXPECT(sr20.value().sorting_order == 11);
+        }
+    });
 }

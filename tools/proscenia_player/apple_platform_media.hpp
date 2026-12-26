@@ -12,8 +12,9 @@ namespace proscenia {
 
 class AssetDatabase;
 
-// Thin Apple-only platform media adapter (CoreText text measurement/rasterization) so the SDL3
-// player main loop remains pure cross-platform C++20. Image encode/decode uses cross-platform stb.
+// Thin Apple-only platform media adapter (CoreText text measurement/rasterization + ImageIO/NSImage
+// fallback for formats unsupported by stb_image such as WebP) so the SDL3 player main loop remains
+// pure cross-platform C++20.
 class PlatformMediaAdapter {
 public:
     PlatformMediaAdapter();
@@ -25,6 +26,9 @@ public:
     size_t load_embedded_fonts(AssetDatabase& assets);
     [[nodiscard]] size_t registered_font_key_count() const noexcept;
     [[nodiscard]] TextRasterizerOps make_text_ops() const;
+
+    static int decode_image_rgba8(const uint8_t* raw_data, size_t raw_len, uint8_t* out_buf,
+                                  int32_t out_len, int32_t stride, int32_t* out_w, int32_t* out_h);
 
 private:
     struct Impl;
