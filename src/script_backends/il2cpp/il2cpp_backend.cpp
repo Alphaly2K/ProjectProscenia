@@ -473,7 +473,8 @@ float low_f32_from_f64(double d) noexcept {
 }
 
 proscenia_value_t dispatch_icall_slot(const IcallSlotData& slot, const uintptr_t* gp,
-                                      const double* fp) {
+                                      const double* fp, const uint8_t* stk_bytes,
+                                      size_t stk_size) {
     proscenia_value_t result{};
     result.kind = PROSCENIA_VAL_VOID;
     if (!slot.fn || !slot.host || !slot.impl) return result;
@@ -528,54 +529,105 @@ proscenia_value_t dispatch_icall_slot(const IcallSlotData& slot, const uintptr_t
 
     size_t gi = 0;
     size_t fi = 0;
+    size_t stk_off = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    constexpr bool kDarwinArm64Stack = true;
+#else
+    constexpr bool kDarwinArm64Stack = false;
+#endif
+    auto read_stk = [&](void* out, size_t sz, size_t align) {
+        if (!stk_bytes || sz == 0u) {
+            if (out && sz > 0u) std::memset(out, 0, sz);
+            return;
+        }
+        const size_t a = kDarwinArm64Stack ? std::max<size_t>(1u, align) : 8u;
+        const size_t step = kDarwinArm64Stack ? sz : ((sz + 7u) & ~size_t(7u));
+        stk_off = (stk_off + a - 1u) & ~(a - 1u);
+        if (stk_off + sz <= stk_size) {
+            std::memcpy(out, stk_bytes + stk_off, sz);
+        } else {
+            std::memset(out, 0, sz);
+        }
+        stk_off += step;
+    };
+    auto next_gp_uptr = [&]() -> uintptr_t {
+        if (gi < 8u) return gp[gi++];
+        uintptr_t v = 0u;
+        read_stk(&v, sizeof(v), alignof(uintptr_t));
+        return v;
+    };
+    auto next_gp_u32 = [&]() -> uint32_t {
+        if (gi < 8u) return static_cast<uint32_t>(gp[gi++]);
+        uint32_t v = 0u;
+        read_stk(&v, sizeof(v), alignof(uint32_t));
+        return v;
+    };
+    auto next_gp_u8 = [&]() -> uint8_t {
+        if (gi < 8u) return static_cast<uint8_t>(gp[gi++] & 0xFFu);
+        uint8_t v = 0u;
+        read_stk(&v, sizeof(v), alignof(uint8_t));
+        return v;
+    };
+    auto next_fp_f32 = [&]() -> float {
+        if (fi < 8u) return low_f32_from_f64(fp[fi++]);
+        float v = 0.0f;
+        read_stk(&v, sizeof(v), alignof(float));
+        return v;
+    };
+    auto next_fp_f64 = [&]() -> double {
+        if (fi < 8u) return fp[fi++];
+        double v = 0.0;
+        read_stk(&v, sizeof(v), alignof(double));
+        return v;
+    };
     for (size_t i = 0; i < n; ++i) {
         const auto& pp = slot.params[i];
         auto& dst = argv[i];
         switch (pp.kind) {
             case ParamAbiKind::GpObject: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t v = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_OBJECT;
                 dst.as.obj = static_cast<proscenia_vm_object_t>(v);
                 break;
             }
             case ParamAbiKind::GpPtr: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t v = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_PTR;
                 dst.as.ptr = reinterpret_cast<void*>(v);
                 break;
             }
             case ParamAbiKind::GpBool: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uint8_t v = next_gp_u8();
                 dst.kind = PROSCENIA_VAL_BOOL;
-                dst.as.b = (v & 0xFFu) ? 1 : 0;
+                dst.as.b = v ? 1 : 0;
                 break;
             }
             case ParamAbiKind::GpI32: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uint32_t v = next_gp_u32();
                 dst.kind = PROSCENIA_VAL_I32;
-                dst.as.i32 = static_cast<int32_t>(static_cast<uint32_t>(v));
+                dst.as.i32 = static_cast<int32_t>(v);
                 break;
             }
             case ParamAbiKind::GpU32: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uint32_t v = next_gp_u32();
                 dst.kind = PROSCENIA_VAL_U32;
-                dst.as.u32 = static_cast<uint32_t>(v);
+                dst.as.u32 = v;
                 break;
             }
             case ParamAbiKind::GpI64: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t v = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_I64;
                 dst.as.i64 = static_cast<int64_t>(v);
                 break;
             }
             case ParamAbiKind::GpU64: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t v = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_U64;
                 dst.as.u64 = static_cast<uint64_t>(v);
                 break;
             }
             case ParamAbiKind::GpString: {
-                const uintptr_t v = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t v = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_UTF8_VIEW;
                 auto* s = reinterpret_cast<Il2CppString*>(v);
                 if (s && slot.impl->api.string_chars && slot.impl->api.string_length) {
@@ -589,66 +641,92 @@ proscenia_value_t dispatch_icall_slot(const IcallSlotData& slot, const uintptr_t
                 break;
             }
             case ParamAbiKind::GpStructSmall1: {
-                const uintptr_t v0 = (gi < 8u) ? gp[gi++] : 0u;
                 const size_t sz = std::max<size_t>(1u, std::min<size_t>(pp.struct_size, 8u));
                 temp_structs.emplace_back(sz, 0u);
-                std::memcpy(temp_structs.back().data(), &v0, sz);
+                if (gi < 8u) {
+                    const uintptr_t v0 = gp[gi++];
+                    std::memcpy(temp_structs.back().data(), &v0, sz);
+                } else {
+                    read_stk(temp_structs.back().data(), sz, std::min<size_t>(sz, 8u));
+                }
                 dst.kind = PROSCENIA_VAL_PTR;
                 dst.as.ptr = temp_structs.back().data();
                 break;
             }
             case ParamAbiKind::GpStructSmall2: {
-                const uintptr_t v0 = (gi < 8u) ? gp[gi++] : 0u;
-                const uintptr_t v1 = (gi < 8u) ? gp[gi++] : 0u;
-                uintptr_t pair[2] = {v0, v1};
                 const size_t sz = std::max<size_t>(1u, std::min<size_t>(pp.struct_size, 16u));
                 temp_structs.emplace_back(sz, 0u);
-                std::memcpy(temp_structs.back().data(), pair, sz);
+                if (gi + 1u < 8u) {
+                    uintptr_t pair[2] = {gp[gi], gp[gi + 1u]};
+                    gi += 2u;
+                    std::memcpy(temp_structs.back().data(), pair, sz);
+                } else {
+                    gi = 8u;
+                    read_stk(temp_structs.back().data(), sz, 8u);
+                }
                 dst.kind = PROSCENIA_VAL_PTR;
                 dst.as.ptr = temp_structs.back().data();
                 break;
             }
             case ParamAbiKind::GpStructIndirect: {
-                const uintptr_t p = (gi < 8u) ? gp[gi++] : 0u;
+                const uintptr_t p = next_gp_uptr();
                 dst.kind = PROSCENIA_VAL_PTR;
                 dst.as.ptr = reinterpret_cast<void*>(p);
                 break;
             }
             case ParamAbiKind::FpF32: {
-                const float v = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
+                const float v = next_fp_f32();
                 dst.kind = PROSCENIA_VAL_F32;
                 dst.as.f32 = v;
                 break;
             }
             case ParamAbiKind::FpF64: {
-                const double v = (fi < 8u) ? fp[fi++] : 0.0;
+                const double v = next_fp_f64();
                 dst.kind = PROSCENIA_VAL_F64;
                 dst.as.f64 = v;
                 break;
             }
             case ParamAbiKind::FpVec2: {
-                const float x = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float y = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
+                float vals[2]{0.0f, 0.0f};
+                if (fi + 1u < 8u) {
+                    vals[0] = low_f32_from_f64(fp[fi++]);
+                    vals[1] = low_f32_from_f64(fp[fi++]);
+                } else {
+                    fi = 8u;
+                    read_stk(vals, sizeof(vals), alignof(float));
+                }
                 dst.kind = PROSCENIA_VAL_VEC2;
-                dst.as.v2 = {x, y};
+                dst.as.v2 = {vals[0], vals[1]};
                 break;
             }
             case ParamAbiKind::FpVec3: {
-                const float x = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float y = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float z = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
+                float vals[3]{0.0f, 0.0f, 0.0f};
+                if (fi + 2u < 8u) {
+                    vals[0] = low_f32_from_f64(fp[fi++]);
+                    vals[1] = low_f32_from_f64(fp[fi++]);
+                    vals[2] = low_f32_from_f64(fp[fi++]);
+                } else {
+                    fi = 8u;
+                    read_stk(vals, sizeof(vals), alignof(float));
+                }
                 dst.kind = PROSCENIA_VAL_VEC3;
-                dst.as.v3 = {x, y, z};
+                dst.as.v3 = {vals[0], vals[1], vals[2]};
                 break;
             }
             case ParamAbiKind::FpVec4:
             case ParamAbiKind::FpQuat: {
-                const float x = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float y = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float z = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
-                const float w = (fi < 8u) ? low_f32_from_f64(fp[fi++]) : 0.0f;
+                float vals[4]{0.0f, 0.0f, 0.0f, 0.0f};
+                if (fi + 3u < 8u) {
+                    vals[0] = low_f32_from_f64(fp[fi++]);
+                    vals[1] = low_f32_from_f64(fp[fi++]);
+                    vals[2] = low_f32_from_f64(fp[fi++]);
+                    vals[3] = low_f32_from_f64(fp[fi++]);
+                } else {
+                    fi = 8u;
+                    read_stk(vals, sizeof(vals), alignof(float));
+                }
                 dst.kind = (pp.kind == ParamAbiKind::FpQuat) ? PROSCENIA_VAL_QUAT : PROSCENIA_VAL_VEC4;
-                dst.as.v4 = {x, y, z, w};
+                dst.as.v4 = {vals[0], vals[1], vals[2], vals[3]};
                 break;
             }
         }
@@ -762,20 +840,28 @@ struct AbiVec4 { float x, y, z, w; };
 template <size_t Slot>
 uintptr_t trampoline_gp(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                         uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                        double f3, double f4, double f5, double f6, double f7) {
+                        double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                        uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                        uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
     const auto& s = g_gp_slots[Slot];
-    return result_to_gp(s, dispatch_icall_slot(s, gp, fp));
+    return result_to_gp(
+        s, dispatch_icall_slot(s, gp, fp, reinterpret_cast<const uint8_t*>(stk), sizeof(stk)));
 }
 
 template <size_t Slot>
 float trampoline_f32(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                      uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                     double f3, double f4, double f5, double f6, double f7) {
+                     double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                     uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                     uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
-    const auto r = dispatch_icall_slot(g_f32_slots[Slot], gp, fp);
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const auto r = dispatch_icall_slot(g_f32_slots[Slot], gp, fp,
+                                       reinterpret_cast<const uint8_t*>(stk), sizeof(stk));
     if (r.kind == PROSCENIA_VAL_F32) return r.as.f32;
     if (r.kind == PROSCENIA_VAL_F64) return static_cast<float>(r.as.f64);
     if (r.kind == PROSCENIA_VAL_I32) return static_cast<float>(r.as.i32);
@@ -785,10 +871,14 @@ float trampoline_f32(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uin
 template <size_t Slot>
 double trampoline_f64(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                       uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                      double f3, double f4, double f5, double f6, double f7) {
+                      double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                      uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                      uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
-    const auto r = dispatch_icall_slot(g_f64_slots[Slot], gp, fp);
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const auto r = dispatch_icall_slot(g_f64_slots[Slot], gp, fp,
+                                       reinterpret_cast<const uint8_t*>(stk), sizeof(stk));
     if (r.kind == PROSCENIA_VAL_F64) return r.as.f64;
     if (r.kind == PROSCENIA_VAL_F32) return static_cast<double>(r.as.f32);
     return 0.0;
@@ -797,30 +887,42 @@ double trampoline_f64(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, ui
 template <size_t Slot>
 AbiVec2 trampoline_vec2(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                         uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                        double f3, double f4, double f5, double f6, double f7) {
+                        double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                        uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                        uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
-    const auto r = dispatch_icall_slot(g_vec2_slots[Slot], gp, fp);
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const auto r = dispatch_icall_slot(g_vec2_slots[Slot], gp, fp,
+                                       reinterpret_cast<const uint8_t*>(stk), sizeof(stk));
     return AbiVec2{r.as.v2.x, r.as.v2.y};
 }
 
 template <size_t Slot>
 AbiVec3 trampoline_vec3(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                         uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                        double f3, double f4, double f5, double f6, double f7) {
+                        double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                        uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                        uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
-    const auto r = dispatch_icall_slot(g_vec3_slots[Slot], gp, fp);
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const auto r = dispatch_icall_slot(g_vec3_slots[Slot], gp, fp,
+                                       reinterpret_cast<const uint8_t*>(stk), sizeof(stk));
     return AbiVec3{r.as.v3.x, r.as.v3.y, r.as.v3.z};
 }
 
 template <size_t Slot>
 AbiVec4 trampoline_vec4(uintptr_t g0, uintptr_t g1, uintptr_t g2, uintptr_t g3, uintptr_t g4,
                         uintptr_t g5, uintptr_t g6, uintptr_t g7, double f0, double f1, double f2,
-                        double f3, double f4, double f5, double f6, double f7) {
+                        double f3, double f4, double f5, double f6, double f7, uintptr_t s0,
+                        uintptr_t s1, uintptr_t s2, uintptr_t s3, uintptr_t s4, uintptr_t s5,
+                        uintptr_t s6, uintptr_t s7) {
     const uintptr_t gp[8] = {g0, g1, g2, g3, g4, g5, g6, g7};
     const double fp[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
-    const auto r = dispatch_icall_slot(g_vec4_slots[Slot], gp, fp);
+    const uintptr_t stk[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+    const auto r = dispatch_icall_slot(g_vec4_slots[Slot], gp, fp,
+                                       reinterpret_cast<const uint8_t*>(stk), sizeof(stk));
     return AbiVec4{r.as.v4.x, r.as.v4.y, r.as.v4.z, r.as.v4.w};
 }
 
@@ -2686,6 +2788,115 @@ proscenia_script_status_t il2_write_array_data(proscenia_script_host_t* host,
     return PROSCENIA_SCRIPT_OK;
 }
 
+proscenia_script_status_t il2_get_field_data(proscenia_script_host_t* host,
+                                             proscenia_vm_object_t obj, uint32_t field_id,
+                                             proscenia_field_kind_t kind, void* out_buf,
+                                             size_t buf_size, size_t* out_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || field_id == 0u ||
+        !out_buf) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    FieldInfo* f = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(impl->mu);
+        if (field_id > impl->field_defs.size()) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        f = impl->field_defs[field_id - 1u];
+    }
+    auto* o = reinterpret_cast<Il2CppObject*>(static_cast<uintptr_t>(obj));
+    if (!f || !o) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+
+    const size_t off = impl->api.field_get_offset(f);
+    if (kind == PROSCENIA_FIELD_STRING || kind == PROSCENIA_FIELD_UNITY_OBJECT ||
+        kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS || kind == PROSCENIA_FIELD_ARRAY ||
+        kind == PROSCENIA_FIELD_LIST) {
+        if (buf_size < sizeof(proscenia_vm_object_t)) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+        void* val = nullptr;
+        impl->api.field_get_value(o, f, &val);
+        const proscenia_vm_object_t hval =
+            static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(val));
+        std::memcpy(out_buf, &hval, sizeof(hval));
+        if (out_size) *out_size = sizeof(hval);
+        return PROSCENIA_SCRIPT_OK;
+    }
+    if (kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) {
+        if (buf_size < sizeof(proscenia_vm_object_t)) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+        const Il2CppType* ft = impl->api.field_get_type(f);
+        Il2CppClass* vk = ft ? impl->api.class_from_il2cpp_type(ft) : nullptr;
+        if (!vk) return PROSCENIA_SCRIPT_ERR_INTERNAL;
+        Il2CppObject* boxed = impl->api.value_box(vk, reinterpret_cast<uint8_t*>(o) + off);
+        const proscenia_vm_object_t hval =
+            static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(boxed));
+        std::memcpy(out_buf, &hval, sizeof(hval));
+        if (out_size) *out_size = sizeof(hval);
+        return PROSCENIA_SCRIPT_OK;
+    }
+    size_t sz = 4u;
+    switch (kind) {
+        case PROSCENIA_FIELD_BOOL:
+        case PROSCENIA_FIELD_I8:
+        case PROSCENIA_FIELD_U8: sz = 1u; break;
+        case PROSCENIA_FIELD_I16:
+        case PROSCENIA_FIELD_U16:
+        case PROSCENIA_FIELD_CHAR: sz = 2u; break;
+        case PROSCENIA_FIELD_I32:
+        case PROSCENIA_FIELD_U32:
+        case PROSCENIA_FIELD_F32: sz = 4u; break;
+        case PROSCENIA_FIELD_I64:
+        case PROSCENIA_FIELD_U64:
+        case PROSCENIA_FIELD_F64: sz = 8u; break;
+        default: {
+            const Il2CppType* ft = impl->api.field_get_type(f);
+            if (ft && impl->api.type_get_type(ft) == kElemValueType) {
+                Il2CppClass* vk = impl->api.class_from_il2cpp_type(ft);
+                uint32_t align = 0;
+                const int32_t vsz = vk ? impl->api.class_value_size(vk, &align) : 0;
+                if (vsz > 0) sz = static_cast<size_t>(vsz);
+            }
+            break;
+        }
+    }
+    if (buf_size < sz) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    std::memcpy(out_buf, reinterpret_cast<const uint8_t*>(o) + off, sz);
+    if (out_size) *out_size = sz;
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t il2_read_string_utf8(proscenia_script_host_t* host,
+                                               proscenia_vm_object_t string_obj, char* out_buf,
+                                               size_t buf_size, size_t* out_len) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_len) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    if (string_obj == PROSCENIA_VM_HANDLE_NULL) {
+        *out_len = 0u;
+        return PROSCENIA_SCRIPT_OK;
+    }
+    auto* s = reinterpret_cast<Il2CppString*>(static_cast<uintptr_t>(string_obj));
+    const std::string utf8 =
+        utf16_to_utf8(impl->api.string_chars(s), impl->api.string_length(s));
+    *out_len = utf8.size();
+    if (out_buf && buf_size > 0u && !utf8.empty()) {
+        std::memcpy(out_buf, utf8.data(), std::min(buf_size, utf8.size()));
+    }
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t il2_box_value_bytes(proscenia_script_host_t* host,
+                                              proscenia_vm_class_t value_class,
+                                              const void* data_ptr, size_t data_size,
+                                              proscenia_vm_object_t* out_object) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || value_class == PROSCENIA_VM_HANDLE_NULL || !data_ptr ||
+        data_size == 0u || !out_object) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    auto* vk = reinterpret_cast<Il2CppClass*>(static_cast<uintptr_t>(value_class));
+    Il2CppObject* boxed = impl->api.value_box(vk, const_cast<void*>(data_ptr));
+    if (!boxed) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    *out_object = static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(boxed));
+    return PROSCENIA_SCRIPT_OK;
+}
+
 const uint32_t kIl2CppCaps = PROSCENIA_SCRIPT_CAP_NO_JIT | PROSCENIA_SCRIPT_CAP_MULTITHREAD |
                              PROSCENIA_SCRIPT_CAP_REFLECTION | PROSCENIA_SCRIPT_CAP_PINVOKE |
                              PROSCENIA_SCRIPT_CAP_GC_HANDLES;
@@ -2732,6 +2943,9 @@ const proscenia_script_host_vtable_t kIl2CppVtable = {
     il2_create_string,
     il2_create_float_array,
     il2_write_array_data,
+    il2_get_field_data,
+    il2_read_string_utf8,
+    il2_box_value_bytes,
 };
 
 proscenia_script_status_t il2_create_host(proscenia_script_host_t** out_host,

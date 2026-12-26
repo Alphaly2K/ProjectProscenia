@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -222,6 +223,18 @@ SDL_GPUColorTargetBlendState make_premul_blend(BlendMode mode) noexcept {
     return b;
 }
 
+SDL_GPUTextureFormat to_sdl_compressed_format(CompressedTextureFormat fmt) noexcept {
+    switch (fmt) {
+        case CompressedTextureFormat::BC1_RGBA:
+            return SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM;
+        case CompressedTextureFormat::BC3_RGBA:
+            return SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
+        case CompressedTextureFormat::BC7_RGBA:
+            return SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM;
+    }
+    return SDL_GPU_TEXTUREFORMAT_INVALID;
+}
+
 } // namespace
 
 struct SdlGpuRenderBackend::Impl {
@@ -231,6 +244,7 @@ struct SdlGpuRenderBackend::Impl {
         uint32_t height = 0;
         SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         bool is_rt = false;
+        bool origin_bottom_left = false;
     };
 
     enum class DrawKind : uint8_t {
@@ -265,6 +279,9 @@ struct SdlGpuRenderBackend::Impl {
     SDL_GPUDevice* device = nullptr;
     SDL_Window* window = nullptr;
     SDL_GPUTextureFormat swapchain_format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    bool bc1_supported = false;
+    bool bc3_supported = false;
+    bool bc7_supported = false;
 
     SDL_GPUShader* vs_quad = nullptr;
     SDL_GPUShader* fs_quad = nullptr;
@@ -309,6 +326,7 @@ struct SdlGpuRenderBackend::Impl {
     uint32_t target_h = 0;
     bool in_frame = false;
     bool in_render_target = false;
+    TextureHandle offscreen_rt_target = kNullTextureHandle;
     bool target_is_r8 = false;
     bool capture_requested = false;
     bool capturing_frame = false;
@@ -483,9 +501,13 @@ struct SdlGpuRenderBackend::Impl {
         return true;
     }
 
-    bool upload_texture_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
-                                  std::span<const uint8_t> rgba) const {
-        const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    bool upload_texture_bytes_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
+                                        std::span<const uint8_t> data, size_t nbytes,
+                                        bool tightly_packed) const {
+        if (nbytes == 0u || nbytes > static_cast<size_t>(std::numeric_limits<Uint32>::max()) ||
+            data.size() < nbytes) {
+            return false;
+        }
         SDL_GPUTransferBufferCreateInfo ti{};
         ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         ti.size = static_cast<Uint32>(nbytes);
@@ -496,7 +518,7 @@ struct SdlGpuRenderBackend::Impl {
             SDL_ReleaseGPUTransferBuffer(device, tb);
             return false;
         }
-        std::memcpy(mapped, rgba.data(), nbytes);
+        std::memcpy(mapped, data.data(), nbytes);
         SDL_UnmapGPUTransferBuffer(device, tb);
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
@@ -513,8 +535,8 @@ struct SdlGpuRenderBackend::Impl {
         SDL_GPUTextureTransferInfo src{};
         src.transfer_buffer = tb;
         src.offset = 0;
-        src.pixels_per_row = w;
-        src.rows_per_layer = h;
+        src.pixels_per_row = tightly_packed ? 0u : w;
+        src.rows_per_layer = tightly_packed ? 0u : h;
         SDL_GPUTextureRegion dst{};
         dst.texture = tex;
         dst.w = w;
@@ -525,6 +547,12 @@ struct SdlGpuRenderBackend::Impl {
         const bool ok = SDL_SubmitGPUCommandBuffer(cmd);
         SDL_ReleaseGPUTransferBuffer(device, tb);
         return ok;
+    }
+
+    bool upload_texture_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
+                                  std::span<const uint8_t> rgba) const {
+        const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        return upload_texture_bytes_immediate(tex, w, h, rgba, nbytes, false);
     }
 
     void update_scissor_state(const Rect* rect) {
@@ -598,6 +626,16 @@ Result<void> SdlGpuRenderBackend::initialize(uint32_t width, uint32_t height) {
             ErrorCode::Unsupported,
             "SdlGpuRenderBackend currently ships runtime MSL shaders only (SPIR-V/DXIL pending)");
     }
+
+    impl_->bc1_supported = SDL_GPUTextureSupportsFormat(
+        impl_->device, SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    impl_->bc3_supported = SDL_GPUTextureSupportsFormat(
+        impl_->device, SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    impl_->bc7_supported = SDL_GPUTextureSupportsFormat(
+        impl_->device, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER);
 
     auto create_msl_shader = [&](const char* entry, SDL_GPUShaderStage stage,
                                  Uint32 num_samplers, Uint32 num_uniforms) -> SDL_GPUShader* {
@@ -755,7 +793,70 @@ Result<TextureHandle> SdlGpuRenderBackend::create_texture_rgba8(
         return Result<TextureHandle>::fail(ErrorCode::InternalError, "SDL_gpu texture upload failed");
     }
     const TextureHandle h = impl_->next_tex++;
-    impl_->textures.emplace(h, Impl::TexEntry{tex, width, height, ci.format, false});
+    impl_->textures.emplace(h, Impl::TexEntry{tex, width, height, ci.format, false, false});
+    return Result<TextureHandle>::ok(h);
+}
+
+bool SdlGpuRenderBackend::supports_compressed_texture(
+    CompressedTextureFormat format) const noexcept {
+    if (!impl_ || !impl_->device) return false;
+    switch (format) {
+        case CompressedTextureFormat::BC1_RGBA: return impl_->bc1_supported;
+        case CompressedTextureFormat::BC3_RGBA: return impl_->bc3_supported;
+        case CompressedTextureFormat::BC7_RGBA: return impl_->bc7_supported;
+    }
+    return false;
+}
+
+Result<TextureHandle> SdlGpuRenderBackend::create_texture_compressed(
+    uint32_t width, uint32_t height, CompressedTextureFormat format,
+    std::span<const uint8_t> block_data, bool origin_bottom_left) {
+    if (!impl_ || !impl_->device) {
+        return Result<TextureHandle>::fail(ErrorCode::InvalidArgument,
+                                           "SdlGpuRenderBackend not initialized");
+    }
+    if (!supports_compressed_texture(format)) {
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported,
+                                           "Compressed texture format not supported by GPU device");
+    }
+    if (width == 0u || height == 0u || (width % 4u) != 0u || (height % 4u) != 0u) {
+        return Result<TextureHandle>::fail(
+            ErrorCode::InvalidArgument,
+            "Compressed BCn texture dimensions must be non-zero multiples of 4");
+    }
+    const SDL_GPUTextureFormat sdl_fmt = to_sdl_compressed_format(format);
+    if (sdl_fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported, "Unknown compressed format");
+    }
+    const Uint32 expected = SDL_CalculateGPUTextureFormatSize(sdl_fmt, width, height, 1u);
+    if (expected == 0u || block_data.size() < static_cast<size_t>(expected)) {
+        return Result<TextureHandle>::fail(ErrorCode::InvalidArgument,
+                                           "Compressed texture buffer smaller than mip-0 size");
+    }
+    SDL_GPUTextureCreateInfo ci{};
+    ci.type = SDL_GPU_TEXTURETYPE_2D;
+    ci.format = sdl_fmt;
+    ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ci.width = width;
+    ci.height = height;
+    ci.layer_count_or_depth = 1;
+    ci.num_levels = 1;
+    ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture* tex = SDL_CreateGPUTexture(impl_->device, &ci);
+    if (!tex) {
+        return Result<TextureHandle>::fail(
+            ErrorCode::InternalError,
+            std::string("SDL_CreateGPUTexture(BCn) failed: ") + SDL_GetError());
+    }
+    if (!impl_->upload_texture_bytes_immediate(tex, width, height, block_data,
+                                               static_cast<size_t>(expected), true)) {
+        SDL_ReleaseGPUTexture(impl_->device, tex);
+        return Result<TextureHandle>::fail(ErrorCode::InternalError,
+                                           "SDL_gpu compressed texture upload failed");
+    }
+    const TextureHandle h = impl_->next_tex++;
+    impl_->textures.emplace(
+        h, Impl::TexEntry{tex, width, height, sdl_fmt, false, origin_bottom_left});
     return Result<TextureHandle>::ok(h);
 }
 
@@ -785,7 +886,7 @@ Result<TextureHandle> SdlGpuRenderBackend::create_render_target(uint32_t width, 
             std::string("SDL_CreateGPUTexture(RT) failed: ") + SDL_GetError());
     }
     const TextureHandle h = impl_->next_tex++;
-    impl_->textures.emplace(h, Impl::TexEntry{tex, width, height, ci.format, true});
+    impl_->textures.emplace(h, Impl::TexEntry{tex, width, height, ci.format, true, false});
     return Result<TextureHandle>::ok(h);
 }
 
@@ -844,6 +945,7 @@ bool SdlGpuRenderBackend::begin_offscreen_frame(uint32_t width, uint32_t height,
     impl_->capturing_frame = false;
     impl_->in_frame = true;
     impl_->in_offscreen_frame = true;
+    impl_->offscreen_rt_target = kNullTextureHandle;
     impl_->offscreen_readback_out = nullptr;
     impl_->in_render_target = false;
     impl_->target_is_r8 = false;
@@ -876,6 +978,53 @@ bool SdlGpuRenderBackend::end_offscreen_frame_readback(std::vector<uint8_t>& out
         static_cast<size_t>(impl_->offscreen_target_w) *
         static_cast<size_t>(impl_->offscreen_target_h) * 4u;
     return expected > 0u && out_rgba.size() == expected;
+}
+
+bool SdlGpuRenderBackend::begin_offscreen_render_target(TextureHandle target, const Color& clear) {
+    if (!impl_ || !impl_->device || impl_->in_frame || target == kNullTextureHandle) return false;
+    auto it = impl_->textures.find(target);
+    if (it == impl_->textures.end() || !it->second.is_rt || !it->second.tex ||
+        it->second.width == 0u || it->second.height == 0u) {
+        return false;
+    }
+    impl_->frame_verts.clear();
+    impl_->frame_indices.clear();
+    impl_->frame_passes.clear();
+    impl_->capturing_frame = false;
+    impl_->in_frame = true;
+    impl_->in_offscreen_frame = true;
+    impl_->offscreen_rt_target = target;
+    impl_->offscreen_readback_out = nullptr;
+    impl_->in_render_target = false;
+    impl_->target_is_r8 = (it->second.format == SDL_GPU_TEXTUREFORMAT_R8_UNORM);
+    impl_->target_w = it->second.width;
+    impl_->target_h = it->second.height;
+    impl_->has_custom_scissor = false;
+    impl_->scissor_empty = false;
+    impl_->cur_pass_has_scissor = false;
+
+    Impl::RecordedPass main_pass{};
+    main_pass.target_handle = target;
+    main_pass.clear_color = true;
+    main_pass.clear = clear;
+    main_pass.width = it->second.width;
+    main_pass.height = it->second.height;
+    main_pass.is_r8 = impl_->target_is_r8;
+    impl_->frame_passes.push_back(std::move(main_pass));
+    impl_->active_pass_index = 0u;
+    return true;
+}
+
+bool SdlGpuRenderBackend::end_offscreen_render_target() {
+    if (!impl_ || !impl_->device || !impl_->in_frame || !impl_->in_offscreen_frame ||
+        impl_->offscreen_rt_target == kNullTextureHandle) {
+        return false;
+    }
+    impl_->offscreen_readback_out = nullptr;
+    end_frame();
+    impl_->in_offscreen_frame = false;
+    impl_->offscreen_rt_target = kNullTextureHandle;
+    return true;
 }
 
 bool SdlGpuRenderBackend::begin_render_target(TextureHandle target, bool clear_color,
@@ -936,9 +1085,11 @@ void SdlGpuRenderBackend::set_scissor_rect(const Rect* rect) {
 void SdlGpuRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     if (!impl_ || !impl_->in_frame || impl_->scissor_empty) return;
     SDL_GPUTexture* tex = impl_->white_fallback;
+    bool flip_v = false;
     if (cmd.texture != kNullTextureHandle) {
         if (auto it = impl_->textures.find(cmd.texture); it != impl_->textures.end()) {
             tex = it->second.tex;
+            flip_v = it->second.origin_bottom_left;
         }
     }
 
@@ -947,9 +1098,13 @@ void SdlGpuRenderBackend::draw_quad(const QuadDrawCmd& cmd) {
     const float x1 = cmd.rect.x + cmd.rect.width;
     const float y1 = cmd.rect.y + cmd.rect.height;
     const float u0 = cmd.uv.x;
-    const float v0 = cmd.uv.y;
+    float v0 = cmd.uv.y;
     const float u1 = cmd.uv.x + cmd.uv.width;
-    const float v1 = cmd.uv.y + cmd.uv.height;
+    float v1 = cmd.uv.y + cmd.uv.height;
+    if (flip_v) {
+        v0 = 1.0f - v0;
+        v1 = 1.0f - v1;
+    }
 
     float px[4]{x0, x1, x1, x0};
     float py[4]{y0, y0, y1, y1};
@@ -1017,11 +1172,13 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     SDL_GPUTexture* tex = impl_->white_fallback;
     float src_w = 1.0f;
     float src_h = 1.0f;
+    bool flip_v = false;
     if (texture != kNullTextureHandle) {
         if (auto it = impl_->textures.find(texture); it != impl_->textures.end()) {
             tex = it->second.tex;
             src_w = static_cast<float>(std::max<uint32_t>(1u, it->second.width));
             src_h = static_cast<float>(std::max<uint32_t>(1u, it->second.height));
+            flip_v = it->second.origin_bottom_left;
         }
     }
     SDL_GPUTexture* mask_tex = impl_->white_fallback;
@@ -1036,6 +1193,11 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     const int32_t vbase = static_cast<int32_t>(impl_->frame_verts.size());
     const uint32_t ibase = static_cast<uint32_t>(impl_->frame_indices.size());
     impl_->frame_verts.insert(impl_->frame_verts.end(), vertices.begin(), vertices.end());
+    if (flip_v) {
+        for (size_t i = static_cast<size_t>(vbase); i < impl_->frame_verts.size(); ++i) {
+            impl_->frame_verts[i].v = 1.0f - impl_->frame_verts[i].v;
+        }
+    }
     impl_->frame_indices.insert(impl_->frame_indices.end(), indices.begin(),
                                 indices.begin() + static_cast<ptrdiff_t>(tri_indices));
 
@@ -1094,9 +1256,12 @@ void SdlGpuRenderBackend::end_frame() {
     }
 
     const bool is_offscreen = impl_->in_offscreen_frame;
+    const bool is_offscreen_rt = is_offscreen && (impl_->offscreen_rt_target != kNullTextureHandle);
     SDL_GPUTexture* swap_tex = nullptr;
-    Uint32 sw_w = is_offscreen ? impl_->offscreen_target_w : impl_->width;
-    Uint32 sw_h = is_offscreen ? impl_->offscreen_target_h : impl_->height;
+    Uint32 sw_w = is_offscreen ? (is_offscreen_rt ? impl_->target_w : impl_->offscreen_target_w)
+                               : impl_->width;
+    Uint32 sw_h = is_offscreen ? (is_offscreen_rt ? impl_->target_h : impl_->offscreen_target_h)
+                               : impl_->height;
     if (!is_offscreen && impl_->window) {
         if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, impl_->window, &swap_tex, &sw_w, &sw_h)) {
             (void)SDL_CancelGPUCommandBuffer(cmd);
@@ -1117,7 +1282,18 @@ void SdlGpuRenderBackend::end_frame() {
     SDL_GPUTextureFormat main_fmt = impl_->swapchain_format;
     uint32_t main_w = sw_w;
     uint32_t main_h = sw_h;
-    if (is_offscreen) {
+    if (is_offscreen_rt) {
+        auto rt_it = impl_->textures.find(impl_->offscreen_rt_target);
+        if (rt_it == impl_->textures.end() || !rt_it->second.tex) {
+            (void)SDL_CancelGPUCommandBuffer(cmd);
+            impl_->flush_deferred_destroys();
+            return;
+        }
+        main_tex = rt_it->second.tex;
+        main_fmt = rt_it->second.format;
+        main_w = rt_it->second.width;
+        main_h = rt_it->second.height;
+    } else if (is_offscreen) {
         if (!main_tex || main_w == 0u || main_h == 0u) {
             (void)SDL_CancelGPUCommandBuffer(cmd);
             impl_->flush_deferred_destroys();
@@ -1480,6 +1656,9 @@ void SdlGpuRenderBackend::shutdown() {
         SDL_DestroyGPUDevice(impl_->device);
         impl_->device = nullptr;
     }
+    impl_->bc1_supported = false;
+    impl_->bc3_supported = false;
+    impl_->bc7_supported = false;
     impl_->in_frame = false;
     impl_->in_render_target = false;
     impl_->vtx_cap_bytes = 0;

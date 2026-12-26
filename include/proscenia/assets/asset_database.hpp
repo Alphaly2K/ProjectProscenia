@@ -74,6 +74,10 @@ public:
         const std::string& main_node_path, const std::string& archive_path,
         AssetBundleDirectory directory, std::vector<uint8_t> raw_bytes, SerializedFile file);
 
+    // Unregisters a previously registered AssetBundle SerializedFile and releases its mounted
+    // archive metadata and raw_bytes buffer. Returns true if an entry was removed.
+    bool unregister_bundle_file(const std::string& file_key_or_name);
+
     // Parses BuildSettings + ResourceManager from globalgamemanagers if present.
     [[nodiscard]] Result<void> load_global_indices();
     [[nodiscard]] const std::vector<std::string>& build_scenes() const noexcept {
@@ -88,6 +92,13 @@ public:
     [[nodiscard]] Result<std::vector<uint8_t>> read_stream_slice(const std::string& stream_path,
                                                                  uint64_t offset,
                                                                  uint64_t size) const;
+
+    // Extracts raw GPU-ready compressed mip-0 blocks (BC1=10, BC3=12, BC7=25, including Crunch
+    // 28/29 transcoded directly to BC1/BC3) in Unity bottom-up row order without RGBA8 decode.
+    // Clamps non-Crunch stream reads to mip-0 size so unused mip levels are not read.
+    [[nodiscard]] Result<TranscodedCompressedMip0> extract_texture_mip0(
+        const LoadedSerializedFile& owner, const Texture2DMeta& meta,
+        std::span<const uint8_t> object_payload = {}) const;
 
     [[nodiscard]] Result<DecodedImageRgba8> decode_texture_rgba8(
         const LoadedSerializedFile& owner, const Texture2DMeta& meta,

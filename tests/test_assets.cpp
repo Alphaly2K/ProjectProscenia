@@ -598,6 +598,8 @@ void register_asset_tests() {
             buf.push_back(1u);    // m_Enabled
             push_zeros(buf, u8_flags);
             while ((buf.size() % 4u) != 0u) buf.push_back(0u);
+            push_u32_le(buf, 1u); // m_RenderingLayerMask (Unity 2018.1+)
+            push_i32_le(buf, 0);  // m_RendererPriority (Unity 2018.3+)
             push_zeros(buf, 36u); // lightmap indices + 2 Vec4
             push_u32_le(buf, 1u); // 1 material
             push_zeros(buf, 12u); // material PPtr
@@ -1513,5 +1515,217 @@ void register_asset_tests() {
 
         std::vector<uint8_t> bad(buf.begin(), buf.begin() + 10);
         PROSCENIA_EXPECT(!proscenia::decode_tag_manager(bad, false).has_value());
+    });
+
+    proscenia::test::register_test("assets.compressed_mip0_extract_and_bundle_unregister", [] {
+        // 1. Direct BC1 (10), BC3 (12), BC7 (25) mip-0 extraction preserves bottom-up bytes and
+        // trims trailing mip-chain bytes.
+        std::vector<uint8_t> bc7_with_mips(16u + 16u, 0xA5u);
+        bc7_with_mips[0] = 0x11u;
+        bc7_with_mips[15] = 0x22u;
+        auto r_bc7 = proscenia::extract_compressed_mip0_blocks(bc7_with_mips, 4u, 4u, 25);
+        PROSCENIA_EXPECT(r_bc7.has_value());
+        if (r_bc7) {
+            PROSCENIA_EXPECT(r_bc7.value().unity_format == 25);
+            PROSCENIA_EXPECT(r_bc7.value().blocks.size() == 16u);
+            PROSCENIA_EXPECT(r_bc7.value().blocks[0] == 0x11u && r_bc7.value().blocks[15] == 0x22u);
+        }
+
+        std::vector<uint8_t> bc1_bytes(8u + 8u, 0x33u);
+        auto r_bc1 = proscenia::extract_compressed_mip0_blocks(bc1_bytes, 4u, 4u, 10);
+        PROSCENIA_EXPECT(r_bc1.has_value() && r_bc1.value().unity_format == 10 &&
+                         r_bc1.value().blocks.size() == 8u);
+
+        std::vector<uint8_t> bc3_bytes(16u, 0x44u);
+        auto r_bc3 = proscenia::extract_compressed_mip0_blocks(bc3_bytes, 4u, 4u, 12);
+        PROSCENIA_EXPECT(r_bc3.has_value() && r_bc3.value().unity_format == 12 &&
+                         r_bc3.value().blocks.size() == 16u);
+
+        // Truncated BC7 fails; non-BCn RGBA32 returns Unsupported.
+        std::vector<uint8_t> short_bc7(8u, 0u);
+        PROSCENIA_EXPECT(!proscenia::extract_compressed_mip0_blocks(short_bc7, 4u, 4u, 25).has_value());
+        std::vector<uint8_t> rgba32(64u, 0xFFu);
+        auto r_rgba = proscenia::extract_compressed_mip0_blocks(rgba32, 4u, 4u, 4);
+        PROSCENIA_EXPECT(!r_rgba.has_value() &&
+                         r_rgba.error().code == proscenia::ErrorCode::Unsupported);
+
+        // 2. AssetDatabase::extract_texture_mip0 clamps non-Crunch stream reads to mip-0 size.
+        const fs::path tmp_dir = fs::temp_directory_path() / "proscenia_mip0_clamp_test";
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        const fs::path ress_path = tmp_dir / "tex_test.resS";
+        std::vector<uint8_t> stream_blob(128u, 0xEEu); // 8x8 BC7 mip0 = 64B + 64B mip1..N
+        for (size_t i = 0; i < 64u; ++i) stream_blob[i] = static_cast<uint8_t>(i);
+        write_bytes(ress_path, stream_blob);
+
+        proscenia::AssetDatabase db(tmp_dir.string());
+        proscenia::LoadedSerializedFile owner{};
+        owner.key = "tex_test";
+        proscenia::Texture2DMeta meta{};
+        meta.name = "CharAtlas8x8";
+        meta.width = 8;
+        meta.height = 8;
+        meta.texture_format = 25; // BC7
+        meta.mip_count = 4;
+        meta.stream_data.path = "tex_test.resS";
+        meta.stream_data.offset = 0u;
+        meta.stream_data.size = 128u; // includes mip 1..3
+
+        auto mip0_r = db.extract_texture_mip0(owner, meta);
+        PROSCENIA_EXPECT(mip0_r.has_value());
+        if (mip0_r) {
+            PROSCENIA_EXPECT(mip0_r.value().blocks.size() == 64u);
+            PROSCENIA_EXPECT(mip0_r.value().blocks[0] == 0u && mip0_r.value().blocks[63] == 63u);
+        }
+
+        // 3. AssetDatabase::register_bundle_file + unregister_bundle_file releases the entry.
+        proscenia::AssetBundleDirectory dummy_dir{};
+        proscenia::AssetBundleNodeInfo node{};
+        node.path = "cab-test-bundle";
+        dummy_dir.nodes.push_back(node);
+        proscenia::SerializedFile dummy_sf{};
+        std::vector<uint8_t> raw_sf(1024u, 0x5Au);
+        auto reg_r = db.register_bundle_file("cab-test-bundle", "/virtual/test.bundle",
+                                             std::move(dummy_dir), std::move(raw_sf),
+                                             std::move(dummy_sf));
+        PROSCENIA_EXPECT(reg_r.has_value());
+        PROSCENIA_EXPECT(db.load_file("cab-test-bundle").has_value());
+        PROSCENIA_EXPECT(db.unregister_bundle_file("cab-test-bundle"));
+        PROSCENIA_EXPECT(!db.unregister_bundle_file("cab-test-bundle"));
+        PROSCENIA_EXPECT(!db.load_file("cab-test-bundle").has_value());
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    proscenia::test::register_test("assets.decode_sprite_renderer_mask_and_material_props", [] {
+        auto push_f32_le = [](std::vector<uint8_t>& buf, float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            push_u32_le(buf, u);
+        };
+        auto push_pptr_le = [](std::vector<uint8_t>& buf, int32_t fid, int64_t pid) {
+            push_u32_le(buf, static_cast<uint32_t>(fid));
+            push_u64_le(buf, static_cast<uint64_t>(pid));
+        };
+        const proscenia::UnityVersion v6000{6000, 0, 48, 'f', 1, "6000.0.48f1"};
+
+        // 1. SpriteRenderer (Unity 6000) with 1 material, Sliced drawMode=1, and size=(6.91, 29.95).
+        {
+            std::vector<uint8_t> buf;
+            push_pptr_le(buf, 0, 1001); // m_GameObject
+            buf.push_back(1u);          // m_Enabled
+            push_zeros(buf, 12u);       // Unity 6000 Renderer u8 flags
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_zeros(buf, 8u);        // m_RenderingLayerMask + m_RendererPriority
+            push_zeros(buf, 36u);       // lightmap indices + tiling/offset
+            push_u32_le(buf, 1u);       // m_Materials.size = 1
+            push_pptr_le(buf, 2, 555);  // m_Materials[0]
+            push_zeros(buf, 40u);       // staticBatchInfo + root + probeAnchor + volumeOverride
+            push_u32_le(buf, 7u);       // m_SortingLayerID
+            buf.push_back(0u); buf.push_back(0u); // m_SortingLayer
+            buf.push_back(12u); buf.push_back(0u); // m_SortingOrder = 12
+            push_pptr_le(buf, 0, 2002); // m_Sprite
+            push_f32_le(buf, 0.25f); push_f32_le(buf, 0.5f);
+            push_f32_le(buf, 0.75f); push_f32_le(buf, 1.0f); // m_Color
+            buf.push_back(1u);          // m_FlipX
+            buf.push_back(0u);          // m_FlipY
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_u32_le(buf, 1u);       // m_DrawMode = Sliced (1)
+            push_f32_le(buf, 6.91f);
+            push_f32_le(buf, 29.95f);
+
+            auto r = proscenia::decode_sprite_renderer(buf, v6000, false);
+            PROSCENIA_EXPECT(r.has_value());
+            if (r) {
+                PROSCENIA_EXPECT(r.value().game_object.path_id == 1001);
+                PROSCENIA_EXPECT(r.value().enabled);
+                PROSCENIA_EXPECT(r.value().sorting_layer_id == 7);
+                PROSCENIA_EXPECT(r.value().sorting_order == 12);
+                PROSCENIA_EXPECT(r.value().sprite.path_id == 2002);
+                PROSCENIA_EXPECT(r.value().flip_x && !r.value().flip_y);
+                PROSCENIA_EXPECT(r.value().draw_mode == 1);
+                PROSCENIA_EXPECT_NEAR(r.value().size.x, 6.91f, 1e-4f);
+                PROSCENIA_EXPECT_NEAR(r.value().size.y, 29.95f, 1e-4f);
+                PROSCENIA_EXPECT(r.value().materials.size() == 1u &&
+                                 r.value().materials[0].file_id == 2 &&
+                                 r.value().materials[0].path_id == 555);
+            }
+        }
+
+        // 2. SpriteMask (class_id 331, Unity 6000).
+        {
+            std::vector<uint8_t> buf;
+            push_pptr_le(buf, 0, 3003); // m_GameObject
+            buf.push_back(1u);          // m_Enabled
+            push_zeros(buf, 12u);       // Unity 6000 u8 flags
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_zeros(buf, 8u + 36u);  // mask/priority + lightmap
+            push_u32_le(buf, 0u);       // m_Materials.size = 0
+            push_zeros(buf, 40u + 8u);  // batch/probe + sorting
+            push_pptr_le(buf, 0, 4004); // m_Sprite
+            push_f32_le(buf, 0.25f);    // m_MaskAlphaCutoff
+            push_u32_le(buf, 11u);      // m_FrontSortingLayerID
+            push_u32_le(buf, 22u);      // m_BackSortingLayerID
+            push_zeros(buf, 4u);        // front/back sorting layer i16
+            buf.push_back(5u); buf.push_back(0u);  // m_FrontSortingOrder = 5
+            buf.push_back(2u); buf.push_back(0u);  // m_BackSortingOrder = 2
+            buf.push_back(1u);          // m_IsCustomRangeActive
+
+            auto r = proscenia::decode_sprite_mask(buf, v6000, false);
+            PROSCENIA_EXPECT(r.has_value());
+            if (r) {
+                PROSCENIA_EXPECT(r.value().game_object.path_id == 3003);
+                PROSCENIA_EXPECT(r.value().enabled);
+                PROSCENIA_EXPECT(r.value().sprite.path_id == 4004);
+                PROSCENIA_EXPECT_NEAR(r.value().alpha_cutoff, 0.25f, 1e-4f);
+                PROSCENIA_EXPECT(r.value().front_sorting_layer_id == 11);
+                PROSCENIA_EXPECT(r.value().back_sorting_layer_id == 22);
+                PROSCENIA_EXPECT(r.value().front_sorting_order == 5);
+                PROSCENIA_EXPECT(r.value().back_sorting_order == 2);
+                PROSCENIA_EXPECT(r.value().is_custom_range_active);
+            }
+        }
+
+        // 3. Material m_SavedProperties (m_CustomRenderQueue + m_Ints + m_Floats + m_Colors).
+        {
+            std::vector<uint8_t> buf;
+            push_aligned_str(buf, "MaskableTransparent");
+            push_pptr_le(buf, 0, 77); // m_Shader
+            push_u32_le(buf, 0u);     // invalidKeywords
+            push_u32_le(buf, 0u);     // validKeywords
+            push_u32_le(buf, 4u);     // m_LightmapFlags
+            buf.push_back(0u);        // m_EnableInstancingVariants
+            buf.push_back(0u);        // m_DoubleSidedGI
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_u32_le(buf, 3000u);  // m_CustomRenderQueue
+            push_u32_le(buf, 0u);     // stringTagMap
+            push_u32_le(buf, 0u);     // disabledShaderPasses
+            push_u32_le(buf, 0u);     // m_TexEnvs
+            push_u32_le(buf, 1u);     // m_Ints
+            push_aligned_str(buf, "_Stencil");
+            push_u32_le(buf, 1u);
+            push_u32_le(buf, 1u);     // m_Floats
+            push_aligned_str(buf, "_StencilComp");
+            push_f32_le(buf, 3.0f);
+            push_u32_le(buf, 1u);     // m_Colors
+            push_aligned_str(buf, "_Color");
+            push_f32_le(buf, 1.0f); push_f32_le(buf, 0.5f);
+            push_f32_le(buf, 0.25f); push_f32_le(buf, 0.75f);
+
+            auto r = proscenia::decode_material(buf, v6000, false);
+            PROSCENIA_EXPECT(r.has_value());
+            if (r) {
+                PROSCENIA_EXPECT(r.value().custom_render_queue == 3000);
+                PROSCENIA_EXPECT(r.value().ints.size() == 1u &&
+                                 r.value().ints[0].first == "_Stencil" &&
+                                 r.value().ints[0].second == 1);
+                PROSCENIA_EXPECT(r.value().floats.size() == 1u &&
+                                 r.value().floats[0].first == "_StencilComp");
+                PROSCENIA_EXPECT_NEAR(r.value().floats[0].second, 3.0f, 1e-4f);
+                PROSCENIA_EXPECT(r.value().colors.size() == 1u &&
+                                 r.value().colors[0].first == "_Color");
+                PROSCENIA_EXPECT_NEAR(r.value().colors[0].second.g, 0.5f, 1e-4f);
+            }
+        }
     });
 }

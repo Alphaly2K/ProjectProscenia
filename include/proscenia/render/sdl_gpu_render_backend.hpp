@@ -22,6 +22,11 @@ public:
 
     [[nodiscard]] Result<TextureHandle> create_texture_rgba8(
         uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) override;
+    [[nodiscard]] bool supports_compressed_texture(
+        CompressedTextureFormat format) const noexcept override;
+    [[nodiscard]] Result<TextureHandle> create_texture_compressed(
+        uint32_t width, uint32_t height, CompressedTextureFormat format,
+        std::span<const uint8_t> block_data, bool origin_bottom_left = false) override;
     [[nodiscard]] Result<TextureHandle> create_render_target(
         uint32_t width, uint32_t height, bool single_channel = false) override;
     void destroy_texture(TextureHandle handle) override;
@@ -44,6 +49,9 @@ public:
     [[nodiscard]] bool begin_offscreen_frame(uint32_t width, uint32_t height,
                                              const Color& clear) override;
     [[nodiscard]] bool end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) override;
+    [[nodiscard]] bool begin_offscreen_render_target(TextureHandle target,
+                                                     const Color& clear) override;
+    [[nodiscard]] bool end_offscreen_render_target() override;
     void shutdown() override;
 
     // Requests that the next begin_frame()..end_frame() renders through the RGBA8 offscreen target

@@ -435,6 +435,36 @@ typedef struct proscenia_script_host_vtable {
         const void *src_data,
         size_t byte_length
     );
+    /* Optional typed field reader by opaque field_id (symmetric with set_field_data; may be NULL).
+     * For scalar kinds, copies raw bytes into out_buf and writes byte length to *out_size.
+     * For STRING/UNITY_OBJECT/SERIALIZABLE_CLASS/ARRAY/LIST, writes proscenia_vm_object_t.
+     * For SERIALIZABLE_VALUE, boxes the struct field and writes the boxed proscenia_vm_object_t. */
+    proscenia_script_status_t (*get_field_data)(
+        proscenia_script_host_t *host,
+        proscenia_vm_object_t obj,
+        uint32_t field_id,
+        proscenia_field_kind_t kind,
+        void *out_buf,
+        size_t buf_size,
+        size_t *out_size
+    );
+    /* Optional UTF-8 reader for a managed System.String handle (may be NULL).
+     * Copies up to buf_size bytes to out_buf and writes full UTF-8 byte length to *out_len. */
+    proscenia_script_status_t (*read_string_utf8)(
+        proscenia_script_host_t *host,
+        proscenia_vm_object_t string_obj,
+        char *out_buf,
+        size_t buf_size,
+        size_t *out_len
+    );
+    /* Optional value-type boxing from raw contiguous bytes (e.g. struct arrays; may be NULL). */
+    proscenia_script_status_t (*box_value_bytes)(
+        proscenia_script_host_t *host,
+        proscenia_vm_class_t value_class,
+        const void *data_ptr,
+        size_t data_size,
+        proscenia_vm_object_t *out_object
+    );
 } proscenia_script_host_vtable_t;
 
 struct proscenia_script_host {

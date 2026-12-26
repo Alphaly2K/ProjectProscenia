@@ -11,6 +11,7 @@
 #include "stb_vorbis.c"
 #endif
 #include "proscenia/core/log.hpp"
+#include "proscenia/engine/image_codec.hpp"
 #include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/ui_layout.hpp"
@@ -73,7 +74,6 @@ using proscenia::UiHitEntry;
 
 JavaVM* g_jvm = nullptr;
 jclass g_activity_cls = nullptr;
-jmethodID g_decode_mid = nullptr;
 jmethodID g_register_font_mid = nullptr;
 jmethodID g_raster_text_mid = nullptr;
 jmethodID g_raster_text_styled_mid = nullptr;
@@ -192,72 +192,6 @@ bool rasterize_text_android(const std::string& text, float px_size, uint32_t max
     if (jdims) env->DeleteLocalRef(jdims);
     if (jfont) env->DeleteLocalRef(jfont);
     if (jtext) env->DeleteLocalRef(jtext);
-    if (attached) g_jvm->DetachCurrentThread();
-    return ok;
-}
-
-int decode_image_android(const uint8_t* raw_data, size_t raw_len, uint8_t* out_buf,
-                         int32_t out_len, int32_t stride, int32_t* out_w, int32_t* out_h) {
-    if (!raw_data || raw_len == 0u || !g_jvm || !g_activity_cls || !g_decode_mid) {
-        return 0;
-    }
-    JNIEnv* env = nullptr;
-    bool attached = false;
-    const jint get_rc = g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
-    if (get_rc == JNI_EDETACHED) {
-        if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
-            return 0;
-        }
-        attached = true;
-    } else if (get_rc != JNI_OK || !env) {
-        return 0;
-    }
-    int ok = 0;
-    jbyteArray in_arr = env->NewByteArray(static_cast<jsize>(raw_len));
-    jintArray dims_arr = env->NewIntArray(2);
-    if (in_arr && dims_arr) {
-        env->SetByteArrayRegion(in_arr, 0, static_cast<jsize>(raw_len),
-                                reinterpret_cast<const jbyte*>(raw_data));
-        const jboolean want_pixels = (out_buf != nullptr) ? JNI_TRUE : JNI_FALSE;
-        auto* out_arr = static_cast<jbyteArray>(
-            env->CallStaticObjectMethod(g_activity_cls, g_decode_mid, in_arr, dims_arr,
-                                        want_pixels));
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        } else if (out_arr) {
-            jint dims[2] = {0, 0};
-            env->GetIntArrayRegion(dims_arr, 0, 2, dims);
-            if (dims[0] > 0 && dims[1] > 0) {
-                if (out_w) *out_w = static_cast<int32_t>(dims[0]);
-                if (out_h) *out_h = static_cast<int32_t>(dims[1]);
-                if (!out_buf) {
-                    ok = 1;
-                } else {
-                    const int64_t w = dims[0];
-                    const int64_t h = dims[1];
-                    const int64_t row_bytes = w * 4;
-                    const int64_t abs_stride =
-                        stride >= 0 ? static_cast<int64_t>(stride) : -static_cast<int64_t>(stride);
-                    const jsize got_len = env->GetArrayLength(out_arr);
-                    if (abs_stride >= row_bytes && out_len > 0 &&
-                        static_cast<int64_t>(got_len) >= row_bytes * h) {
-                        std::vector<uint8_t> tmp(static_cast<size_t>(row_bytes * h));
-                        env->GetByteArrayRegion(out_arr, 0, static_cast<jsize>(tmp.size()),
-                                                reinterpret_cast<jbyte*>(tmp.data()));
-                        for (int64_t y = 0; y < h; ++y) {
-                            uint8_t* dst = out_buf + y * static_cast<int64_t>(stride);
-                            std::memcpy(dst, tmp.data() + static_cast<size_t>(y * row_bytes),
-                                        static_cast<size_t>(row_bytes));
-                        }
-                        ok = 1;
-                    }
-                }
-            }
-        }
-        if (out_arr) env->DeleteLocalRef(out_arr);
-    }
-    if (dims_arr) env->DeleteLocalRef(dims_arr);
-    if (in_arr) env->DeleteLocalRef(in_arr);
     if (attached) g_jvm->DetachCurrentThread();
     return ok;
 }
@@ -1128,27 +1062,7 @@ void NativePlatformHost::run_loop() {
                     vm_status = "UnityObjectBridge failed: " + br.error().message;
                     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", vm_status.c_str());
                 } else {
-                    proscenia_leanclr_set_image_decoder(&decode_image_android);
-                    obj_bridge->set_image_decode_callback(
-                        [](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w,
-                           uint32_t& out_h, std::vector<uint8_t>& out_rgba) -> bool {
-                            int32_t w = 0, h = 0;
-                            if (!decode_image_android(raw_data, raw_len, nullptr, 0, 0, &w, &h) ||
-                                w <= 0 || h <= 0) {
-                                return false;
-                            }
-                            out_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-                            const int32_t stride = w * 4;
-                            if (!decode_image_android(raw_data, raw_len, out_rgba.data(),
-                                                      static_cast<int32_t>(out_rgba.size()), stride,
-                                                      &w, &h)) {
-                                out_rgba.clear();
-                                return false;
-                            }
-                            out_w = static_cast<uint32_t>(w);
-                            out_h = static_cast<uint32_t>(h);
-                            return true;
-                        });
+                    proscenia_leanclr_set_image_decoder(&proscenia::decode_image_rgba8_strided);
                     obj_bridge->set_texture_bound_callback(
                         [&](const proscenia::NativeAssetObject& mat, int32_t name_id,
                             const proscenia::NativeAssetObject& tex) {
@@ -1573,6 +1487,23 @@ void NativePlatformHost::run_loop() {
                 if (!render_ready || !frame_renderer || !script_host) return false;
                 return frame_renderer->render_camera_to_rt(renderer, script_host, cam, target_rt,
                                                            static_cast<int>(frame_idx));
+            });
+        obj_bridge->set_texture_destroyed_callback(
+            [&](const proscenia::NativeAssetObject& obj) {
+                if (render_ready && frame_renderer) {
+                    frame_renderer->evict_texture(renderer, &obj);
+                }
+            });
+        obj_bridge->set_bundle_unloaded_callback(
+            [&](const std::string& file_key, bool unload_all) {
+                if (unload_all) {
+                    if (render_ready && frame_renderer) {
+                        (void)frame_renderer->evict_textures_for_file(renderer, file_key);
+                    }
+                    if (assets) {
+                        (void)assets->unregister_bundle_file(file_key);
+                    }
+                }
             });
 #endif
     }
@@ -2070,6 +2001,8 @@ void NativePlatformHost::run_loop() {
     // Clean shutdown strictly on owning thread.
     if (obj_bridge) {
         obj_bridge->set_camera_render_callback(nullptr);
+        obj_bridge->set_texture_destroyed_callback(nullptr);
+        obj_bridge->set_bundle_unloaded_callback(nullptr);
     }
     if (game_booted && obj_bridge && script_host) {
         obj_bridge->invoke_application_quit(script_host);
@@ -2137,12 +2070,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
             env->ExceptionClear();
         } else if (local_cls) {
             g_activity_cls = static_cast<jclass>(env->NewGlobalRef(local_cls));
-            g_decode_mid =
-                env->GetStaticMethodID(g_activity_cls, "decodeImageRgba", "([B[IZ)[B");
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-                g_decode_mid = nullptr;
-            }
             g_register_font_mid = env->GetStaticMethodID(
                 g_activity_cls, "registerEmbeddedFont", "(Ljava/lang/String;[BLjava/lang/String;)Z");
             if (env->ExceptionCheck()) {

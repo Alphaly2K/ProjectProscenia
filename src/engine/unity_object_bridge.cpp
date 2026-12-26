@@ -280,6 +280,12 @@ Result<void> UnityObjectBridge::register_icalls(proscenia_script_host_t* host,
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Sprite", &cls_sprite_);
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "SpriteRenderer",
                                        &cls_sprite_renderer_);
+        (void)host->vtable->find_class(host, core_module_, "UnityEngine", "SpriteMask",
+                                       &cls_sprite_mask_);
+        if (cls_sprite_mask_ == PROSCENIA_VM_HANDLE_NULL) {
+            cls_sprite_mask_ =
+                resolve_class(host, "UnityEngine.SpriteMaskModule", "UnityEngine", "SpriteMask");
+        }
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "Mesh", &cls_mesh_);
         (void)host->vtable->find_class(host, core_module_, "UnityEngine", "MeshFilter",
                                        &cls_mesh_filter_);
@@ -292,6 +298,8 @@ Result<void> UnityObjectBridge::register_icalls(proscenia_script_host_t* host,
         cls_font_ = resolve_class(host, "UnityEngine.TextRenderingModule", "UnityEngine", "Font");
         cls_animation_curve_ =
             resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "AnimationCurve");
+        cls_gradient_ =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "Gradient");
         cls_player_loop_internal_ = resolve_class(host, "UnityEngine.CoreModule",
                                                   "UnityEngine.LowLevel",
                                                   "PlayerLoopSystemInternal");

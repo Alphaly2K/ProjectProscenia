@@ -25,6 +25,31 @@ namespace proscenia {
 using namespace bridge_detail;
 
 void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
+    struct AbLoadOps {
+        static proscenia_vm_object_t load_or_reuse(UnityObjectBridge* self,
+                                                   proscenia_script_host_t* h,
+                                                   const std::string& raw_path,
+                                                   proscenia_error_buf_t* out_err) {
+            if (!self || !h || raw_path.empty()) return PROSCENIA_VM_HANDLE_NULL;
+            std::string norm = raw_path;
+            std::replace(norm.begin(), norm.end(), '\\', '/');
+            if (h->vtable && h->vtable->resolve_handle) {
+                for (const auto& [ab_nat, ab] : self->asset_bundles_) {
+                    if (!ab_nat || ab_nat->destroyed || !ab || ab->path != norm ||
+                        ab_nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                        continue;
+                    }
+                    proscenia_vm_object_t existing = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, ab_nat->gc_handle, &existing) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        existing != PROSCENIA_VM_HANDLE_NULL) {
+                        return existing;
+                    }
+                }
+            }
+            return self->load_asset_bundle_from_file(h, raw_path, out_err);
+        }
+    };
     auto ab_load_from_file = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -37,7 +62,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
         const std::string path = uwr_read_span_or_str(argv[0]);
-        proscenia_vm_object_t ab_obj = self->load_asset_bundle_from_file(h, path, out_err);
+        proscenia_vm_object_t ab_obj = AbLoadOps::load_or_reuse(self, h, path, out_err);
         if (out_res) out_res->as.obj = ab_obj;
         return PROSCENIA_SCRIPT_OK;
     };
@@ -51,7 +76,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
         const std::string path = uwr_read_span_or_str(argv[0]);
-        proscenia_vm_object_t ab_obj = self->load_asset_bundle_from_file(h, path, out_err);
+        proscenia_vm_object_t ab_obj = AbLoadOps::load_or_reuse(self, h, path, out_err);
         if (ab_obj != PROSCENIA_VM_HANDLE_NULL && h->vtable->get_gc_handle_intptr) {
             proscenia_value_t ov{};
             ov.kind = PROSCENIA_VAL_OBJECT;
@@ -70,7 +95,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
     auto ab_load_from_file_async_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                           const proscenia_value_t* argv, proscenia_value_t* out_res,
                                           proscenia_error_buf_t* out_err)
-                                           -> proscenia_script_status_t {
+        -> proscenia_script_status_t {
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr = nullptr;
@@ -78,7 +103,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
         const std::string path = uwr_read_span_or_str(argv[0]);
-        proscenia_vm_object_t ab_obj = self->load_asset_bundle_from_file(h, path, out_err);
+        proscenia_vm_object_t ab_obj = AbLoadOps::load_or_reuse(self, h, path, out_err);
         NativeAssetObject* op_nat =
             self->attach_native(h, PROSCENIA_VM_HANDLE_NULL, 0, "AssetBundleCreateRequest");
         if (ab_obj != PROSCENIA_VM_HANDLE_NULL && h->vtable->retain_handle) {
@@ -303,10 +328,35 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         AbOps::make_request_ptr(self, h, objs, out_res);
         return PROSCENIA_SCRIPT_OK;
     };
-    auto ab_unload_async_inj = [](void* ud, proscenia_script_host_t* h, uint32_t,
-                                  const proscenia_value_t*, proscenia_value_t* out_res,
+    auto ab_unload = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                        const proscenia_value_t* argv, proscenia_value_t*,
+                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        auto* ab = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        const bool unload_all =
+            (argc >= 2) ? ((argv[1].kind == PROSCENIA_VAL_BOOL) ? (argv[1].as.b != 0)
+                                                                : (argv[1].as.i32 != 0))
+                        : false;
+        if (ab) {
+            self->unload_asset_bundle(h, ab, unload_all);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto ab_unload_async_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1) {
+            auto* ab = self->find_native_mut(extract_native_ptr(h, argv[0]));
+            const bool unload_all =
+                (argc >= 2) ? ((argv[1].kind == PROSCENIA_VAL_BOOL) ? (argv[1].as.b != 0)
+                                                                    : (argv[1].as.i32 != 0))
+                            : false;
+            if (ab) {
+                self->unload_asset_bundle(h, ab, unload_all);
+            }
+        }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr =
@@ -687,7 +737,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         }
         if (!dh->bundle_path.empty()) {
             proscenia_vm_object_t ab_obj =
-                self->load_asset_bundle_from_file(h, dh->bundle_path, out_err);
+                AbLoadOps::load_or_reuse(self, h, dh->bundle_path, out_err);
             if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
                 if (h->vtable && h->vtable->retain_handle) {
                     proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
@@ -869,7 +919,7 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
                         req->download_handler->bundle_path = *local;
                         req->download_handler->is_complete = true;
                         proscenia_vm_object_t ab_obj =
-                            self->load_asset_bundle_from_file(h, *local, out_err);
+                            AbLoadOps::load_or_reuse(self, h, *local, out_err);
                         if (ab_obj != PROSCENIA_VM_HANDLE_NULL) {
                             if (h && h->vtable && h->vtable->retain_handle) {
                                 if (req->download_handler->asset_bundle_gc !=
@@ -1179,6 +1229,57 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         return return_managed_u16_str(h, {}, out_res, out_err);
     };
 
+    auto uwr_dh_release = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                             const proscenia_value_t* argv, proscenia_value_t*,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 1) return PROSCENIA_SCRIPT_OK;
+        void* raw = uwr_extract_ptr(h, argv[0]);
+        auto it = raw ? self->download_handler_by_ptr_.find(raw)
+                      : self->download_handler_by_ptr_.end();
+        if (it == self->download_handler_by_ptr_.end()) return PROSCENIA_SCRIPT_OK;
+        UnityObjectBridge::DownloadHandlerState* dh = it->second;
+        self->download_handler_by_ptr_.erase(it);
+        if (dh) {
+            if (dh->asset_bundle_gc != PROSCENIA_VM_HANDLE_NULL && h && h->vtable &&
+                h->vtable->release_handle) {
+                h->vtable->release_handle(h, dh->asset_bundle_gc);
+                dh->asset_bundle_gc = PROSCENIA_VM_HANDLE_NULL;
+            }
+            for (auto& wr : self->web_requests_) {
+                if (wr && wr->download_handler == dh) {
+                    wr->download_handler = nullptr;
+                }
+            }
+            std::vector<uint8_t>().swap(dh->bytes);
+            std::u16string().swap(dh->text_u16);
+        }
+        self->download_handlers_.erase(
+            std::remove_if(self->download_handlers_.begin(), self->download_handlers_.end(),
+                           [dh](const auto& up) { return up.get() == dh; }),
+            self->download_handlers_.end());
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto uwr_release = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 1) return PROSCENIA_SCRIPT_OK;
+        void* raw = uwr_extract_ptr(h, argv[0]);
+        auto it = raw ? self->web_request_by_ptr_.find(raw) : self->web_request_by_ptr_.end();
+        if (it == self->web_request_by_ptr_.end()) return PROSCENIA_SCRIPT_OK;
+        UnityObjectBridge::WebRequestState* req = it->second;
+        self->web_request_by_ptr_.erase(it);
+        if (req) {
+            std::vector<uint8_t>().swap(req->body);
+        }
+        self->web_requests_.erase(
+            std::remove_if(self->web_requests_.begin(), self->web_requests_.end(),
+                           [req](const auto& up) { return up.get() == req; }),
+            self->web_requests_.end());
+        return PROSCENIA_SCRIPT_OK;
+    };
+
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.Networking.DownloadHandlerBuffer::Create", uwr_dh_create_buf},
         {"UnityEngine.Networking.DownloadHandlerBuffer::Create_Injected", uwr_dh_create_buf},
@@ -1205,8 +1306,8 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
          uwr_dh_get_is_complete},
         {"UnityEngine.Networking.DownloadHandlerAssetBundle::get_isDownloadComplete_Injected",
          uwr_dh_get_is_complete},
-        {"UnityEngine.Networking.DownloadHandler::ReleaseFromScripting", tr_noop},
-        {"UnityEngine.Networking.DownloadHandler::ReleaseFromScripting_Injected", tr_noop},
+        {"UnityEngine.Networking.DownloadHandler::ReleaseFromScripting", uwr_dh_release},
+        {"UnityEngine.Networking.DownloadHandler::ReleaseFromScripting_Injected", uwr_dh_release},
         {"UnityEngine.Networking.DownloadHandler::InternalGetByteArray", uwr_dh_get_bytes},
         {"UnityEngine.Networking.DownloadHandler::InternalGetByteArray_Injected", uwr_dh_get_bytes},
         {"UnityEngine.Networking.DownloadHandler::InternalGetNativeArray", uwr_dh_get_native},
@@ -1218,11 +1319,11 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         {"UnityEngine.Networking.DownloadHandler::GetProgress", one_f32},
         {"UnityEngine.Networking.DownloadHandler::GetProgress_Injected", one_f32},
         {"UnityEngine.Networking.UnityWebRequest::Create", uwr_create},
-        {"UnityEngine.Networking.UnityWebRequest::Release", tr_noop},
-        {"UnityEngine.Networking.UnityWebRequest::ReleaseFromScripting", tr_noop},
-        {"UnityEngine.Networking.UnityWebRequest::ReleaseFromScripting_Injected", tr_noop},
-        {"UnityEngine.Networking.UnityWebRequest::InternalDestroy", tr_noop},
-        {"UnityEngine.Networking.UnityWebRequest::InternalDestroy_Injected", tr_noop},
+        {"UnityEngine.Networking.UnityWebRequest::Release", uwr_release},
+        {"UnityEngine.Networking.UnityWebRequest::ReleaseFromScripting", uwr_release},
+        {"UnityEngine.Networking.UnityWebRequest::ReleaseFromScripting_Injected", uwr_release},
+        {"UnityEngine.Networking.UnityWebRequest::InternalDestroy", uwr_release},
+        {"UnityEngine.Networking.UnityWebRequest::InternalDestroy_Injected", uwr_release},
         {"UnityEngine.Networking.UnityWebRequest::Abort", tr_noop},
         {"UnityEngine.Networking.UnityWebRequest::Abort_Injected", tr_noop},
         {"UnityEngine.Networking.UnityWebRequest::SetUrl", uwr_set_url},
@@ -1302,8 +1403,8 @@ void UnityObjectBridge::append_icalls_assets(IcallBindingList& out) {
         {"UnityEngine.AssetBundle::GetAllAssetNames_Injected", ab_get_all_names},
         {"UnityEngine.AssetBundle::get_isStreamedSceneAssetBundle", rt_false},
         {"UnityEngine.AssetBundle::get_isStreamedSceneAssetBundle_Injected", rt_false},
-        {"UnityEngine.AssetBundle::Unload", tr_noop},
-        {"UnityEngine.AssetBundle::Unload_Injected", tr_noop},
+        {"UnityEngine.AssetBundle::Unload", ab_unload},
+        {"UnityEngine.AssetBundle::Unload_Injected", ab_unload},
         {"UnityEngine.AssetBundle::UnloadAsync_Injected", ab_unload_async_inj},
         {"UnityEngine.AssetBundleCreateRequest::get_assetBundle", ab_req_get_result},
         {"UnityEngine.AssetBundleCreateRequest::get_assetBundle_Injected", ab_req_get_result_inj},

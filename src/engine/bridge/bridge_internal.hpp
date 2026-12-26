@@ -48,6 +48,14 @@ struct RectOffsetData {
     int32_t bottom = 0;
 };
 
+// Cross-platform RGBA8 <-> compressed PNG/JPEG codecs backed by vendored stb_image / stb_image_write.
+bool encode_rgba8_png(const uint8_t* rgba, uint32_t w, uint32_t h, bool bottom_up,
+                      std::vector<uint8_t>& out_bytes);
+bool encode_rgba8_jpg(const uint8_t* rgba, uint32_t w, uint32_t h, bool bottom_up, int32_t quality,
+                      std::vector<uint8_t>& out_bytes);
+bool decode_image_rgba8(const uint8_t* raw_data, size_t raw_len, uint32_t& out_w, uint32_t& out_h,
+                        std::vector<uint8_t>& out_rgba);
+
 struct NativeAnimCurve {
     struct Key {
         float time = 0.0f;
@@ -63,6 +71,20 @@ struct NativeAnimCurve {
     int32_t pre_wrap = 0;
     int32_t post_wrap = 0;
     int32_t rotation_order = 4;
+};
+
+struct NativeGradient {
+    Color keys[8]{
+        {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    uint16_t ctime[8]{0u, 65535u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint16_t atime[8]{0u, 65535u, 0u, 0u, 0u, 0u, 0u, 0u};
+    int32_t mode = 0;        // 0=Blend, 1=Fixed, 2=PerceptualBlend
+    int8_t color_space = -1; // Unity 2022.2+ (-1=Uninitialized, 0=Gamma, 1=Linear)
+    uint8_t num_color_keys = 2u;
+    uint8_t num_alpha_keys = 2u;
 };
 
 bool is_scene_file_key(std::string_view key);
@@ -87,6 +109,11 @@ bool read_animation_curve_binary(BinaryReader& r, NativeAnimCurve& out,
                                         std::string& stop_reason);
 bool populate_managed_anim_curve(proscenia_script_host_t* host, proscenia_vm_object_t obj,
                                         NativeAnimCurve&& parsed);
+Color eval_gradient(const NativeGradient& g, float t);
+bool read_gradient_binary(BinaryReader& r, const UnityVersion& ver, NativeGradient& out,
+                          std::string& stop_reason);
+bool populate_managed_gradient(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                               const NativeGradient& parsed);
 uint32_t unity_string_to_hash(std::string_view s);
 uint32_t unity_crc32(std::string_view s);
 std::string to_lower_ascii(std::string_view s);
@@ -99,6 +126,8 @@ proscenia_script_status_t return_managed_u16_str(proscenia_script_host_t* h,
 std::u16string utf8_to_utf16_basic(std::string_view s);
 bool populate_json_object(std::string_view src, proscenia_script_host_t* host,
                           proscenia_vm_object_t target, proscenia_error_buf_t* out_err);
+std::string serialize_json_object(const UnityObjectBridge* bridge, proscenia_script_host_t* host,
+                                  proscenia_vm_object_t obj, bool pretty_print);
 
 // Immediate-mode draw commands recorded from UnityEngine.Graphics.DrawMesh and
 // UnityEngine.Graphics.DrawMeshNow (into an active RenderTexture via GL state).
@@ -114,6 +143,8 @@ struct ImmediateMeshDraw {
     float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // column-major
     int32_t layer = 0;
     int32_t submesh = 0;
+    int32_t stencil_comp = 8; // UnityEngine.Rendering.CompareFunction (8=Always, 3=Equal, 6=NotEqual)
+    bool is_depth_only = false;
     std::string mat_name;
     std::vector<Vec3> positions;
     std::vector<Vec2> uvs;
@@ -143,9 +174,12 @@ struct RtDrawNowBatch {
 };
 
 std::vector<ImmediateMeshDraw> drain_immediate_mesh_draws(const UnityObjectBridge* bridge);
+std::vector<ImmediateMeshDraw> get_immediate_mesh_draws_snapshot(const UnityObjectBridge* bridge);
 void collect_dirty_rt_draw_batches(
     const UnityObjectBridge* bridge,
     std::vector<std::pair<const NativeAssetObject*, RtDrawNowBatch>>& out);
+void erase_rt_descriptor(const UnityObjectBridge* bridge, const NativeAssetObject* nat);
+void clear_immediate_gfx_state(const UnityObjectBridge* bridge);
 
 // Shared stateless icall callbacks referenced across multiple domains.
 proscenia_script_status_t app_get_is_editor(void*, proscenia_script_host_t*, uint32_t,
@@ -189,10 +223,33 @@ proscenia_script_status_t zero_u64(void*, proscenia_script_host_t*, uint32_t,
                                    proscenia_error_buf_t*);
 
 // Shared lifecycle helper called by both bridge_runtime and bridge_icalls_core.
+void invoke_behaviour_sync_phase(proscenia_script_host_t* host, NativeAssetObject* comp,
+                                 const char* method_name);
 void wake_go_subtree_on_activate(proscenia_script_host_t* host, NativeAssetObject* go_nat,
                                  int depth = 0);
 void disable_go_subtree_on_deactivate(proscenia_script_host_t* host, NativeAssetObject* go_nat,
                                       int depth = 0);
+
+// Resolves IEnumerator.MoveNext() on both implicit implementations ("MoveNext") and
+// explicit interface implementations ("System.Collections.IEnumerator.MoveNext", e.g.
+// Cysharp.Threading.Tasks.UniTask.WaitForEndOfFramePromise).
+inline proscenia_vm_method_t find_ienumerator_move_next(proscenia_script_host_t* host,
+                                                        proscenia_vm_class_t cls) {
+    if (!host || !host->vtable || !host->vtable->find_method || cls == PROSCENIA_VM_HANDLE_NULL) {
+        return PROSCENIA_VM_HANDLE_NULL;
+    }
+    proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls, "MoveNext", 0u, &m) == PROSCENIA_SCRIPT_OK &&
+        m != PROSCENIA_VM_HANDLE_NULL) {
+        return m;
+    }
+    if (host->vtable->find_method(host, cls, "System.Collections.IEnumerator.MoveNext", 0u, &m) ==
+            PROSCENIA_SCRIPT_OK &&
+        m != PROSCENIA_VM_HANDLE_NULL) {
+        return m;
+    }
+    return PROSCENIA_VM_HANDLE_NULL;
+}
 
 } // namespace bridge_detail
 
@@ -267,8 +324,23 @@ struct UnityObjectBridge::RectTransformHelper {
         };
     }
 
+    // Effective localScale of a Transform/RectTransform: Unity's native Canvas driver overrides a
+    // root screen-space Canvas's serialized (0,0,0) localScale with (scaleFactor, scaleFactor, scaleFactor).
+    static Vec3 effective_local_scale(const UnityObjectBridge* self,
+                                      const NativeAssetObject* tr) noexcept {
+        if (!tr) return Vec3::one();
+        if (self && tr->class_id == 224 && is_root_screen_canvas(tr)) {
+            const float sc = compute_canvas_scale_factor(
+                tr->owner_go, static_cast<float>(self->screen_width_),
+                static_cast<float>(self->screen_height_));
+            return Vec3{sc, sc, sc};
+        }
+        return tr->local_scale;
+    }
+
     // Walks from the RectTransform root to node accumulating scaled (anchorRef + anchoredPosition)
-    // in Unity Y-up space centered at the root pivot.
+    // in Unity Y-up space centered at the root ScreenSpace Canvas pivot (0, 0) while preserving
+    // effective_local_scale (so serialized root Canvas local_scale=(0,0,0) resolves to scaleFactor).
     static void calc_world_pivot(const UnityObjectBridge* self, const NativeAssetObject* node,
                                  Vec2& out_pos, Vec2& out_scale) {
         const NativeAssetObject* chain[32]{};
@@ -280,13 +352,14 @@ struct UnityObjectBridge::RectTransformHelper {
         Vec2 scale{1.0f, 1.0f};
         for (int i = n - 1; i >= 0; --i) {
             const auto* cur = chain[i];
-            if (cur->parent && cur->parent->class_id == 224) {
+            if (!is_root_screen_canvas(cur) && cur->parent && cur->parent->class_id == 224) {
                 const Vec2 aref = calc_anchor_ref(self, cur);
                 pos.x += (aref.x + cur->anchored_position.x) * scale.x;
                 pos.y += (aref.y + cur->anchored_position.y) * scale.y;
             }
-            scale.x *= cur->local_scale.x;
-            scale.y *= cur->local_scale.y;
+            const Vec3 ls = effective_local_scale(self, cur);
+            scale.x *= ls.x;
+            scale.y *= ls.y;
         }
         out_pos = pos;
         out_scale = scale;

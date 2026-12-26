@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/core/math.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/render/render_backend.hpp"
@@ -48,12 +49,17 @@ struct GpuTextureEntry {
     uint32_t height = 0;
     std::string name;
     int64_t last_frame = 0;
+    size_t gpu_bytes = 0;
+    bool evictable = false;
 };
 
 struct TextTextureEntry {
     TextureHandle handle = kNullTextureHandle;
     uint32_t width = 0;
     uint32_t height = 0;
+    size_t byte_size = 0;
+    int64_t last_frame = 0;
+    bool has_alpha_tags = false;
 };
 
 struct TextRasterizerOps {
@@ -98,6 +104,11 @@ struct PlayerRendererConfig {
     int min_loading_ms = 0;
     bool log_texture_uploads = true;
     bool log_texture_failures = true;
+    size_t gpu_texture_budget_bytes = 256u * 1024u * 1024u; // LRU cap for file-backed GPU textures
+    size_t cam_rt_budget_bytes = 64u * 1024u * 1024u;       // Cap for idle Camera/DrawNow RTs
+    size_t text_texture_budget_bytes = 32u * 1024u * 1024u; // LRU cap for rasterized text textures
+    size_t max_text_textures = 256u;                        // Max cached text textures
+    size_t max_alpha_text_textures = 16u;                   // Aggressive cap for typewriter <alpha> frames
 };
 
 struct PlayerFrameDiag {
@@ -170,17 +181,39 @@ public:
     void clear_cubism_caches();
     void destroy_gpu_resources(RenderBackend& backend);
 
+    // Explicit lifecycle eviction hooks (wired from Object.Destroy / RenderTexture.Release* /
+    // Resources.UnloadAsset / AssetBundle.Unload).
+    void evict_texture(RenderBackend& backend, const NativeAssetObject* obj);
+    size_t evict_textures_for_file(RenderBackend& backend, const std::string& file_key);
+
     [[nodiscard]] uint64_t tex_uploaded_count() const noexcept { return tex_uploaded_; }
     [[nodiscard]] const std::string& active_bg_key() const noexcept { return active_bg_key_; }
     [[nodiscard]] size_t bg_material_count() const noexcept { return bg_materials_.size(); }
     [[nodiscard]] size_t cached_texture_count() const noexcept { return gpu_textures_.size(); }
+    [[nodiscard]] size_t gpu_texture_bytes() const noexcept { return gpu_tex_bytes_; }
+    [[nodiscard]] size_t cached_cam_rt_count() const noexcept { return cam_rt_gpu_.size(); }
+    [[nodiscard]] size_t cam_rt_bytes() const noexcept { return cam_rt_bytes_; }
+    [[nodiscard]] size_t cached_text_texture_count() const noexcept { return text_textures_.size(); }
+    [[nodiscard]] size_t text_texture_bytes() const noexcept { return text_tex_bytes_; }
 
 private:
+    struct SpriteTrimPadding {
+        bool resolved = false;
+        bool has_trim = false;
+        float orig_w = 0.0f;
+        float orig_h = 0.0f;
+        float left_frac = 0.0f;
+        float top_frac = 0.0f;
+        float w_frac = 1.0f;
+        float h_frac = 1.0f;
+    };
+
     struct CamRtEntry {
         TextureHandle handle = kNullTextureHandle;
         uint32_t width = 0;
         uint32_t height = 0;
         int64_t last_frame = 0;
+        size_t gpu_bytes = 0;
     };
 
     struct CubismMethodCache {
@@ -204,9 +237,13 @@ private:
         std::vector<const NativeAssetObject*> masks;
     };
 
+    const SpriteTrimPadding* lookup_sprite_trim_padding(const NativeAssetObject* sp);
     const TmpSdfFont* get_tmp_sdf_font(const NativeAssetObject* font_nat);
     const CubismMethodCache& lookup_cubism_methods(proscenia_script_host_t* host,
                                                    proscenia_vm_class_t ccls);
+    void evict_gpu_textures_if_needed(RenderBackend& backend, int64_t frame_idx);
+    void evict_cam_rts_if_needed(RenderBackend& backend, int64_t frame_idx);
+    void evict_text_textures_if_needed(RenderBackend& backend, const std::string* pinned_key = nullptr);
 
     AssetDatabase& assets_;
     UnityObjectBridge& bridge_;
@@ -215,21 +252,35 @@ private:
 
     std::vector<BoundTextureRequest> tex_queue_;
     std::unordered_map<std::string, GpuTextureEntry> gpu_textures_;
+    std::unordered_map<std::string, uint64_t> runtime_tex_gens_;
     std::unordered_set<std::string> failed_textures_;
     std::unordered_map<const NativeAssetObject*, CamRtEntry> cam_rt_gpu_;
     std::unordered_map<const NativeAssetObject*, GpuTextureEntry> cam_rt_views_;
     std::vector<TextureHandle> mask_rt_pool_;
     std::vector<std::pair<uint32_t, uint32_t>> mask_rt_sizes_;
+    TextureHandle sprite_mask_rt_ = kNullTextureHandle;
+    uint32_t sprite_mask_rt_w_ = 0u;
+    uint32_t sprite_mask_rt_h_ = 0u;
     std::unordered_map<std::string, std::unique_ptr<TmpSdfFont>> sdf_fonts_;
     std::unordered_map<std::string, TextTextureEntry> text_textures_;
     std::unordered_map<std::string, Vec2> text_size_cache_;
     std::unordered_map<proscenia_vm_class_t, CubismMethodCache> cubism_mcache_;
     std::unordered_map<const NativeAssetObject*, CubismDrawStaticCache> cubism_dcache_;
+    std::unordered_map<const NativeAssetObject*, SpriteTrimPadding> sprite_trim_cache_;
+    std::unordered_map<std::string, SpriteAtlasAsset> sprite_atlas_cache_;
 
     std::string active_bg_key_;
+    std::string active_bg_file_key_;
+    int64_t active_bg_path_id_ = 0;
+    const NativeAssetObject* active_bg_tex_ptr_ = nullptr;
     std::vector<const NativeAssetObject*> bg_materials_;
     int64_t loading_hold_until_ms_ = 0;
+    int64_t current_frame_idx_ = 0;
     uint64_t tex_uploaded_ = 0;
+    size_t gpu_tex_bytes_ = 0;
+    size_t cam_rt_bytes_ = 0;
+    size_t text_tex_bytes_ = 0;
+    size_t alpha_text_tex_count_ = 0;
     std::vector<Vertex2D> mesh_verts_;
 };
 

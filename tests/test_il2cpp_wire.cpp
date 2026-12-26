@@ -231,8 +231,11 @@ void test_win64_marshaling() {
            !in_place);
     EXPECT(win64_span_elem_size(
                "UnityEngine.TextCore.LowLevel.FontEngine::TryAddGlyphsToTexture_Internal_Injected",
-               9u, &in_place) == 52u &&
+               9u, &in_place) == 48u &&
            in_place);
+    EXPECT(win64_span_elem_size("UnityEngine.ImageConversion::LoadImage_Injected", 1u, &in_place) ==
+               1u &&
+           !in_place);
     EXPECT(win64_span_elem_size("UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected", 2u,
                                 &in_place) == 16u &&
            !in_place);

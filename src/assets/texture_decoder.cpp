@@ -105,11 +105,62 @@ size_t expected_texture_mip0_bytes(uint32_t width, uint32_t height,
         case 12: return blocks_x * blocks_y * 16u; // DXT5 / BC3
         case 13: return pixels * 2u;               // RGBA4444
         case 14: return pixels * 4u;               // BGRA32
-#if defined(PROSCENIA_HAS_BCDEC)
         case 25: return blocks_x * blocks_y * 16u; // BC7
-#endif
         default: return 0u;
     }
+}
+
+Result<TranscodedCompressedMip0> extract_compressed_mip0_blocks(
+    std::span<const uint8_t> src, uint32_t width, uint32_t height, int32_t unity_texture_format) {
+    if (width == 0u || height == 0u) {
+        return Result<TranscodedCompressedMip0>::fail(ErrorCode::InvalidArgument,
+                                                      "Texture dimensions must be non-zero");
+    }
+    if (unity_texture_format == 28 || unity_texture_format == 29) {
+#if defined(PROSCENIA_HAS_CRUNCH)
+        uint32_t crn_w = 0u, crn_h = 0u;
+        int32_t dxt_fmt = 0;
+        std::vector<uint8_t> dxt_bytes;
+        if (!detail::transcode_crunch_mip0_ext(src, crn_w, crn_h, dxt_fmt, dxt_bytes)) {
+            return Result<TranscodedCompressedMip0>::fail(
+                ErrorCode::FormatError,
+                "Failed to unpack Crunch texture (format " +
+                    std::to_string(unity_texture_format) + ")");
+        }
+        if ((dxt_fmt != 10 && dxt_fmt != 12) || crn_w != width || crn_h != height) {
+            return Result<TranscodedCompressedMip0>::fail(
+                ErrorCode::FormatError, "Crunch mip-0 dimensions/format mismatch");
+        }
+        const size_t expected = expected_texture_mip0_bytes(width, height, dxt_fmt);
+        if (expected == 0u || dxt_bytes.size() < expected) {
+            return Result<TranscodedCompressedMip0>::fail(
+                ErrorCode::FormatError, "Unpacked Crunch buffer smaller than mip-0 size");
+        }
+        dxt_bytes.resize(expected);
+        return Result<TranscodedCompressedMip0>::ok(
+            TranscodedCompressedMip0{width, height, dxt_fmt, std::move(dxt_bytes)});
+#else
+        return Result<TranscodedCompressedMip0>::fail(
+            ErrorCode::Unsupported,
+            "Crunch decoder not compiled in (format " + std::to_string(unity_texture_format) + ")");
+#endif
+    }
+    if (unity_texture_format != 10 && unity_texture_format != 12 && unity_texture_format != 25) {
+        return Result<TranscodedCompressedMip0>::fail(
+            ErrorCode::Unsupported,
+            "Texture format is not GPU-uploadable BCn: " + std::to_string(unity_texture_format));
+    }
+    const size_t required = expected_texture_mip0_bytes(width, height, unity_texture_format);
+    if (required == 0u || src.size() < required) {
+        return Result<TranscodedCompressedMip0>::fail(
+            ErrorCode::FormatError, "Compressed texture buffer smaller than mip-0 size");
+    }
+    TranscodedCompressedMip0 out{};
+    out.width = width;
+    out.height = height;
+    out.unity_format = unity_texture_format;
+    out.blocks.assign(src.data(), src.data() + required);
+    return Result<TranscodedCompressedMip0>::ok(std::move(out));
 }
 
 Result<DecodedImageRgba8> decode_texture_to_rgba8(
@@ -118,6 +169,12 @@ Result<DecodedImageRgba8> decode_texture_to_rgba8(
         return Result<DecodedImageRgba8>::fail(ErrorCode::InvalidArgument,
                                                "Texture dimensions must be non-zero");
     }
+#if !defined(PROSCENIA_HAS_BCDEC)
+    if (unity_texture_format == 25) {
+        return Result<DecodedImageRgba8>::fail(
+            ErrorCode::Unsupported, "Unsupported Texture2D format id: 25 (BC7 CPU decoder disabled)");
+    }
+#endif
 #if defined(PROSCENIA_HAS_CRUNCH)
     if (unity_texture_format == 28 || unity_texture_format == 29) { // DXT1Crunched / DXT5Crunched
         uint32_t crn_w = 0, crn_h = 0;

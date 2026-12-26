@@ -19,6 +19,7 @@
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/assets/player_probe.hpp"
 #include "proscenia/audio/sdl_audio_backend.hpp"
+#include "proscenia/engine/image_codec.hpp"
 #include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/ui_scene_utils.hpp"
@@ -109,10 +110,36 @@ int map_sdl_key_to_unity_keycode(SDL_Keycode key) noexcept {
         case SDLK_ESCAPE: return 27;
         case SDLK_TAB: return 9;
         case SDLK_BACKSPACE: return 8;
+        case SDLK_DELETE: return 127;
         case SDLK_LEFT: return 276;
         case SDLK_RIGHT: return 275;
         case SDLK_DOWN: return 274;
         case SDLK_UP: return 273;
+        case SDLK_INSERT: return 277;
+        case SDLK_HOME: return 278;
+        case SDLK_END: return 279;
+        case SDLK_PAGEUP: return 280;
+        case SDLK_PAGEDOWN: return 281;
+        case SDLK_F1: return 282;
+        case SDLK_F2: return 283;
+        case SDLK_F3: return 284;
+        case SDLK_F4: return 285;
+        case SDLK_F5: return 286;
+        case SDLK_F6: return 287;
+        case SDLK_F7: return 288;
+        case SDLK_F8: return 289;
+        case SDLK_F9: return 290;
+        case SDLK_F10: return 291;
+        case SDLK_F11: return 292;
+        case SDLK_F12: return 293;
+        case SDLK_RSHIFT: return 303;
+        case SDLK_LSHIFT: return 304;
+        case SDLK_RCTRL: return 305;
+        case SDLK_LCTRL: return 306;
+        case SDLK_RALT: return 307;
+        case SDLK_LALT: return 308;
+        case SDLK_RGUI: return 309;
+        case SDLK_LGUI: return 310;
         default: break;
     }
     if (key >= 'A' && key <= 'Z') return static_cast<int>(key - 'A' + 'a');
@@ -146,7 +173,7 @@ int main(int argc, char** argv) {
                      "Usage: proscenia_player <unity-game-dir> [<bcl_dir>] "
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
                      "[--vorbis-headers=<dir>] [--persistent-dir=<dir>] [--cache-dir=<dir>] "
-                     "[--log-path=<file>] [--width=1280] [--height=720] "
+                     "[--log-path=<file>] [--width=1280] [--height=720] [--fullscreen] "
                      "[--renderer=sdl_gpu|metal] [--backend=auto|leanclr|il2cpp|il2cpp-wire] "
                      "[--diag-ui] [--diag-go=FRAME:NAME] "
                      "[--invoke-beh=Type:Method] [--wire-lib=<dylib>] [--wire-dllhost=<dylib>] "
@@ -170,8 +197,7 @@ int main(int argc, char** argv) {
     bool skip_splash = false;
     bool perf_phases = false;
     bool diag_ui = false;
-    std::string diag_go_name;
-    int diag_go_frame = 25;
+    std::vector<std::pair<int, std::string>> diag_go_targets;
     std::string invoke_beh_spec;
     int min_loading_ms = 600;
     bool explicit_min_loading = false;
@@ -191,6 +217,7 @@ int main(int argc, char** argv) {
     std::vector<WireMapArg> wire_maps;
     uint32_t win_w = 1280u;
     uint32_t win_h = 720u;
+    bool start_fullscreen = false;
     std::string renderer_choice = "sdl_gpu";
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::pair<int, std::string>> dump_frames;
@@ -211,10 +238,10 @@ int main(int argc, char** argv) {
             const std::string s = parse_str_flag(arg, "--diag-go=");
             const auto colon = s.find(':');
             if (colon != std::string::npos && colon + 1u < s.size()) {
-                diag_go_frame = std::max(0, std::atoi(s.substr(0, colon).c_str()));
-                diag_go_name = s.substr(colon + 1u);
+                diag_go_targets.emplace_back(std::max(0, std::atoi(s.substr(0, colon).c_str())),
+                                             s.substr(colon + 1u));
             } else {
-                diag_go_name = s;
+                diag_go_targets.emplace_back(25, s);
             }
         } else if (arg.starts_with("--invoke-beh=")) {
             invoke_beh_spec = parse_str_flag(arg, "--invoke-beh=");
@@ -273,6 +300,8 @@ int main(int argc, char** argv) {
             win_w = static_cast<uint32_t>(std::max(320, parse_int_flag(arg, "--width=", 1280)));
         } else if (arg.starts_with("--height=")) {
             win_h = static_cast<uint32_t>(std::max(240, parse_int_flag(arg, "--height=", 720)));
+        } else if (arg == "--fullscreen") {
+            start_fullscreen = true;
         } else if (arg.starts_with("--renderer=")) {
             renderer_choice = parse_str_flag(arg, "--renderer=");
         }
@@ -469,6 +498,10 @@ int main(int argc, char** argv) {
     }
     (void)SDL_SetWindowResizable(window, false);
     (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    if (start_fullscreen) {
+        (void)SDL_SetWindowFullscreen(window, true);
+        obj_bridge.set_fullscreen_mode(1);
+    }
 
     int init_fb_w = static_cast<int>(win_w);
     int init_fb_h = static_cast<int>(win_h);
@@ -476,31 +509,85 @@ int main(int argc, char** argv) {
     const uint32_t fb_w = static_cast<uint32_t>(std::max(1, init_fb_w));
     const uint32_t fb_h = static_cast<uint32_t>(std::max(1, init_fb_h));
 
-    int32_t last_applied_fs_mode = 3;
-    obj_bridge.set_screen_mode_callback([&](int32_t req_w, int32_t req_h, int32_t fs_mode) {
-        std::printf("[SCREEN] SetResolution %dx%d mode=%d\n", req_w, req_h, fs_mode);
-        if (max_frames > 0) return;
-        if (fs_mode != 3) {
-            (void)SDL_SetWindowFullscreen(window, true);
-        } else {
-            if (last_applied_fs_mode != 3) {
-                (void)SDL_SetWindowFullscreen(window, false);
-            }
-            const int target_w = std::max(320, req_w > 0 ? req_w : 1280);
-            const int target_h = std::max(240, req_h > 0 ? req_h : 720);
-            (void)SDL_SetWindowSize(window, target_w, target_h);
-            (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    // Lock the logical canvas resolution and aspect ratio across windowed and fullscreen modes.
+    // On non-matching displays (e.g. 16:10 MacBook or 21:9 ultrawide in fullscreen), the game
+    // renders at exact locked aspect ratio into an offscreen target and presents centered with
+    // black letterbox/pillarbox bars so Unity CanvasScaler and anchored layouts never distort.
+    uint32_t locked_canvas_w = win_w;
+    uint32_t locked_canvas_h = win_h;
+    constexpr uint32_t kMaxRtDim = 4096u;
+    proscenia::AspectFitPresentation last_pres = proscenia::compute_aspect_fit_presentation(
+        fb_w, fb_h, locked_canvas_w, locked_canvas_h, kMaxRtDim);
+    uint32_t last_render_w = last_pres.render_width;
+    uint32_t last_render_h = last_pres.render_height;
+    obj_bridge.set_screen_size(static_cast<int32_t>(last_render_w),
+                               static_cast<int32_t>(last_render_h));
+
+    auto apply_windowed_aspect_size = [&](uint32_t req_w, uint32_t req_h) {
+        int32_t max_w = 0, max_h = 0;
+        SDL_Rect usable{};
+        if (const SDL_DisplayID did = SDL_GetDisplayForWindow(window);
+            did != 0 && SDL_GetDisplayUsableBounds(did, &usable)) {
+            max_w = usable.w;
+            max_h = usable.h;
         }
+        int32_t target_w = static_cast<int32_t>(req_w);
+        int32_t target_h = static_cast<int32_t>(req_h);
+        proscenia::compute_aspect_fit_window_size(target_w, target_h, max_w, max_h, target_w,
+                                                  target_h);
+        (void)SDL_SetWindowSize(window, target_w, target_h);
+        (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    };
+
+    int32_t last_applied_fs_mode = start_fullscreen ? 1 : 3;
+    obj_bridge.set_screen_mode_callback([&](int32_t req_w, int32_t req_h, int32_t fs_mode) {
+        if (req_w >= 320 && req_h >= 240 &&
+            (static_cast<uint32_t>(req_w) != last_render_w ||
+             static_cast<uint32_t>(req_h) != last_render_h)) {
+            locked_canvas_w = static_cast<uint32_t>(req_w);
+            locked_canvas_h = static_cast<uint32_t>(req_h);
+        }
+        std::printf("[SCREEN] SetResolution %dx%d mode=%d (locked=%ux%u)\n", req_w, req_h, fs_mode,
+                    locked_canvas_w, locked_canvas_h);
+        if (max_frames == 0 || start_fullscreen) {
+            if (fs_mode != 3) {
+                (void)SDL_SetWindowFullscreen(window, true);
+            } else {
+                const bool is_fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0u;
+                if (is_fs || last_applied_fs_mode != 3) {
+                    (void)SDL_SetWindowFullscreen(window, false);
+                }
+                apply_windowed_aspect_size(locked_canvas_w, locked_canvas_h);
+            }
+        }
+        int cur_w_px = static_cast<int>(fb_w);
+        int cur_h_px = static_cast<int>(fb_h);
+        (void)SDL_GetWindowSizeInPixels(window, &cur_w_px, &cur_h_px);
+        last_pres = proscenia::compute_aspect_fit_presentation(
+            static_cast<uint32_t>(std::max(1, cur_w_px)),
+            static_cast<uint32_t>(std::max(1, cur_h_px)), locked_canvas_w, locked_canvas_h,
+            kMaxRtDim);
+        last_render_w = last_pres.render_width;
+        last_render_h = last_pres.render_height;
+        obj_bridge.set_screen_size(static_cast<int32_t>(last_render_w),
+                                   static_cast<int32_t>(last_render_h));
         last_applied_fs_mode = fs_mode;
     });
 
     std::unique_ptr<proscenia::RenderBackend> renderer_owner;
     proscenia::SdlGpuRenderBackend* sdl_gpu_ptr = nullptr;
+    proscenia::TextureHandle game_rt = proscenia::kNullTextureHandle;
+    uint32_t game_rt_w = 0u;
+    uint32_t game_rt_h = 0u;
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
     SDL_MetalView metal_view = nullptr;
     proscenia::MetalRenderBackend* metal_ptr = nullptr;
 #endif
     auto cleanup_window = [&]() {
+        if (renderer_owner && game_rt != proscenia::kNullTextureHandle) {
+            renderer_owner->destroy_texture(game_rt);
+            game_rt = proscenia::kNullTextureHandle;
+        }
         renderer_owner.reset();
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
         if (metal_view) {
@@ -601,30 +688,9 @@ int main(int argc, char** argv) {
     render_cfg.bg_cover_close_aspect = false;
     render_cfg.min_loading_ms = min_loading_ms;
 
+    proscenia_leanclr_set_image_decoder(proscenia::decode_image_rgba8_strided);
     proscenia::TextRasterizerOps text_ops{};
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    proscenia_leanclr_set_image_decoder(proscenia::PlatformMediaAdapter::decode_image_rgba8);
-    obj_bridge.set_image_decode_callback(
-        [](const uint8_t* raw_data, size_t raw_len, uint32_t& out_w, uint32_t& out_h,
-           std::vector<uint8_t>& out_rgba) -> bool {
-            int32_t w = 0, h = 0;
-            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
-                    raw_data, raw_len, nullptr, 0, 0, &w, &h) ||
-                w <= 0 || h <= 0) {
-                return false;
-            }
-            out_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-            const int32_t stride = w * 4;
-            if (!proscenia::PlatformMediaAdapter::decode_image_rgba8(
-                    raw_data, raw_len, out_rgba.data(), static_cast<int32_t>(out_rgba.size()),
-                    stride, &w, &h)) {
-                out_rgba.clear();
-                return false;
-            }
-            out_w = static_cast<uint32_t>(w);
-            out_h = static_cast<uint32_t>(h);
-            return true;
-        });
     proscenia::PlatformMediaAdapter platform_media;
     const size_t font_count = platform_media.load_embedded_fonts(assets);
     std::printf("[FONT] registered %zu embedded font descriptors (%zu keys)\n", font_count,
@@ -637,9 +703,43 @@ int main(int argc, char** argv) {
     int frame_idx = 0;
     if (sdl_gpu_ptr) {
         obj_bridge.set_screen_readback_callback(
-            [sdl_gpu_ptr](uint32_t& out_w, uint32_t& out_h,
-                          std::vector<uint8_t>& out_rgba) -> bool {
-                return sdl_gpu_ptr->capture_last_frame_rgba8(out_w, out_h, out_rgba);
+            [sdl_gpu_ptr, &last_pres](uint32_t& out_w, uint32_t& out_h,
+                                      std::vector<uint8_t>& out_rgba) -> bool {
+                if (!sdl_gpu_ptr->capture_last_frame_rgba8(out_w, out_h, out_rgba)) {
+                    return false;
+                }
+                if (last_pres.letterboxed && out_w > 0u && out_h > 0u) {
+                    const uint32_t rx0 = static_cast<uint32_t>(
+                        std::clamp(std::floor(last_pres.present_rect.x), 0.0f,
+                                   static_cast<float>(out_w - 1u)));
+                    const uint32_t ry0 = static_cast<uint32_t>(
+                        std::clamp(std::floor(last_pres.present_rect.y), 0.0f,
+                                   static_cast<float>(out_h - 1u)));
+                    const uint32_t rw = std::min<uint32_t>(
+                        out_w - rx0,
+                        static_cast<uint32_t>(std::max(1.0f, std::round(last_pres.present_rect.width))));
+                    const uint32_t rh = std::min<uint32_t>(
+                        out_h - ry0,
+                        static_cast<uint32_t>(std::max(1.0f, std::round(last_pres.present_rect.height))));
+                    if (rw > 0u && rh > 0u && (rw < out_w || rh < out_h) &&
+                        out_rgba.size() >= static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u) {
+                        std::vector<uint8_t> cropped(static_cast<size_t>(rw) *
+                                                     static_cast<size_t>(rh) * 4u);
+                        const size_t src_stride = static_cast<size_t>(out_w) * 4u;
+                        const size_t dst_stride = static_cast<size_t>(rw) * 4u;
+                        for (uint32_t y = 0; y < rh; ++y) {
+                            std::memcpy(cropped.data() + static_cast<size_t>(y) * dst_stride,
+                                        out_rgba.data() +
+                                            static_cast<size_t>(ry0 + y) * src_stride +
+                                            static_cast<size_t>(rx0) * 4u,
+                                        dst_stride);
+                        }
+                        out_rgba = std::move(cropped);
+                        out_w = rw;
+                        out_h = rh;
+                    }
+                }
+                return true;
             });
         obj_bridge.set_camera_render_callback(
             [&](const proscenia::NativeAssetObject& cam,
@@ -648,6 +748,17 @@ int main(int argc, char** argv) {
                                                           frame_idx);
             });
     }
+    obj_bridge.set_texture_destroyed_callback(
+        [&](const proscenia::NativeAssetObject& obj) {
+            frame_renderer.evict_texture(renderer, &obj);
+        });
+    obj_bridge.set_bundle_unloaded_callback(
+        [&](const std::string& file_key, bool unload_all) {
+            if (unload_all) {
+                (void)frame_renderer.evict_textures_for_file(renderer, file_key);
+                (void)assets.unregister_bundle_file(file_key);
+            }
+        });
     obj_bridge.set_texture_bound_callback(
         [&](const proscenia::NativeAssetObject& mat, int32_t name_id,
             const proscenia::NativeAssetObject& tex) {
@@ -952,6 +1063,11 @@ int main(int argc, char** argv) {
     const proscenia::NativeAssetObject* active_slider_comp = nullptr;
     proscenia::Rect active_slider_rect{};
     int32_t active_slider_dir = 0;
+    const proscenia::NativeAssetObject* pressed_primary_comp = nullptr;
+    const proscenia::NativeAssetObject* hovered_go = nullptr;
+    std::vector<const proscenia::NativeAssetObject*> hovered_comps;
+    float last_canvas_mx = 0.0f;
+    float last_canvas_my = 0.0f;
     std::vector<const proscenia::NativeAssetObject*> active_pointer_comps;
     std::vector<const proscenia::NativeAssetObject*> auto_pointer_comps;
     int auto_release_frame = -1;
@@ -962,6 +1078,57 @@ int main(int argc, char** argv) {
     size_t last_nine_slices = 0;
     bool invoke_beh_done = false;
     int async_pump_errs = 0;
+
+    auto is_comp_in_hits = [&](const proscenia::NativeAssetObject* c) -> bool {
+        if (!c) return false;
+        for (const auto& h : ui_hits) {
+            if (h.comp == c) return true;
+        }
+        return false;
+    };
+
+    auto update_hover_state = [&](float gx, float gy_top, bool inside) {
+        const proscenia::NativeAssetObject* next_go = nullptr;
+        std::vector<const proscenia::NativeAssetObject*> next_comps;
+        if (inside && !splash_active) {
+            const auto hit = resolve_ui_click_target(ui_hits, gx, gy_top);
+            if (hit.hit && !hit.blocked) {
+                if (hit.primary_comp &&
+                    obj_bridge.is_selectable_interactable(host, hit.primary_comp)) {
+                    next_go = hit.primary_comp->owner_go;
+                    next_comps.push_back(hit.primary_comp);
+                }
+                for (const auto* sib : hit.pointer_comps) {
+                    if (!sib) continue;
+                    if (!next_go) next_go = sib->owner_go;
+                    if (sib != hit.primary_comp) next_comps.push_back(sib);
+                }
+            }
+        }
+        bool prev_still_live = false;
+        for (const auto* prev_c : hovered_comps) {
+            if (is_comp_in_hits(prev_c)) {
+                prev_still_live = true;
+                break;
+            }
+        }
+        if (!prev_still_live) {
+            hovered_go = nullptr;
+            hovered_comps.clear();
+        }
+        if (next_go == hovered_go) return;
+        for (const auto* prev_c : hovered_comps) {
+            if (!is_comp_in_hits(prev_c)) continue;
+            err_buf[0] = '\0';
+            (void)obj_bridge.invoke_pointer_handler(host, prev_c, &err, 0x10u);
+        }
+        hovered_go = next_go;
+        hovered_comps = std::move(next_comps);
+        for (const auto* cur_c : hovered_comps) {
+            err_buf[0] = '\0';
+            (void)obj_bridge.invoke_pointer_handler(host, cur_c, &err, 0x01u);
+        }
+    };
 
     auto dispatch_pointer_down = [&](float mx, float my_top, bool is_auto,
                                      std::vector<const proscenia::NativeAssetObject*>& out_comps) -> bool {
@@ -974,6 +1141,12 @@ int main(int argc, char** argv) {
         }
         if (!hit.hit) return false;
         if (hit.primary_comp) {
+            if (!obj_bridge.is_selectable_interactable(host, hit.primary_comp)) {
+                return true;
+            }
+            err_buf[0] = '\0';
+            (void)obj_bridge.invoke_pointer_handler(host, hit.primary_comp, &err, 0x02u);
+            if (!is_auto) pressed_primary_comp = hit.primary_comp;
             err_buf[0] = '\0';
             bool ok = false;
             if (hit.primary_slider) {
@@ -1017,15 +1190,15 @@ int main(int argc, char** argv) {
 
     auto dispatch_pointer_up = [&](std::vector<const proscenia::NativeAssetObject*>& comps,
                                    bool log_auto) {
-        for (const auto* pc : comps) {
-            bool still_live = false;
-            for (const auto& h : ui_hits) {
-                if (h.comp == pc) {
-                    still_live = true;
-                    break;
-                }
+        if (!log_auto && pressed_primary_comp) {
+            if (is_comp_in_hits(pressed_primary_comp)) {
+                err_buf[0] = '\0';
+                (void)obj_bridge.invoke_pointer_handler(host, pressed_primary_comp, &err, 0x04u);
             }
-            if (!still_live) continue;
+            pressed_primary_comp = nullptr;
+        }
+        for (const auto* pc : comps) {
+            if (!is_comp_in_hits(pc)) continue;
             err_buf[0] = '\0';
             const bool ok = obj_bridge.invoke_pointer_handler(host, pc, &err, 0xCu);
             if (log_auto) {
@@ -1034,6 +1207,10 @@ int main(int argc, char** argv) {
         }
         comps.clear();
     };
+
+    uint32_t logged_phys_w = 0u, logged_phys_h = 0u;
+    uint32_t logged_ren_w = 0u, logged_ren_h = 0u;
+    bool logged_lb = false;
 
     while (!quit_requested && (max_frames == 0 || frame_idx < max_frames)) {
         const auto frame_t0 = std::chrono::steady_clock::now();
@@ -1044,10 +1221,36 @@ int main(int argc, char** argv) {
         const uint32_t cur_h = static_cast<uint32_t>(std::max(1, cur_fb_h));
         const float scale_x = static_cast<float>(cur_w) / static_cast<float>(std::max(1, cur_pt_w));
         const float scale_y = static_cast<float>(cur_h) / static_cast<float>(std::max(1, cur_pt_h));
-        obj_bridge.set_screen_size(static_cast<int32_t>(cur_w), static_cast<int32_t>(cur_h));
 
-        auto update_pointer_top = [&](float mx, float my_top) {
-            obj_bridge.set_pointer_pos(mx, static_cast<float>(cur_h) - my_top);
+        const proscenia::AspectFitPresentation pres = proscenia::compute_aspect_fit_presentation(
+            cur_w, cur_h, locked_canvas_w, locked_canvas_h, render_cfg.max_rt_dim);
+        last_pres = pres;
+        const uint32_t render_w = pres.render_width;
+        const uint32_t render_h = pres.render_height;
+        last_render_w = render_w;
+        last_render_h = render_h;
+        const float vw = static_cast<float>(render_w);
+        const float vh = static_cast<float>(render_h);
+        obj_bridge.set_screen_size(static_cast<int32_t>(render_w), static_cast<int32_t>(render_h));
+
+        if (cur_w != logged_phys_w || cur_h != logged_phys_h || render_w != logged_ren_w ||
+            render_h != logged_ren_h || pres.letterboxed != logged_lb) {
+            logged_phys_w = cur_w;
+            logged_phys_h = cur_h;
+            logged_ren_w = render_w;
+            logged_ren_h = render_h;
+            logged_lb = pres.letterboxed;
+            std::printf("[VIEWPORT] physical=%ux%u canvas=%ux%u render=%ux%u "
+                        "present=(%.0f,%.0f,%.0f,%.0f) letterbox=%d\n",
+                        cur_w, cur_h, locked_canvas_w, locked_canvas_h, render_w, render_h,
+                        pres.present_rect.x, pres.present_rect.y, pres.present_rect.width,
+                        pres.present_rect.height, pres.letterboxed ? 1 : 0);
+        }
+
+        auto update_pointer_top = [&](float gx, float gy_top) {
+            last_canvas_mx = gx;
+            last_canvas_my = gy_top;
+            obj_bridge.set_pointer_pos(gx, vh - gy_top);
         };
 
         SDL_Event ev{};
@@ -1057,11 +1260,21 @@ int main(int argc, char** argv) {
                 case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                     quit_requested = true;
                     break;
+                case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+                    obj_bridge.set_fullscreen_mode(1);
+                    last_applied_fs_mode = 1;
+                    break;
+                case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                    obj_bridge.set_fullscreen_mode(3);
+                    last_applied_fs_mode = 3;
+                    break;
                 case SDL_EVENT_MOUSE_MOTION: {
                     if (ev.motion.which == SDL_TOUCH_MOUSEID) break;
-                    const float mx = ev.motion.x * scale_x;
-                    const float my_top = ev.motion.y * scale_y;
+                    float mx = 0.0f, my_top = 0.0f;
+                    const bool inside = proscenia::map_physical_to_canvas_point(
+                        pres, ev.motion.x * scale_x, ev.motion.y * scale_y, mx, my_top);
                     update_pointer_top(mx, my_top);
+                    update_hover_state(mx, my_top, inside);
                     if ((ev.motion.state & SDL_BUTTON_LMASK) != 0u && active_slider_comp &&
                         ((active_slider_dir == 2 || active_slider_dir == 3)
                              ? (active_slider_rect.height > 1.0f)
@@ -1075,9 +1288,11 @@ int main(int argc, char** argv) {
                 }
                 case SDL_EVENT_MOUSE_BUTTON_DOWN: {
                     if (ev.button.which == SDL_TOUCH_MOUSEID) break;
-                    const float mx = ev.button.x * scale_x;
-                    const float my_top = ev.button.y * scale_y;
+                    float mx = 0.0f, my_top = 0.0f;
+                    const bool inside = proscenia::map_physical_to_canvas_point(
+                        pres, ev.button.x * scale_x, ev.button.y * scale_y, mx, my_top);
                     update_pointer_top(mx, my_top);
+                    if (!inside) break;
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         if (splash_active) {
                             splash_active = false;
@@ -1097,8 +1312,9 @@ int main(int argc, char** argv) {
                 }
                 case SDL_EVENT_MOUSE_BUTTON_UP: {
                     if (ev.button.which == SDL_TOUCH_MOUSEID) break;
-                    const float mx = ev.button.x * scale_x;
-                    const float my_top = ev.button.y * scale_y;
+                    float mx = 0.0f, my_top = 0.0f;
+                    (void)proscenia::map_physical_to_canvas_point(
+                        pres, ev.button.x * scale_x, ev.button.y * scale_y, mx, my_top);
                     update_pointer_top(mx, my_top);
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         active_slider_comp = nullptr;
@@ -1109,13 +1325,27 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
-                case SDL_EVENT_MOUSE_WHEEL:
+                case SDL_EVENT_MOUSE_WHEEL: {
                     obj_bridge.set_scroll_delta(ev.wheel.x, ev.wheel.y);
+                    if (!splash_active) {
+                        if (const auto* sr = proscenia::resolve_ui_scroll_target(
+                                ui_hits, last_canvas_mx, last_canvas_my)) {
+                            err_buf[0] = '\0';
+                            (void)obj_bridge.invoke_pointer_handler(host, sr, &err, 0x20u);
+                        }
+                    }
                     break;
+                }
                 case SDL_EVENT_FINGER_DOWN: {
-                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
-                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    if (SDL_GetTouchDeviceType(ev.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) {
+                        break;
+                    }
+                    float mx = 0.0f, my_top = 0.0f;
+                    const bool inside = proscenia::map_physical_to_canvas_point(
+                        pres, ev.tfinger.x * static_cast<float>(cur_w),
+                        ev.tfinger.y * static_cast<float>(cur_h), mx, my_top);
                     update_pointer_top(mx, my_top);
+                    if (!inside) break;
                     if (splash_active) {
                         splash_active = false;
                         obj_bridge.set_mouse_button(0, true);
@@ -1130,8 +1360,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case SDL_EVENT_FINGER_MOTION: {
-                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
-                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    if (SDL_GetTouchDeviceType(ev.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) {
+                        break;
+                    }
+                    float mx = 0.0f, my_top = 0.0f;
+                    (void)proscenia::map_physical_to_canvas_point(
+                        pres, ev.tfinger.x * static_cast<float>(cur_w),
+                        ev.tfinger.y * static_cast<float>(cur_h), mx, my_top);
                     update_pointer_top(mx, my_top);
                     if (active_slider_comp &&
                         ((active_slider_dir == 2 || active_slider_dir == 3)
@@ -1145,8 +1380,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case SDL_EVENT_FINGER_UP: {
-                    const float mx = ev.tfinger.x * static_cast<float>(cur_w);
-                    const float my_top = ev.tfinger.y * static_cast<float>(cur_h);
+                    if (SDL_GetTouchDeviceType(ev.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) {
+                        break;
+                    }
+                    float mx = 0.0f, my_top = 0.0f;
+                    (void)proscenia::map_physical_to_canvas_point(
+                        pres, ev.tfinger.x * static_cast<float>(cur_w),
+                        ev.tfinger.y * static_cast<float>(cur_h), mx, my_top);
                     update_pointer_top(mx, my_top);
                     active_slider_comp = nullptr;
                     obj_bridge.set_mouse_button(0, false);
@@ -1155,8 +1395,27 @@ int main(int argc, char** argv) {
                 }
                 case SDL_EVENT_KEY_DOWN:
                     if (!ev.key.repeat) {
-                        if (ev.key.key == SDLK_ESCAPE) {
+                        const bool cmd_quit =
+                            ((ev.key.mod & SDL_KMOD_GUI) != 0u) && (ev.key.key == SDLK_Q);
+                        const bool toggle_fs =
+                            (ev.key.key == SDLK_F11) ||
+                            (((ev.key.mod & SDL_KMOD_ALT) != 0u) &&
+                             (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER));
+                        if (cmd_quit) {
                             quit_requested = true;
+                        } else if (toggle_fs) {
+                            const bool is_fs =
+                                (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0u;
+                            if (!is_fs) {
+                                (void)SDL_SetWindowFullscreen(window, true);
+                                obj_bridge.set_fullscreen_mode(1);
+                                last_applied_fs_mode = 1;
+                            } else {
+                                (void)SDL_SetWindowFullscreen(window, false);
+                                apply_windowed_aspect_size(locked_canvas_w, locked_canvas_h);
+                                obj_bridge.set_fullscreen_mode(3);
+                                last_applied_fs_mode = 3;
+                            }
                         } else {
                             if (splash_active) splash_active = false;
                             const int kc = map_sdl_key_to_unity_keycode(ev.key.key);
@@ -1195,8 +1454,8 @@ int main(int argc, char** argv) {
         if (!auto_clicks.empty() && !splash_active) {
             for (const auto& [cf, nx, ny] : auto_clicks) {
                 if (cf != frame_idx) continue;
-                const float cx = nx * static_cast<float>(cur_w);
-                const float cy = ny * static_cast<float>(cur_h);
+                const float cx = nx * vw;
+                const float cy = ny * vh;
                 update_pointer_top(cx, cy);
                 const bool ui_handled =
                     dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
@@ -1280,6 +1539,22 @@ int main(int argc, char** argv) {
         }
 
         renderer.resize(cur_w, cur_h);
+        const bool need_game_rt = pres.letterboxed || render_w != cur_w || render_h != cur_h;
+        if (need_game_rt) {
+            if (game_rt == proscenia::kNullTextureHandle || game_rt_w != render_w ||
+                game_rt_h != render_h) {
+                if (game_rt != proscenia::kNullTextureHandle) {
+                    renderer.destroy_texture(game_rt);
+                    game_rt = proscenia::kNullTextureHandle;
+                }
+                if (auto rtr = renderer.create_render_target(render_w, render_h, false); rtr) {
+                    game_rt = rtr.value();
+                    game_rt_w = render_w;
+                    game_rt_h = render_h;
+                }
+            }
+        }
+
         bool capture_this_frame = false;
         for (const auto& [df, dp] : dump_frames) {
             (void)dp;
@@ -1294,12 +1569,15 @@ int main(int argc, char** argv) {
             else if (metal_ptr) metal_ptr->request_frame_capture();
 #endif
         }
-        renderer.begin_frame(proscenia::FrameClearParams{{0.05f, 0.06f, 0.10f, 1.0f}, true, true});
+        renderer.begin_frame(proscenia::FrameClearParams{{0.0f, 0.0f, 0.0f, 1.0f}, true, true});
 
         ui_hits.clear();
-        const float vw = static_cast<float>(cur_w);
-        const float vh = static_cast<float>(cur_h);
+        bool in_game_rt = false;
         if (splash_active) {
+            if (need_game_rt && game_rt != proscenia::kNullTextureHandle) {
+                in_game_rt = renderer.begin_render_target(
+                    game_rt, true, proscenia::Color{0.05f, 0.06f, 0.10f, 1.0f});
+            }
             const double t = splash_elapsed_ms / kSplashDurationMs;
             float alpha = 1.0f;
             if (t < 0.25) alpha = static_cast<float>(t / 0.25);
@@ -1335,11 +1613,21 @@ int main(int argc, char** argv) {
         } else {
             proscenia::PlayerFrameDiag frame_diag{};
             frame_diag.diag_ui = diag_ui;
-            frame_diag.dump_diag_go = (!diag_go_name.empty() && frame_idx == diag_go_frame);
-            frame_diag.diag_go_name = diag_go_name;
-            const auto fstats = frame_renderer.render_frame(renderer, host, vw, vh, cur_w, cur_h,
-                                                            frame_idx, total_ms, ui_hits,
-                                                            frame_diag);
+            for (const auto& [df, dname] : diag_go_targets) {
+                if (frame_idx == df) {
+                    frame_diag.dump_diag_go = true;
+                    frame_diag.diag_go_name = dname;
+                    break;
+                }
+            }
+            const auto fstats = frame_renderer.render_frame(
+                renderer, host, vw, vh, render_w, render_h, frame_idx, total_ms, ui_hits,
+                frame_diag, [&]() {
+                    if (need_game_rt && game_rt != proscenia::kNullTextureHandle) {
+                        in_game_rt = renderer.begin_render_target(
+                            game_rt, true, proscenia::Color{0.0f, 0.0f, 0.0f, 1.0f});
+                    }
+                });
             if (fstats.ui_quads != last_ui_quads || fstats.ui_texts != last_ui_texts ||
                 fstats.ui_buttons != last_buttons || fstats.ui_nine_slices != last_nine_slices) {
                 last_ui_quads = fstats.ui_quads;
@@ -1352,6 +1640,12 @@ int main(int argc, char** argv) {
                             fstats.canvases, frame_idx);
             }
         }
+        if (in_game_rt) {
+            renderer.end_render_target();
+            renderer.draw_quad(proscenia::QuadDrawCmd{
+                game_rt, pres.present_rect, proscenia::Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                proscenia::Color{1.0f, 1.0f, 1.0f, 1.0f}});
+        }
 
         const auto present_t0 = std::chrono::steady_clock::now();
         renderer.end_frame();
@@ -1361,11 +1655,8 @@ int main(int argc, char** argv) {
             for (const auto& [df, dp] : dump_frames) {
                 if (df != frame_idx) continue;
                 if (px_r) {
-                    bool ok = false;
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-                    ok = proscenia::PlatformMediaAdapter::save_rgba8_png(dp, cur_w, cur_h,
-                                                                         px_r.value());
-#endif
+                    const bool ok =
+                        proscenia::save_rgba8_png_file(dp, cur_w, cur_h, px_r.value());
                     std::printf("[DUMP] frame=%d %ux%u -> %s (ok=%d)\n", frame_idx, cur_w, cur_h,
                                 dp.c_str(), ok ? 1 : 0);
                 } else {
@@ -1496,6 +1787,9 @@ int main(int argc, char** argv) {
         std::printf("\n");
     }
 
+    obj_bridge.set_camera_render_callback(nullptr);
+    obj_bridge.set_texture_destroyed_callback(nullptr);
+    obj_bridge.set_bundle_unloaded_callback(nullptr);
     frame_renderer.destroy_gpu_resources(renderer);
     renderer.shutdown();
     renderer_owner.reset();

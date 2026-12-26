@@ -463,6 +463,26 @@ proscenia_script_status_t mock_get_stats(proscenia_script_host_t* host,
     return PROSCENIA_SCRIPT_OK;
 }
 
+proscenia_script_status_t mock_get_field_data(proscenia_script_host_t* host,
+                                              proscenia_vm_object_t obj, uint32_t field_id,
+                                              proscenia_field_kind_t /*kind*/, void* out_buf,
+                                              size_t buf_size, size_t* out_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !out_buf) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    auto it = impl->objects.find(obj);
+    if (it == impl->objects.end()) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+    auto fit = it->second.field_bytes.find(field_id);
+    if (fit == it->second.field_bytes.end()) {
+        if (out_size) *out_size = 0u;
+        return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+    }
+    const size_t n = fit->second.size();
+    if (out_size) *out_size = n;
+    if (buf_size < n) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    if (n > 0u) std::memcpy(out_buf, fit->second.data(), n);
+    return PROSCENIA_SCRIPT_OK;
+}
+
 const proscenia_script_host_vtable_t kMockVtable = {
     static_cast<uint32_t>(sizeof(proscenia_script_host_vtable_t)),
     PROSCENIA_SCRIPT_ABI_VERSION,
@@ -503,6 +523,9 @@ const proscenia_script_host_vtable_t kMockVtable = {
     nullptr,
     nullptr,
     nullptr,
+    nullptr,
+    nullptr,
+    mock_get_field_data,
     nullptr,
     nullptr,
 };

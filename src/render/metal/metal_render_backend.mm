@@ -172,8 +172,10 @@ struct MetalRenderBackend::Impl {
             [active_enc setScissorRect:MTLScissorRect{0, 0, tw, th}];
             return;
         }
-        const double sx = (width > 0u) ? (static_cast<double>(tw) / static_cast<double>(width)) : 1.0;
-        const double sy = (height > 0u) ? (static_cast<double>(th) / static_cast<double>(height)) : 1.0;
+        const double sx =
+            (width > 0u && !in_render_target) ? (static_cast<double>(tw) / static_cast<double>(width)) : 1.0;
+        const double sy =
+            (height > 0u && !in_render_target) ? (static_cast<double>(th) / static_cast<double>(height)) : 1.0;
         const double fw = static_cast<double>(tw);
         const double fh = static_cast<double>(th);
         const double x0 = std::clamp(std::floor(static_cast<double>(rect->x) * sx), 0.0, fw);

@@ -61,8 +61,10 @@ enum Il2CppElemType : int32_t {
 };
 
 // Default instruction budgets for Win64 IL2CPP interpretation (overridable via env vars).
+// Heavy multi-bundle scene preloads (e.g. 13 layered character prefabs + voice banks in one
+// PlayerLoop tick) can exceed 2B x64 instructions, so give steady calls 10B headroom.
 constexpr uint64_t kDefaultInitBudget = 500000000ULL;
-constexpr uint64_t kDefaultCallBudget = 2000000000ULL;
+constexpr uint64_t kDefaultCallBudget = 10000000000ULL;
 
 std::mutex g_lib_override_mu;
 std::string g_lib_path_override;
@@ -326,6 +328,10 @@ struct Il2CppWireImpl {
     std::unordered_map<uint64_t, int32_t> class_value_size_cache;
     std::unordered_map<uint64_t, int32_t> array_elem_size_cache;
     std::unordered_map<uint64_t, uint64_t> system_type_class_cache;
+    // Strong GC handles pinning cached Il2CppReflectionType* keys so Boehm GC cannot
+    // reclaim and reuse an address for a different System.Type (which would cause stale
+    // class hits and InvalidCastException in JsonUtility.FromJsonInternal / GetComponent).
+    std::vector<uint64_t> pinned_system_type_handles;
     struct ClassPairKey {
         uint64_t a = 0u;
         uint64_t b = 0u;
@@ -418,9 +424,25 @@ struct Il2CppWireImpl {
         class_methods_cache;
 
     // Bidirectional NativeAssetObject / host pointer <-> guest proxy memory mapping.
+    // Pack 16-byte proxies into 64 KiB guest slabs (4,096 slots/slab) because each raw
+    // wire.alloc() reserves at least one 4 KiB page inside ProsceniaWIRE.
+    static constexpr uint64_t kProxySlabBytes = 65536u;
+    static constexpr uint64_t kProxySlotBytes = 16u;
+    static constexpr size_t kMaxUnownedSpanAllocs = 1024u;
+    static constexpr size_t kMaxUnownedSpanBytes = 32u * 1024u * 1024u;
+    std::vector<uint64_t> proxy_slabs;
+    std::vector<uint64_t> proxy_free_slots;
     std::unordered_map<void*, uint64_t> host_to_guest_ptr;
     std::unordered_map<uint64_t, void*> guest_to_host_ptr;
-    std::unordered_set<uint64_t> span_guest_allocs;
+    std::unordered_set<uint64_t> unsafe_guest_allocs;
+    // Managed-owned span buffers freed explicitly via UnityEngine.Bindings.BindingsAllocator::Free.
+    // Never prematurely evicted while managed code may still read or free them.
+    std::unordered_map<uint64_t, size_t> span_guest_allocs;
+    // Unowned read-only BlittableArrayWrapper buffers (update_flags == 0, e.g. DownloadHandler)
+    // that C# does not pass to BindingsAllocator::Free; bounded with a generous FIFO.
+    std::unordered_map<uint64_t, size_t> unowned_span_allocs;
+    std::deque<uint64_t> unowned_span_fifo;
+    size_t unowned_span_bytes = 0u;
     std::unordered_map<std::string, uint64_t> burst_shared_mem;
 
     // Host readback cache for get_array_data (contiguous view copied from guest memory).
@@ -776,6 +798,25 @@ void pin_recent_guest_object(Il2CppWireImpl* impl, uint64_t obj) {
     (void)guest_write_pod(impl, impl->root_ring_data + static_cast<uint64_t>(slot) * 8u, obj);
 }
 
+// Strong temporary GC root for guest objects that must survive multi-allocation loops
+// (e.g. populating large string/object arrays where pin_recent_guest_object's ring can wrap).
+struct ScopedWireGcPin {
+    Il2CppWireImpl* impl = nullptr;
+    uint64_t handle = 0u;
+    ScopedWireGcPin(Il2CppWireImpl* i, uint64_t obj) : impl(i) {
+        if (impl && obj != 0u && impl->exp.gchandle_new != 0u && impl->exp.gchandle_free != 0u) {
+            handle = gcall2(impl, impl->exp.gchandle_new, obj, 0u);
+        }
+    }
+    ~ScopedWireGcPin() {
+        if (impl && handle != 0u && impl->exp.gchandle_free != 0u) {
+            (void)gcall1(impl, impl->exp.gchandle_free, handle);
+        }
+    }
+    ScopedWireGcPin(const ScopedWireGcPin&) = delete;
+    ScopedWireGcPin& operator=(const ScopedWireGcPin&) = delete;
+};
+
 uint64_t guest_string_new(Il2CppWireImpl* impl, std::string_view utf8) {
     if (!impl || impl->exp.string_new_len == 0u) return 0u;
     GuestAlloc ga = guest_alloc_cstr(impl, utf8);
@@ -834,9 +875,26 @@ uint64_t cached_class_from_system_type(Il2CppWireImpl* impl, uint64_t system_typ
         }
     }
     const uint64_t k = gcall1(impl, impl->exp.class_from_system_type, system_type_obj);
-    if (k != 0u) {
-        std::lock_guard<std::recursive_mutex> lock(impl->mu);
-        impl->system_type_class_cache.emplace(system_type_obj, k);
+    if (k != 0u && impl->exp.gchandle_new != 0u) {
+        bool should_pin = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(impl->mu);
+            should_pin = impl->system_type_class_cache.size() < 4096u &&
+                         impl->system_type_class_cache.find(system_type_obj) ==
+                             impl->system_type_class_cache.end();
+        }
+        if (should_pin) {
+            const uint64_t gh = gcall2(impl, impl->exp.gchandle_new, system_type_obj, 0u);
+            if (gh != 0u) {
+                std::lock_guard<std::recursive_mutex> lock(impl->mu);
+                auto [it, inserted] = impl->system_type_class_cache.emplace(system_type_obj, k);
+                if (inserted) {
+                    impl->pinned_system_type_handles.push_back(gh);
+                } else if (impl->exp.gchandle_free != 0u) {
+                    (void)gcall1(impl, impl->exp.gchandle_free, gh);
+                }
+            }
+        }
     }
     return k;
 }
@@ -1247,15 +1305,30 @@ const Il2CppWireImpl::MethodInvokeMeta& cached_method_invoke_meta(Il2CppWireImpl
 // ---------------------------------------------------------------------------
 
 // Maps a host NativeAssetObject* (whose first 16 bytes are {magic, instance_id, class_id})
-// to a stable 16-byte guest proxy so managed unsafe reads of *(int*)(m_CachedPtr + 8) succeed.
+// to a stable 16-byte guest proxy inside a 64 KiB slab so managed unsafe reads of
+// *(int*)(m_CachedPtr + 8) succeed without wasting a 4 KiB page per object.
 uint64_t map_cached_ptr_to_guest(Il2CppWireImpl* impl, void* host_ptr) {
     if (!impl || !host_ptr) return 0u;
     std::lock_guard<std::recursive_mutex> lock(impl->mu);
     auto it = impl->host_to_guest_ptr.find(host_ptr);
     uint64_t g_addr = (it != impl->host_to_guest_ptr.end()) ? it->second : 0u;
     if (g_addr == 0u && impl->wh && impl->wire.alloc) {
-        g_addr = impl->wire.alloc(impl->wh, 16u);
-        if (g_addr != 0u) {
+        if (impl->proxy_free_slots.empty()) {
+            const uint64_t slab = impl->wire.alloc(impl->wh, Il2CppWireImpl::kProxySlabBytes);
+            if (slab != 0u) {
+                impl->proxy_slabs.push_back(slab);
+                const size_t count = static_cast<size_t>(Il2CppWireImpl::kProxySlabBytes /
+                                                         Il2CppWireImpl::kProxySlotBytes);
+                impl->proxy_free_slots.reserve(impl->proxy_free_slots.size() + count);
+                for (size_t i = count; i > 0u; --i) {
+                    impl->proxy_free_slots.push_back(
+                        slab + static_cast<uint64_t>(i - 1u) * Il2CppWireImpl::kProxySlotBytes);
+                }
+            }
+        }
+        if (!impl->proxy_free_slots.empty()) {
+            g_addr = impl->proxy_free_slots.back();
+            impl->proxy_free_slots.pop_back();
             impl->host_to_guest_ptr.emplace(host_ptr, g_addr);
             impl->guest_to_host_ptr.emplace(g_addr, host_ptr);
         }
@@ -1266,6 +1339,43 @@ uint64_t map_cached_ptr_to_guest(Il2CppWireImpl* impl, void* host_ptr) {
         return g_addr;
     }
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_ptr));
+}
+
+void track_span_guest_alloc(Il2CppWireImpl* impl, uint64_t gbuf, size_t nbytes,
+                            bool owned_by_bindings_allocator) {
+    if (!impl || gbuf == 0u) return;
+    std::lock_guard<std::recursive_mutex> lock(impl->mu);
+    if (owned_by_bindings_allocator) {
+        impl->span_guest_allocs.emplace(gbuf, nbytes);
+        return;
+    }
+    while (!impl->unowned_span_fifo.empty() &&
+           impl->unowned_span_allocs.find(impl->unowned_span_fifo.front()) ==
+               impl->unowned_span_allocs.end()) {
+        impl->unowned_span_fifo.pop_front();
+    }
+    auto [it, inserted] = impl->unowned_span_allocs.emplace(gbuf, nbytes);
+    if (inserted) {
+        impl->unowned_span_bytes += nbytes;
+        impl->unowned_span_fifo.push_back(gbuf);
+    }
+    while ((impl->unowned_span_allocs.size() > Il2CppWireImpl::kMaxUnownedSpanAllocs ||
+            impl->unowned_span_bytes > Il2CppWireImpl::kMaxUnownedSpanBytes) &&
+           !impl->unowned_span_fifo.empty()) {
+        const uint64_t victim = impl->unowned_span_fifo.front();
+        impl->unowned_span_fifo.pop_front();
+        if (victim == gbuf) break;
+        if (auto vit = impl->unowned_span_allocs.find(victim);
+            vit != impl->unowned_span_allocs.end()) {
+            impl->unowned_span_bytes = (impl->unowned_span_bytes >= vit->second)
+                                           ? (impl->unowned_span_bytes - vit->second)
+                                           : 0u;
+            impl->unowned_span_allocs.erase(vit);
+            if (impl->wh && impl->wire.free_mem) {
+                (void)impl->wire.free_mem(impl->wh, victim);
+            }
+        }
+    }
 }
 
 uint64_t translate_host_ptr_to_guest(Il2CppWireImpl* impl, void* host_ptr) {
@@ -1545,8 +1655,25 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
             const uint64_t gptr = frame->rcx;
             if (gptr != 0u) {
                 std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                if (impl->span_guest_allocs.erase(gptr) > 0u && impl->wire.free_mem) {
-                    (void)impl->wire.free_mem(impl->wh, gptr);
+                if (auto sit = impl->span_guest_allocs.find(gptr);
+                    sit != impl->span_guest_allocs.end()) {
+                    impl->span_guest_allocs.erase(sit);
+                    if (impl->wire.free_mem) {
+                        (void)impl->wire.free_mem(impl->wh, gptr);
+                    }
+                    frame->ret_rax = 0u;
+                    frame->ret_flags = 0u;
+                    return 0;
+                }
+                if (auto uit = impl->unowned_span_allocs.find(gptr);
+                    uit != impl->unowned_span_allocs.end()) {
+                    impl->unowned_span_bytes = (impl->unowned_span_bytes >= uit->second)
+                                                   ? (impl->unowned_span_bytes - uit->second)
+                                                   : 0u;
+                    impl->unowned_span_allocs.erase(uit);
+                    if (impl->wire.free_mem) {
+                        (void)impl->wire.free_mem(impl->wh, gptr);
+                    }
                     frame->ret_rax = 0u;
                     frame->ret_flags = 0u;
                     return 0;
@@ -1591,7 +1718,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                         off += n;
                     }
                     std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                    impl->span_guest_allocs.insert(gaddr);
+                    impl->unsafe_guest_allocs.insert(gaddr);
                 }
             }
             frame->ret_rax = gaddr;
@@ -1602,7 +1729,7 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
             const uint64_t gptr = frame->rcx;
             if (gptr != 0u && impl->wire.free_mem) {
                 std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                if (impl->span_guest_allocs.erase(gptr) > 0u) {
+                if (impl->unsafe_guest_allocs.erase(gptr) > 0u) {
                     (void)impl->wire.free_mem(impl->wh, gptr);
                 }
             }
@@ -2107,8 +2234,9 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                         const uint64_t gbuf = impl->wire.alloc(impl->wh, nbytes);
                         if (gbuf != 0u && guest_write(impl, gbuf, src_ptr, nbytes)) {
                             gspan.begin = gbuf;
-                            std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                            impl->span_guest_allocs.insert(gbuf);
+                            track_span_guest_alloc(impl, gbuf, nbytes, true);
+                        } else if (gbuf != 0u && impl->wire.free_mem) {
+                            (void)impl->wire.free_mem(impl->wh, gbuf);
                         }
                     } else if (wb.elem_size == 2u) {
                         // Preserve non-null empty string semantics for Unity's OutStringMarshaller
@@ -2117,8 +2245,9 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                         const uint64_t gbuf = impl->wire.alloc(impl->wh, sizeof(nul));
                         if (gbuf != 0u && guest_write_pod(impl, gbuf, nul)) {
                             gspan.begin = gbuf;
-                            std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                            impl->span_guest_allocs.insert(gbuf);
+                            track_span_guest_alloc(impl, gbuf, sizeof(nul), true);
+                        } else if (gbuf != 0u && impl->wire.free_mem) {
+                            (void)impl->wire.free_mem(impl->wh, gbuf);
                         }
                     }
                 }
@@ -2138,8 +2267,9 @@ int32_t icall_trampoline_cb(WireDllHost* /*wh*/, void* user_data,
                     const uint64_t gbuf = impl->wire.alloc(impl->wh, nbytes);
                     if (gbuf != 0u && guest_write(impl, gbuf, hw->data, nbytes)) {
                         gw.data = gbuf;
-                        std::lock_guard<std::recursive_mutex> lock(impl->mu);
-                        impl->span_guest_allocs.insert(gbuf);
+                        track_span_guest_alloc(impl, gbuf, nbytes, hw->update_flags != 0);
+                    } else if (gbuf != 0u && impl->wire.free_mem) {
+                        (void)impl->wire.free_mem(impl->wh, gbuf);
                     }
                 }
                 (void)guest_write_pod(impl, wb.guest_addr, gw);
@@ -2633,6 +2763,17 @@ void cleanup_wire_host(Il2CppWireImpl* impl) {
     if (!impl) return;
     constexpr uint64_t kShutdownBudget = 20000000ULL;
     if (impl->initialized && impl->wh) {
+        if (impl->exp.gchandle_free != 0u) {
+            for (uint64_t gh : impl->pinned_system_type_handles) {
+                if (gh != 0u) {
+                    const uint64_t a[1] = {gh};
+                    (void)call_guest_ex(impl, impl->exp.gchandle_free, a, 1u, nullptr, nullptr, 0u,
+                                        nullptr, nullptr, kShutdownBudget);
+                }
+            }
+        }
+        impl->pinned_system_type_handles.clear();
+        impl->system_type_class_cache.clear();
         if (impl->root_ring_is_fixed && impl->root_ring_data != 0u &&
             impl->exp.gc_free_fixed != 0u) {
             const uint64_t a[1] = {impl->root_ring_data};
@@ -2687,10 +2828,36 @@ void cleanup_wire_host(Il2CppWireImpl* impl) {
             impl->plugin_cb_guest_addr = 0u;
         }
     }
+    if (impl->wh && impl->wire.free_mem) {
+        for (uint64_t slab : impl->proxy_slabs) (void)impl->wire.free_mem(impl->wh, slab);
+        for (uint64_t a : impl->unsafe_guest_allocs) (void)impl->wire.free_mem(impl->wh, a);
+        for (const auto& [a, sz] : impl->span_guest_allocs) {
+            (void)sz;
+            (void)impl->wire.free_mem(impl->wh, a);
+        }
+        for (const auto& [a, sz] : impl->unowned_span_allocs) {
+            (void)sz;
+            (void)impl->wire.free_mem(impl->wh, a);
+        }
+        for (const auto& [k, a] : impl->burst_shared_mem) {
+            (void)k;
+            (void)impl->wire.free_mem(impl->wh, a);
+        }
+        for (const auto& [k, a] : impl->plugin_guest_wstr_cache) {
+            (void)k;
+            (void)impl->wire.free_mem(impl->wh, a);
+        }
+    }
     impl->trampolines.clear();
+    impl->proxy_slabs.clear();
+    impl->proxy_free_slots.clear();
     impl->host_to_guest_ptr.clear();
     impl->guest_to_host_ptr.clear();
+    impl->unsafe_guest_allocs.clear();
     impl->span_guest_allocs.clear();
+    impl->unowned_span_allocs.clear();
+    impl->unowned_span_fifo.clear();
+    impl->unowned_span_bytes = 0u;
     impl->burst_shared_mem.clear();
     impl->plugin_guest_wstr_cache.clear();
     impl->images_by_name.clear();
@@ -4201,7 +4368,7 @@ proscenia_script_status_t il2w_create_string_array(proscenia_script_host_t* host
     }
     const uint64_t arr = gcall2(impl, impl->exp.array_new, impl->cls_string, count);
     if (arr == 0u) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
-    pin_recent_guest_object(impl, arr);
+    ScopedWireGcPin arr_pin(impl, arr);
     const uint64_t base = arr + impl->cached_arr_hdr_size;
     for (size_t i = 0; i < count; ++i) {
         const std::string_view sv =
@@ -4210,6 +4377,7 @@ proscenia_script_status_t il2w_create_string_array(proscenia_script_host_t* host
         const uint64_t s = guest_string_new(impl, sv);
         guest_write_ref_slot(impl, arr, base + i * 8u, s);
     }
+    pin_recent_guest_object(impl, arr);
     *out_array = arr;
     return PROSCENIA_SCRIPT_OK;
 }
@@ -4636,8 +4804,10 @@ proscenia_script_status_t il2w_set_field_list_or_array(
     }
     if (elem_klass == 0u) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
 
+    ScopedWireGcPin obj_pin(impl, obj);
     const uint64_t arr = gcall2(impl, impl->exp.array_new, elem_klass, element_count);
     if (arr == 0u) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    ScopedWireGcPin arr_pin(impl, arr);
     pin_recent_guest_object(impl, arr);
     const uint64_t arr_cls = fast_object_get_class(impl, arr);
     const size_t elem_size = static_cast<size_t>(std::max<int32_t>(
@@ -4681,6 +4851,7 @@ proscenia_script_status_t il2w_set_field_list_or_array(
     if (list_cls == 0u) return PROSCENIA_SCRIPT_ERR_INTERNAL;
     const uint64_t list_obj = gcall1(impl, impl->exp.object_new, list_cls);
     if (list_obj == 0u) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    ScopedWireGcPin list_pin(impl, list_obj);
     pin_recent_guest_object(impl, list_obj);
 
     if (const uint64_t fi = find_field_recursive(impl, list_cls, "_items")) {
@@ -4856,6 +5027,107 @@ proscenia_script_status_t il2w_write_array_data(proscenia_script_host_t* host,
     return PROSCENIA_SCRIPT_OK;
 }
 
+proscenia_script_status_t il2w_get_field_data(proscenia_script_host_t* host,
+                                              proscenia_vm_object_t obj, uint32_t field_id,
+                                              proscenia_field_kind_t kind, void* out_buf,
+                                              size_t buf_size, size_t* out_size) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || obj == PROSCENIA_VM_HANDLE_NULL || field_id == 0u ||
+        !out_buf) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    uint64_t f = 0u;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl->mu);
+        if (field_id > impl->field_defs.size()) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        f = impl->field_defs[field_id - 1u];
+    }
+    if (f == 0u) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+
+    const auto fi = cached_field_info(impl, f);
+    if (kind == PROSCENIA_FIELD_STRING || kind == PROSCENIA_FIELD_UNITY_OBJECT ||
+        kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS || kind == PROSCENIA_FIELD_ARRAY ||
+        kind == PROSCENIA_FIELD_LIST) {
+        if (buf_size < sizeof(proscenia_vm_object_t)) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+        uint64_t val = 0u;
+        if (!guest_read(impl, obj + fi.offset, &val, sizeof(val))) {
+            return PROSCENIA_SCRIPT_ERR_INTERNAL;
+        }
+        std::memcpy(out_buf, &val, sizeof(val));
+        if (out_size) *out_size = sizeof(val);
+        return PROSCENIA_SCRIPT_OK;
+    }
+    if (kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) {
+        if (buf_size < sizeof(proscenia_vm_object_t)) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+        const uint64_t ft = gcall1(impl, impl->exp.field_get_type, f);
+        const uint64_t vk = ft ? gcall1(impl, impl->exp.class_from_il2cpp_type, ft) : 0u;
+        if (vk == 0u) return PROSCENIA_SCRIPT_ERR_INTERNAL;
+        const uint64_t boxed = gcall2(impl, impl->exp.value_box, vk, obj + fi.offset);
+        std::memcpy(out_buf, &boxed, sizeof(boxed));
+        if (out_size) *out_size = sizeof(boxed);
+        return PROSCENIA_SCRIPT_OK;
+    }
+    size_t sz = fi.byte_size;
+    switch (kind) {
+        case PROSCENIA_FIELD_BOOL:
+        case PROSCENIA_FIELD_I8:
+        case PROSCENIA_FIELD_U8: sz = 1u; break;
+        case PROSCENIA_FIELD_I16:
+        case PROSCENIA_FIELD_U16:
+        case PROSCENIA_FIELD_CHAR: sz = 2u; break;
+        case PROSCENIA_FIELD_I32:
+        case PROSCENIA_FIELD_U32:
+        case PROSCENIA_FIELD_F32: sz = 4u; break;
+        case PROSCENIA_FIELD_I64:
+        case PROSCENIA_FIELD_U64:
+        case PROSCENIA_FIELD_F64: sz = 8u; break;
+        default: break;
+    }
+    if (buf_size < sz) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    if (!guest_read(impl, obj + fi.offset, out_buf, sz)) {
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
+    }
+    if (out_size) *out_size = sz;
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t il2w_read_string_utf8(proscenia_script_host_t* host,
+                                                proscenia_vm_object_t string_obj, char* out_buf,
+                                                size_t buf_size, size_t* out_len) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || !out_len) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    if (string_obj == PROSCENIA_VM_HANDLE_NULL) {
+        *out_len = 0u;
+        return PROSCENIA_SCRIPT_OK;
+    }
+    const std::string utf8 = guest_il2cpp_string_to_utf8(impl, string_obj);
+    *out_len = utf8.size();
+    if (out_buf && buf_size > 0u && !utf8.empty()) {
+        std::memcpy(out_buf, utf8.data(), std::min(buf_size, utf8.size()));
+    }
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t il2w_box_value_bytes(proscenia_script_host_t* host,
+                                               proscenia_vm_class_t value_class,
+                                               const void* data_ptr, size_t data_size,
+                                               proscenia_vm_object_t* out_object) {
+    auto* impl = get_impl(host);
+    if (!impl || !impl->initialized || value_class == PROSCENIA_VM_HANDLE_NULL || !data_ptr ||
+        data_size == 0u || !out_object) {
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    GuestAlloc g_val(impl, data_size);
+    if (!g_val) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    if (!guest_write(impl, g_val.addr, data_ptr, data_size)) {
+        return PROSCENIA_SCRIPT_ERR_INTERNAL;
+    }
+    const uint64_t boxed = gcall2(impl, impl->exp.value_box, value_class, g_val.addr);
+    if (boxed == 0u) return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
+    *out_object = boxed;
+    return PROSCENIA_SCRIPT_OK;
+}
+
 const uint32_t kIl2CppWireCaps = PROSCENIA_SCRIPT_CAP_WIN64_IL2CPP | PROSCENIA_SCRIPT_CAP_NO_JIT |
                                  PROSCENIA_SCRIPT_CAP_REFLECTION | PROSCENIA_SCRIPT_CAP_PINVOKE |
                                  PROSCENIA_SCRIPT_CAP_GC_HANDLES;
@@ -4902,6 +5174,9 @@ const proscenia_script_host_vtable_t kIl2CppWireVtable = {
     il2w_create_string,
     il2w_create_float_array,
     il2w_write_array_data,
+    il2w_get_field_data,
+    il2w_read_string_utf8,
+    il2w_box_value_bytes,
 };
 
 proscenia_script_status_t il2w_create_host(proscenia_script_host_t** out_host,

@@ -448,9 +448,12 @@ UiTextAlign map_text_alignment_full(int32_t unity_align, bool is_tmp) noexcept {
         else out.horiz = 1;
 
         const int32_t v = unity_align & 0xFF00;
-        if (v & (0x0100 | 0x2000)) out.vert = 0;      // Top / Capline
-        else if (v & (0x0400 | 0x0800)) out.vert = 2; // Bottom / Baseline
-        else out.vert = 1;                            // Middle / Midline / GeoAligned
+        // Per public TMPro.VerticalAlignmentOptions documentation:
+        // Top (0x0100) aligns to top, Bottom (0x0400) aligns to bottom, while Middle (0x0200),
+        // Baseline (0x0800), Midline (0x1000), and Capline (0x2000) align around vertical center.
+        if (v & 0x0100) out.vert = 0;      // Top
+        else if (v & 0x0400) out.vert = 2; // Bottom
+        else out.vert = 1;                 // Middle / Baseline / Midline / Capline / GeoAligned
         return out;
     }
     out.horiz = std::clamp(unity_align % 3, 0, 2);
@@ -613,18 +616,19 @@ void insert_ui_pointer_hit(std::vector<UiHitEntry>& ui_hits, size_t canvas_hits_
     if (!comp || !comp->owner_go) return;
     if (has_raycast_graphic_for_handler(comp->owner_go, 0)) {
         ui_hits.push_back(
-            UiHitEntry{comp, true, false, 0, hit_rect, hit_rect, std::string(go_name)});
+            UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect, std::string(go_name)});
     } else if (!go_has_canvas) {
         const auto ins = ui_hits.begin() +
                          static_cast<std::ptrdiff_t>(std::min(canvas_hits_start, ui_hits.size()));
-        ui_hits.insert(ins,
-                       UiHitEntry{comp, true, false, 0, hit_rect, hit_rect, std::string(go_name)});
+        ui_hits.insert(ins, UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect,
+                                       std::string(go_name)});
     }
 }
 
 UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, float gx, float gy) {
     UiClickTarget out{};
     for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
+        if (it->is_scroll_rect) continue;
         const auto& rc = it->rect;
         if (gx < rc.x || gx > rc.x + rc.width || gy < rc.y || gy > rc.y + rc.height) {
             continue;
@@ -644,6 +648,7 @@ UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, fl
             out.primary_value_rect = it->value_rect;
         } else if (hit_go) {
             for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
+                if (it2->is_scroll_rect) continue;
                 if (!it2->comp || it2->comp->owner_go != hit_go) break;
                 if (!it2->is_pointer_only) {
                     const auto& r2 = it2->rect;
@@ -670,6 +675,18 @@ UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, fl
         return out;
     }
     return out;
+}
+
+const NativeAssetObject* resolve_ui_scroll_target(const std::vector<UiHitEntry>& ui_hits, float gx,
+                                                  float gy) noexcept {
+    for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
+        if (!it->is_scroll_rect || !it->comp) continue;
+        const auto& rc = it->rect;
+        if (gx >= rc.x && gx <= rc.x + rc.width && gy >= rc.y && gy <= rc.y + rc.height) {
+            return it->comp;
+        }
+    }
+    return nullptr;
 }
 
 std::vector<RootCanvasItem> collect_sorted_root_canvases(
@@ -784,15 +801,116 @@ float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, 
         for (const auto* c : canvas_go->components) {
             if (c && c->class_id == 114 && c->enabled && c->canvas_scale_mode == 1 &&
                 c->canvas_ref_resolution.x > 1.0f && c->canvas_ref_resolution.y > 1.0f) {
-                const float log_w = std::log2(vw / c->canvas_ref_resolution.x);
-                const float log_h = std::log2(vh / c->canvas_ref_resolution.y);
-                const float m = c->canvas_match_wh;
-                ui_scale = std::pow(2.0f, log_w * (1.0f - m) + log_h * m);
+                const float rw = vw / c->canvas_ref_resolution.x;
+                const float rh = vh / c->canvas_ref_resolution.y;
+                if (c->canvas_screen_match_mode == 1) {
+                    // CanvasScaler.ScreenMatchMode.Expand
+                    ui_scale = std::min(rw, rh);
+                } else if (c->canvas_screen_match_mode == 2) {
+                    // CanvasScaler.ScreenMatchMode.Shrink
+                    ui_scale = std::max(rw, rh);
+                } else {
+                    // CanvasScaler.ScreenMatchMode.MatchWidthOrHeight
+                    const float log_w = std::log2(std::max(1e-4f, rw));
+                    const float log_h = std::log2(std::max(1e-4f, rh));
+                    const float m = std::clamp(c->canvas_match_wh, 0.0f, 1.0f);
+                    ui_scale = std::pow(2.0f, log_w * (1.0f - m) + log_h * m);
+                }
                 break;
             }
         }
     }
     return std::max(0.1f, ui_scale);
+}
+
+AspectFitPresentation compute_aspect_fit_presentation(uint32_t phys_w, uint32_t phys_h,
+                                                      uint32_t ref_w, uint32_t ref_h,
+                                                      uint32_t max_rt_dim) noexcept {
+    const uint32_t pw = std::max<uint32_t>(1u, phys_w);
+    const uint32_t ph = std::max<uint32_t>(1u, phys_h);
+    const uint32_t rw = std::max<uint32_t>(1u, ref_w);
+    const uint32_t rh = std::max<uint32_t>(1u, ref_h);
+    const uint32_t cap = std::max<uint32_t>(64u, max_rt_dim);
+
+    const double ref_aspect = static_cast<double>(rw) / static_cast<double>(rh);
+    const double phys_aspect = static_cast<double>(pw) / static_cast<double>(ph);
+
+    uint32_t fit_w = pw;
+    uint32_t fit_h = ph;
+    float ox = 0.0f;
+    float oy = 0.0f;
+    bool letterboxed = false;
+
+    if (std::fabs(ref_aspect - phys_aspect) > 1e-3) {
+        if (ref_aspect > phys_aspect) {
+            fit_w = pw;
+            fit_h = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::llround(static_cast<double>(pw) / ref_aspect)), 1u, ph);
+            oy = std::floor(static_cast<float>(ph - fit_h) * 0.5f);
+            letterboxed = (fit_h < ph);
+        } else {
+            fit_h = ph;
+            fit_w = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::llround(static_cast<double>(ph) * ref_aspect)), 1u, pw);
+            ox = std::floor(static_cast<float>(pw - fit_w) * 0.5f);
+            letterboxed = (fit_w < pw);
+        }
+    }
+
+    uint32_t rt_w = fit_w;
+    uint32_t rt_h = fit_h;
+    if (rt_w > cap || rt_h > cap) {
+        if (ref_aspect >= 1.0) {
+            rt_w = cap;
+            rt_h = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::llround(static_cast<double>(cap) / ref_aspect)), 1u,
+                cap);
+        } else {
+            rt_h = cap;
+            rt_w = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::llround(static_cast<double>(cap) * ref_aspect)), 1u,
+                cap);
+        }
+    }
+
+    AspectFitPresentation out{};
+    out.render_width = rt_w;
+    out.render_height = rt_h;
+    out.present_rect = Rect{ox, oy, static_cast<float>(fit_w), static_cast<float>(fit_h)};
+    out.letterboxed = letterboxed;
+    return out;
+}
+
+void compute_aspect_fit_window_size(int32_t req_w, int32_t req_h, int32_t max_w, int32_t max_h,
+                                    int32_t& out_w, int32_t& out_h) noexcept {
+    const int32_t rw = std::max<int32_t>(320, req_w);
+    const int32_t rh = std::max<int32_t>(240, req_h);
+    if (max_w <= 0 || max_h <= 0 || (rw <= max_w && rh <= max_h)) {
+        out_w = rw;
+        out_h = rh;
+        return;
+    }
+    const double sx = static_cast<double>(max_w) / static_cast<double>(rw);
+    const double sy = static_cast<double>(max_h) / static_cast<double>(rh);
+    const double s = std::min(sx, sy);
+    out_w = std::clamp<int32_t>(
+        static_cast<int32_t>(std::llround(static_cast<double>(rw) * s)), 320, std::max(320, max_w));
+    out_h = std::clamp<int32_t>(
+        static_cast<int32_t>(std::llround(static_cast<double>(rh) * s)), 240, std::max(240, max_h));
+}
+
+bool map_physical_to_canvas_point(const AspectFitPresentation& pres, float phys_x, float phys_y,
+                                  float& out_gx, float& out_gy) noexcept {
+    const float pw = std::max(1.0f, pres.present_rect.width);
+    const float ph = std::max(1.0f, pres.present_rect.height);
+    const float rx = phys_x - pres.present_rect.x;
+    const float ry = phys_y - pres.present_rect.y;
+    const bool inside = (rx >= 0.0f && rx <= pw && ry >= 0.0f && ry <= ph);
+    const float sx = static_cast<float>(std::max<uint32_t>(1u, pres.render_width)) / pw;
+    const float sy = static_cast<float>(std::max<uint32_t>(1u, pres.render_height)) / ph;
+    out_gx = std::clamp(rx, 0.0f, pw) * sx;
+    out_gy = std::clamp(ry, 0.0f, ph) * sy;
+    return inside;
 }
 
 float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept {

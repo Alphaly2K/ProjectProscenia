@@ -17,7 +17,8 @@ Proscenia maintains a single desktop player executable target: **`proscenia_play
 Common options:
 
 - `--frames=N` — exit after `N` frames (`0` runs until the window closes).
-- `--width=W` / `--height=H` — initial logical window size (default `1280x720`).
+- `--width=W` / `--height=H` — initial logical canvas/window size (default `1280x720`; aspect ratio is locked across windowed and fullscreen modes with centered letterboxing/pillarboxing when the display aspect differs).
+- `--fullscreen` — start in fullscreen mode (`Alt+Enter` or `F11` toggles fullscreen interactively).
 - `--renderer=sdl_gpu|metal` — renderer backend selection (default `sdl_gpu`).
 - `--silent` — mute audio output while keeping audio streams active.
 - `--skip-splash` / `--min-loading-ms=N` — skip or configure the boot splash duration.

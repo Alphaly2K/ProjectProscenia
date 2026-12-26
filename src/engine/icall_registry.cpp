@@ -138,6 +138,53 @@ proscenia_script_status_t icall_time_delta(void* ud, proscenia_script_host_t*, u
     return PROSCENIA_SCRIPT_OK;
 }
 
+proscenia_script_status_t icall_time_fixed_delta(void* ud, proscenia_script_host_t*, uint32_t,
+                                                 const proscenia_value_t*,
+                                                 proscenia_value_t* out_res,
+                                                 proscenia_error_buf_t* out_err) {
+    auto* ctx = static_cast<CoreIcallContext*>(ud);
+    if (!ctx || !out_res) {
+        write_err(out_err, "invalid Time::get_fixedUnscaledDeltaTime context");
+        return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
+    }
+    out_res->kind = PROSCENIA_VAL_F32;
+    out_res->as.f32 = ctx->fixed_delta_time_seconds;
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t icall_time_max_delta(void*, proscenia_script_host_t*, uint32_t,
+                                               const proscenia_value_t*,
+                                               proscenia_value_t* out_res,
+                                               proscenia_error_buf_t*) {
+    if (out_res) {
+        out_res->kind = PROSCENIA_VAL_F32;
+        out_res->as.f32 = 1.0f / 3.0f;
+    }
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t icall_time_zero_f32(void*, proscenia_script_host_t*, uint32_t,
+                                              const proscenia_value_t*,
+                                              proscenia_value_t* out_res,
+                                              proscenia_error_buf_t*) {
+    if (out_res) {
+        out_res->kind = PROSCENIA_VAL_F32;
+        out_res->as.f32 = 0.0f;
+    }
+    return PROSCENIA_SCRIPT_OK;
+}
+
+proscenia_script_status_t icall_time_zero_i32(void*, proscenia_script_host_t*, uint32_t,
+                                              const proscenia_value_t*,
+                                              proscenia_value_t* out_res,
+                                              proscenia_error_buf_t*) {
+    if (out_res) {
+        out_res->kind = PROSCENIA_VAL_I32;
+        out_res->as.i32 = 0;
+    }
+    return PROSCENIA_SCRIPT_OK;
+}
+
 proscenia_script_status_t icall_time_unscaled_delta(void* ud, proscenia_script_host_t*, uint32_t,
                                                  const proscenia_value_t*, proscenia_value_t* out_res,
                                                  proscenia_error_buf_t* out_err) {
@@ -244,7 +291,12 @@ constexpr IcallBinding kCoreBindings[] = {
     {"UnityEngine.Transform::get_position", icall_tr_get_world_pos},
     {"UnityEngine.Transform::SetParent", icall_tr_set_parent},
     {"UnityEngine.Time::get_deltaTime", icall_time_delta},
+    {"UnityEngine.Time::get_smoothDeltaTime", icall_time_delta},
     {"UnityEngine.Time::get_unscaledDeltaTime", icall_time_unscaled_delta},
+    {"UnityEngine.Time::get_fixedUnscaledDeltaTime", icall_time_fixed_delta},
+    {"UnityEngine.Time::get_maximumDeltaTime", icall_time_max_delta},
+    {"UnityEngine.Time::get_captureDeltaTime", icall_time_zero_f32},
+    {"UnityEngine.Time::get_captureFramerate", icall_time_zero_i32},
     {"UnityEngine.Time::get_timeScale", icall_time_get_scale},
     {"UnityEngine.Time::set_timeScale", icall_time_set_scale},
     {"UnityEngine.Time::get_time", icall_time_now},

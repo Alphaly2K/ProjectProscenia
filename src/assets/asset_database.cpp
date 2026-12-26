@@ -231,6 +231,55 @@ Result<const LoadedSerializedFile*> AssetDatabase::register_bundle_file(
     return Result<const LoadedSerializedFile*>::ok(raw_ptr);
 }
 
+bool AssetDatabase::unregister_bundle_file(const std::string& file_key_or_name) {
+    const std::string key = to_lower_ascii(basename_of(file_key_or_name));
+    if (key.empty()) return false;
+    auto it = files_.find(key);
+    if (it == files_.end()) return false;
+
+    std::string archive_prefix;
+    if (it->second) {
+        const auto sep = it->second->full_path.rfind("::");
+        if (sep != std::string::npos) {
+            archive_prefix = it->second->full_path.substr(0u, sep);
+        }
+    }
+    files_.erase(it);
+
+    if (!archive_prefix.empty()) {
+        const std::string prefix_match = archive_prefix + "::";
+        bool still_referenced = false;
+        for (const auto& [k, f] : files_) {
+            (void)k;
+            if (f && f->full_path.starts_with(prefix_match)) {
+                still_referenced = true;
+                break;
+            }
+        }
+        if (!still_referenced) {
+            for (auto mit = bundle_mounts_.begin(); mit != bundle_mounts_.end();) {
+                const MountedUnityFs* raw = mit->get();
+                if (raw && raw->archive_path == archive_prefix) {
+                    for (auto pit = bundle_stream_by_path_.begin();
+                         pit != bundle_stream_by_path_.end();) {
+                        if (pit->second == raw) pit = bundle_stream_by_path_.erase(pit);
+                        else ++pit;
+                    }
+                    for (auto bit = bundle_stream_by_base_.begin();
+                         bit != bundle_stream_by_base_.end();) {
+                        if (bit->second == raw) bit = bundle_stream_by_base_.erase(bit);
+                        else ++bit;
+                    }
+                    mit = bundle_mounts_.erase(mit);
+                } else {
+                    ++mit;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 Result<ResolvedAssetRef> AssetDatabase::find_object(const LoadedSerializedFile& file,
                                                     int64_t path_id) const {
     auto it = file.object_index.find(path_id);
@@ -412,6 +461,70 @@ Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string&
     return Result<std::vector<uint8_t>>::ok(std::move(buf));
 }
 
+Result<TranscodedCompressedMip0> AssetDatabase::extract_texture_mip0(
+    const LoadedSerializedFile& owner, const Texture2DMeta& meta,
+    std::span<const uint8_t> object_payload) const {
+    if (meta.width <= 0 || meta.height <= 0) {
+        return Result<TranscodedCompressedMip0>::fail(ErrorCode::FormatError,
+                                                      "Texture2D has invalid dimensions");
+    }
+    const int32_t fmt = meta.texture_format;
+    const bool is_raw_bcn = (fmt == 10 || fmt == 12 || fmt == 25);
+    const bool is_crunch = (fmt == 28 || fmt == 29);
+    if (!is_raw_bcn && !is_crunch) {
+        return Result<TranscodedCompressedMip0>::fail(
+            ErrorCode::Unsupported,
+            "Texture2D format is not GPU-compressed BCn: " + std::to_string(fmt));
+    }
+    const uint32_t w = static_cast<uint32_t>(meta.width);
+    const uint32_t h = static_cast<uint32_t>(meta.height);
+    const size_t mip0_bytes = is_raw_bcn ? expected_texture_mip0_bytes(w, h, fmt) : 0u;
+    if (is_raw_bcn && mip0_bytes == 0u) {
+        return Result<TranscodedCompressedMip0>::fail(
+            ErrorCode::FormatError, "Invalid compressed Texture2D mip-0 byte size");
+    }
+
+    if (!meta.stream_data.path.empty() && meta.stream_data.size > 0) {
+        uint64_t read_size = meta.stream_data.size;
+        if (is_raw_bcn) {
+            if (static_cast<uint64_t>(mip0_bytes) > read_size) {
+                return Result<TranscodedCompressedMip0>::fail(
+                    ErrorCode::FormatError,
+                    "Compressed Texture2D stream slice smaller than mip-0 size");
+            }
+            read_size = static_cast<uint64_t>(mip0_bytes);
+        }
+        auto slice_r = read_stream_slice(meta.stream_data.path, meta.stream_data.offset, read_size);
+        if (!slice_r && slice_r.error().code == ErrorCode::NotFound) {
+            slice_r = read_stream_slice(owner.key + ".resS", meta.stream_data.offset, read_size);
+        }
+        if (!slice_r) {
+            return Result<TranscodedCompressedMip0>::fail(slice_r.error().code,
+                                                          slice_r.error().message);
+        }
+        if (is_raw_bcn) {
+            if (slice_r.value().size() < mip0_bytes) {
+                return Result<TranscodedCompressedMip0>::fail(
+                    ErrorCode::FormatError, "Compressed Texture2D stream read truncated");
+            }
+            slice_r.value().resize(mip0_bytes);
+            return Result<TranscodedCompressedMip0>::ok(
+                TranscodedCompressedMip0{w, h, fmt, std::move(slice_r.value())});
+        }
+        return extract_compressed_mip0_blocks(slice_r.value(), w, h, fmt);
+    }
+
+    if (meta.image_data_size > 0 && !object_payload.empty() &&
+        meta.image_data_offset <= object_payload.size() &&
+        meta.image_data_size <= object_payload.size() - meta.image_data_offset) {
+        auto inline_bytes = object_payload.subspan(meta.image_data_offset, meta.image_data_size);
+        return extract_compressed_mip0_blocks(inline_bytes, w, h, fmt);
+    }
+    return Result<TranscodedCompressedMip0>::fail(
+        ErrorCode::FormatError, "Texture2D has neither valid stream data nor inline payload: " +
+                                    meta.name);
+}
+
 Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
     const LoadedSerializedFile& owner, const Texture2DMeta& meta,
     std::span<const uint8_t> object_payload) const {
@@ -419,20 +532,25 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
         return Result<DecodedImageRgba8>::fail(ErrorCode::FormatError,
                                                "Texture2D has invalid dimensions");
     }
+    const uint32_t w = static_cast<uint32_t>(meta.width);
+    const uint32_t h = static_cast<uint32_t>(meta.height);
     if (!meta.stream_data.path.empty() && meta.stream_data.size > 0) {
-        auto slice_r = read_stream_slice(meta.stream_data.path, meta.stream_data.offset,
-                                         meta.stream_data.size);
+        uint64_t read_size = meta.stream_data.size;
+        if (meta.texture_format != 28 && meta.texture_format != 29) {
+            const size_t mip0_bytes = expected_texture_mip0_bytes(w, h, meta.texture_format);
+            if (mip0_bytes > 0u && static_cast<uint64_t>(mip0_bytes) < read_size) {
+                read_size = static_cast<uint64_t>(mip0_bytes);
+            }
+        }
+        auto slice_r = read_stream_slice(meta.stream_data.path, meta.stream_data.offset, read_size);
         // Handle renamed sidecar patch files (e.g. "foo-sharedassets0.assets.resS").
         if (!slice_r && slice_r.error().code == ErrorCode::NotFound) {
-            slice_r = read_stream_slice(owner.key + ".resS", meta.stream_data.offset,
-                                        meta.stream_data.size);
+            slice_r = read_stream_slice(owner.key + ".resS", meta.stream_data.offset, read_size);
         }
         if (!slice_r) {
             return Result<DecodedImageRgba8>::fail(slice_r.error().code, slice_r.error().message);
         }
-        auto dec_r = decode_texture_to_rgba8(slice_r.value(), static_cast<uint32_t>(meta.width),
-                                             static_cast<uint32_t>(meta.height),
-                                             meta.texture_format);
+        auto dec_r = decode_texture_to_rgba8(slice_r.value(), w, h, meta.texture_format);
         if (dec_r) {
             flip_rgba8_rows_in_place(dec_r.value());
         }
@@ -442,9 +560,7 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
         meta.image_data_offset <= object_payload.size() &&
         meta.image_data_size <= object_payload.size() - meta.image_data_offset) {
         auto inline_bytes = object_payload.subspan(meta.image_data_offset, meta.image_data_size);
-        auto dec_r = decode_texture_to_rgba8(inline_bytes, static_cast<uint32_t>(meta.width),
-                                             static_cast<uint32_t>(meta.height),
-                                             meta.texture_format);
+        auto dec_r = decode_texture_to_rgba8(inline_bytes, w, h, meta.texture_format);
         if (dec_r) {
             flip_rgba8_rows_in_place(dec_r.value());
         }

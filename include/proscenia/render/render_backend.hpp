@@ -34,6 +34,12 @@ enum class BlendMode : uint8_t {
     Screen = 3,
 };
 
+enum class CompressedTextureFormat : uint8_t {
+    BC1_RGBA = 1, // DXT1 / BC1 (8 bytes per 4x4 block)
+    BC3_RGBA = 2, // DXT5 / BC3 (16 bytes per 4x4 block)
+    BC7_RGBA = 3, // BC7 (16 bytes per 4x4 block)
+};
+
 struct Draw2DOptions {
     BlendMode blend = BlendMode::Alpha;
     Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -65,6 +71,25 @@ public:
 
     [[nodiscard]] virtual Result<TextureHandle> create_texture_rgba8(
         uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) = 0;
+    [[nodiscard]] virtual bool supports_compressed_texture(
+        CompressedTextureFormat format) const noexcept {
+        (void)format;
+        return false;
+    }
+    // Uploads pre-compressed block data (mip 0, tightly packed). When origin_bottom_left is true
+    // (Unity Texture2D convention), the backend flips V (v -> 1 - v) on sampling so callers keep
+    // uniform top-down UVs without re-encoding compressed blocks on CPU.
+    [[nodiscard]] virtual Result<TextureHandle> create_texture_compressed(
+        uint32_t width, uint32_t height, CompressedTextureFormat format,
+        std::span<const uint8_t> block_data, bool origin_bottom_left = false) {
+        (void)width;
+        (void)height;
+        (void)format;
+        (void)block_data;
+        (void)origin_bottom_left;
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported,
+                                           "create_texture_compressed not supported by backend");
+    }
     // Optional offscreen render target usable as a texture handle (single_channel=true for masks).
     [[nodiscard]] virtual Result<TextureHandle> create_render_target(
         uint32_t width, uint32_t height, bool single_channel = false) {
@@ -127,6 +152,15 @@ public:
         (void)out_rgba;
         return false;
     }
+    // Optional isolated GPU-only offscreen pass targeting an existing RenderTarget texture
+    // (zero CPU readback, no swapchain touch). Call only outside begin_frame()/end_frame().
+    [[nodiscard]] virtual bool begin_offscreen_render_target(TextureHandle target,
+                                                             const Color& clear) {
+        (void)target;
+        (void)clear;
+        return false;
+    }
+    [[nodiscard]] virtual bool end_offscreen_render_target() { return false; }
 
     virtual void shutdown() = 0;
 };

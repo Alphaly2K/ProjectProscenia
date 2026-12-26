@@ -524,10 +524,10 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
                                                  "Truncated SpriteRenderer header");
     }
-    // Count trailing uint8 flags in Renderer base class before 4-byte alignment.
-    // On Unity 2018.2, m_RenderingLayerMask (u32) follows 6 u8 flags (cast, receive,
-    // dynamicOccludee, motionVectors, lightProbeUsage, reflectionProbeUsage) + align(4);
-    // verified black-box on 2018.2.19f1 level0 (all 29 SpriteRenderer objects = 188B).
+    // Count trailing uint8 flags in Renderer base class before 4-byte alignment, followed by
+    // m_RenderingLayerMask (u32, added in 2018.1) and m_RendererPriority (i32, added in 2018.3).
+    // Verified black-box on 2018.2.19f1 level0 (188B, 6 u8 + align + 4B mask) and
+    // 6000.0.48f1 SpriteRenderer bundles (200B, 12 u8 + align + 4B mask + 4B priority).
     if (version.major == 2018 && version.minor <= 2) {
         if (!r.skip(6u) || !r.align(4u) || !r.skip(4u)) {
             return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
@@ -542,7 +542,9 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         } else if (version.major < 2018) {
             u8_flags = 7u;
         }
-        if (!r.skip(u8_flags) || !r.align(4u)) {
+        const size_t mask_and_priority_bytes =
+            version_at_least(version, 2018, 3) ? 8u : 0u;
+        if (!r.skip(u8_flags) || !r.align(4u) || !r.skip(mask_and_priority_bytes)) {
             return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
                                                      "Truncated SpriteRenderer flags");
         }
@@ -557,9 +559,15 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
                                                  "Invalid SpriteRenderer material count");
     }
-    if (!r.skip(static_cast<size_t>(mat_count_r.value()) * 12u)) {
-        return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
-                                                 "Truncated SpriteRenderer materials");
+    std::vector<PPtr> materials;
+    materials.reserve(mat_count_r.value());
+    for (uint32_t i = 0; i < mat_count_r.value(); ++i) {
+        auto mp = read_pptr(r);
+        if (!mp) {
+            return Result<SpriteRendererAsset>::fail(ErrorCode::FormatError,
+                                                     "Truncated SpriteRenderer materials");
+        }
+        materials.push_back(mp.value());
     }
     // m_StaticBatchInfo(4) + m_StaticBatchRoot(12) + m_ProbeAnchor(12) +
     // m_LightProbeVolumeOverride(12), followed by m_SortingLayerID(4) + m_SortingLayer(2) +
@@ -586,6 +594,17 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
     const auto sob = sort_order_bytes.value();
     const uint16_t raw_order = big_endian ? static_cast<uint16_t>((sob[0] << 8u) | sob[1])
                                           : static_cast<uint16_t>(sob[0] | (sob[1] << 8u));
+    int32_t draw_mode = 0;
+    Vec2 size{0.0f, 0.0f};
+    if (r.align(4u) && r.remaining() >= 12u) {
+        auto dm_r = r.read_i32();
+        auto sz_r = read_vec2(r);
+        if (dm_r && sz_r && dm_r.value() >= 0 && dm_r.value() <= 2 &&
+            std::isfinite(sz_r.value().x) && std::isfinite(sz_r.value().y)) {
+            draw_mode = dm_r.value();
+            size = sz_r.value();
+        }
+    }
     return Result<SpriteRendererAsset>::ok(SpriteRendererAsset{
         go_r.value(),
         en_r.value(),
@@ -595,7 +614,96 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         Color{cr.value(), cg.value(), cb.value(), ca.value()},
         fx_r.value(),
         fy_r.value(),
+        draw_mode,
+        size,
+        std::move(materials),
     });
+}
+
+Result<SpriteMaskAsset> decode_sprite_mask(std::span<const uint8_t> payload,
+                                           const UnityVersion& version, bool big_endian) {
+    // Public Unity SpriteMask (class_id 331) inherits Renderer (same header prefix as
+    // SpriteRenderer through m_SortingOrder) followed by:
+    //   m_Sprite(PPtr), m_MaskAlphaCutoff(f32),
+    //   m_FrontSortingLayerID(i32), m_BackSortingLayerID(i32),
+    //   m_FrontSortingLayer(i16), m_BackSortingLayer(i16),
+    //   m_FrontSortingOrder(i16), m_BackSortingOrder(i16),
+    //   m_IsCustomRangeActive(u8), align(4).
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (!go_r || !en_r) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask header");
+    }
+    if (version.major == 2018 && version.minor <= 2) {
+        if (!r.skip(6u) || !r.align(4u) || !r.skip(4u)) {
+            return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteMask flags/mask");
+        }
+    } else {
+        size_t u8_flags = 9u;
+        if (version.major >= 6000) {
+            u8_flags = 12u;
+        } else if (version.major > 2023 || (version.major == 2023 && version.minor >= 1)) {
+            u8_flags = 11u;
+        } else if (version.major < 2018) {
+            u8_flags = 7u;
+        }
+        const size_t mask_and_priority_bytes =
+            version_at_least(version, 2018, 3) ? 8u : 0u;
+        if (!r.skip(u8_flags) || !r.align(4u) || !r.skip(mask_and_priority_bytes)) {
+            return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                                 "Truncated SpriteMask flags");
+        }
+    }
+    // m_LightmapIndex(2) + m_LightmapIndexDynamic(2) + 2*Vec4(32).
+    if (!r.skip(36u)) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask lightmap data");
+    }
+    auto mat_count_r = r.read_u32();
+    if (!mat_count_r || mat_count_r.value() > 1024u) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Invalid SpriteMask material count");
+    }
+    if (!r.skip(static_cast<size_t>(mat_count_r.value()) * 12u)) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask materials");
+    }
+    // m_StaticBatchInfo(4) + m_StaticBatchRoot(12) + m_ProbeAnchor(12) +
+    // m_LightProbeVolumeOverride(12) + m_SortingLayerID(4) + m_SortingLayer(2) + m_SortingOrder(2).
+    if (!r.skip(4u + 12u + 12u + 12u + 4u + 2u + 2u)) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask renderer tail");
+    }
+    auto sprite_r = read_pptr(r);
+    if (!sprite_r) {
+        return Result<SpriteMaskAsset>::fail(ErrorCode::FormatError,
+                                             "Truncated SpriteMask sprite PPtr");
+    }
+    SpriteMaskAsset out{};
+    out.game_object = go_r.value();
+    out.enabled = en_r.value();
+    out.sprite = sprite_r.value();
+    if (auto cut = r.read_f32(); cut && std::isfinite(cut.value())) {
+        out.alpha_cutoff = cut.value();
+    }
+    if (auto fl = r.read_i32(); fl) out.front_sorting_layer_id = fl.value();
+    if (auto bl = r.read_i32(); bl) out.back_sorting_layer_id = bl.value();
+    (void)r.skip(4u); // m_FrontSortingLayer(i16) + m_BackSortingLayer(i16)
+    auto read_i16 = [&]() -> std::optional<int16_t> {
+        auto b = r.read_bytes(2u);
+        if (!b) return std::nullopt;
+        const auto s = b.value();
+        const uint16_t u = big_endian ? static_cast<uint16_t>((s[0] << 8u) | s[1])
+                                      : static_cast<uint16_t>(s[0] | (s[1] << 8u));
+        return static_cast<int16_t>(u);
+    };
+    if (auto fo = read_i16(); fo) out.front_sorting_order = fo.value();
+    if (auto bo = read_i16(); bo) out.back_sorting_order = bo.value();
+    if (auto cr = read_bool(r); cr) out.is_custom_range_active = cr.value();
+    return Result<SpriteMaskAsset>::ok(std::move(out));
 }
 
 Result<BuildSettingsAsset> decode_build_settings(std::span<const uint8_t> payload,
@@ -925,10 +1033,16 @@ Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
                                            "Truncated Material shader keywords");
     }
 
-    if (!r.read_u32() || !read_bool(r) || !read_bool(r) || !r.align(4u) || !r.read_i32()) {
+    auto lm_flags = r.read_u32();
+    auto inst_var = read_bool(r);
+    auto dbl_gi = read_bool(r);
+    const bool aligned = static_cast<bool>(r.align(4u));
+    auto custom_rq = r.read_i32();
+    if (!lm_flags || !inst_var || !dbl_gi || !aligned || !custom_rq) {
         return Result<MaterialAsset>::fail(ErrorCode::FormatError,
                                            "Truncated Material flags/queue");
     }
+    out.custom_render_queue = custom_rq.value();
     auto tag_cnt = r.read_u32();
     if (!tag_cnt || tag_cnt.value() > 10000u) {
         return Result<MaterialAsset>::fail(ErrorCode::FormatError, "Invalid Material tag count");
@@ -966,6 +1080,55 @@ Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
         }
         out.tex_envs.push_back(MaterialTexEnv{std::move(tn.value()), pp.value(), sc.value(),
                                               of.value()});
+    }
+    // Optional trailing m_SavedProperties maps: m_Ints (Unity 2021.1+), m_Floats, m_Colors.
+    const bool has_ints =
+        (version.major > 2021) || (version.major == 2021 && version.minor >= 1);
+    if (has_ints && r.remaining() >= 4u) {
+        if (auto int_cnt = r.read_u32(); int_cnt && int_cnt.value() <= 10000u) {
+            out.ints.reserve(int_cnt.value());
+            for (uint32_t i = 0; i < int_cnt.value(); ++i) {
+                auto kn = r.read_aligned_string();
+                auto kv = r.read_i32();
+                if (!kn || !kv) {
+                    out.ints.clear();
+                    return Result<MaterialAsset>::ok(std::move(out));
+                }
+                out.ints.emplace_back(std::move(kn.value()), kv.value());
+            }
+        }
+    }
+    if (r.remaining() >= 4u) {
+        if (auto flt_cnt = r.read_u32(); flt_cnt && flt_cnt.value() <= 10000u) {
+            out.floats.reserve(flt_cnt.value());
+            for (uint32_t i = 0; i < flt_cnt.value(); ++i) {
+                auto kn = r.read_aligned_string();
+                auto kv = r.read_f32();
+                if (!kn || !kv) {
+                    out.floats.clear();
+                    return Result<MaterialAsset>::ok(std::move(out));
+                }
+                out.floats.emplace_back(std::move(kn.value()), kv.value());
+            }
+        }
+    }
+    if (r.remaining() >= 4u) {
+        if (auto col_cnt = r.read_u32(); col_cnt && col_cnt.value() <= 10000u) {
+            out.colors.reserve(col_cnt.value());
+            for (uint32_t i = 0; i < col_cnt.value(); ++i) {
+                auto kn = r.read_aligned_string();
+                auto cr = r.read_f32();
+                auto cg = r.read_f32();
+                auto cb = r.read_f32();
+                auto ca = r.read_f32();
+                if (!kn || !cr || !cg || !cb || !ca) {
+                    out.colors.clear();
+                    return Result<MaterialAsset>::ok(std::move(out));
+                }
+                out.colors.emplace_back(std::move(kn.value()),
+                                        Color{cr.value(), cg.value(), cb.value(), ca.value()});
+            }
+        }
     }
     return Result<MaterialAsset>::ok(std::move(out));
 }

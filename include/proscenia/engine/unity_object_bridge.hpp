@@ -65,6 +65,7 @@ struct NativeAssetObject {
     float cam_far = 1000.0f;
     int32_t cam_culling_mask = -1;
     int32_t cam_clear_flags = 1;
+    int32_t cam_type = 1; // UnityEngine.CameraType: 1=Game, 2=SceneView, 4=Preview, 8=VR, 16=Reflection
     bool cam_ortho = false;
     Rect cam_rect{0.0f, 0.0f, 1.0f, 1.0f};
     Color cam_bg_color{0.192f, 0.302f, 0.475f, 0.0f};
@@ -112,7 +113,8 @@ struct NativeAssetObject {
     std::u16string canvas_sorting_layer_name_utf16 = u"Default";
     int32_t canvas_additional_shader_channels = 0;
     bool canvas_override_sorting = false;
-    int32_t canvas_scale_mode = 0; // 0=ConstantPixelSize, 1=ScaleWithScreenSize
+    int32_t canvas_scale_mode = 0;        // 0=ConstantPixelSize, 1=ScaleWithScreenSize
+    int32_t canvas_screen_match_mode = 0; // 0=MatchWidthOrHeight, 1=Expand, 2=Shrink
     Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
     float canvas_match_wh = 0.5f;
     float canvas_ref_pixels_per_unit = 100.0f;
@@ -144,6 +146,17 @@ struct NativeAssetObject {
     Color sr_color{1.0f, 1.0f, 1.0f, 1.0f};
     bool sr_flip_x = false;
     bool sr_flip_y = false;
+    Vec2 sr_size{0.0f, 0.0f};
+    bool sr_has_size = false;
+    int32_t sr_draw_mode = 0; // UnityEngine.SpriteDrawMode: 0=Simple, 1=Sliced, 2=Tiled
+    bool sr_builtin_white_sprite = false; // Built-in white sprite fallback (e.g. unity_builtin_extra Square)
+    // SpriteMask state (class_id == 331; shares sr_sprite / sr_builtin_white_sprite).
+    float sm_alpha_cutoff = 0.2f;
+    bool sm_custom_range = false;
+    int32_t sm_front_sorting_layer_id = 0;
+    int32_t sm_back_sorting_layer_id = 0;
+    int32_t sm_front_sorting_order = 0;
+    int32_t sm_back_sorting_order = 0;
 
     // Cached UGUI Image / RawImage / Text / Button / LayoutGroup / Mask fields captured on deserialize.
     bool ui_has_graphic = false;
@@ -151,6 +164,8 @@ struct NativeAssetObject {
     int32_t ui_image_type = 0; // UnityEngine.UI.Image.Type: 0=Simple, 1=Sliced, 2=Tiled, 3=Filled
     bool ui_preserve_aspect = false;
     float ui_fill_amount = 1.0f;
+    int32_t ui_fill_method = 0; // 0=Horizontal, 1=Vertical, 2=Radial90, 3=Radial180, 4=Radial360
+    int32_t ui_fill_origin = 0;
     bool ui_raycast_target = true;
     bool ui_has_mask = false;
     bool ui_show_mask_graphic = true;
@@ -161,6 +176,7 @@ struct NativeAssetObject {
     NativeAssetObject* ui_texture = nullptr;
     LayoutGroupSpec layout_group{};
     LayoutElementSpec layout_elem{};
+    bool is_custom_layout_element = false;
     int32_t content_fit_h = 0; // ContentSizeFitter: 0=Unconstrained, 1=Min, 2=Preferred
     int32_t content_fit_v = 0;
     bool ui_has_text = false;
@@ -183,6 +199,7 @@ struct NativeAssetObject {
     bool is_toggle = false;
     bool is_dropdown = false;
     bool is_slider = false;
+    bool is_scroll_rect = false;
     bool is_pointer_handler = false;
 
     // MeshFilter / Renderer runtime bindings (class_id == 33 / 23 / 212).
@@ -239,6 +256,10 @@ public:
     void tick_behaviour_update(proscenia_script_host_t* host, const std::string& full_name_filter = {});
     // Fires OnCanvasGroupChanged() down a GameObject hierarchy (Unity CanvasGroup.interactable contract).
     void notify_canvas_group_changed(proscenia_script_host_t* host, NativeAssetObject* root_go);
+    // Fires OnRectTransformDimensionsChange() on a GameObject and stretched descendants when
+    // RectTransform sizeDelta/anchors change its computed rect dimensions.
+    void notify_rect_transform_dimensions_changed(proscenia_script_host_t* host,
+                                                  NativeAssetObject* root_go);
     // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
     [[nodiscard]] bool invoke_behaviour_method(proscenia_script_host_t* host,
                                                const std::string& full_name,
@@ -259,8 +280,11 @@ public:
     // Returns UnityEngine.UI.Slider.m_Direction (0=L->R, 1=R->L, 2=B->T, 3=T->B).
     [[nodiscard]] int32_t get_slider_direction(proscenia_script_host_t* host,
                                                const NativeAssetObject& slider_comp) const;
-    // Dispatches generic EventSystem pointer callbacks (PointerEventData) to a component.
-    // phase_mask bits: 1=OnPointerEnter, 2=OnPointerDown, 4=OnPointerUp, 8=OnPointerClick.
+    // Returns true unless a UnityEngine.UI.Selectable explicitly reports non-interactable.
+    [[nodiscard]] bool is_selectable_interactable(proscenia_script_host_t* host,
+                                                  const NativeAssetObject* comp) const;
+    // Dispatches generic EventSystem pointer/scroll callbacks (PointerEventData) to a component.
+    // phase_mask bits: 1=Enter, 2=Down, 4=Up, 8=Click, 16=Exit, 32=Scroll.
     [[nodiscard]] bool invoke_pointer_handler(proscenia_script_host_t* host,
                                               const NativeAssetObject* comp,
                                               proscenia_error_buf_t* out_err,
@@ -363,10 +387,13 @@ public:
     [[nodiscard]] std::string_view shader_prop_name(int32_t prop_id) const noexcept;
     [[nodiscard]] std::optional<float> get_material_float(const NativeAssetObject* mat,
                                                           std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<int32_t> get_material_int(const NativeAssetObject* mat,
+                                                          std::string_view name) const noexcept;
     [[nodiscard]] std::optional<Color> get_material_color(const NativeAssetObject* mat,
                                                           std::string_view name) const noexcept;
     [[nodiscard]] const NativeAssetObject* get_material_texture(
         const NativeAssetObject* mat, std::string_view name) const noexcept;
+    [[nodiscard]] std::string format_material_props(const NativeAssetObject* mat) const;
 
     struct NativeMeshData {
         std::vector<Vec3> positions;
@@ -424,6 +451,9 @@ public:
         std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgba)>;
     using CameraRenderCallback =
         std::function<bool(const NativeAssetObject& camera, NativeAssetObject& target_rt)>;
+    using TextureDestroyedCallback = std::function<void(const NativeAssetObject& texture_or_mat)>;
+    using BundleUnloadedCallback =
+        std::function<void(const std::string& file_key, bool unload_all)>;
     void set_audio_play_callback(AudioPlayCallback cb) { audio_play_cb_ = std::move(cb); }
     void set_audio_stop_callback(AudioStopCallback cb) { audio_stop_cb_ = std::move(cb); }
     void set_audio_volume_callback(AudioVolumeCallback cb) { audio_volume_cb_ = std::move(cb); }
@@ -439,6 +469,12 @@ public:
         screen_readback_cb_ = std::move(cb);
     }
     void set_camera_render_callback(CameraRenderCallback cb) { camera_render_cb_ = std::move(cb); }
+    void set_texture_destroyed_callback(TextureDestroyedCallback cb) {
+        texture_destroyed_cb_ = std::move(cb);
+    }
+    void set_bundle_unloaded_callback(BundleUnloadedCallback cb) {
+        bundle_unloaded_cb_ = std::move(cb);
+    }
 
 private:
     struct RectTransformHelper;
@@ -510,6 +546,7 @@ private:
     proscenia_vm_class_t cls_texture2d_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_sprite_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_sprite_renderer_ = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_class_t cls_sprite_mask_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_mesh_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_mesh_filter_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_mesh_renderer_ = PROSCENIA_VM_HANDLE_NULL;
@@ -517,6 +554,7 @@ private:
     proscenia_vm_class_t cls_shader_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_font_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_animation_curve_ = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_class_t cls_gradient_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_animator_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_runtime_anim_ctrl_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_animation_clip_ = PROSCENIA_VM_HANDLE_NULL;
@@ -634,9 +672,11 @@ private:
     std::vector<PlayerLoopCallback> player_loop_callbacks_;
     proscenia_vm_gc_handle_t current_player_loop_gc_ = PROSCENIA_VM_HANDLE_NULL;
     float last_delta_time_ = 1.0f / 60.0f;
+    bool in_canvas_will_render_ = false;
     void step_audio_sources(float dt) noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);
+    void invoke_canvas_will_render(proscenia_script_host_t* host);
     const NativeAssetObject* find_by_instance_id(int32_t instance_id) const noexcept;
     std::unordered_map<const NativeAssetObject*, NativePropBlock> renderer_mpbs_;
     std::unordered_map<std::string, int32_t> shader_prop_ids_;
@@ -709,6 +749,8 @@ private:
     std::vector<PendingDestroy> pending_destroys_;
     void destroy_native_object(proscenia_script_host_t* host, NativeAssetObject* nat);
     void flush_pending_destroys(proscenia_script_host_t* host, float delta_seconds);
+    void unload_asset_bundle(proscenia_script_host_t* host, NativeAssetObject* ab_nat,
+                             bool unload_all);
     std::vector<ActiveCoroutine> coroutines_;
     AudioPlayCallback audio_play_cb_;
     AudioStopCallback audio_stop_cb_;
@@ -719,6 +761,16 @@ private:
     ImageDecodeCallback image_decode_cb_;
     ScreenReadbackCallback screen_readback_cb_;
     CameraRenderCallback camera_render_cb_;
+    TextureDestroyedCallback texture_destroyed_cb_;
+    BundleUnloadedCallback bundle_unloaded_cb_;
+    struct TempRtPoolEntry {
+        NativeAssetObject* nat = nullptr;
+        int32_t width = 0;
+        int32_t height = 0;
+        int32_t graphics_format = 0;
+        int32_t depth_format = 0;
+    };
+    std::vector<TempRtPoolEntry> temp_rt_pool_;
     std::unordered_map<std::string, int32_t> prefs_int_;
     std::unordered_map<std::string, float> prefs_float_;
     std::unordered_map<std::string, std::string> prefs_str_;
@@ -796,6 +848,9 @@ private:
     bool tag_manager_loaded_ = false;
     std::vector<std::string> layer_names_utf8_;
     std::vector<std::u16string> layer_names_utf16_;
+    std::u16string last_json_utf16_;
+    std::vector<uint8_t> last_encoded_png_;
+    std::unordered_set<NativeAssetObject*> rect_dim_notify_active_;
 };
 
 } // namespace proscenia

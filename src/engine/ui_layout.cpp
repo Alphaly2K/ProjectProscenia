@@ -208,8 +208,7 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
     const float br_src = std::max(0.0f, sprite_border.z);
     const float bt_src = std::max(0.0f, sprite_border.w);
     if ((bl_src + br_src <= 0.01f && bt_src + bb_src <= 0.01f) ||
-        sprite_rect.width <= 0.0f || sprite_rect.height <= 0.0f ||
-        std::fabs(rotation_rad) > 1e-4f) {
+        sprite_rect.width <= 0.0f || sprite_rect.height <= 0.0f) {
         out.push_back(UiQuadItem{texture, dest_rect, base_uv, tint, group_alpha, rotation_rad});
         return;
     }
@@ -243,19 +242,35 @@ void append_nine_slice_quads(std::vector<UiQuadItem>& out, TextureHandle texture
     const float vs[4]{base_uv.y, base_uv.y + v_t, base_uv.y + base_uv.height - v_b,
                       base_uv.y + base_uv.height};
 
+    const bool rotated = std::fabs(rotation_rad) > 1e-4f;
+    const float dest_cx = dest_rect.x + dest_rect.width * 0.5f;
+    const float dest_cy = dest_rect.y + dest_rect.height * 0.5f;
+    const float cs = rotated ? std::cos(rotation_rad) : 1.0f;
+    const float sn = rotated ? std::sin(rotation_rad) : 0.0f;
+
     for (int row = 0; row < 3; ++row) {
         const float h = ys[row + 1] - ys[row];
         if (h <= 0.01f) continue;
         for (int col = 0; col < 3; ++col) {
             const float w = xs[col + 1] - xs[col];
             if (w <= 0.01f) continue;
+            float rx = xs[col];
+            float ry = ys[row];
+            if (rotated) {
+                const float dx = (xs[col] + w * 0.5f) - dest_cx;
+                const float dy = (ys[row] + h * 0.5f) - dest_cy;
+                const float rcx = dest_cx + dx * cs - dy * sn;
+                const float rcy = dest_cy + dx * sn + dy * cs;
+                rx = rcx - w * 0.5f;
+                ry = rcy - h * 0.5f;
+            }
             out.push_back(UiQuadItem{
                 texture,
-                Rect{xs[col], ys[row], w, h},
+                Rect{rx, ry, w, h},
                 Rect{us[col], vs[row], us[col + 1] - us[col], vs[row + 1] - vs[row]},
                 tint,
                 group_alpha,
-                0.0f,
+                rotated ? rotation_rad : 0.0f,
             });
         }
     }

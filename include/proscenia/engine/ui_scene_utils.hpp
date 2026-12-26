@@ -92,6 +92,7 @@ struct UiHitEntry {
     const NativeAssetObject* comp = nullptr; // nullptr = opaque/raycast blocker
     bool is_pointer_only = false;
     bool is_slider = false;
+    bool is_scroll_rect = false;
     int32_t slider_dir = 0;
     Rect rect{};
     Rect value_rect{}; // slider track bounds used for [0, 1] normalization
@@ -129,6 +130,10 @@ struct UiClickTarget {
 // control dispatches all enabled sibling pointer handlers on its GameObject and stops.
 UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, float gx, float gy);
 
+// Resolves the topmost active ScrollRect entry containing `(gx, gy)` for mouse-wheel OnScroll.
+const NativeAssetObject* resolve_ui_scroll_target(const std::vector<UiHitEntry>& ui_hits, float gx,
+                                                  float gy) noexcept;
+
 struct RootCanvasItem {
     const NativeAssetObject* cv = nullptr;
     const NativeAssetObject* go = nullptr;
@@ -144,6 +149,7 @@ struct RootCanvasItem {
 
 struct DeferredOverlayCanvas {
     const NativeAssetObject* go = nullptr;
+    Rect parent_rect{};
     Rect rect{};
     int32_t sorting_order = 0;
     float alpha = 1.0f;
@@ -159,9 +165,34 @@ struct DeferredOverlayCanvas {
 std::vector<RootCanvasItem> collect_sorted_root_canvases(
     const std::vector<std::unique_ptr<NativeAssetObject>>& objects);
 
-// Computes effective UI scale from CanvasScaler ScaleWithScreenSize (matchWidthOrHeight log2 lerp)
-// falling back to vh / 1080.0f, clamped to >= 0.1f.
+// Computes effective UI scale from CanvasScaler ScaleWithScreenSize (MatchWidthOrHeight log2 lerp,
+// Expand min, or Shrink max) falling back to vh / 1080.0f, clamped to >= 0.1f.
 float compute_canvas_scale_factor(const NativeAssetObject* canvas_go, float vw, float vh) noexcept;
+
+// Centered aspect-fit presentation geometry locking a game canvas aspect ratio inside an
+// arbitrary physical display/window framebuffer (e.g. 16:9 game on 16:10 MacBook or 21:9 display).
+struct AspectFitPresentation {
+    uint32_t render_width = 1280u;  // Pixel width of locked-aspect render canvas
+    uint32_t render_height = 720u;  // Pixel height of locked-aspect render canvas
+    Rect present_rect{};            // Centered aspect-fit rect inside physical display (top-down px)
+    bool letterboxed = false;       // True when present_rect is a strict sub-rect of physical display
+};
+
+// Computes centered aspect-fit presentation inside `phys_w x phys_h` preserving `ref_w / ref_h`.
+// `render_width x render_height` tracks `present_rect` pixel dimensions (clamped to `max_rt_dim`
+// proportionally) so Retina/fullscreen stays sharp while keeping exact aspect ratio.
+AspectFitPresentation compute_aspect_fit_presentation(uint32_t phys_w, uint32_t phys_h,
+                                                      uint32_t ref_w, uint32_t ref_h,
+                                                      uint32_t max_rt_dim = 4096u) noexcept;
+
+// Fits a requested windowed size into usable display bounds while preserving `req_w / req_h`.
+void compute_aspect_fit_window_size(int32_t req_w, int32_t req_h, int32_t max_w, int32_t max_h,
+                                    int32_t& out_w, int32_t& out_h) noexcept;
+
+// Maps a top-down physical framebuffer point into `[0, render_width] x [0, render_height]`.
+// Returns true iff the point lies inside `pres.present_rect` (outside black letterbox bars).
+bool map_physical_to_canvas_point(const AspectFitPresentation& pres, float phys_x, float phys_y,
+                                  float& out_gx, float& out_gy) noexcept;
 
 // Returns CanvasScaler.referencePixelsPerUnit (default 100.0f) for Sprite/Image layout sizing.
 float compute_canvas_ref_ppu(const NativeAssetObject* canvas_go) noexcept;

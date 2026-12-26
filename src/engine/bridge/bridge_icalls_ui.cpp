@@ -723,6 +723,38 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = 1.0f; }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto canvas_get_scale_factor = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
+        const NativeAssetObject* root_go = nullptr;
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                root_go = (nat->class_id == 1) ? nat : nat->owner_go;
+                const auto* cur = (root_go && root_go->transform) ? root_go->transform->parent
+                                                                  : nullptr;
+                for (int depth = 0; cur && depth < 64; ++depth) {
+                    if (cur->owner_go) {
+                        for (const auto* c : cur->owner_go->components) {
+                            if (c && c->class_id == 223 && c->enabled) {
+                                root_go = cur->owner_go;
+                                break;
+                            }
+                        }
+                    }
+                    cur = cur->parent;
+                }
+            }
+        }
+        const float sf = compute_canvas_scale_factor(root_go, sw, sh);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            out_res->as.f32 = sf;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto canvas_get_ref_ppu = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                  const proscenia_value_t* argv, proscenia_value_t* out_res,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -760,6 +792,17 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
             const float sz[2]{static_cast<float>(self ? self->screen_width_ : 1280),
                               static_cast<float>(self ? self->screen_height_ : 720)};
             std::memcpy(argv[1].as.ptr, sz, sizeof(sz));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_pixel_rect = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            const Rect r{0.0f, 0.0f, static_cast<float>(self ? self->screen_width_ : 1280),
+                         static_cast<float>(self ? self->screen_height_ : 720)};
+            std::memcpy(argv[1].as.ptr, &r, sizeof(r));
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -992,7 +1035,12 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::DisableRectClipping_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::set_clippingSoftness_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::get_clippingSoftness_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::get_hasRectClipping", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasRectClipping_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_hasMoved", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_hasMoved_Injected", app_get_is_editor},
+        {"UnityEngine.CanvasRenderer::get_relativeDepth", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_relativeDepth_Injected", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_materialCount", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_materialCount_Injected", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::set_materialCount", tr_noop},
@@ -1047,8 +1095,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::set_pixelPerfect_Injected", tr_noop},
         {"UnityEngine.Canvas::get_planeDistance_Injected", canvas_one_f32},
         {"UnityEngine.Canvas::set_planeDistance_Injected", tr_noop},
-        {"UnityEngine.Canvas::get_scaleFactor", canvas_one_f32},
-        {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_one_f32},
+        {"UnityEngine.Canvas::get_scaleFactor", canvas_get_scale_factor},
+        {"UnityEngine.Canvas::get_scaleFactor_Injected", canvas_get_scale_factor},
         {"UnityEngine.Canvas::set_scaleFactor", tr_noop},
         {"UnityEngine.Canvas::set_scaleFactor_Injected", tr_noop},
         {"UnityEngine.Canvas::get_referencePixelsPerUnit", canvas_get_ref_ppu},
@@ -1060,6 +1108,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::get_rootCanvas", canvas_get_root},
         {"UnityEngine.Canvas::get_rootCanvas_Injected", canvas_get_root},
         {"UnityEngine.Canvas::get_renderingDisplaySize_Injected", canvas_display_size},
+        {"UnityEngine.Canvas::get_pixelRect", canvas_pixel_rect},
+        {"UnityEngine.Canvas::get_pixelRect_Injected", canvas_pixel_rect},
         {"UnityEngine.Canvas::GetDefaultCanvasMaterial", canvas_default_mat},
         {"UnityEngine.Canvas::GetDefaultCanvasMaterial_Injected",
          [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
@@ -1093,7 +1143,14 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::GetDefaultCanvasTextMaterial_Injected", canvas_null_ptr},
         {"UnityEngine.Canvas::GetETC1SupportedCanvasMaterial", canvas_default_mat},
         {"UnityEngine.Canvas::GetETC1SupportedCanvasMaterial_Injected", canvas_null_ptr},
-        {"UnityEngine.Canvas::ForceUpdateCanvases", tr_noop},
+        {"UnityEngine.Canvas::ForceUpdateCanvases",
+         [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (auto* self = static_cast<UnityObjectBridge*>(ud)) {
+                 self->invoke_canvas_will_render(h);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.CanvasGroup::get_alpha", cg_get_alpha},
         {"UnityEngine.CanvasGroup::get_alpha_Injected", cg_get_alpha},
         {"UnityEngine.CanvasGroup::set_alpha", cg_set_alpha},

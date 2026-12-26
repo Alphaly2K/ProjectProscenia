@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This repository currently builds with **zero external third-party dependencies** (standard C11 / C++20 libraries only).
+This repository minimizes external dependencies; vendored single-header libraries and optional external build inputs are recorded below.
 
 ## Policy
 
@@ -10,6 +10,70 @@ Per `CONSTRAINTS.md`, every external library, copied algorithm, or reference ass
 - Upstream repository URL
 - SPDX license identifier
 - Exact copyright notice and full license text (when required by the license, including MIT, Apache-2.0, BSD, and **ISC**).
+
+## Vendored Third-Party Libraries
+
+### `stb_image.h` (`third_party/stb/stb_image.h`)
+
+- **Version / Commit**: `v2.34`, `nothings/stb` commit `21866938dc8288aec83f31bb02e655a0d3847cd7` (`2026-12-11T10:34:24Z`)
+- **Upstream URL**: `https://github.com/nothings/stb`
+- **SPDX License**: `MIT` OR `Unlicense` (dual-licensed; MIT notice reproduced below)
+- **Purpose**: Cross-platform PNG/JPEG/BMP/TGA/GIF decoding for `UnityEngine.ImageConversion::LoadImage` and LeanCLR image decoding without platform-specific image decoders.
+
+```text
+MIT License
+
+Copyright (c) 2017 Sean Barrett
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### `stb_image_write.h` (`third_party/stb/stb_image_write.h`)
+
+- **Version / Commit**: `v1.19`, `nothings/stb` commit `21866938dc8288aec83f31bb02e655a0d3847cd7` (`2026-12-11T10:34:24Z`)
+- **Upstream URL**: `https://github.com/nothings/stb`
+- **SPDX License**: `MIT` OR `Unlicense` (dual-licensed; MIT notice reproduced below)
+- **Purpose**: Cross-platform PNG and JPEG encoding for `UnityEngine.ImageConversion::EncodeToPNG` / `EncodeToJPG` in `proscenia_engine` without platform-specific encoders.
+
+```text
+MIT License
+
+Copyright (c) 2017 Sean Barrett
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Optional External Build Inputs (Not Vendored in Repository)
 

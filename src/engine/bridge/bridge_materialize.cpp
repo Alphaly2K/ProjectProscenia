@@ -150,12 +150,46 @@ void UnityObjectBridge::deserialize_managed_fields(
         root_cls == PROSCENIA_VM_HANDLE_NULL) {
         return;
     }
-    const bool track_scaler = owner_nat && (type_label == "UnityEngine.UI.CanvasScaler");
+    bool track_scaler = owner_nat && (type_label == "UnityEngine.UI.CanvasScaler");
+    if (owner_nat && !track_scaler && host->vtable->find_method) {
+        proscenia_vm_method_t m_sm = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_rr = PROSCENIA_VM_HANDLE_NULL;
+        if ((host->vtable->find_method(host, root_cls, "get_uiScaleMode", 0u, &m_sm) ==
+                 PROSCENIA_SCRIPT_OK &&
+             m_sm != PROSCENIA_VM_HANDLE_NULL) ||
+            (host->vtable->find_method(host, root_cls, "get_referenceResolution", 0u, &m_rr) ==
+                 PROSCENIA_SCRIPT_OK &&
+             m_rr != PROSCENIA_VM_HANDLE_NULL)) {
+            track_scaler = true;
+        }
+    }
     const bool track_fitter = owner_nat && (type_label == "UnityEngine.UI.ContentSizeFitter");
     const bool track_layout_elem = owner_nat && (type_label == "UnityEngine.UI.LayoutElement");
-    const bool track_mask = owner_nat && (type_label == "UnityEngine.UI.Mask");
-    const bool track_rect_mask_2d = owner_nat && (type_label == "UnityEngine.UI.RectMask2D");
+    bool track_mask = owner_nat && (type_label == "UnityEngine.UI.Mask");
+    bool track_rect_mask_2d = owner_nat && (type_label == "UnityEngine.UI.RectMask2D");
+    if (owner_nat && host->vtable->find_method && (!track_mask || !track_rect_mask_2d)) {
+        proscenia_vm_method_t pm1 = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t pm2 = PROSCENIA_VM_HANDLE_NULL;
+        if (!track_mask &&
+            host->vtable->find_method(host, root_cls, "get_showMaskGraphic", 0u, &pm1) ==
+                PROSCENIA_SCRIPT_OK &&
+            pm1 != PROSCENIA_VM_HANDLE_NULL) {
+            track_mask = true;
+        }
+        if (!track_rect_mask_2d &&
+            host->vtable->find_method(host, root_cls, "get_padding", 0u, &pm1) ==
+                PROSCENIA_SCRIPT_OK &&
+            pm1 != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->find_method(host, root_cls, "get_softness", 0u, &pm2) ==
+                PROSCENIA_SCRIPT_OK &&
+            pm2 != PROSCENIA_VM_HANDLE_NULL) {
+            track_rect_mask_2d = true;
+        }
+    }
     const bool track_scroll_rect = owner_nat && (type_label == "UnityEngine.UI.ScrollRect");
+    if (track_scroll_rect) {
+        owner_nat->is_scroll_rect = true;
+    }
     const bool track_shadow = owner_nat && (type_label == "UnityEngine.UI.Shadow" ||
                                             type_label == "UnityEngine.UI.Outline");
     if (track_shadow) {
@@ -203,6 +237,21 @@ void UnityObjectBridge::deserialize_managed_fields(
         probe_m = PROSCENIA_VM_HANDLE_NULL;
         if (type_label == "TMPro.TMP_Dropdown" || type_label == "UnityEngine.UI.Dropdown") {
             owner_nat->is_dropdown = true;
+        } else {
+            proscenia_vm_method_t m_sh = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_hi = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_op = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "Show", 0u, &m_sh) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_sh != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->find_method(host, root_cls, "Hide", 0u, &m_hi) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_hi != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->find_method(host, root_cls, "get_options", 0u, &m_op) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_op != PROSCENIA_VM_HANDLE_NULL) {
+                owner_nat->is_dropdown = true;
+            }
         }
         probe_m = PROSCENIA_VM_HANDLE_NULL;
         if (type_label == "UnityEngine.UI.Slider") {
@@ -215,10 +264,20 @@ void UnityObjectBridge::deserialize_managed_fields(
                 owner_nat->is_slider = true;
             }
         }
+        if (!owner_nat->is_scroll_rect) {
+            proscenia_vm_method_t m_os = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnScroll", 1u, &m_os) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_os != PROSCENIA_VM_HANDLE_NULL) {
+                owner_nat->is_scroll_rect = true;
+            }
+        }
         if (!owner_nat->is_button && !owner_nat->is_toggle && !owner_nat->is_dropdown &&
             !owner_nat->is_slider) {
             proscenia_vm_method_t m_pd = PROSCENIA_VM_HANDLE_NULL;
             proscenia_vm_method_t m_pc = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_pe = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_px = PROSCENIA_VM_HANDLE_NULL;
             const bool has_pd =
                 (host->vtable->find_method(host, root_cls, "OnPointerDown", 1u, &m_pd) ==
                      PROSCENIA_SCRIPT_OK &&
@@ -227,7 +286,15 @@ void UnityObjectBridge::deserialize_managed_fields(
                 (host->vtable->find_method(host, root_cls, "OnPointerClick", 1u, &m_pc) ==
                      PROSCENIA_SCRIPT_OK &&
                  m_pc != PROSCENIA_VM_HANDLE_NULL);
-            if (has_pd || has_pc) {
+            const bool has_pe =
+                (host->vtable->find_method(host, root_cls, "OnPointerEnter", 1u, &m_pe) ==
+                     PROSCENIA_SCRIPT_OK &&
+                 m_pe != PROSCENIA_VM_HANDLE_NULL);
+            const bool has_px =
+                (host->vtable->find_method(host, root_cls, "OnPointerExit", 1u, &m_px) ==
+                     PROSCENIA_SCRIPT_OK &&
+                 m_px != PROSCENIA_VM_HANDLE_NULL);
+            if (has_pd || has_pc || has_pe || has_px) {
                 owner_nat->is_pointer_handler = true;
             }
         }
@@ -236,6 +303,29 @@ void UnityObjectBridge::deserialize_managed_fields(
                 PROSCENIA_SCRIPT_OK &&
             probe_m != PROSCENIA_VM_HANDLE_NULL) {
             track_text = true;
+        }
+        // Detect custom UnityEngine.UI.ILayoutElement implementations / LayoutElement subclasses
+        // (distinct from built-in Image/RawImage/Text/LayoutGroup/LayoutElement/ContentSizeFitter)
+        // so the renderer trusts managed ContentSizeFitter's computed RectTransform size.
+        if (!track_ui && !track_layout && !track_layout_elem && !track_fitter && !track_text) {
+            auto has_m0 = [&](const char* name) {
+                proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+                return host->vtable->find_method(host, root_cls, name, 0u, &m) ==
+                           PROSCENIA_SCRIPT_OK &&
+                       m != PROSCENIA_VM_HANDLE_NULL;
+            };
+            const bool has_pref_h =
+                has_m0("get_preferredHeight") ||
+                has_m0("UnityEngine.UI.ILayoutElement.get_preferredHeight");
+            const bool has_pref_w =
+                has_m0("get_preferredWidth") ||
+                has_m0("UnityEngine.UI.ILayoutElement.get_preferredWidth");
+            const bool has_prio =
+                has_m0("get_layoutPriority") ||
+                has_m0("UnityEngine.UI.ILayoutElement.get_layoutPriority");
+            if (has_pref_h && has_pref_w && has_prio) {
+                owner_nat->is_custom_layout_element = true;
+            }
         }
     }
 
@@ -614,6 +704,19 @@ void UnityObjectBridge::deserialize_managed_fields(
                         return false;
                     }
                     handled_rect_offset = true;
+                } else if (f.kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS &&
+                           cls_gradient_ != PROSCENIA_VM_HANDLE_NULL &&
+                           f.value_class == cls_gradient_) {
+                    NativeGradient parsed{};
+                    if (!read_gradient_binary(r, ref.file->file.unity_version, parsed,
+                                              stop_reason)) {
+                        return false;
+                    }
+                    if (!populate_managed_gradient(host, nested, parsed)) {
+                        stop_reason = std::string("set_gradient:") + (f.name ? f.name : "?");
+                        return false;
+                    }
+                    handled_rect_offset = true;
                 }
                 const size_t before_pos = r.position();
                 if (!handled_rect_offset && !read_object_fields(f.value_class, nested, depth + 1)) {
@@ -753,6 +856,19 @@ void UnityObjectBridge::deserialize_managed_fields(
                                     std::string("set_arr_anim_curve:") + (f.name ? f.name : "?");
                                 return false;
                             }
+                        } else if (f.elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS &&
+                                   cls_gradient_ != PROSCENIA_VM_HANDLE_NULL &&
+                                   f.value_class == cls_gradient_) {
+                            NativeGradient parsed{};
+                            if (!read_gradient_binary(r, ref.file->file.unity_version, parsed,
+                                                      stop_reason)) {
+                                return false;
+                            }
+                            if (!populate_managed_gradient(host, elem_obj, parsed)) {
+                                stop_reason =
+                                    std::string("set_arr_gradient:") + (f.name ? f.name : "?");
+                                return false;
+                            }
                         } else {
                             if (!read_object_fields(f.value_class, elem_obj, depth + 1)) {
                                 return false;
@@ -823,6 +939,8 @@ void UnityObjectBridge::deserialize_managed_fields(
                     if (track_scaler && depth == 0) {
                         if (std::strcmp(f.name, "m_UiScaleMode") == 0) {
                             owner_nat->canvas_scale_mode = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_ScreenMatchMode") == 0) {
+                            owner_nat->canvas_screen_match_mode = static_cast<int32_t>(raw);
                         } else if (std::strcmp(f.name, "m_MatchWidthOrHeight") == 0) {
                             owner_nat->canvas_match_wh = std::clamp(read_f32(), 0.0f, 1.0f);
                         } else if (std::strcmp(f.name, "m_ReferencePixelsPerUnit") == 0) {
@@ -864,6 +982,10 @@ void UnityObjectBridge::deserialize_managed_fields(
                                 owner_nat->ui_preserve_aspect = (raw != 0);
                             } else if (std::strcmp(f.name, "m_FillAmount") == 0) {
                                 owner_nat->ui_fill_amount = std::clamp(read_f32(), 0.0f, 1.0f);
+                            } else if (std::strcmp(f.name, "m_FillMethod") == 0) {
+                                owner_nat->ui_fill_method = static_cast<int32_t>(raw);
+                            } else if (std::strcmp(f.name, "m_FillOrigin") == 0) {
+                                owner_nat->ui_fill_origin = static_cast<int32_t>(raw);
                             }
                         }
                     }
@@ -1083,7 +1205,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     if (clone_cache) {
         if (cid == 1 || cid == 4 || cid == 20 || cid == 23 || cid == 33 || cid == 81 ||
             cid == 82 || cid == 95 || cid == 212 || cid == 222 || cid == 223 || cid == 224 ||
-            cid == 225 || cid == 328) {
+            cid == 225 || cid == 328 || cid == 331) {
             use_clone_cache = true;
         } else if (cid == 114) {
             if (auto mb_hdr = decode_mono_behaviour_header(ref.payload, be);
@@ -1322,6 +1444,9 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     }
     else if (cid == 213) fallback_cls = cls_sprite_;
     else if (cid == 212) fallback_cls = cls_sprite_renderer_;
+    else if (cid == 331 && cls_sprite_mask_ != PROSCENIA_VM_HANDLE_NULL) {
+        fallback_cls = cls_sprite_mask_;
+    }
     else if (cid == 23) fallback_cls = cls_mesh_renderer_;
     else if (cid == 33) fallback_cls = cls_mesh_filter_;
     else if (cid == 43) fallback_cls = cls_mesh_;
@@ -1343,6 +1468,9 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
         proscenia_vm_object_t vm_obj = PROSCENIA_VM_HANDLE_NULL;
         if (host->vtable->create_object(host, fallback_cls, &vm_obj, out_err) == PROSCENIA_SCRIPT_OK) {
             NativeAssetObject* nat = attach_native(host, vm_obj, cid, {});
+            // Register in clone_cache / by_asset_key_ BEFORE recursing into owner_go or referenced
+            // assets so cyclic component <-> GameObject PPtrs never instantiate duplicates.
+            (void)register_asset(nat);
             if (cid == 21) {
                 if (auto mat_r = decode_material(ref.payload, ref.file->file.unity_version, be);
                     mat_r) {
@@ -1359,6 +1487,24 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                 const int32_t pid = intern_shader_prop_id(te.name);
                                 slots.emplace_back(pid, tnat.value());
                             }
+                        }
+                    }
+                    if (!mat.ints.empty()) {
+                        auto& islots = material_ints_[nat];
+                        for (const auto& [k, v] : mat.ints) {
+                            islots.emplace_back(intern_shader_prop_id(k), v);
+                        }
+                    }
+                    if (!mat.floats.empty()) {
+                        auto& fslots = material_floats_[nat];
+                        for (const auto& [k, v] : mat.floats) {
+                            fslots.emplace_back(intern_shader_prop_id(k), v);
+                        }
+                    }
+                    if (!mat.colors.empty()) {
+                        auto& cslots = material_colors_[nat];
+                        for (const auto& [k, v] : mat.colors) {
+                            cslots.emplace_back(intern_shader_prop_id(k), v);
                         }
                     }
                 }
@@ -1573,6 +1719,21 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->sr_color = sr.color;
                     nat->sr_flip_x = sr.flip_x;
                     nat->sr_flip_y = sr.flip_y;
+                    nat->sr_draw_mode = sr.draw_mode;
+                    if (sr.draw_mode != 0 && sr.size.x > 0.0f && sr.size.y > 0.0f) {
+                        nat->sr_size = sr.size;
+                        nat->sr_has_size = true;
+                    }
+                    for (const auto& mp : sr.materials) {
+                        if (mp.path_id == 0) continue;
+                        if (auto m_ref = assets_->resolve_pptr(*ref.file, mp); m_ref) {
+                            if (auto m_nat =
+                                    materialize_object(host, m_ref.value(), out_err, depth + 1);
+                                m_nat && m_nat.value()) {
+                                nat->renderer_materials.push_back(m_nat.value());
+                            }
+                        }
+                    }
                     if (sr.game_object.path_id != 0) {
                         if (auto go_ref = assets_->resolve_pptr(*ref.file, sr.game_object);
                             go_ref) {
@@ -1590,6 +1751,44 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                 sp_nat && sp_nat.value()) {
                                 nat->sr_sprite = sp_nat.value();
                             }
+                        } else {
+                            // Built-in Unity white sprite PPtr (e.g. unity_builtin_extra Square)
+                            // intentionally unbundled per clean-room policy; render solid tinted quad.
+                            nat->sr_builtin_white_sprite = true;
+                        }
+                    }
+                }
+            } else if (cid == 331) {
+                if (auto sm_r = decode_sprite_mask(ref.payload, ref.file->file.unity_version, be);
+                    sm_r) {
+                    const auto& sm = sm_r.value();
+                    nat->enabled = sm.enabled;
+                    nat->renderer_enabled = sm.enabled;
+                    nat->sm_alpha_cutoff = sm.alpha_cutoff;
+                    nat->sm_custom_range = sm.is_custom_range_active;
+                    nat->sm_front_sorting_layer_id = sm.front_sorting_layer_id;
+                    nat->sm_back_sorting_layer_id = sm.back_sorting_layer_id;
+                    nat->sm_front_sorting_order = static_cast<int32_t>(sm.front_sorting_order);
+                    nat->sm_back_sorting_order = static_cast<int32_t>(sm.back_sorting_order);
+                    if (sm.game_object.path_id != 0) {
+                        if (auto go_ref = assets_->resolve_pptr(*ref.file, sm.game_object);
+                            go_ref) {
+                            if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                                   depth + 1, clone_cache);
+                                go_nat && go_nat.value()) {
+                                nat->owner_go = go_nat.value();
+                            }
+                        }
+                    }
+                    if (sm.sprite.path_id != 0) {
+                        if (auto sp_ref = assets_->resolve_pptr(*ref.file, sm.sprite); sp_ref) {
+                            if (auto sp_nat =
+                                    materialize_object(host, sp_ref.value(), out_err, depth + 1);
+                                sp_nat && sp_nat.value()) {
+                                nat->sr_sprite = sp_nat.value();
+                            }
+                        } else {
+                            nat->sr_builtin_white_sprite = true;
                         }
                     }
                 }
@@ -2314,16 +2513,43 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                     orig_go->file_key + "#" + std::to_string(orig_go->path_id);
                 if (auto it = clone_cache.find(key); it != clone_cache.end() && it->second) {
                     NativeAssetObject* dst_go = it->second;
+                    // Per Unity Object.Instantiate public docs, cloning a live scene object
+                    // preserves its current runtime activeSelf, Transform/RectTransform state,
+                    // and component enabled/Canvas/CanvasGroup flags (e.g. TMP_Dropdown
+                    // activating Template and enabling layout components before Instantiate).
+                    dst_go->active_self = orig_go->active_self;
                     orig_to_clone.emplace(orig_go, dst_go);
                     if (orig_go->transform && dst_go->transform) {
                         orig_to_clone.emplace(orig_go->transform, dst_go->transform);
+                        auto* st = orig_go->transform;
+                        auto* dt = dst_go->transform;
+                        dt->local_position = st->local_position;
+                        dt->local_rotation = st->local_rotation;
+                        dt->local_scale = st->local_scale;
+                        if (st->class_id == 224 && dt->class_id == 224) {
+                            dt->anchor_min = st->anchor_min;
+                            dt->anchor_max = st->anchor_max;
+                            dt->anchored_position = st->anchored_position;
+                            dt->size_delta = st->size_delta;
+                            dt->pivot = st->pivot;
+                        }
                     }
                     // Map serialized components by asset identity first so references stay exact
-                    // even when cloning a previously cloned object.
+                    // even when cloning a previously cloned object, and mirror runtime flags.
                     for (const auto* sc : orig_go->components) {
                         if (!sc || sc->file_key.empty() || sc->path_id == 0) continue;
                         for (auto* dc : dst_go->components) {
                             if (dc && dc->file_key == sc->file_key && dc->path_id == sc->path_id) {
+                                dc->enabled = sc->enabled;
+                                if (sc->class_id == 223 && dc->class_id == 223) {
+                                    dc->canvas_override_sorting = sc->canvas_override_sorting;
+                                    dc->canvas_sorting_order = sc->canvas_sorting_order;
+                                    dc->canvas_sorting_layer_id = sc->canvas_sorting_layer_id;
+                                } else if (sc->class_id == 225 && dc->class_id == 225) {
+                                    dc->canvas_alpha = sc->canvas_alpha;
+                                    dc->canvas_interactable = sc->canvas_interactable;
+                                    dc->canvas_blocks_raycasts = sc->canvas_blocks_raycasts;
+                                }
                                 orig_to_clone.emplace(sc, dc);
                                 break;
                             }
@@ -2366,6 +2592,17 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                         cc->sr_color = sc->sr_color;
                         cc->sr_flip_x = sc->sr_flip_x;
                         cc->sr_flip_y = sc->sr_flip_y;
+                        cc->sr_size = sc->sr_size;
+                        cc->sr_has_size = sc->sr_has_size;
+                        cc->sr_draw_mode = sc->sr_draw_mode;
+                        cc->sr_builtin_white_sprite = sc->sr_builtin_white_sprite;
+                        cc->sm_alpha_cutoff = sc->sm_alpha_cutoff;
+                        cc->sm_custom_range = sc->sm_custom_range;
+                        cc->sm_front_sorting_layer_id = sc->sm_front_sorting_layer_id;
+                        cc->sm_back_sorting_layer_id = sc->sm_back_sorting_layer_id;
+                        cc->sm_front_sorting_order = sc->sm_front_sorting_order;
+                        cc->sm_back_sorting_order = sc->sm_back_sorting_order;
+                        cc->cam_type = sc->cam_type;
                         dst_go->components.push_back(cc);
                         orig_to_clone.emplace(sc, cc);
                         copied_pairs.emplace_back(s_obj, c_obj);

@@ -181,6 +181,21 @@ struct SpriteRendererAsset {
     Color color{1.0f, 1.0f, 1.0f, 1.0f};
     bool flip_x = false;
     bool flip_y = false;
+    int32_t draw_mode = 0; // UnityEngine.SpriteDrawMode: 0=Simple, 1=Sliced, 2=Tiled
+    Vec2 size{0.0f, 0.0f};
+    std::vector<PPtr> materials;
+};
+
+struct SpriteMaskAsset {
+    PPtr game_object;
+    bool enabled = true;
+    PPtr sprite;
+    float alpha_cutoff = 0.2f;
+    int32_t front_sorting_layer_id = 0;
+    int32_t back_sorting_layer_id = 0;
+    int16_t front_sorting_order = 0;
+    int16_t back_sorting_order = 0;
+    bool is_custom_range_active = false;
 };
 
 struct MaterialTexEnv {
@@ -193,7 +208,11 @@ struct MaterialTexEnv {
 struct MaterialAsset {
     std::string name;
     PPtr shader;
+    int32_t custom_render_queue = -1;
     std::vector<MaterialTexEnv> tex_envs;
+    std::vector<std::pair<std::string, int32_t>> ints;
+    std::vector<std::pair<std::string, float>> floats;
+    std::vector<std::pair<std::string, Color>> colors;
 };
 
 struct FontAsset {
@@ -243,6 +262,8 @@ struct TagManagerAsset {
                                                            const UnityVersion& version,
                                                            bool big_endian = false);
 [[nodiscard]] Result<SpriteRendererAsset> decode_sprite_renderer(
+    std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
+[[nodiscard]] Result<SpriteMaskAsset> decode_sprite_mask(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,
                                                     const UnityVersion& version,

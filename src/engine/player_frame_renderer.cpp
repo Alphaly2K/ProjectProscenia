@@ -19,29 +19,38 @@ namespace proscenia {
 
 namespace {
 
-struct SpriteTrimPadding {
-    bool resolved = false;
-    bool has_trim = false;
-    float orig_w = 0.0f;
-    float orig_h = 0.0f;
-    float left_frac = 0.0f;
-    float top_frac = 0.0f;
-    float w_frac = 1.0f;
-    float h_frac = 1.0f;
-};
+std::optional<CompressedTextureFormat> unity_format_to_compressed(int32_t fmt) noexcept {
+    switch (fmt) {
+        case 10:
+        case 28: return CompressedTextureFormat::BC1_RGBA;
+        case 12:
+        case 29: return CompressedTextureFormat::BC3_RGBA;
+        case 25: return CompressedTextureFormat::BC7_RGBA;
+        default: return std::nullopt;
+    }
+}
 
-const SpriteTrimPadding* lookup_sprite_trim_padding(AssetDatabase& assets,
-                                                    const NativeAssetObject* sp) {
-    static std::unordered_map<const NativeAssetObject*, SpriteTrimPadding> sp_cache;
-    static std::unordered_map<std::string, SpriteAtlasAsset> atlas_cache;
+const char* compressed_format_label(CompressedTextureFormat fmt) noexcept {
+    switch (fmt) {
+        case CompressedTextureFormat::BC1_RGBA: return "BC1";
+        case CompressedTextureFormat::BC3_RGBA: return "BC3";
+        case CompressedTextureFormat::BC7_RGBA: return "BC7";
+    }
+    return "BCn";
+}
+
+} // namespace
+
+const PlayerFrameRenderer::SpriteTrimPadding* PlayerFrameRenderer::lookup_sprite_trim_padding(
+    const NativeAssetObject* sp) {
     if (!sp || sp->class_id != 213 || sp->file_key.empty() || sp->path_id == 0) return nullptr;
-    auto& entry = sp_cache[sp];
+    auto& entry = sprite_trim_cache_[sp];
     if (entry.resolved) return entry.has_trim ? &entry : nullptr;
     entry.resolved = true;
 
-    auto sf_r = assets.load_file(sp->file_key);
+    auto sf_r = assets_.load_file(sp->file_key);
     if (!sf_r || !sf_r.value()) return nullptr;
-    auto obj_r = assets.find_object(*sf_r.value(), sp->path_id);
+    auto obj_r = assets_.find_object(*sf_r.value(), sp->path_id);
     if (!obj_r || obj_r.value().payload.empty()) return nullptr;
     auto dec_r = decode_sprite(obj_r.value().payload, sf_r.value()->file.header.big_endian);
     if (!dec_r) return nullptr;
@@ -50,20 +59,20 @@ const SpriteTrimPadding* lookup_sprite_trim_padding(AssetDatabase& assets,
         return nullptr;
     }
 
-    auto aref_r = assets.resolve_pptr(*sf_r.value(), sd.sprite_atlas);
+    auto aref_r = assets_.resolve_pptr(*sf_r.value(), sd.sprite_atlas);
     if (!aref_r || !aref_r.value().file || !aref_r.value().object ||
         aref_r.value().object->class_id != 687078895) {
         return nullptr;
     }
     const std::string akey =
         aref_r.value().file->key + "#" + std::to_string(aref_r.value().object->path_id);
-    auto ait = atlas_cache.find(akey);
-    if (ait == atlas_cache.end()) {
+    auto ait = sprite_atlas_cache_.find(akey);
+    if (ait == sprite_atlas_cache_.end()) {
         auto ar = decode_sprite_atlas(aref_r.value().payload,
                                       aref_r.value().file->file.unity_version,
                                       aref_r.value().file->file.header.big_endian);
         if (!ar) return nullptr;
-        ait = atlas_cache.emplace(akey, std::move(ar.value())).first;
+        ait = sprite_atlas_cache_.emplace(akey, std::move(ar.value())).first;
     }
     const auto& atlas = ait->second;
     const SpriteAtlasData* matched = nullptr;
@@ -105,8 +114,6 @@ const SpriteTrimPadding* lookup_sprite_trim_padding(AssetDatabase& assets,
     return &entry;
 }
 
-} // namespace
-
 PlayerFrameRenderer::PlayerFrameRenderer(AssetDatabase& assets, UnityObjectBridge& bridge,
                                          PlayerRendererConfig config, TextRasterizerOps text_ops)
     : assets_(assets), bridge_(bridge), config_(config), text_ops_(std::move(text_ops)) {}
@@ -128,6 +135,8 @@ void PlayerFrameRenderer::destroy_gpu_resources(RenderBackend& backend) {
         if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
     }
     gpu_textures_.clear();
+    gpu_tex_bytes_ = 0u;
+    runtime_tex_gens_.clear();
     failed_textures_.clear();
     for (auto& [k, e] : cam_rt_gpu_) {
         (void)k;
@@ -135,20 +144,235 @@ void PlayerFrameRenderer::destroy_gpu_resources(RenderBackend& backend) {
     }
     cam_rt_gpu_.clear();
     cam_rt_views_.clear();
+    cam_rt_bytes_ = 0u;
     for (auto h : mask_rt_pool_) {
         if (h != kNullTextureHandle) backend.destroy_texture(h);
     }
     mask_rt_pool_.clear();
     mask_rt_sizes_.clear();
+    if (sprite_mask_rt_ != kNullTextureHandle) {
+        backend.destroy_texture(sprite_mask_rt_);
+        sprite_mask_rt_ = kNullTextureHandle;
+        sprite_mask_rt_w_ = 0u;
+        sprite_mask_rt_h_ = 0u;
+    }
     for (auto& [k, e] : text_textures_) {
         (void)k;
         if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
     }
     text_textures_.clear();
+    text_tex_bytes_ = 0u;
+    alpha_text_tex_count_ = 0u;
     text_size_cache_.clear();
+    sprite_trim_cache_.clear();
+    sprite_atlas_cache_.clear();
+    cubism_dcache_.clear();
     bg_materials_.clear();
     active_bg_key_.clear();
+    active_bg_file_key_.clear();
+    active_bg_path_id_ = 0;
+    active_bg_tex_ptr_ = nullptr;
     loading_hold_until_ms_ = 0;
+}
+
+void PlayerFrameRenderer::evict_texture(RenderBackend& backend, const NativeAssetObject* obj) {
+    if (!obj) return;
+    if (auto it = cam_rt_gpu_.find(obj); it != cam_rt_gpu_.end()) {
+        if (it->second.handle != kNullTextureHandle) backend.destroy_texture(it->second.handle);
+        cam_rt_bytes_ =
+            (cam_rt_bytes_ >= it->second.gpu_bytes) ? (cam_rt_bytes_ - it->second.gpu_bytes) : 0u;
+        cam_rt_gpu_.erase(it);
+    }
+    cam_rt_views_.erase(obj);
+
+    const std::string rt_key = "rt#" + std::to_string(obj->instance_id);
+    if (auto it = gpu_textures_.find(rt_key); it != gpu_textures_.end()) {
+        if (it->second.handle != kNullTextureHandle) backend.destroy_texture(it->second.handle);
+        gpu_tex_bytes_ =
+            (gpu_tex_bytes_ >= it->second.gpu_bytes) ? (gpu_tex_bytes_ - it->second.gpu_bytes) : 0u;
+        gpu_textures_.erase(it);
+    }
+    runtime_tex_gens_.erase(rt_key);
+
+    if (!obj->file_key.empty() && obj->path_id != 0) {
+        const std::string fkey = obj->file_key + "#" + std::to_string(obj->path_id);
+        if (auto it = gpu_textures_.find(fkey); it != gpu_textures_.end()) {
+            if (it->second.handle != kNullTextureHandle) backend.destroy_texture(it->second.handle);
+            gpu_tex_bytes_ = (gpu_tex_bytes_ >= it->second.gpu_bytes)
+                                 ? (gpu_tex_bytes_ - it->second.gpu_bytes)
+                                 : 0u;
+            gpu_textures_.erase(it);
+        }
+        failed_textures_.erase(fkey);
+    }
+
+    bg_materials_.erase(std::remove(bg_materials_.begin(), bg_materials_.end(), obj),
+                        bg_materials_.end());
+    cubism_dcache_.erase(obj);
+    sprite_trim_cache_.erase(obj);
+    if (active_bg_tex_ptr_ == obj) {
+        active_bg_tex_ptr_ = nullptr;
+        active_bg_key_.clear();
+    }
+}
+
+size_t PlayerFrameRenderer::evict_textures_for_file(RenderBackend& backend,
+                                                    const std::string& file_key) {
+    if (file_key.empty()) return 0u;
+    const std::string prefix = to_lower_ascii(file_key) + "#";
+    size_t evicted = 0u;
+    for (auto it = gpu_textures_.begin(); it != gpu_textures_.end();) {
+        if (to_lower_ascii(it->first).starts_with(prefix)) {
+            if (it->second.handle != kNullTextureHandle) backend.destroy_texture(it->second.handle);
+            gpu_tex_bytes_ = (gpu_tex_bytes_ >= it->second.gpu_bytes)
+                                 ? (gpu_tex_bytes_ - it->second.gpu_bytes)
+                                 : 0u;
+            it = gpu_textures_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = failed_textures_.begin(); it != failed_textures_.end();) {
+        if (to_lower_ascii(*it).starts_with(prefix)) it = failed_textures_.erase(it);
+        else ++it;
+    }
+    for (auto it = sdf_fonts_.begin(); it != sdf_fonts_.end();) {
+        if (to_lower_ascii(it->first).starts_with(prefix)) it = sdf_fonts_.erase(it);
+        else ++it;
+    }
+    for (auto it = sprite_atlas_cache_.begin(); it != sprite_atlas_cache_.end();) {
+        if (to_lower_ascii(it->first).starts_with(prefix)) it = sprite_atlas_cache_.erase(it);
+        else ++it;
+    }
+    if (to_lower_ascii(active_bg_file_key_) == to_lower_ascii(file_key)) {
+        active_bg_file_key_.clear();
+        active_bg_path_id_ = 0;
+        active_bg_key_.clear();
+    }
+    return evicted;
+}
+
+void PlayerFrameRenderer::evict_gpu_textures_if_needed(RenderBackend& backend, int64_t frame_idx) {
+    if (config_.gpu_texture_budget_bytes == 0u) return;
+    while (gpu_tex_bytes_ > config_.gpu_texture_budget_bytes) {
+        auto victim = gpu_textures_.end();
+        for (auto it = gpu_textures_.begin(); it != gpu_textures_.end(); ++it) {
+            if (!it->second.evictable) continue;
+            if (it->second.last_frame >= frame_idx - 2) continue;
+            if (victim == gpu_textures_.end() ||
+                it->second.last_frame < victim->second.last_frame ||
+                (it->second.last_frame == victim->second.last_frame &&
+                 it->second.gpu_bytes > victim->second.gpu_bytes)) {
+                victim = it;
+            }
+        }
+        if (victim == gpu_textures_.end()) break;
+        if (victim->second.handle != kNullTextureHandle) {
+            backend.destroy_texture(victim->second.handle);
+        }
+        gpu_tex_bytes_ = (gpu_tex_bytes_ >= victim->second.gpu_bytes)
+                             ? (gpu_tex_bytes_ - victim->second.gpu_bytes)
+                             : 0u;
+        gpu_textures_.erase(victim);
+    }
+}
+
+void PlayerFrameRenderer::evict_cam_rts_if_needed(RenderBackend& backend, int64_t frame_idx) {
+    // 1. Always evict RTs idle for >600 frames (~10s), or >8 frames when >16 RTs are live.
+    const int64_t stale_limit = (cam_rt_gpu_.size() > 16u) ? 8 : 600;
+    for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end();) {
+        if (frame_idx - it->second.last_frame > stale_limit) {
+            if (it->second.handle != kNullTextureHandle) {
+                backend.destroy_texture(it->second.handle);
+            }
+            cam_rt_bytes_ = (cam_rt_bytes_ >= it->second.gpu_bytes)
+                                ? (cam_rt_bytes_ - it->second.gpu_bytes)
+                                : 0u;
+            cam_rt_views_.erase(it->first);
+            it = cam_rt_gpu_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // 2. Byte-budgeted LRU eviction for idle character/offscreen RTs (>2s idle when over budget).
+    if (config_.cam_rt_budget_bytes == 0u) return;
+    while (cam_rt_bytes_ > config_.cam_rt_budget_bytes) {
+        auto victim = cam_rt_gpu_.end();
+        for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end(); ++it) {
+            if (frame_idx - it->second.last_frame <= 120) continue;
+            if (victim == cam_rt_gpu_.end() || it->second.last_frame < victim->second.last_frame) {
+                victim = it;
+            }
+        }
+        if (victim == cam_rt_gpu_.end()) break;
+        if (victim->second.handle != kNullTextureHandle) {
+            backend.destroy_texture(victim->second.handle);
+        }
+        cam_rt_bytes_ = (cam_rt_bytes_ >= victim->second.gpu_bytes)
+                            ? (cam_rt_bytes_ - victim->second.gpu_bytes)
+                            : 0u;
+        cam_rt_views_.erase(victim->first);
+        cam_rt_gpu_.erase(victim);
+    }
+}
+
+void PlayerFrameRenderer::evict_text_textures_if_needed(RenderBackend& backend,
+                                                        const std::string* pinned_key) {
+    auto erase_victim = [&](std::unordered_map<std::string, TextTextureEntry>::iterator victim) {
+        if (victim->second.handle != kNullTextureHandle) {
+            backend.destroy_texture(victim->second.handle);
+        }
+        text_tex_bytes_ = (text_tex_bytes_ >= victim->second.byte_size)
+                              ? (text_tex_bytes_ - victim->second.byte_size)
+                              : 0u;
+        if (victim->second.has_alpha_tags && alpha_text_tex_count_ > 0u) {
+            --alpha_text_tex_count_;
+        }
+        text_textures_.erase(victim);
+    };
+
+    // 1. Aggressively evict typewriter <alpha=#XX> variants so dialogue reveals never bloat VRAM.
+    if (config_.max_alpha_text_textures > 0u) {
+        while (alpha_text_tex_count_ > config_.max_alpha_text_textures) {
+            auto victim = text_textures_.end();
+            for (auto it = text_textures_.begin(); it != text_textures_.end(); ++it) {
+                if (!it->second.has_alpha_tags) continue;
+                if (pinned_key && it->first == *pinned_key) continue;
+                if (it->second.last_frame >= current_frame_idx_ &&
+                    alpha_text_tex_count_ <= config_.max_alpha_text_textures * 2u) {
+                    continue;
+                }
+                if (victim == text_textures_.end() ||
+                    it->second.last_frame < victim->second.last_frame) {
+                    victim = it;
+                }
+            }
+            if (victim == text_textures_.end()) break;
+            erase_victim(victim);
+        }
+    }
+
+    // 2. Enforce overall text texture byte & count budget via LRU.
+    while ((config_.text_texture_budget_bytes > 0u &&
+            text_tex_bytes_ > config_.text_texture_budget_bytes) ||
+           (config_.max_text_textures > 0u && text_textures_.size() > config_.max_text_textures)) {
+        auto victim = text_textures_.end();
+        const bool emergency =
+            (config_.max_text_textures > 0u && text_textures_.size() > config_.max_text_textures * 2u);
+        for (auto it = text_textures_.begin(); it != text_textures_.end(); ++it) {
+            if (pinned_key && it->first == *pinned_key) continue;
+            if (!emergency && it->second.last_frame >= current_frame_idx_) continue;
+            if (victim == text_textures_.end() ||
+                it->second.last_frame < victim->second.last_frame ||
+                (it->second.last_frame == victim->second.last_frame &&
+                 it->second.has_alpha_tags && !victim->second.has_alpha_tags)) {
+                victim = it;
+            }
+        }
+        if (victim == text_textures_.end()) break;
+        erase_victim(victim);
+    }
 }
 
 const TmpSdfFont* PlayerFrameRenderer::get_tmp_sdf_font(const NativeAssetObject* font_nat) {
@@ -214,33 +438,75 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
         failed_textures_.insert(key);
         return nullptr;
     }
-    auto dec_r =
-        assets_.decode_texture_rgba8(*sf_r.value(), meta_r.value(), ref_r.value().payload);
-    if (!dec_r) {
-        if (config_.log_texture_failures) {
-            std::printf("[TEX-FAIL] %s name=\"%s\" %dx%d fmt=%s(%d): %s\n", key.c_str(),
-                        meta_r.value().name.c_str(), meta_r.value().width, meta_r.value().height,
-                        texture_format_name(meta_r.value().texture_format),
-                        meta_r.value().texture_format, dec_r.error().message.c_str());
+    const auto& meta = meta_r.value();
+    const uint32_t mw = static_cast<uint32_t>(meta.width);
+    const uint32_t mh = static_cast<uint32_t>(meta.height);
+
+    TextureHandle uploaded_handle = kNullTextureHandle;
+    uint32_t uploaded_w = mw;
+    uint32_t uploaded_h = mh;
+    size_t gpu_bytes = 0u;
+    const char* gpu_fmt_label = "RGBA8";
+
+    // Prefer native GPU compressed upload (BC1/BC3/BC7, including Crunch -> BC1/BC3) when
+    // dimensions are 4x4-aligned and supported by the active RenderBackend.
+    if ((mw % 4u) == 0u && (mh % 4u) == 0u) {
+        if (auto want_comp = unity_format_to_compressed(meta.texture_format);
+            want_comp && backend.supports_compressed_texture(*want_comp)) {
+            auto mip0_r =
+                assets_.extract_texture_mip0(*sf_r.value(), meta, ref_r.value().payload);
+            if (mip0_r) {
+                const auto& c = mip0_r.value();
+                auto actual_comp = unity_format_to_compressed(c.unity_format);
+                if (actual_comp && backend.supports_compressed_texture(*actual_comp)) {
+                    auto th_r = backend.create_texture_compressed(
+                        c.width, c.height, *actual_comp, c.blocks, /*origin_bottom_left=*/true);
+                    if (th_r) {
+                        uploaded_handle = th_r.value();
+                        uploaded_w = c.width;
+                        uploaded_h = c.height;
+                        gpu_bytes = c.blocks.size();
+                        gpu_fmt_label = compressed_format_label(*actual_comp);
+                    }
+                }
+            }
         }
-        failed_textures_.insert(key);
-        return nullptr;
     }
-    auto th_r = backend.create_texture_rgba8(dec_r.value().width, dec_r.value().height,
-                                             dec_r.value().pixels);
-    if (!th_r) {
-        failed_textures_.insert(key);
-        return nullptr;
+
+    if (uploaded_handle == kNullTextureHandle) {
+        auto dec_r = assets_.decode_texture_rgba8(*sf_r.value(), meta, ref_r.value().payload);
+        if (!dec_r) {
+            if (config_.log_texture_failures) {
+                std::printf("[TEX-FAIL] %s name=\"%s\" %dx%d fmt=%s(%d): %s\n", key.c_str(),
+                            meta.name.c_str(), meta.width, meta.height,
+                            texture_format_name(meta.texture_format), meta.texture_format,
+                            dec_r.error().message.c_str());
+            }
+            failed_textures_.insert(key);
+            return nullptr;
+        }
+        auto th_r = backend.create_texture_rgba8(dec_r.value().width, dec_r.value().height,
+                                                 dec_r.value().pixels);
+        if (!th_r) {
+            failed_textures_.insert(key);
+            return nullptr;
+        }
+        uploaded_handle = th_r.value();
+        uploaded_w = dec_r.value().width;
+        uploaded_h = dec_r.value().height;
+        gpu_bytes = static_cast<size_t>(uploaded_w) * static_cast<size_t>(uploaded_h) * 4u;
     }
+
     ++tex_uploaded_;
+    gpu_tex_bytes_ += gpu_bytes;
     auto [it, _] = gpu_textures_.emplace(
-        key, GpuTextureEntry{th_r.value(), dec_r.value().width, dec_r.value().height,
-                             meta_r.value().name, frame_idx});
+        key, GpuTextureEntry{uploaded_handle, uploaded_w, uploaded_h, meta.name, frame_idx,
+                             gpu_bytes, /*evictable=*/true});
     if (config_.log_texture_uploads) {
-        std::printf("[TEX] uploaded \"%s\" (%s) %ux%u fmt=%s name_id=%d frame=%d\n",
-                    meta_r.value().name.c_str(), key.c_str(), dec_r.value().width,
-                    dec_r.value().height, texture_format_name(meta_r.value().texture_format),
-                    name_id, frame_idx);
+        std::printf("[TEX] uploaded \"%s\" (%s) %ux%u fmt=%s gpu=%s (%.2f MB) name_id=%d frame=%d\n",
+                    meta.name.c_str(), key.c_str(), uploaded_w, uploaded_h,
+                    texture_format_name(meta.texture_format), gpu_fmt_label,
+                    static_cast<double>(gpu_bytes) / (1024.0 * 1024.0), name_id, frame_idx);
     }
     return &it->second;
 }
@@ -256,17 +522,26 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
             it->second.last_frame = frame_idx;
             auto& slot = cam_rt_views_[tex_nat];
             slot = GpuTextureEntry{it->second.handle, it->second.width, it->second.height,
-                                   tex_nat->name_utf8, frame_idx};
+                                   tex_nat->name_utf8, frame_idx, it->second.gpu_bytes, false};
             return &slot;
         }
-        return nullptr;
+        // Fall through to runtime_rgba when this RenderTexture was populated via Camera.Render().
     }
     if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 && tex_nat->rt_height > 0) {
-        const std::string key = "rt#" + std::to_string(tex_nat->instance_id) + "#" +
-                                std::to_string(tex_nat->runtime_tex_gen);
+        const std::string key = "rt#" + std::to_string(tex_nat->instance_id);
         if (auto it = gpu_textures_.find(key); it != gpu_textures_.end()) {
-            it->second.last_frame = frame_idx;
-            return &it->second;
+            const auto git = runtime_tex_gens_.find(key);
+            if (git != runtime_tex_gens_.end() && git->second == tex_nat->runtime_tex_gen) {
+                it->second.last_frame = frame_idx;
+                return &it->second;
+            }
+            if (it->second.handle != kNullTextureHandle) {
+                backend.destroy_texture(it->second.handle);
+            }
+            gpu_tex_bytes_ = (gpu_tex_bytes_ >= it->second.gpu_bytes)
+                                 ? (gpu_tex_bytes_ - it->second.gpu_bytes)
+                                 : 0u;
+            gpu_textures_.erase(it);
         }
         std::vector<uint8_t> flipped;
         std::span<const uint8_t> upload_pixels = tex_nat->runtime_rgba;
@@ -288,38 +563,73 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
         auto th_r = backend.create_texture_rgba8(w, h, upload_pixels);
         if (!th_r) return nullptr;
         ++tex_uploaded_;
+        const size_t gpu_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        gpu_tex_bytes_ += gpu_bytes;
+        runtime_tex_gens_[key] = tex_nat->runtime_tex_gen;
         auto [it, _] = gpu_textures_.emplace(
-            key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx});
+            key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx, gpu_bytes,
+                                 /*evictable=*/false});
         return &it->second;
     }
+    if (tex_nat->class_id == 84) return nullptr;
     if (!tex_nat->file_key.empty() && tex_nat->path_id != 0) {
         return ensure_gpu_texture(backend, tex_nat->file_key, tex_nat->path_id, name_id, frame_idx);
     }
     return nullptr;
 }
 
-void PlayerFrameRenderer::upload_queued_textures(RenderBackend& backend, int frame_idx) {
+void PlayerFrameRenderer::upload_queued_textures(RenderBackend&, int) {
+    // Track background material bindings lazily from lightweight metadata without eagerly
+    // decoding/uploading offscreen textures until they are actually drawn in render_frame().
     for (const auto& req : tex_queue_) {
-        const auto* entry =
-            req.tex_ptr ? ensure_gpu_texture_obj(backend, req.tex_ptr, req.name_id, frame_idx)
-                        : ensure_gpu_texture(backend, req.file_key, req.path_id, req.name_id,
-                                             frame_idx);
         const std::string_view pname = bridge_.shader_prop_name(req.name_id);
         const bool is_bg_slot =
             (pname == "_MainTex" || pname == "_TransitionTex" || pname.empty());
-        if (entry && is_bg_slot && entry->width >= 256u && entry->height >= 256u) {
-            if (entry->width >= 640u || active_bg_key_.empty()) {
-                active_bg_key_ =
-                    req.file_key.empty()
-                        ? ("rt#" + std::to_string(req.tex_ptr ? req.tex_ptr->instance_id : 0) +
-                           "#" +
-                           std::to_string(req.tex_ptr ? req.tex_ptr->runtime_tex_gen : 0))
-                        : (req.file_key + "#" + std::to_string(req.path_id));
-                if (req.mat_ptr &&
-                    std::find(bg_materials_.begin(), bg_materials_.end(), req.mat_ptr) ==
-                        bg_materials_.end()) {
-                    bg_materials_.push_back(req.mat_ptr);
+        if (!is_bg_slot) continue;
+
+        int32_t tw = req.w;
+        int32_t th = req.h;
+        if ((tw <= 0 || th <= 0) && req.tex_ptr) {
+            tw = req.tex_ptr->rt_width;
+            th = req.tex_ptr->rt_height;
+        }
+        const std::string fkey =
+            !req.file_key.empty() ? req.file_key : (req.tex_ptr ? req.tex_ptr->file_key : "");
+        const int64_t pid =
+            (req.path_id != 0) ? req.path_id : (req.tex_ptr ? req.tex_ptr->path_id : 0);
+        if ((tw <= 0 || th <= 0) && !fkey.empty() && pid != 0) {
+            const std::string key = fkey + "#" + std::to_string(pid);
+            if (auto it = gpu_textures_.find(key); it != gpu_textures_.end()) {
+                tw = static_cast<int32_t>(it->second.width);
+                th = static_cast<int32_t>(it->second.height);
+            } else if (!failed_textures_.contains(key)) {
+                if (auto sf_r = assets_.load_file(fkey); sf_r && sf_r.value()) {
+                    if (auto ref_r = assets_.find_object(*sf_r.value(), pid);
+                        ref_r && (!ref_r.value().object || ref_r.value().object->class_id == 28)) {
+                        if (auto mr = decode_texture2d_meta(ref_r.value().payload,
+                                                            sf_r.value()->file.unity_version,
+                                                            sf_r.value()->file.header.big_endian);
+                            mr) {
+                            tw = mr.value().width;
+                            th = mr.value().height;
+                        }
+                    }
                 }
+            }
+        }
+        if (tw >= 256 && th >= 256 && (tw >= 640 || active_bg_key_.empty())) {
+            active_bg_key_ =
+                fkey.empty()
+                    ? ("rt#" + std::to_string(req.tex_ptr ? req.tex_ptr->instance_id : 0) + "#" +
+                       std::to_string(req.tex_ptr ? req.tex_ptr->runtime_tex_gen : 0))
+                    : (fkey + "#" + std::to_string(pid));
+            active_bg_file_key_ = fkey;
+            active_bg_path_id_ = pid;
+            active_bg_tex_ptr_ = req.tex_ptr;
+            if (req.mat_ptr &&
+                std::find(bg_materials_.begin(), bg_materials_.end(), req.mat_ptr) ==
+                    bg_materials_.end()) {
+                bg_materials_.push_back(req.mat_ptr);
             }
         }
     }
@@ -382,7 +692,7 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
                          text_ops_.has_embedded_font(norm_font);
     const TmpSdfFont* sdf = has_ttf ? nullptr : get_tmp_sdf_font(font_nat);
     const uint32_t bucket_px =
-        static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 160.0f));
+        static_cast<uint32_t>(std::clamp(std::round(px_size), 10.0f, 320.0f));
     const uint32_t bucket_w = std::max<uint32_t>(32u, (max_w + 15u) & ~15u);
     const uint32_t bucket_h = std::max<uint32_t>(24u, (max_h + 15u) & ~15u);
 
@@ -499,15 +809,9 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
                             std::to_string(bucket_w) + "x" + std::to_string(bucket_h) + ":" +
                             clean + alpha_key + color_key + size_key;
     if (auto it = text_textures_.find(key); it != text_textures_.end()) {
+        it->second.last_frame = current_frame_idx_;
         if (out_baked_rgb) *out_baked_rgb = want_mixed_rgb;
         return &it->second;
-    }
-    if (text_textures_.size() > 512u) {
-        for (auto& [k, e] : text_textures_) {
-            (void)k;
-            backend.destroy_texture(e.handle);
-        }
-        text_textures_.clear();
     }
     std::vector<uint8_t> pixels;
     uint32_t tw = 0, th = 0;
@@ -542,9 +846,17 @@ const TextTextureEntry* PlayerFrameRenderer::get_or_create_text_tex(
     if (!ok || tw == 0u || th == 0u) return nullptr;
     auto th_r = backend.create_texture_rgba8(tw, th, pixels);
     if (!th_r) return nullptr;
-    auto [it, _] = text_textures_.emplace(key, TextTextureEntry{th_r.value(), tw, th});
+    const size_t entry_bytes = static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u;
+    const bool is_alpha_variant = rta.has_alpha;
+    text_tex_bytes_ += entry_bytes;
+    if (is_alpha_variant) ++alpha_text_tex_count_;
+    auto [it, _] = text_textures_.emplace(
+        key, TextTextureEntry{th_r.value(), tw, th, entry_bytes, current_frame_idx_,
+                              is_alpha_variant});
+    const TextTextureEntry* inserted = &it->second;
+    evict_text_textures_if_needed(backend, &key);
     if (out_baked_rgb) *out_baked_rgb = baked_rgb;
-    return &it->second;
+    return inserted;
 }
 
 const PlayerFrameRenderer::CubismMethodCache& PlayerFrameRenderer::lookup_cubism_methods(
@@ -584,6 +896,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                                    const std::function<void()>& on_begin_scene_pass) {
     PlayerFrameStats stats{};
     out_ui_hits.clear();
+    current_frame_idx_ = frame_idx;
 
     // 1. Collect active cameras (for world-space MeshRenderer & Camera.targetTexture passes).
     struct CamInfo {
@@ -632,6 +945,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         bool invert_mask = false;
         std::vector<const NativeAssetObject*> mask_gos;
         TextureHandle mask_rt = kNullTextureHandle;
+        int32_t stencil_comp = 8; // UnityEngine.Rendering.CompareFunction (8=Always, 3=Equal, 6=NotEqual)
     };
 
     auto query_cubism_drawable = [&](const NativeAssetObject* go,
@@ -856,7 +1170,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             mr, &md->positions, &md->uvs, &md->colors, &md->indices, mat, tex, chosen,
             compute_world_mat4d(mr->owner_go), opacity, mr->sorting_layer_id,
             opt_sort.value_or(mr->sorting_order), mr->instance_id, col, mult_col, scr_col, blend,
-            invert_mask, std::move(mask_gos), kNullTextureHandle});
+            invert_mask, std::move(mask_gos), kNullTextureHandle,
+            bridge_.get_material_int(mat, "_StencilComp").value_or(8)});
     }
 
     // 2b. Collect immediate-mode Graphics.DrawMesh calls (e.g. Naninovel TransitionalSpriteRenderer,
@@ -865,7 +1180,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         bridge_detail::drain_immediate_mesh_draws(&bridge_);
     for (size_t ii = 0; ii < imm_draws.size(); ++ii) {
         const auto& im = imm_draws[ii];
-        if (im.positions.empty() || im.indices.size() < 3u) continue;
+        if (im.is_depth_only || im.positions.empty() || im.indices.size() < 3u) continue;
         if (im.tint.a * im.opacity <= 0.005f) continue;
         const std::string mlow = to_lower_ascii(im.mat_name);
         if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
@@ -921,7 +1236,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 nullptr, &im.positions, &im.uvs, &im.colors, &im.indices, im.material, tex_ptr,
                 chosen, world, eff_op, 0, 0, 1000000 + static_cast<int32_t>(ii), im.tint,
                 Color{1.0f, 1.0f, 1.0f, 1.0f}, Color{0.0f, 0.0f, 0.0f, 0.0f}, blend, false, {},
-                kNullTextureHandle});
+                kNullTextureHandle, im.stencil_comp});
         };
         const float prog = std::clamp(im.trans_progress, 0.0f, 1.0f);
         if (im.trans_tex && prog >= 0.999f) {
@@ -1113,6 +1428,128 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
     }
 
+    // 3a. Pre-render active Unity SpriteMask (class_id == 331) shapes into an offscreen R8 mask RT
+    // for world meshes using stencil compare Equal (3 = VisibleInsideMask) or NotEqual (6 = Outside).
+    {
+        bool need_sprite_mask = false;
+        CamInfo mask_cam{};
+        for (const auto& wm : world_meshes) {
+            if (wm.mask_rt == kNullTextureHandle &&
+                (wm.stencil_comp == 3 || wm.stencil_comp == 6)) {
+                need_sprite_mask = true;
+                mask_cam = wm.cam;
+                break;
+            }
+        }
+        if (need_sprite_mask) {
+            struct ActiveSpriteMask {
+                const NativeAssetObject* sm = nullptr;
+                const NativeAssetObject* sp = nullptr;
+                const GpuTextureEntry* te = nullptr;
+            };
+            std::vector<ActiveSpriteMask> active_sms;
+            for (const auto& up : bridge_.objects()) {
+                const auto* sm = up.get();
+                if (!sm || sm->class_id != 331 || !sm->renderer_enabled || !sm->owner_go ||
+                    !is_hierarchy_active(sm->owner_go)) {
+                    continue;
+                }
+                const uint32_t lb = 1u << (static_cast<uint32_t>(sm->owner_go->layer) & 31u);
+                if ((static_cast<uint32_t>(mask_cam.culling_mask) & lb) == 0u) continue;
+                const auto* sp = (sm->sr_sprite && sm->sr_sprite->class_id == 213)
+                                     ? sm->sr_sprite
+                                     : nullptr;
+                const GpuTextureEntry* te = nullptr;
+                if (sp) {
+                    te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+                    if (!te) {
+                        te = ensure_gpu_texture(backend, sp->sprite_tex_file_key,
+                                                sp->sprite_tex_path_id, -1, frame_idx);
+                    }
+                }
+                if (!te && !sm->sr_builtin_white_sprite && sp != nullptr) continue;
+                active_sms.push_back(ActiveSpriteMask{sm, sp, te});
+            }
+            if (!active_sms.empty()) {
+                const uint32_t sm_w = std::min(rt_w, config_.max_rt_dim);
+                const uint32_t sm_h = std::min(rt_h, config_.max_rt_dim);
+                if (sprite_mask_rt_ == kNullTextureHandle || sprite_mask_rt_w_ != sm_w ||
+                    sprite_mask_rt_h_ != sm_h) {
+                    if (sprite_mask_rt_ != kNullTextureHandle) {
+                        backend.destroy_texture(sprite_mask_rt_);
+                        sprite_mask_rt_ = kNullTextureHandle;
+                    }
+                    if (auto rtr = backend.create_render_target(sm_w, sm_h, true); rtr) {
+                        sprite_mask_rt_ = rtr.value();
+                        sprite_mask_rt_w_ = sm_w;
+                        sprite_mask_rt_h_ = sm_h;
+                    }
+                }
+                if (sprite_mask_rt_ != kNullTextureHandle &&
+                    backend.begin_render_target(sprite_mask_rt_, true,
+                                                Color{0.0f, 0.0f, 0.0f, 0.0f})) {
+                    const double mvw = static_cast<double>(sm_w);
+                    const double mvh = static_cast<double>(sm_h);
+                    const double ppu = mvh / (2.0 * static_cast<double>(mask_cam.ortho_size));
+                    static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u, 0u, 2u, 3u};
+                    for (const auto& asm_item : active_sms) {
+                        const auto* sp = asm_item.sp;
+                        const float sp_ppu = (sp && sp->sprite_pixels_to_units > 0.0f)
+                                                 ? sp->sprite_pixels_to_units
+                                                 : 100.0f;
+                        const float uw = (sp && sp->sprite_rect.width > 0.0f)
+                                             ? (sp->sprite_rect.width / sp_ppu)
+                                             : 1.0f;
+                        const float uh = (sp && sp->sprite_rect.height > 0.0f)
+                                             ? (sp->sprite_rect.height / sp_ppu)
+                                             : 1.0f;
+                        const Vec2 piv = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+                        const double lx0 = -static_cast<double>(uw * piv.x);
+                        const double lx1 = static_cast<double>(uw * (1.0f - piv.x));
+                        const double ly0 = -static_cast<double>(uh * piv.y);
+                        const double ly1 = static_cast<double>(uh * (1.0f - piv.y));
+                        const Rect uv = (asm_item.te && sp)
+                                            ? sprite_rect_to_top_down_uv(sp->sprite_rect,
+                                                                         asm_item.te->width,
+                                                                         asm_item.te->height)
+                                            : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+                        const float u0 = uv.x;
+                        const float u1 = uv.x + uv.width;
+                        const float v0 = uv.y;
+                        const float v1 = uv.y + uv.height;
+                        const Mat4d mw = compute_world_mat4d(asm_item.sm->owner_go);
+                        const double corners[4][2]{
+                            {lx0, ly1}, {lx1, ly1}, {lx1, ly0}, {lx0, ly0}};
+                        const float uvs[4][2]{{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+                        std::array<Vertex2D, 4> qv{};
+                        for (size_t ci = 0; ci < 4u; ++ci) {
+                            double wx = 0.0, wy = 0.0, wz = 0.0;
+                            mw.transform_point(corners[ci][0], corners[ci][1], 0.0, wx, wy, wz);
+                            const float sx =
+                                static_cast<float>(mvw * 0.5 + (wx - mask_cam.cx) * ppu);
+                            const float sy =
+                                static_cast<float>(mvh * 0.5 - (wy - mask_cam.cy) * ppu);
+                            qv[ci] = Vertex2D{sx, sy, uvs[ci][0], uvs[ci][1],
+                                              Color{1.0f, 1.0f, 1.0f, 1.0f}};
+                        }
+                        Draw2DOptions mopts{};
+                        backend.draw_indexed_triangles_ex(
+                            asm_item.te ? asm_item.te->handle : kNullTextureHandle, qv, kQuadIdx,
+                            mopts);
+                    }
+                    backend.end_render_target();
+                    for (auto& wm : world_meshes) {
+                        if (wm.mask_rt == kNullTextureHandle &&
+                            (wm.stencil_comp == 3 || wm.stencil_comp == 6)) {
+                            wm.mask_rt = sprite_mask_rt_;
+                            wm.invert_mask = (wm.stencil_comp == 6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     auto draw_world_mesh_to = [&](const WorldMeshItem& wm, float target_w, float target_h) {
         if (!wm.positions || !wm.indices || wm.positions->empty() || wm.indices->size() < 3u) return;
         const auto* te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
@@ -1142,7 +1579,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         opts.blend = wm.blend;
         opts.multiply_color = wm.multiply_color;
         opts.screen_color = wm.screen_color;
-        opts.premultiplied_texture = false;
+        opts.premultiplied_texture = (wm.tex && wm.tex->class_id == 84);
         opts.mask_texture = wm.mask_rt;
         opts.invert_mask = wm.invert_mask;
         backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, *wm.indices, opts);
@@ -1162,13 +1599,20 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 std::clamp<int32_t>(rt->rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
             auto& slot = cam_rt_gpu_[rt];
             if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
-                if (slot.handle != kNullTextureHandle) backend.destroy_texture(slot.handle);
+                if (slot.handle != kNullTextureHandle) {
+                    backend.destroy_texture(slot.handle);
+                    cam_rt_bytes_ = (cam_rt_bytes_ >= slot.gpu_bytes)
+                                        ? (cam_rt_bytes_ - slot.gpu_bytes)
+                                        : 0u;
+                }
                 auto rtr = backend.create_render_target(rw, rh, false);
                 if (!rtr) {
                     slot = CamRtEntry{};
                     continue;
                 }
-                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx};
+                const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
+                cam_rt_bytes_ += rt_bytes;
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
             }
             slot.last_frame = frame_idx;
             // Pre-ensure textures before beginning the offscreen render pass.
@@ -1245,25 +1689,84 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 std::clamp<int32_t>(rt->rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
             const uint32_t rh = static_cast<uint32_t>(
                 std::clamp<int32_t>(rt->rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            struct RtCamSprite {
+                const NativeAssetObject* sr = nullptr;
+                const GpuTextureEntry* te = nullptr;
+                float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+                float sx = 1.0f, sy = 1.0f, rot = 0.0f;
+            };
+            std::vector<RtCamSprite> rt_sprites;
+            for (const auto& up : bridge_.objects()) {
+                const auto* sr = up.get();
+                if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
+                    !is_hierarchy_active(sr->owner_go) || sr->sr_color.a <= 0.01f) {
+                    continue;
+                }
+                const bool has_valid_sprite = (sr->sr_sprite && sr->sr_sprite->class_id == 213);
+                const bool allow_solid =
+                    sr->sr_builtin_white_sprite ||
+                    (sr->sr_has_size && sr->sr_size.x > 0.0f && sr->sr_size.y > 0.0f);
+                if (!has_valid_sprite && !allow_solid) continue;
+                const uint32_t lb = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
+                if ((static_cast<uint32_t>(ci.culling_mask) & lb) == 0u) continue;
+                const GpuTextureEntry* te = nullptr;
+                if (has_valid_sprite) {
+                    const auto* sp = sr->sr_sprite;
+                    te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+                    if (!te) {
+                        te = ensure_gpu_texture(backend, sp->sprite_tex_file_key,
+                                                sp->sprite_tex_path_id, -1, frame_idx);
+                    }
+                }
+                if (!te && !allow_solid) continue;
+                RtCamSprite item{};
+                item.sr = sr;
+                item.te = te;
+                compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
+                                     item.rot);
+                rt_sprites.push_back(item);
+            }
+            bool has_rt_mesh = false;
+            for (const auto& wm : world_meshes) {
+                if (wm.cam.cam == ci.cam) {
+                    has_rt_mesh = true;
+                    (void)ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
+                }
+            }
+            if (!has_rt_mesh && rt_sprites.empty() && !rt->runtime_rgba.empty()) {
+                continue;
+            }
+            std::stable_sort(rt_sprites.begin(), rt_sprites.end(),
+                             [](const RtCamSprite& a, const RtCamSprite& b) {
+                                 if (a.sr->sorting_layer_id != b.sr->sorting_layer_id) {
+                                     return a.sr->sorting_layer_id < b.sr->sorting_layer_id;
+                                 }
+                                 if (a.sr->sorting_order != b.sr->sorting_order) {
+                                     return a.sr->sorting_order < b.sr->sorting_order;
+                                 }
+                                 return a.wz > b.wz;
+                             });
             auto& slot = cam_rt_gpu_[rt];
             if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
-                if (slot.handle != kNullTextureHandle) backend.destroy_texture(slot.handle);
+                if (slot.handle != kNullTextureHandle) {
+                    backend.destroy_texture(slot.handle);
+                    cam_rt_bytes_ = (cam_rt_bytes_ >= slot.gpu_bytes)
+                                        ? (cam_rt_bytes_ - slot.gpu_bytes)
+                                        : 0u;
+                }
                 auto rtr = backend.create_render_target(rw, rh, false);
                 if (!rtr) {
                     slot = CamRtEntry{};
                     continue;
                 }
-                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx};
+                const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
+                cam_rt_bytes_ += rt_bytes;
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
             }
             slot.last_frame = frame_idx;
             const bool first_pass = cleared_rts.insert(rt).second;
             const bool do_clear =
                 first_pass && (ci.cam->cam_clear_flags == 1 || ci.cam->cam_clear_flags == 2);
-            for (const auto& wm : world_meshes) {
-                if (wm.cam.cam == ci.cam) {
-                    (void)ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
-                }
-            }
             if (!backend.begin_render_target(slot.handle, do_clear, ci.cam->cam_bg_color)) {
                 continue;
             }
@@ -1272,18 +1775,53 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     draw_world_mesh_to(wm, static_cast<float>(rw), static_cast<float>(rh));
                 }
             }
-            backend.end_render_target();
-        }
-        for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end();) {
-            if (frame_idx > it->second.last_frame + 600) {
-                if (it->second.handle != kNullTextureHandle) {
-                    backend.destroy_texture(it->second.handle);
+            if (!rt_sprites.empty()) {
+                const float rvw = static_cast<float>(rw);
+                const float rvh = static_cast<float>(rh);
+                const float rppu = rvh / (2.0f * ci.ortho_size);
+                for (const auto& ws : rt_sprites) {
+                    const auto* sp = (ws.sr->sr_sprite && ws.sr->sr_sprite->class_id == 213)
+                                         ? ws.sr->sr_sprite
+                                         : nullptr;
+                    const float ppu = (sp && sp->sprite_pixels_to_units > 0.0f)
+                                          ? sp->sprite_pixels_to_units
+                                          : 100.0f;
+                    const float unit_w =
+                        (ws.sr->sr_has_size && ws.sr->sr_size.x > 0.0f)
+                            ? ws.sr->sr_size.x
+                            : (sp && sp->sprite_rect.width > 0.0f ? sp->sprite_rect.width / ppu
+                                                                  : 1.0f);
+                    const float unit_h =
+                        (ws.sr->sr_has_size && ws.sr->sr_size.y > 0.0f)
+                            ? ws.sr->sr_size.y
+                            : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu
+                                                                   : 1.0f);
+                    const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+                    const float sw_px = unit_w * std::fabs(ws.sx) * rppu;
+                    const float sh_px = unit_h * std::fabs(ws.sy) * rppu;
+                    const float cx = rvw * 0.5f + (ws.wx - ci.cx) * rppu;
+                    const float cy = rvh * 0.5f - (ws.wy - ci.cy) * rppu;
+                    const float qx = cx - sw_px * pivot.x;
+                    const float qy = cy - sh_px * (1.0f - pivot.y);
+                    Rect uv = (ws.te && sp)
+                                  ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width,
+                                                               ws.te->height)
+                                  : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+                    if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
+                        uv.x += uv.width;
+                        uv.width = -uv.width;
+                    }
+                    if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
+                        uv.y += uv.height;
+                        uv.height = -uv.height;
+                    }
+                    backend.draw_quad(QuadDrawCmd{ws.te ? ws.te->handle : kNullTextureHandle,
+                                                  Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color,
+                                                  ws.rot});
+                    ++stats.sprite_draws;
                 }
-                cam_rt_views_.erase(it->first);
-                it = cam_rt_gpu_.erase(it);
-            } else {
-                ++it;
             }
+            backend.end_render_target();
         }
         for (auto& wm : world_meshes) {
             if (!wm.cam.cam || !wm.cam.cam->cam_target_texture) {
@@ -1387,45 +1925,73 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             }
         }
     } else if (!active_bg_key_.empty()) {
+        const GpuTextureEntry* bg_e = nullptr;
         if (auto it = gpu_textures_.find(active_bg_key_); it != gpu_textures_.end()) {
-            draw_bg_tex(it->second, Color{1.0f, 1.0f, 1.0f, 1.0f});
+            it->second.last_frame = frame_idx;
+            bg_e = &it->second;
+        } else if (active_bg_tex_ptr_) {
+            bg_e = ensure_gpu_texture_obj(backend, active_bg_tex_ptr_, -1, frame_idx);
+        } else if (!active_bg_file_key_.empty() && active_bg_path_id_ != 0) {
+            bg_e = ensure_gpu_texture(backend, active_bg_file_key_, active_bg_path_id_, -1,
+                                      frame_idx);
+        }
+        if (bg_e) {
+            draw_bg_tex(*bg_e, Color{1.0f, 1.0f, 1.0f, 1.0f});
         }
     }
 
-    // 6. World-space 2D SpriteRenderer pass (class_id == 212).
+    // 6. Collect & sort world-space 2D SpriteRenderers (class_id == 212) to interleave in true
+    // depth order with world_meshes and root Canvases (Pass 7) and support SpriteDrawMode.Sliced.
+    struct WorldSpriteItem {
+        const NativeAssetObject* sr = nullptr;
+        float cam_depth = 0.0f;
+        float cam_x = 0.0f;
+        float cam_y = 0.0f;
+        float ortho_size = 5.0f;
+        float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+        float sx = 1.0f, sy = 1.0f, rot = 0.0f;
+    };
+    std::vector<WorldSpriteItem> world_sprites;
     {
         float cam_x = 0.0f, cam_y = 0.0f, ortho_size = 5.0f;
+        uint32_t main_mask = 0xFFFFFFFFu;
         bool found_cam = false;
         float best_depth = -1e9f;
         for (const auto& up : bridge_.objects()) {
             const auto* c = up.get();
-            if (!c || c->class_id != 20 || !c->enabled || !c->owner_go ||
+            if (!c || c->class_id != 20 || !c->enabled || c->cam_target_texture || !c->owner_go ||
                 !c->owner_go->active_self || c->owner_go->is_prefab_template) {
                 continue;
             }
             if (!found_cam || c->cam_depth > best_depth) {
                 found_cam = true;
                 best_depth = c->cam_depth;
+                main_mask = static_cast<uint32_t>(c->cam_culling_mask);
                 if (c->cam_ortho && c->cam_ortho_size > 0.01f) ortho_size = c->cam_ortho_size;
                 float dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
                 compute_world_trs_2d(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
             }
         }
-        struct WorldSpriteItem {
-            const NativeAssetObject* sr = nullptr;
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f;
-            float sx = 1.0f, sy = 1.0f, rot = 0.0f;
-        };
-        std::vector<WorldSpriteItem> world_sprites;
+        const float sprite_cam_depth = found_cam ? best_depth : 0.0f;
         for (const auto& up : bridge_.objects()) {
             const auto* sr = up.get();
             if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
-                !sr->owner_go->active_self || sr->owner_go->is_prefab_template || !sr->sr_sprite ||
-                sr->sr_sprite->class_id != 213 || sr->sr_color.a <= 0.01f) {
+                !is_hierarchy_active(sr->owner_go) || sr->sr_color.a <= 0.01f) {
                 continue;
             }
+            const bool has_valid_sprite = (sr->sr_sprite && sr->sr_sprite->class_id == 213);
+            const bool allow_solid =
+                sr->sr_builtin_white_sprite ||
+                (sr->sr_has_size && sr->sr_size.x > 0.0f && sr->sr_size.y > 0.0f);
+            if (!has_valid_sprite && !allow_solid) continue;
+            const uint32_t lb = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
+            if ((main_mask & lb) == 0u) continue;
             WorldSpriteItem item{};
             item.sr = sr;
+            item.cam_depth = sprite_cam_depth;
+            item.cam_x = cam_x;
+            item.cam_y = cam_y;
+            item.ortho_size = ortho_size;
             compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
                                  item.rot);
             world_sprites.push_back(item);
@@ -1433,6 +1999,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         if (!world_sprites.empty()) {
             std::stable_sort(world_sprites.begin(), world_sprites.end(),
                              [](const WorldSpriteItem& a, const WorldSpriteItem& b) {
+                                 if (std::fabs(a.cam_depth - b.cam_depth) > 1e-4f) {
+                                     return a.cam_depth < b.cam_depth;
+                                 }
                                  if (a.sr->sorting_layer_id != b.sr->sorting_layer_id) {
                                      return a.sr->sorting_layer_id < b.sr->sorting_layer_id;
                                  }
@@ -1441,40 +2010,70 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                  }
                                  return a.wz > b.wz;
                              });
-            const float px_per_unit = vh / (2.0f * ortho_size);
-            for (const auto& ws : world_sprites) {
-                const auto* sp = ws.sr->sr_sprite;
-                const auto* te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
-                if (!te) {
-                    te = ensure_gpu_texture(backend, sp->sprite_tex_file_key,
-                                            sp->sprite_tex_path_id, -1, frame_idx);
-                }
-                if (!te) continue;
-                const float ppu =
-                    sp->sprite_pixels_to_units > 0.0f ? sp->sprite_pixels_to_units : 100.0f;
-                const float sw_px =
-                    (sp->sprite_rect.width / ppu) * std::fabs(ws.sx) * px_per_unit;
-                const float sh_px =
-                    (sp->sprite_rect.height / ppu) * std::fabs(ws.sy) * px_per_unit;
-                const float cx = vw * 0.5f + (ws.wx - cam_x) * px_per_unit;
-                const float cy = vh * 0.5f - (ws.wy - cam_y) * px_per_unit;
-                const float qx = cx - sw_px * sp->sprite_pivot.x;
-                const float qy = cy - sh_px * (1.0f - sp->sprite_pivot.y);
-                Rect uv = sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height);
-                if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
-                    uv.x += uv.width;
-                    uv.width = -uv.width;
-                }
-                if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
-                    uv.y += uv.height;
-                    uv.height = -uv.height;
-                }
-                backend.draw_quad(QuadDrawCmd{te->handle, Rect{qx, qy, sw_px, sh_px}, uv,
-                                              ws.sr->sr_color, ws.rot});
-                ++stats.sprite_draws;
-            }
         }
     }
+    auto draw_world_sprite = [&](const WorldSpriteItem& ws) {
+        const auto* sp =
+            (ws.sr->sr_sprite && ws.sr->sr_sprite->class_id == 213) ? ws.sr->sr_sprite : nullptr;
+        const GpuTextureEntry* te = nullptr;
+        if (sp) {
+            te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+            if (!te) {
+                te = ensure_gpu_texture(backend, sp->sprite_tex_file_key, sp->sprite_tex_path_id,
+                                        -1, frame_idx);
+            }
+        }
+        const bool allow_solid =
+            ws.sr->sr_builtin_white_sprite ||
+            (ws.sr->sr_has_size && ws.sr->sr_size.x > 0.0f && ws.sr->sr_size.y > 0.0f);
+        if (!te && !allow_solid) return;
+        const float px_per_unit = vh / (2.0f * ws.ortho_size);
+        const float ppu = (sp && sp->sprite_pixels_to_units > 0.0f) ? sp->sprite_pixels_to_units
+                                                                    : 100.0f;
+        const float unit_w =
+            (ws.sr->sr_has_size && ws.sr->sr_size.x > 0.0f)
+                ? ws.sr->sr_size.x
+                : (sp && sp->sprite_rect.width > 0.0f ? sp->sprite_rect.width / ppu : 1.0f);
+        const float unit_h =
+            (ws.sr->sr_has_size && ws.sr->sr_size.y > 0.0f)
+                ? ws.sr->sr_size.y
+                : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu : 1.0f);
+        const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+        const float sw_px = unit_w * std::fabs(ws.sx) * px_per_unit;
+        const float sh_px = unit_h * std::fabs(ws.sy) * px_per_unit;
+        const float cx = vw * 0.5f + (ws.wx - ws.cam_x) * px_per_unit;
+        const float cy = vh * 0.5f - (ws.wy - ws.cam_y) * px_per_unit;
+        const float qx = cx - sw_px * pivot.x;
+        const float qy = cy - sh_px * (1.0f - pivot.y);
+        const bool has_border =
+            sp && (sp->sprite_border.x > 0.0f || sp->sprite_border.y > 0.0f ||
+                   sp->sprite_border.z > 0.0f || sp->sprite_border.w > 0.0f);
+        if (te && sp && ws.sr->sr_draw_mode == 1 && has_border) {
+            std::vector<UiQuadItem> sliced_quads;
+            sliced_quads.reserve(9u);
+            const float slice_scale = (ppu > 1e-3f) ? (px_per_unit / ppu) : 1.0f;
+            append_nine_slice_quads(sliced_quads, te->handle, Rect{qx, qy, sw_px, sh_px},
+                                    sp->sprite_rect, sp->sprite_border, te->width, te->height,
+                                    slice_scale, ws.sr->sr_color, 1.0f, ws.rot);
+            submit_ui_quads(backend, sliced_quads);
+            ++stats.sprite_draws;
+            return;
+        }
+        Rect uv = (te && sp)
+                      ? sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height)
+                      : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
+            uv.x += uv.width;
+            uv.width = -uv.width;
+        }
+        if (ws.sr->sr_flip_y || ws.sy < 0.0f) {
+            uv.y += uv.height;
+            uv.height = -uv.height;
+        }
+        backend.draw_quad(QuadDrawCmd{te ? te->handle : kNullTextureHandle,
+                                      Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+        ++stats.sprite_draws;
+    };
 
     // 7. Collect & sort active root Canvases and interleave with screen world meshes.
     std::vector<RootCanvasItem> root_canvases = collect_sorted_root_canvases(bridge_.objects());
@@ -1508,6 +2107,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             ui_quads.clear();
         }
     };
+    auto is_graphic_maskable = [&](const NativeAssetObject& comp) -> bool {
+        if (!host || !host->vtable || !host->vtable->resolve_handle ||
+            !host->vtable->get_field_bytes || comp.gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+            return true;
+        }
+        proscenia_vm_object_t gobj = PROSCENIA_VM_HANDLE_NULL;
+        uint8_t maskable = 1u;
+        size_t msz = 0u;
+        if (host->vtable->resolve_handle(host, comp.gc_handle, &gobj) == PROSCENIA_SCRIPT_OK &&
+            gobj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_field_bytes(host, gobj, "m_Maskable", &maskable, sizeof(maskable),
+                                          &msz) == PROSCENIA_SCRIPT_OK &&
+            msz == sizeof(maskable)) {
+            return maskable != 0u;
+        }
+        return true;
+    };
 
     std::unordered_map<const NativeAssetObject*, Vec2> pref_memo;
     auto measure_preferred = [&](auto&& fn, const NativeAssetObject* go, const Rect& fallback_rect,
@@ -1525,11 +2141,13 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         const LayoutGroupSpec* lg = nullptr;
         const NativeAssetObject* txt_comp = nullptr;
         const NativeAssetObject* img_comp = nullptr;
+        bool has_custom_le = false;
         for (const auto* c : go->components) {
             if (!c || !c->enabled) continue;
             if (c->layout_group.kind != LayoutGroupKind::None) lg = &c->layout_group;
             if (c->ui_has_text && !txt_comp) txt_comp = c;
             if (c->ui_has_graphic && !c->ui_is_raw_image && !img_comp) img_comp = c;
+            if (c->is_custom_layout_element) has_custom_le = true;
         }
         const bool stretched_x = std::fabs(tr->anchor_max.x - tr->anchor_min.x) > 1e-4f;
         const bool stretched_y = std::fabs(tr->anchor_max.y - tr->anchor_min.y) > 1e-4f;
@@ -1603,14 +2221,42 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         } else if (txt_comp) {
             const std::string live = bridge_.read_live_ui_text(host, *txt_comp);
             const float live_fs = bridge_.read_live_ui_font_size(host, *txt_comp);
-            const float max_tw =
-                (!stretched_x && tr->size_delta.x > 16.0f)
-                    ? (tr->size_delta.x * ui_scale)
-                    : (fallback_rect.width > 32.0f ? fallback_rect.width : 0.0f);
+            float margin_h = 0.0f;
+            float margin_v = 0.0f;
+            if (is_tmp_text_component(*txt_comp) && host && host->vtable &&
+                host->vtable->resolve_handle && host->vtable->get_field_bytes &&
+                txt_comp->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t tobj = PROSCENIA_VM_HANDLE_NULL;
+                Vec4 margin{0.0f, 0.0f, 0.0f, 0.0f};
+                size_t msz = 0;
+                if (host->vtable->resolve_handle(host, txt_comp->gc_handle, &tobj) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    tobj != PROSCENIA_VM_HANDLE_NULL &&
+                    host->vtable->get_field_bytes(host, tobj, "m_margin", &margin, sizeof(margin),
+                                                  &msz) == PROSCENIA_SCRIPT_OK &&
+                    msz == sizeof(margin)) {
+                    margin_h = std::max(0.0f, (margin.x + margin.z) * ui_scale);
+                    margin_v = std::max(0.0f, (margin.y + margin.w) * ui_scale);
+                }
+            }
+            const float outer_tw =
+                (fallback_rect.width > 32.0f)
+                    ? fallback_rect.width
+                    : ((!stretched_x && tr->size_delta.x > 16.0f) ? (tr->size_delta.x * ui_scale)
+                                                                  : 0.0f);
+            const float max_tw = (outer_tw > margin_h + 16.0f) ? (outer_tw - margin_h) : 0.0f;
             const Vec2 tsz = measure_text(live, live_fs * ui_scale, max_tw,
                                           bridge_.read_live_ui_font(host, *txt_comp));
-            pw = (!stretched_x && tr->size_delta.x > 1.0f) ? std::max(nat.width, tsz.x) : tsz.x;
-            ph = (!stretched_y && tr->size_delta.y > 1.0f) ? std::max(nat.height, tsz.y) : tsz.y;
+            const float pref_w = tsz.x + margin_h;
+            const float pref_h = tsz.y + margin_v;
+            pw = (!stretched_x && tr->size_delta.x > 1.0f) ? std::max(nat.width, pref_w) : pref_w;
+            ph = (!stretched_y && tr->size_delta.y > 1.0f) ? std::max(nat.height, pref_h) : pref_h;
+        } else if (has_custom_le) {
+            // Custom ILayoutElement (e.g. LayoutElement subclass or dynamic layout provider):
+            // managed CanvasUpdateRegistry / ContentSizeFitter already baked its preferred size
+            // into RectTransform, so trust `nat` instead of falling back to an Image sprite size.
+            pw = nat.width;
+            ph = nat.height;
         } else if (allow_image_pref && img_comp) {
             const auto* sp = bridge_.read_live_ui_sprite(host, *img_comp);
             const Vec2 isz = compute_image_preferred_size(sp, canvas_ref_ppu, ui_scale);
@@ -1678,7 +2324,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             ? *override_rect
                             : compute_rect_transform_scaled(tr, parent_rect, parent_sx, parent_sy);
                     deferred_overlays.push_back(DeferredOverlayCanvas{
-                        go, ov_rect, comp->canvas_sorting_order, parent_alpha,
+                        go, parent_rect, ov_rect, comp->canvas_sorting_order, parent_alpha,
                         parent_interactable, parent_blocks, accum_rot, parent_sx, parent_sy});
                     return;
                 }
@@ -1691,6 +2337,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         bool has_mask = false;
         bool show_mask_graphic = true;
         bool has_rect_mask_2d = false;
+        const NativeAssetObject* rect_mask_2d_comp = nullptr;
         bool go_has_button = false;
         bool go_has_canvas = false;
         bool go_has_disabled_canvas = false;
@@ -1727,7 +2374,10 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 has_mask = true;
                 show_mask_graphic = show_mask_graphic && comp->ui_show_mask_graphic;
             }
-            if (comp->ui_has_rect_mask_2d) has_rect_mask_2d = true;
+            if (comp->ui_has_rect_mask_2d) {
+                has_rect_mask_2d = true;
+                rect_mask_2d_comp = comp;
+            }
             if (comp->content_fit_h != 0) fit_h = comp->content_fit_h;
             if (comp->content_fit_v != 0) fit_v = comp->content_fit_v;
             if (comp->layout_group.kind != LayoutGroupKind::None) {
@@ -1862,7 +2512,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             " cw=" + (c->layout_group.control_width ? "1" : "0") +
                             " ch=" + (c->layout_group.control_height ? "1" : "0") +
                             " ew=" + (c->layout_group.force_expand_width ? "1" : "0") +
-                            " eh=" + (c->layout_group.force_expand_height ? "1" : "0") + "]";
+                            " eh=" + (c->layout_group.force_expand_height ? "1" : "0") +
+                            " pad=(" + std::to_string(static_cast<int>(c->layout_group.padding_left)) +
+                            "," + std::to_string(static_cast<int>(c->layout_group.padding_right)) +
+                            "," + std::to_string(static_cast<int>(c->layout_group.padding_top)) +
+                            "," + std::to_string(static_cast<int>(c->layout_group.padding_bottom)) +
+                            ")]";
                 }
                 if (c->content_fit_h != 0 || c->content_fit_v != 0) {
                     info += " [CSF_C en=" + std::string(c->enabled ? "1" : "0") + " " +
@@ -1885,6 +2540,13 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     const auto dcol = bridge_.read_live_ui_color(host, *c, true, dt);
                     int32_t dmv = -1;
                     float drp = -1.0f;
+                    Vec4 dmargin{0.0f, 0.0f, 0.0f, 0.0f};
+                    float dpw = -1.0f, dph = -1.0f;
+                    uint8_t dauto = 0;
+                    float dfmin = 0.0f, dfmax = 0.0f;
+                    uint8_t dww = 1;
+                    int32_t dtwm = -1, dovf = -1;
+                    uint8_t dmaskable = 1;
                     if (host && host->vtable && c->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
                         host->vtable->resolve_handle) {
                         proscenia_vm_object_t to = PROSCENIA_VM_HANDLE_NULL;
@@ -1895,6 +2557,26 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 size_t got = 0;
                                 (void)host->vtable->get_field_bytes(
                                     host, to, "m_maxVisibleCharacters", &dmv, sizeof(dmv), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_margin", &dmargin, sizeof(dmargin), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_preferredWidth", &dpw, sizeof(dpw), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_preferredHeight", &dph, sizeof(dph), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_enableAutoSizing", &dauto, sizeof(dauto), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_fontSizeMin", &dfmin, sizeof(dfmin), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_fontSizeMax", &dfmax, sizeof(dfmax), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_enableWordWrapping", &dww, sizeof(dww), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_TextWrappingMode", &dtwm, sizeof(dtwm), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_overflowMode", &dovf, sizeof(dovf), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, to, "m_Maskable", &dmaskable, sizeof(dmaskable), &got);
                             }
                             proscenia_vm_class_t tcls = PROSCENIA_VM_HANDLE_NULL;
                             proscenia_vm_method_t m_rp = PROSCENIA_VM_HANDLE_NULL;
@@ -1919,6 +2601,17 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     info += " [Txt=\"" + bridge_.read_live_ui_text(host, *c) +
                             "\" tmp=" + (dt ? "1" : "0") + " mv=" + std::to_string(dmv) +
                             " rp=" + std::to_string(drp) + " fs=" + std::to_string(dfs) +
+                            " auto=" + std::to_string(dauto) +
+                            "(" + std::to_string(static_cast<int>(dfmin)) + "-" +
+                            std::to_string(static_cast<int>(dfmax)) + ")" +
+                            " ww=" + std::to_string(dww) + " twm=" + std::to_string(dtwm) +
+                            " ovf=" + std::to_string(dovf) + " msk=" + std::to_string(dmaskable) +
+                            " m=(" + std::to_string(static_cast<int>(dmargin.x)) + "," +
+                            std::to_string(static_cast<int>(dmargin.y)) + "," +
+                            std::to_string(static_cast<int>(dmargin.z)) + "," +
+                            std::to_string(static_cast<int>(dmargin.w)) + ")" +
+                            " pw=" + std::to_string(static_cast<int>(dpw)) +
+                            " ph=" + std::to_string(static_cast<int>(dph)) +
                             " f=\"" + (df ? df->name_utf8 : "") + "\" c=(" +
                             std::to_string(dcol.r) + "," + std::to_string(dcol.g) + "," +
                             std::to_string(dcol.b) + "," + std::to_string(dcol.a) + ")]";
@@ -1934,7 +2627,28 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
 
         const bool push_scissor = (has_mask || has_rect_mask_2d) && !dump_tree;
         if (push_scissor) {
-            const Rect clipped = intersect_rect(current_scissor(), rect);
+            Rect mask_rect = rect;
+            if (has_rect_mask_2d && rect_mask_2d_comp && host && host->vtable &&
+                host->vtable->resolve_handle && host->vtable->get_field_bytes &&
+                rect_mask_2d_comp->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_vm_object_t mobj = PROSCENIA_VM_HANDLE_NULL;
+                Vec4 pad{0.0f, 0.0f, 0.0f, 0.0f}; // Unity RectMask2D.padding: (left, bottom, right, top)
+                size_t psz = 0;
+                if (host->vtable->resolve_handle(host, rect_mask_2d_comp->gc_handle, &mobj) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    mobj != PROSCENIA_VM_HANDLE_NULL &&
+                    host->vtable->get_field_bytes(host, mobj, "m_Padding", &pad, sizeof(pad),
+                                                  &psz) == PROSCENIA_SCRIPT_OK &&
+                    psz == sizeof(pad)) {
+                    mask_rect.x += pad.x * eff_sx;
+                    mask_rect.y += pad.w * eff_sy;
+                    mask_rect.width =
+                        std::max(0.0f, mask_rect.width - (pad.x + pad.z) * eff_sx);
+                    mask_rect.height =
+                        std::max(0.0f, mask_rect.height - (pad.y + pad.w) * eff_sy);
+                }
+            }
+            const Rect clipped = intersect_rect(current_scissor(), mask_rect);
             if (clipped.width < 1.0f || clipped.height < 1.0f) return;
             flush_ui_quads();
             scissor_stack.push_back(clipped);
@@ -1955,8 +2669,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     if (has_mask && !show_mask_graphic) continue;
                     const Color hit_col = bridge_.read_live_ui_color(host, *comp, false, false);
                     if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
-                        out_ui_hits.push_back(
-                            UiHitEntry{nullptr, false, false, 0, hit_rect, hit_rect, go->name_utf8});
+                        out_ui_hits.push_back(UiHitEntry{nullptr, false, false, false, 0, hit_rect,
+                                                         hit_rect, go->name_utf8});
                         break;
                     }
                 }
@@ -2002,15 +2716,19 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     if (s_hit.width > 1.0f && s_hit.height > 1.0f) {
                         const int32_t sdir = bridge_.get_slider_direction(host, *comp);
                         out_ui_hits.push_back(
-                            UiHitEntry{comp, false, true, sdir, s_hit, track, go->name_utf8});
+                            UiHitEntry{comp, false, true, false, sdir, s_hit, track, go->name_utf8});
                         ++stats.ui_buttons;
                     }
                 } else if ((comp->is_button || comp->is_toggle || comp->is_dropdown) &&
                            eff_interact && eff_blocks && hit_rect.width > 1.0f &&
                            hit_rect.height > 1.0f) {
                     out_ui_hits.push_back(
-                        UiHitEntry{comp, false, false, 0, hit_rect, hit_rect, go->name_utf8});
+                        UiHitEntry{comp, false, false, false, 0, hit_rect, hit_rect, go->name_utf8});
                     ++stats.ui_buttons;
+                } else if (comp->is_scroll_rect && eff_interact && eff_blocks &&
+                           hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                    out_ui_hits.push_back(
+                        UiHitEntry{comp, false, false, true, 0, hit_rect, hit_rect, go->name_utf8});
                 } else if (comp->is_pointer_handler && eff_interact && eff_blocks &&
                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
                     if (go_has_canvas && !has_raycast_graphic_for_handler(go, 0) && tr) {
@@ -2031,7 +2749,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 static_cast<std::ptrdiff_t>(
                                     std::min(canvas_hits_start, out_ui_hits.size()));
                             out_ui_hits.insert(
-                                ins, UiHitEntry{comp, true, false, 0, hit_rect, hit_rect,
+                                ins, UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect,
                                                 go->name_utf8});
                         }
                     } else {
@@ -2125,7 +2843,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                     if (draw_rect.width > 0.5f && draw_rect.height > 0.5f) {
                         const SpriteTrimPadding* trim_pad =
                             (th != kNullTextureHandle && !comp->ui_is_raw_image && sp)
-                                ? lookup_sprite_trim_padding(assets_, sp)
+                                ? lookup_sprite_trim_padding(sp)
                                 : nullptr;
                         if (th != kNullTextureHandle && comp->ui_preserve_aspect && sp &&
                             sp->sprite_rect.width > 0.5f && sp->sprite_rect.height > 0.5f) {
@@ -2182,6 +2900,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                         draw_col.r, draw_col.g, draw_col.b,
                                         eff_alpha * draw_col.a, cr_alpha, cr_color.a);
                         }
+                        const bool unmasked_graphic =
+                            !scissor_stack.empty() && !is_graphic_maskable(*comp);
+                        if (unmasked_graphic) {
+                            flush_ui_quads();
+                            backend.set_scissor_rect(nullptr);
+                        }
                         if (th != kNullTextureHandle && !comp->ui_is_raw_image &&
                             comp->ui_image_type == 1 && sp) {
                             const size_t before = ui_quads.size();
@@ -2190,14 +2914,75 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                                     draw_col, eff_alpha, eff_rot);
                             if (ui_quads.size() > before + 1u) ++stats.ui_nine_slices;
                         } else {
-                            if (!comp->ui_is_raw_image && comp->ui_image_type == 3 &&
-                                comp->ui_fill_amount < 0.999f) {
-                                const float f = std::clamp(comp->ui_fill_amount, 0.0f, 1.0f);
-                                draw_rect.width *= f;
-                                uv.width *= f;
+                            bool skip_fill = false;
+                            if (!comp->ui_is_raw_image && comp->ui_image_type == 3) {
+                                float fill_amt = comp->ui_fill_amount;
+                                int32_t fill_method = comp->ui_fill_method;
+                                int32_t fill_origin = comp->ui_fill_origin;
+                                if (host && host->vtable && host->vtable->resolve_handle &&
+                                    host->vtable->get_field_bytes &&
+                                    comp->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                                    proscenia_vm_object_t io = PROSCENIA_VM_HANDLE_NULL;
+                                    if (host->vtable->resolve_handle(host, comp->gc_handle, &io) ==
+                                            PROSCENIA_SCRIPT_OK &&
+                                        io != PROSCENIA_VM_HANDLE_NULL) {
+                                        size_t got = 0u;
+                                        float live_fa = fill_amt;
+                                        if (host->vtable->get_field_bytes(
+                                                host, io, "m_FillAmount", &live_fa, sizeof(live_fa),
+                                                &got) == PROSCENIA_SCRIPT_OK &&
+                                            got == sizeof(live_fa) && std::isfinite(live_fa)) {
+                                            fill_amt = live_fa;
+                                        }
+                                        int32_t live_fm = fill_method;
+                                        if (host->vtable->get_field_bytes(
+                                                host, io, "m_FillMethod", &live_fm, sizeof(live_fm),
+                                                &got) == PROSCENIA_SCRIPT_OK &&
+                                            got == sizeof(live_fm)) {
+                                            fill_method = live_fm;
+                                        }
+                                        int32_t live_fo = fill_origin;
+                                        if (host->vtable->get_field_bytes(
+                                                host, io, "m_FillOrigin", &live_fo, sizeof(live_fo),
+                                                &got) == PROSCENIA_SCRIPT_OK &&
+                                            got == sizeof(live_fo)) {
+                                            fill_origin = live_fo;
+                                        }
+                                    }
+                                }
+                                const float f = std::clamp(fill_amt, 0.0f, 1.0f);
+                                if (f <= 0.001f) {
+                                    skip_fill = true;
+                                } else if (f < 0.999f) {
+                                    if (fill_method == 1) {
+                                        // Image.FillMethod.Vertical: origin 0=Bottom, 1=Top
+                                        if (fill_origin == 0) {
+                                            const float cut = 1.0f - f;
+                                            draw_rect.y += draw_rect.height * cut;
+                                            uv.y += uv.height * cut;
+                                        }
+                                        draw_rect.height *= f;
+                                        uv.height *= f;
+                                    } else {
+                                        // Image.FillMethod.Horizontal (0=Left, 1=Right) + fallback
+                                        if (fill_method == 0 && fill_origin == 1) {
+                                            const float cut = 1.0f - f;
+                                            draw_rect.x += draw_rect.width * cut;
+                                            uv.x += uv.width * cut;
+                                        }
+                                        draw_rect.width *= f;
+                                        uv.width *= f;
+                                    }
+                                }
                             }
-                            ui_quads.push_back(
-                                UiQuadItem{th, draw_rect, uv, draw_col, eff_alpha, eff_rot});
+                            if (!skip_fill) {
+                                ui_quads.push_back(
+                                    UiQuadItem{th, draw_rect, uv, draw_col, eff_alpha, eff_rot});
+                            }
+                        }
+                        if (unmasked_graphic) {
+                            flush_ui_quads();
+                            backend.set_scissor_rect(&scissor_stack.back());
                         }
                     }
                 }
@@ -2249,23 +3034,84 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         }
                         const float live_fs = bridge_.read_live_ui_font_size(host, *comp);
                         const int32_t live_al = bridge_.read_live_ui_alignment(host, *comp);
-                        const float raw_px = live_fs * ui_scale;
-                        const float px =
+                        const float text_scale = (eff_sy > 1e-3f) ? eff_sy : ui_scale;
+                        const float raw_px = live_fs * text_scale;
+                        const float max_px = std::max(160.0f, 160.0f * text_scale);
+                        float px =
                             allow_overflow_v
-                                ? std::clamp(raw_px, 10.0f, 160.0f)
+                                ? std::clamp(raw_px, 10.0f, max_px)
                                 : std::clamp(raw_px, 10.0f, std::max(14.0f, text_rect.height * 0.85f));
+                        const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
+                        // Honor TMPro.TMP_Text.enableAutoSizing (m_enableAutoSizing, m_fontSizeMin,
+                        // m_fontSizeMax) so narrow UI labels shrink cleanly to fit without clipping.
+                        if (is_tmp && host && host->vtable && host->vtable->resolve_handle &&
+                            host->vtable->get_field_bytes &&
+                            comp->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+                            text_rect.width >= 8.0f && text_rect.height >= 8.0f) {
+                            proscenia_vm_object_t tobj = PROSCENIA_VM_HANDLE_NULL;
+                            uint8_t auto_sz = 0;
+                            size_t asz = 0;
+                            if (host->vtable->resolve_handle(host, comp->gc_handle, &tobj) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                tobj != PROSCENIA_VM_HANDLE_NULL &&
+                                host->vtable->get_field_bytes(host, tobj, "m_enableAutoSizing",
+                                                              &auto_sz, sizeof(auto_sz), &asz) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                asz == sizeof(auto_sz) && auto_sz != 0u) {
+                                float fs_min = 10.0f;
+                                float fs_max = live_fs;
+                                uint8_t ww = comp->ui_text_wrap ? 1u : 0u;
+                                size_t got = 0;
+                                (void)host->vtable->get_field_bytes(host, tobj, "m_fontSizeMin",
+                                                                    &fs_min, sizeof(fs_min), &got);
+                                (void)host->vtable->get_field_bytes(host, tobj, "m_fontSizeMax",
+                                                                    &fs_max, sizeof(fs_max), &got);
+                                (void)host->vtable->get_field_bytes(
+                                    host, tobj, "m_enableWordWrapping", &ww, sizeof(ww), &got);
+                                const float min_px = std::clamp(
+                                    (fs_min > 0.0f ? fs_min : 10.0f) * text_scale, 8.0f, max_px);
+                                const float hi_init = std::clamp(
+                                    (fs_max > 0.0f ? fs_max : live_fs) * text_scale, min_px,
+                                    max_px);
+                                const float measure_w = (ww != 0u) ? text_rect.width : 1e6f;
+                                const Vec2 m_hi = measure_text(live, hi_init, measure_w, font_nat);
+                                if (m_hi.x <= text_rect.width * 0.98f &&
+                                    m_hi.y <= text_rect.height * 0.98f) {
+                                    px = hi_init;
+                                } else {
+                                    float lo = min_px;
+                                    float hi = hi_init;
+                                    for (int bi = 0; bi < 6; ++bi) {
+                                        const float mid = 0.5f * (lo + hi);
+                                        const Vec2 m = measure_text(live, mid, measure_w, font_nat);
+                                        if (m.x <= text_rect.width * 0.98f &&
+                                            m.y <= text_rect.height * 0.98f) {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid;
+                                        }
+                                    }
+                                    px = lo;
+                                }
+                            }
+                        }
                         const float box_w =
                             allow_overflow_h ? std::max(text_rect.width, vw) : text_rect.width;
                         const float box_h =
                             allow_overflow_v ? std::max(text_rect.height, px * 2.5f) : text_rect.height;
+                        const float max_tex_w =
+                            std::clamp(std::max(2048.0f, vw), 2048.0f,
+                                       static_cast<float>(std::max<uint32_t>(2048u, config_.max_rt_dim)));
+                        const float max_tex_h =
+                            std::clamp(std::max(1024.0f, vh), 1024.0f,
+                                       static_cast<float>(std::max<uint32_t>(1024u, config_.max_rt_dim)));
                         const UiTextAlign align = map_text_alignment_full(live_al, is_tmp);
-                        const auto* font_nat = bridge_.read_live_ui_font(host, *comp);
                         bool baked_rgb = false;
                         Color uniform_rgb{-1.0f, -1.0f, -1.0f, 1.0f};
                         if (const auto* te = get_or_create_text_tex(
                                 backend, live, px,
-                                static_cast<uint32_t>(std::clamp(box_w, 32.0f, 2048.0f)),
-                                static_cast<uint32_t>(std::clamp(box_h, 24.0f, 1024.0f)),
+                                static_cast<uint32_t>(std::clamp(box_w, 32.0f, max_tex_w)),
+                                static_cast<uint32_t>(std::clamp(box_h, 24.0f, max_tex_h)),
                                 align.horiz, font_nat, &live_txt_col, &baked_rgb, &uniform_rgb,
                                 live_fs)) {
                             Color main_txt_col = draw_txt_col;
@@ -2309,6 +3155,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                             cr_color.r, cr_color.g, cr_color.b, align.horiz,
                                             align.vert, eff_alpha,
                                             font_nat ? font_nat->name_utf8.c_str() : "");
+                            }
+                            const bool unmasked_text =
+                                !scissor_stack.empty() && !is_graphic_maskable(*comp);
+                            if (unmasked_text) {
+                                flush_ui_quads();
+                                backend.set_scissor_rect(nullptr);
                             }
                             bool drew_ui_shadow = false;
                             for (const auto* fx : go->components) {
@@ -2405,6 +3257,10 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                                           Rect{0.0f, 0.0f, 1.0f, 1.0f},
                                                           main_txt_col, eff_alpha, eff_rot});
                             ++stats.ui_texts;
+                            if (unmasked_text) {
+                                flush_ui_quads();
+                                backend.set_scissor_rect(&scissor_stack.back());
+                            }
                         }
                     }
                 }
@@ -2477,22 +3333,59 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     };
 
     size_t next_world_mesh = 0;
-    for (const auto& rc : root_canvases) {
-        while (next_world_mesh < world_meshes.size()) {
-            const auto& wm = world_meshes[next_world_mesh];
-            bool before = false;
-            if (std::fabs(wm.cam.depth - rc.cam_depth) > 1e-4f) {
-                before = (wm.cam.depth < rc.cam_depth);
-            } else if (wm.sorting_layer_id != rc.sorting_layer_id) {
-                before = (wm.sorting_layer_id < rc.sorting_layer_id);
-            } else if (wm.sort_order != rc.sorting_order) {
-                before = (wm.sort_order < rc.sorting_order);
-            }
-            if (!before) break;
-            flush_ui_quads();
-            draw_world_mesh_to(wm, vw, vh);
-            ++next_world_mesh;
+    size_t next_world_sprite = 0;
+    auto sprite_before_mesh = [](const WorldSpriteItem& ws, const WorldMeshItem& wm) -> bool {
+        if (std::fabs(ws.cam_depth - wm.cam.depth) > 1e-4f) {
+            return ws.cam_depth < wm.cam.depth;
         }
+        if (ws.sr->sorting_layer_id != wm.sorting_layer_id) {
+            return ws.sr->sorting_layer_id < wm.sorting_layer_id;
+        }
+        if (ws.sr->sorting_order != wm.sort_order) {
+            return ws.sr->sorting_order < wm.sort_order;
+        }
+        return static_cast<double>(ws.wz) > wm.world.wz();
+    };
+    auto draw_world_items_before_canvas = [&](const RootCanvasItem* rc) {
+        auto mesh_before = [&](const WorldMeshItem& wm) -> bool {
+            if (!rc) return true;
+            if (std::fabs(wm.cam.depth - rc->cam_depth) > 1e-4f) {
+                return wm.cam.depth < rc->cam_depth;
+            }
+            if (wm.sorting_layer_id != rc->sorting_layer_id) {
+                return wm.sorting_layer_id < rc->sorting_layer_id;
+            }
+            return wm.sort_order < rc->sorting_order;
+        };
+        auto sprite_before = [&](const WorldSpriteItem& ws) -> bool {
+            if (!rc) return true;
+            if (std::fabs(ws.cam_depth - rc->cam_depth) > 1e-4f) {
+                return ws.cam_depth < rc->cam_depth;
+            }
+            if (ws.sr->sorting_layer_id != rc->sorting_layer_id) {
+                return ws.sr->sorting_layer_id < rc->sorting_layer_id;
+            }
+            return ws.sr->sorting_order < rc->sorting_order;
+        };
+        while (true) {
+            const bool have_m =
+                next_world_mesh < world_meshes.size() && mesh_before(world_meshes[next_world_mesh]);
+            const bool have_s = next_world_sprite < world_sprites.size() &&
+                                sprite_before(world_sprites[next_world_sprite]);
+            if (!have_m && !have_s) break;
+            flush_ui_quads();
+            if (have_s &&
+                (!have_m ||
+                 sprite_before_mesh(world_sprites[next_world_sprite],
+                                    world_meshes[next_world_mesh]))) {
+                draw_world_sprite(world_sprites[next_world_sprite++]);
+            } else {
+                draw_world_mesh_to(world_meshes[next_world_mesh++], vw, vh);
+            }
+        }
+    };
+    for (const auto& rc : root_canvases) {
+        draw_world_items_before_canvas(&rc);
         ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
         canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
         pref_memo.clear();
@@ -2500,11 +3393,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
                 &root_rect, 0.0f, 0, /*dump_tree=*/false, false, true, ui_scale, ui_scale);
     }
-    while (next_world_mesh < world_meshes.size()) {
-        flush_ui_quads();
-        draw_world_mesh_to(world_meshes[next_world_mesh], vw, vh);
-        ++next_world_mesh;
-    }
+    draw_world_items_before_canvas(nullptr);
     if (!deferred_overlays.empty()) {
         std::stable_sort(deferred_overlays.begin(), deferred_overlays.end(),
                          [](const DeferredOverlayCanvas& a, const DeferredOverlayCanvas& b) {
@@ -2514,29 +3403,140 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             ui_scale = ov.scale_x;
             pref_memo.clear();
             canvas_hits_start = out_ui_hits.size();
-            walk_ui(walk_ui, ov.go, ov.rect, ov.alpha, ov.interact, ov.blocks, &ov.rect, ov.rot,
-                    1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y);
+            walk_ui(walk_ui, ov.go, ov.parent_rect, ov.alpha, ov.interact, ov.blocks, &ov.rect,
+                    ov.rot, 1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y);
         }
     }
     flush_ui_quads();
 
-    // Evict stale temporary RenderTexture GPU handles (e.g. per-frame GetTemporary blur RTs)
-    // so GPU memory stays bounded across multi-second post-process transitions.
-    if (cam_rt_gpu_.size() > 16u) {
-        for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end();) {
-            if (frame_idx - it->second.last_frame > 8) {
-                if (it->second.handle != kNullTextureHandle) {
-                    backend.destroy_texture(it->second.handle);
-                }
-                cam_rt_views_.erase(it->first);
-                it = cam_rt_gpu_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    // Byte-budgeted LRU eviction for file-backed GPU textures and idle RenderTextures.
+    evict_cam_rts_if_needed(backend, frame_idx);
+    evict_gpu_textures_if_needed(backend, frame_idx);
 
     if (diag.dump_diag_go && !diag.diag_go_name.empty()) {
+        std::printf("[SCENE-DUMP] frame=%d cams=%zu world_meshes=%zu bg_mats=%zu canvases=%zu\n",
+                    frame_idx, active_cams.size(), world_meshes.size(), bg_materials_.size(),
+                    root_canvases.size());
+        for (const auto& ci : active_cams) {
+            const auto* cgo = ci.cam ? ci.cam->owner_go : nullptr;
+            const auto* pgo = (cgo && cgo->transform && cgo->transform->parent)
+                                  ? cgo->transform->parent->owner_go
+                                  : nullptr;
+            std::printf("  [CAM] \"%s\" id=%d go_id=%d parent=\"%s\" type=%d depth=%.1f mask=0x%x "
+                        "ortho=%d sz=%.2f pos=(%.2f,%.2f) rect=(%.2f,%.2f,%.2f,%.2f) "
+                        "rt=\"%s\"(%dx%d)\n",
+                        cgo ? cgo->name_utf8.c_str() : "?", ci.cam ? ci.cam->instance_id : 0,
+                        cgo ? cgo->instance_id : 0, pgo ? pgo->name_utf8.c_str() : "",
+                        ci.cam ? ci.cam->cam_type : 0, ci.depth,
+                        static_cast<uint32_t>(ci.culling_mask), ci.ortho ? 1 : 0, ci.ortho_size,
+                        ci.cx, ci.cy, ci.cam ? ci.cam->cam_rect.x : 0.0f,
+                        ci.cam ? ci.cam->cam_rect.y : 0.0f, ci.cam ? ci.cam->cam_rect.width : 1.0f,
+                        ci.cam ? ci.cam->cam_rect.height : 1.0f,
+                        (ci.cam && ci.cam->cam_target_texture)
+                            ? ci.cam->cam_target_texture->name_utf8.c_str()
+                            : "",
+                        (ci.cam && ci.cam->cam_target_texture) ? ci.cam->cam_target_texture->rt_width
+                                                               : 0,
+                        (ci.cam && ci.cam->cam_target_texture)
+                            ? ci.cam->cam_target_texture->rt_height
+                            : 0);
+        }
+        for (const auto& wm : world_meshes) {
+            float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+            if (wm.positions) {
+                for (const auto& p : *wm.positions) {
+                    const float tx = static_cast<float>(wm.world.m[0] * p.x + wm.world.m[4] * p.y +
+                                                        wm.world.m[8] * p.z + wm.world.m[12]);
+                    const float ty = static_cast<float>(wm.world.m[1] * p.x + wm.world.m[5] * p.y +
+                                                        wm.world.m[9] * p.z + wm.world.m[13]);
+                    min_x = std::min(min_x, tx);
+                    max_x = std::max(max_x, tx);
+                    min_y = std::min(min_y, ty);
+                    max_y = std::max(max_y, ty);
+                }
+            }
+            const std::string mprops = bridge_.format_material_props(wm.mat);
+            std::printf("  [WM] go=\"%s\" mat=\"%s\"(id=%d) tex=\"%s\"(cid=%d,%dx%d) cam=\"%s\" "
+                        "sort=(%d,%d) pos=(%.2f,%.2f,%.2f) wb=(%.2f..%.2f,%.2f..%.2f) op=%.2f "
+                        "col=(%.2f,%.2f,%.2f,%.2f) props=%s\n",
+                        (wm.mr && wm.mr->owner_go) ? wm.mr->owner_go->name_utf8.c_str() : "<imm>",
+                        wm.mat ? wm.mat->name_utf8.c_str() : "", wm.mat ? wm.mat->instance_id : 0,
+                        wm.tex ? wm.tex->name_utf8.c_str() : "", wm.tex ? wm.tex->class_id : 0,
+                        wm.tex ? wm.tex->rt_width : 0, wm.tex ? wm.tex->rt_height : 0,
+                        (wm.cam.cam && wm.cam.cam->owner_go)
+                            ? wm.cam.cam->owner_go->name_utf8.c_str()
+                            : "?",
+                        wm.sorting_layer_id, wm.sort_order, static_cast<float>(wm.world.m[12]),
+                        static_cast<float>(wm.world.m[13]), static_cast<float>(wm.world.wz()),
+                        min_x, max_x, min_y, max_y, wm.opacity, wm.color.r, wm.color.g, wm.color.b,
+                        wm.color.a, mprops.c_str());
+        }
+        for (const auto& up : bridge_.objects()) {
+            const auto* go = up.get();
+            if (!go || go->class_id != 1 || !is_hierarchy_active(go)) continue;
+            const bool interesting =
+                (go->name_utf8.find("Mask") != std::string::npos ||
+                 go->name_utf8.find("Border") != std::string::npos ||
+                 go->name_utf8.find("Split") != std::string::npos);
+            bool has_smask = false;
+            for (const auto* c : go->components) {
+                if (c && (c->class_id == 331 ||
+                          c->script_full_name.find("MaskingRectangle") != std::string::npos)) {
+                    has_smask = true;
+                    break;
+                }
+            }
+            if (!interesting && !has_smask) continue;
+            float wx = 0, wy = 0, wz = 0, sx = 1, sy = 1, rot = 0;
+            compute_world_trs_2d(go, wx, wy, wz, sx, sy, rot);
+            const auto* pgo = (go->transform && go->transform->parent)
+                                  ? go->transform->parent->owner_go
+                                  : nullptr;
+            std::printf("  [WORLD-MASK-GO] \"%s\" id=%d parent=\"%s\" layer=%d pos=(%.2f,%.2f,%.2f) "
+                        "sc=(%.2f,%.2f) rot=%.1f comps=[",
+                        go->name_utf8.c_str(), go->instance_id,
+                        pgo ? pgo->name_utf8.c_str() : "", go->layer, wx, wy, wz, sx, sy, rot);
+            for (const auto* c : go->components) {
+                if (!c) continue;
+                std::printf("cid=%d(en=%d,scr=\"%s\"", c->class_id, c->enabled ? 1 : 0,
+                            c->script_full_name.c_str());
+                if (!c->renderer_materials.empty() && c->renderer_materials[0]) {
+                    const auto* m = c->renderer_materials[0];
+                    std::printf(",mat=\"%s\"%s", m->name_utf8.c_str(),
+                                bridge_.format_material_props(m).c_str());
+                }
+                if (c->class_id == 212) {
+                    std::printf(",sr_mode=%d,sr_sz=(%.2f,%.2f),sp=\"%s\"", c->sr_draw_mode,
+                                c->sr_size.x, c->sr_size.y,
+                                c->sr_sprite ? c->sr_sprite->name_utf8.c_str() : "");
+                } else if (c->class_id == 331) {
+                    std::printf(",sm_sp=\"%s\"(%.0fx%.0f,ppu=%.0f,builtin=%d,cut=%.2f)",
+                                c->sr_sprite ? c->sr_sprite->name_utf8.c_str() : "",
+                                c->sr_sprite ? c->sr_sprite->sprite_rect.width : 0.0f,
+                                c->sr_sprite ? c->sr_sprite->sprite_rect.height : 0.0f,
+                                c->sr_sprite ? c->sr_sprite->sprite_pixels_to_units : 0.0f,
+                                c->sr_builtin_white_sprite ? 1 : 0, c->sm_alpha_cutoff);
+                }
+                std::printf(") ");
+            }
+            std::printf("]\n");
+        }
+        for (const auto& up : bridge_.objects()) {
+            const auto* sr = up.get();
+            if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
+                !is_hierarchy_active(sr->owner_go)) {
+                continue;
+            }
+            float wx = 0, wy = 0, wz = 0, sx = 1, sy = 1, rot = 0;
+            compute_world_trs_2d(sr->owner_go, wx, wy, wz, sx, sy, rot);
+            std::printf("  [SR] go=\"%s\" layer=%d sort=(%d,%d) pos=(%.2f,%.2f,%.2f) sc=(%.2f,%.2f) "
+                        "sz=(%.2f,%.2f) has_sz=%d builtin=%d sp=\"%s\" col=(%.2f,%.2f,%.2f,%.2f)\n",
+                        sr->owner_go->name_utf8.c_str(), sr->owner_go->layer, sr->sorting_layer_id,
+                        sr->sorting_order, wx, wy, wz, sx, sy, sr->sr_size.x, sr->sr_size.y,
+                        sr->sr_has_size ? 1 : 0, sr->sr_builtin_white_sprite ? 1 : 0,
+                        sr->sr_sprite ? sr->sr_sprite->name_utf8.c_str() : "", sr->sr_color.r,
+                        sr->sr_color.g, sr->sr_color.b, sr->sr_color.a);
+        }
         if (diag.diag_go_name == "*") {
             for (const auto& rc : root_canvases) {
                 ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
@@ -2590,12 +3590,18 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
 
     struct RtMeshItem {
         const NativeAssetObject* mr = nullptr;
-        const UnityObjectBridge::NativeMeshData* md = nullptr;
+        const std::vector<Vec3>* positions = nullptr;
+        const std::vector<Vec2>* uvs = nullptr;
+        const std::vector<Color>* colors = nullptr;
+        const std::vector<uint32_t>* indices = nullptr;
+        const NativeAssetObject* mat = nullptr;
         const NativeAssetObject* tex = nullptr;
         const GpuTextureEntry* te = nullptr;
         Mat4d world{};
         float opacity = 1.0f;
+        int32_t sorting_layer_id = 0;
         int32_t sort_order = 0;
+        int32_t tie_id = 0;
         Color color{1.0f, 1.0f, 1.0f, 1.0f};
         Color multiply_color{1.0f, 1.0f, 1.0f, 1.0f};
         Color screen_color{0.0f, 0.0f, 0.0f, 0.0f};
@@ -2615,7 +3621,7 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
         const auto* md = bridge_.get_mesh_data(mesh_nat);
         if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
         const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
-        if (!tex || tex->class_id != 28) continue;
+        if (!tex || (tex->class_id != 28 && tex->class_id != 84)) continue;
         const auto* mat = bridge_.get_renderer_material(mr);
         const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
         if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
@@ -2629,22 +3635,83 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
         else if (mlow.find("screen") != std::string::npos) blend = BlendMode::Screen;
         meshes.push_back(RtMeshItem{
             mr,
-            md,
+            &md->positions,
+            &md->uvs,
+            &md->colors,
+            &md->indices,
+            mat,
             tex,
             te,
             compute_world_mat4d(mr->owner_go),
             opacity,
+            mr->sorting_layer_id,
             mr->sorting_order,
+            mr->instance_id,
             bridge_.get_renderer_color(mr, "_Color").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f}),
             bridge_.get_renderer_color(mr, "_MultiplyColor").value_or(Color{1.0f, 1.0f, 1.0f, 1.0f}),
             bridge_.get_renderer_color(mr, "_ScreenColor").value_or(Color{0.0f, 0.0f, 0.0f, 0.0f}),
             blend,
         });
     }
+    const std::vector<bridge_detail::ImmediateMeshDraw> imm_draws =
+        bridge_detail::get_immediate_mesh_draws_snapshot(&bridge_);
+    for (size_t ii = 0; ii < imm_draws.size(); ++ii) {
+        const auto& im = imm_draws[ii];
+        if (im.is_depth_only || im.positions.empty() || im.indices.size() < 3u) continue;
+        if (im.tint.a * im.opacity <= 0.005f) continue;
+        if (im.camera && im.camera != &cam) continue;
+        if (!im.camera) {
+            const uint32_t layer_bit = 1u << (static_cast<uint32_t>(im.layer) & 31u);
+            if ((mask & layer_bit) == 0u) continue;
+        }
+        const std::string mlow = to_lower_ascii(im.mat_name);
+        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
+        BlendMode blend = BlendMode::Alpha;
+        if (mlow.find("additive") != std::string::npos) blend = BlendMode::Additive;
+        else if (mlow.find("multiply") != std::string::npos) blend = BlendMode::Multiply;
+        else if (mlow.find("screen") != std::string::npos) blend = BlendMode::Screen;
+        Mat4d world{};
+        for (int k = 0; k < 16; ++k) world.m[k] = static_cast<double>(im.matrix[k]);
+        auto push_imm = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+            if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84)) return;
+            const float eff_op = im.opacity * extra_a;
+            if (im.tint.a * eff_op <= 0.005f) return;
+            const auto* te = ensure_gpu_texture_obj(backend, tex_ptr, -1, frame_idx);
+            if (!te) return;
+            meshes.push_back(RtMeshItem{
+                nullptr,
+                &im.positions,
+                &im.uvs,
+                &im.colors,
+                &im.indices,
+                im.material,
+                tex_ptr,
+                te,
+                world,
+                eff_op,
+                0,
+                0,
+                1000000 + static_cast<int32_t>(ii),
+                im.tint,
+                Color{1.0f, 1.0f, 1.0f, 1.0f},
+                Color{0.0f, 0.0f, 0.0f, 0.0f},
+                blend,
+            });
+        };
+        const float prog = std::clamp(im.trans_progress, 0.0f, 1.0f);
+        if (im.trans_tex && prog >= 0.999f) {
+            push_imm(im.trans_tex, 1.0f);
+        } else if (im.trans_tex && prog > 0.001f) {
+            push_imm(im.main_tex, 1.0f - prog);
+            push_imm(im.trans_tex, prog);
+        } else {
+            push_imm(im.main_tex, 1.0f);
+        }
+    }
     std::stable_sort(meshes.begin(), meshes.end(),
                      [](const RtMeshItem& a, const RtMeshItem& b) {
-                         if (a.mr->sorting_layer_id != b.mr->sorting_layer_id) {
-                             return a.mr->sorting_layer_id < b.mr->sorting_layer_id;
+                         if (a.sorting_layer_id != b.sorting_layer_id) {
+                             return a.sorting_layer_id < b.sorting_layer_id;
                          }
                          if (a.sort_order != b.sort_order) {
                              return a.sort_order < b.sort_order;
@@ -2652,7 +3719,7 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
                          const double az = a.world.wz();
                          const double bz = b.world.wz();
                          if (std::fabs(az - bz) > 1e-9) return az > bz;
-                         return a.mr->instance_id < b.mr->instance_id;
+                         return a.tie_id < b.tie_id;
                      });
 
     struct WorldSpriteItem {
@@ -2665,19 +3732,26 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
     for (const auto& up : bridge_.objects()) {
         const auto* sr = up.get();
         if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
-            !is_hierarchy_active(sr->owner_go) || !sr->sr_sprite ||
-            sr->sr_sprite->class_id != 213 || sr->sr_color.a <= 0.01f) {
+            !is_hierarchy_active(sr->owner_go) || sr->sr_color.a <= 0.01f) {
             continue;
         }
+        const bool has_valid_sprite = (sr->sr_sprite && sr->sr_sprite->class_id == 213);
+        const bool allow_solid =
+            sr->sr_builtin_white_sprite ||
+            (sr->sr_has_size && sr->sr_size.x > 0.0f && sr->sr_size.y > 0.0f);
+        if (!has_valid_sprite && !allow_solid) continue;
         const uint32_t layer_bit = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
         if ((mask & layer_bit) == 0u) continue;
-        const auto* sp = sr->sr_sprite;
-        const auto* te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
-        if (!te) {
-            te = ensure_gpu_texture(backend, sp->sprite_tex_file_key, sp->sprite_tex_path_id, -1,
-                                    frame_idx);
+        const GpuTextureEntry* te = nullptr;
+        if (has_valid_sprite) {
+            const auto* sp = sr->sr_sprite;
+            te = ensure_gpu_texture_obj(backend, sp->sprite_texture, -1, frame_idx);
+            if (!te) {
+                te = ensure_gpu_texture(backend, sp->sprite_tex_file_key, sp->sprite_tex_path_id,
+                                        -1, frame_idx);
+            }
         }
-        if (!te) continue;
+        if (!te && !allow_solid) continue;
         WorldSpriteItem item{};
         item.sr = sr;
         item.te = te;
@@ -2697,28 +3771,119 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
 
     // Draw only renderers matching this camera's cullingMask — never ScreenSpaceOverlay or
     // other-camera UI canvases (e.g. a Save menu canvas on a different camera).
+    const bool includes_default_layer = (mask & 1u) != 0u;
+    const Color fallback_clear =
+        includes_default_layer ? Color{0.0f, 0.0f, 0.0f, 1.0f} : Color{0.0f, 0.0f, 0.0f, 0.0f};
     const Color clear_col =
-        (cam.cam_clear_flags == 1 || cam.cam_clear_flags == 2) ? cam.cam_bg_color
-                                                               : Color{0.0f, 0.0f, 0.0f, 1.0f};
-    if (!backend.begin_offscreen_frame(rw, rh, clear_col)) {
+        (cam.cam_clear_flags == 1 || cam.cam_clear_flags == 2) ? cam.cam_bg_color : fallback_clear;
+    // Fast zero-readback GPU RenderTarget path for non-Default-layer offscreen cameras (e.g.
+    // Naninovel LayeredCharacter Layer-12 compositing into 1500x3000 RTs); Default-layer cameras
+    // (e.g. Save thumbnail capture followed by Texture2D.ReadPixels) keep the CPU readback path.
+    bool gpu_direct_rt = false;
+    if (!includes_default_layer) {
+        auto& slot = cam_rt_gpu_[&target_rt];
+        if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
+            if (slot.handle != kNullTextureHandle) {
+                backend.destroy_texture(slot.handle);
+                cam_rt_bytes_ = (cam_rt_bytes_ >= slot.gpu_bytes)
+                                    ? (cam_rt_bytes_ - slot.gpu_bytes)
+                                    : 0u;
+            }
+            auto rtr = backend.create_render_target(rw, rh, false);
+            if (rtr) {
+                const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
+                cam_rt_bytes_ += rt_bytes;
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
+            } else {
+                slot = CamRtEntry{};
+            }
+        }
+        if (slot.handle != kNullTextureHandle &&
+            backend.begin_offscreen_render_target(slot.handle, clear_col)) {
+            slot.last_frame = frame_idx;
+            gpu_direct_rt = true;
+        }
+    }
+    if (!gpu_direct_rt && !backend.begin_offscreen_frame(rw, rh, clear_col)) {
         return false;
     }
 
     const float px_per_unit = vh / (2.0f * ortho_size);
+    if (includes_default_layer && !bg_materials_.empty()) {
+        std::unordered_set<const NativeAssetObject*> skip_bg_mats;
+        for (const auto& wm : meshes) {
+            if (wm.mat) skip_bg_mats.insert(wm.mat);
+        }
+        auto draw_bg_rt = [&](const GpuTextureEntry& tex, const Color& col) {
+            const float src_aspect =
+                static_cast<float>(tex.width) / static_cast<float>(std::max(1u, tex.height));
+            const float dst_aspect = vw / std::max(1.0f, vh);
+            float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
+            if (src_aspect > dst_aspect) {
+                qw = vh * src_aspect;
+                qx = (vw - qw) * 0.5f;
+            } else {
+                qh = vw / src_aspect;
+                qy = (vh - qh) * 0.5f;
+            }
+            backend.draw_quad(QuadDrawCmd{tex.handle, Rect{qx, qy, qw, qh},
+                                          Rect{0.0f, 0.0f, 1.0f, 1.0f}, col});
+        };
+        for (const auto* mat : bg_materials_) {
+            if (skip_bg_mats.contains(mat)) continue;
+            const auto* main_nat = bridge_.get_material_texture(mat, "_MainTex");
+            if (main_nat && main_nat->name_utf8.find(" 00") != std::string::npos &&
+                main_nat->rt_height > main_nat->rt_width) {
+                continue;
+            }
+            const auto* trans_nat = bridge_.get_material_texture(mat, "_TransitionTex");
+            const float progress = std::clamp(
+                bridge_.get_material_float(mat, "_TransitionProgress").value_or(0.0f), 0.0f, 1.0f);
+            auto tint_opt = bridge_.get_material_color(mat, "_TintColor");
+            if (!tint_opt) tint_opt = bridge_.get_material_color(mat, "_Color");
+            Color tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+            if (!tint_opt) {
+                if (auto op = bridge_.get_material_float(mat, "_Opacity")) {
+                    tint.a = std::clamp(op.value(), 0.0f, 1.0f);
+                }
+            }
+            tint.a = std::clamp(tint.a, 0.0f, 1.0f);
+            if (tint.a <= 0.002f) continue;
+            auto lookup_tex = [&](const NativeAssetObject* tn) -> const GpuTextureEntry* {
+                if (!tn || tn->file_key.empty() || tn->path_id == 0) return nullptr;
+                const auto* e = ensure_gpu_texture(backend, tn->file_key, tn->path_id, -1,
+                                                   frame_idx);
+                return (e && e->width >= 256u && e->height >= 256u) ? e : nullptr;
+            };
+            const auto* main_e = lookup_tex(main_nat);
+            const auto* trans_e = lookup_tex(trans_nat);
+            if (trans_e && progress >= 0.999f) {
+                draw_bg_rt(*trans_e, tint);
+            } else if (trans_e && progress > 0.001f) {
+                if (main_e) {
+                    draw_bg_rt(*main_e, Color{tint.r, tint.g, tint.b, tint.a * (1.0f - progress)});
+                }
+                draw_bg_rt(*trans_e, Color{tint.r, tint.g, tint.b, tint.a * progress});
+            } else if (main_e) {
+                draw_bg_rt(*main_e, tint);
+            }
+        }
+    }
     for (const auto& wm : meshes) {
-        const size_t vc = wm.md->positions.size();
-        const bool has_uv = (wm.md->uvs.size() >= vc);
-        const bool has_col = (wm.md->colors.size() >= vc);
+        if (!wm.positions || !wm.indices) continue;
+        const size_t vc = wm.positions->size();
+        const bool has_uv = (wm.uvs && wm.uvs->size() >= vc);
+        const bool has_col = (wm.colors && wm.colors->size() >= vc);
         mesh_verts_.resize(vc);
         for (size_t vi = 0; vi < vc; ++vi) {
-            const auto& p = wm.md->positions[vi];
+            const auto& p = (*wm.positions)[vi];
             double wx = 0.0, wy = 0.0, wz = 0.0;
             wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
             const float sx = static_cast<float>(vw * 0.5 + (wx - cam_x) * px_per_unit);
             const float sy = static_cast<float>(vh * 0.5 - (wy - cam_y) * px_per_unit);
-            const float u = has_uv ? wm.md->uvs[vi].x : 0.0f;
-            const float v = has_uv ? (1.0f - wm.md->uvs[vi].y) : 0.0f;
-            const Color vc_col = has_col ? wm.md->colors[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+            const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
+            const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
+            const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
             mesh_verts_[vi] = Vertex2D{
                 sx, sy, u, v,
                 Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g, wm.color.b * vc_col.b,
@@ -2729,18 +3894,34 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
         opts.multiply_color = wm.multiply_color;
         opts.screen_color = wm.screen_color;
         opts.premultiplied_texture = false;
-        backend.draw_indexed_triangles_ex(wm.te->handle, mesh_verts_, wm.md->indices, opts);
+        backend.draw_indexed_triangles_ex(wm.te->handle, mesh_verts_, *wm.indices, opts);
     }
     for (const auto& ws : sprites) {
-        const auto* sp = ws.sr->sr_sprite;
-        const float ppu = sp->sprite_pixels_to_units > 0.0f ? sp->sprite_pixels_to_units : 100.0f;
-        const float sw_px = (sp->sprite_rect.width / ppu) * std::fabs(ws.sx) * px_per_unit;
-        const float sh_px = (sp->sprite_rect.height / ppu) * std::fabs(ws.sy) * px_per_unit;
+        const auto* sp = (ws.sr->sr_sprite && ws.sr->sr_sprite->class_id == 213)
+                             ? ws.sr->sr_sprite
+                             : nullptr;
+        const float ppu = (sp && sp->sprite_pixels_to_units > 0.0f) ? sp->sprite_pixels_to_units
+                                                                    : 100.0f;
+        const float unit_w = (ws.sr->sr_has_size && ws.sr->sr_size.x > 0.0f)
+                                 ? ws.sr->sr_size.x
+                                 : (sp && sp->sprite_rect.width > 0.0f
+                                        ? sp->sprite_rect.width / ppu
+                                        : 1.0f);
+        const float unit_h = (ws.sr->sr_has_size && ws.sr->sr_size.y > 0.0f)
+                                 ? ws.sr->sr_size.y
+                                 : (sp && sp->sprite_rect.height > 0.0f
+                                        ? sp->sprite_rect.height / ppu
+                                        : 1.0f);
+        const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+        const float sw_px = unit_w * std::fabs(ws.sx) * px_per_unit;
+        const float sh_px = unit_h * std::fabs(ws.sy) * px_per_unit;
         const float cx = vw * 0.5f + (ws.wx - cam_x) * px_per_unit;
         const float cy = vh * 0.5f - (ws.wy - cam_y) * px_per_unit;
-        const float qx = cx - sw_px * sp->sprite_pivot.x;
-        const float qy = cy - sh_px * (1.0f - sp->sprite_pivot.y);
-        Rect uv = sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width, ws.te->height);
+        const float qx = cx - sw_px * pivot.x;
+        const float qy = cy - sh_px * (1.0f - pivot.y);
+        Rect uv = (ws.te && sp)
+                      ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width, ws.te->height)
+                      : Rect{0.0f, 0.0f, 1.0f, 1.0f};
         if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
             uv.x += uv.width;
             uv.width = -uv.width;
@@ -2749,13 +3930,33 @@ bool PlayerFrameRenderer::render_camera_to_rt(RenderBackend& backend, proscenia_
             uv.y += uv.height;
             uv.height = -uv.height;
         }
-        backend.draw_quad(
-            QuadDrawCmd{ws.te->handle, Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+        backend.draw_quad(QuadDrawCmd{ws.te ? ws.te->handle : kNullTextureHandle,
+                                      Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+    }
+
+    if (gpu_direct_rt) {
+        if (!backend.end_offscreen_render_target()) {
+            return false;
+        }
+        target_rt.runtime_rgba.clear();
+        target_rt.rt_width = static_cast<int32_t>(rw);
+        target_rt.rt_height = static_cast<int32_t>(rh);
+        ++target_rt.runtime_tex_gen;
+        return true;
     }
 
     std::vector<uint8_t> rgba;
     if (!backend.end_offscreen_frame_readback(rgba)) {
         return false;
+    }
+    if (auto it = cam_rt_gpu_.find(&target_rt); it != cam_rt_gpu_.end()) {
+        if (it->second.handle != kNullTextureHandle) {
+            backend.destroy_texture(it->second.handle);
+        }
+        cam_rt_bytes_ =
+            (cam_rt_bytes_ >= it->second.gpu_bytes) ? (cam_rt_bytes_ - it->second.gpu_bytes) : 0u;
+        cam_rt_views_.erase(&target_rt);
+        cam_rt_gpu_.erase(it);
     }
     target_rt.runtime_rgba = std::move(rgba);
     target_rt.rt_width = static_cast<int32_t>(rw);

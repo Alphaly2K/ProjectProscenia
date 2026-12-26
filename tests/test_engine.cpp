@@ -710,29 +710,38 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(proscenia::has_raycast_graphic_for_handler(&fg_go));
 
         std::vector<proscenia::UiHitEntry> hits;
-        hits.push_back(proscenia::UiHitEntry{&fg_btn, false, false, 0, {10, 10, 80, 40},
+        hits.push_back(proscenia::UiHitEntry{&fg_btn, false, false, false, 0, {10, 10, 80, 40},
                                              {10, 10, 80, 40}, "Button"});
+        proscenia::NativeAssetObject sr_comp{};
+        sr_comp.class_id = 114;
+        sr_comp.is_scroll_rect = true;
+        hits.push_back(proscenia::UiHitEntry{&sr_comp, false, false, true, 0, {0, 0, 200, 200},
+                                             {0, 0, 200, 200}, "ScrollView"});
         proscenia::insert_ui_pointer_hit(hits, 0u, &bg_ptr, false, {0, 0, 200, 200}, "CatchAll");
         proscenia::insert_ui_pointer_hit(hits, 0u, &cv_ptr, true, {0, 0, 200, 200}, "CanvasRoot");
-        PROSCENIA_EXPECT(hits.size() == 2u);
+        PROSCENIA_EXPECT(hits.size() == 3u);
         PROSCENIA_EXPECT(hits[0].comp == &bg_ptr);
         PROSCENIA_EXPECT(hits[1].comp == &fg_btn);
+        PROSCENIA_EXPECT(hits[2].comp == &sr_comp);
 
         proscenia::insert_ui_pointer_hit(hits, 0u, &fg_ptr, false, {10, 10, 80, 40}, "Button");
-        PROSCENIA_EXPECT(hits.size() == 3u && hits[2].comp == &fg_ptr);
+        PROSCENIA_EXPECT(hits.size() == 4u && hits[3].comp == &fg_ptr);
 
+        // ScrollRect entries must never block clicks, while resolve_ui_scroll_target finds them.
         const auto btn_hit = proscenia::resolve_ui_click_target(hits, 20.0f, 20.0f);
         PROSCENIA_EXPECT(btn_hit.hit && !btn_hit.blocked && btn_hit.primary_comp == &fg_btn);
         PROSCENIA_EXPECT(btn_hit.pointer_comps.size() == 1u &&
                          btn_hit.pointer_comps[0] == &fg_ptr);
+        PROSCENIA_EXPECT(proscenia::resolve_ui_scroll_target(hits, 20.0f, 20.0f) == &sr_comp);
+        PROSCENIA_EXPECT(proscenia::resolve_ui_scroll_target(hits, 250.0f, 20.0f) == nullptr);
 
         const auto bg_hit = proscenia::resolve_ui_click_target(hits, 150.0f, 150.0f);
         PROSCENIA_EXPECT(bg_hit.hit && !bg_hit.blocked && bg_hit.primary_comp == nullptr);
         PROSCENIA_EXPECT(bg_hit.pointer_comps.size() == 1u &&
                          bg_hit.pointer_comps[0] == &bg_ptr);
 
-        hits.push_back(
-            proscenia::UiHitEntry{nullptr, false, false, 0, {0, 0, 50, 50}, {0, 0, 50, 50}, "Wall"});
+        hits.push_back(proscenia::UiHitEntry{nullptr, false, false, false, 0, {0, 0, 50, 50},
+                                             {0, 0, 50, 50}, "Wall"});
         const auto blk = proscenia::resolve_ui_click_target(hits, 20.0f, 20.0f);
         PROSCENIA_EXPECT(blk.hit && blk.blocked && blk.blocked_name == "Wall");
 
@@ -789,6 +798,73 @@ void register_engine_tests() {
                               720.0f / 1080.0f, 1e-4f);
         PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 1280.0f, 10.0f), 0.1f,
                               1e-4f);
+
+        // ScreenMatchMode.Expand (1 = min) and Shrink (2 = max) on non-16:9 viewport.
+        c1_sc->canvas_screen_match_mode = 1;
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 3024.0f, 1964.0f),
+                              3024.0f / 1920.0f, 1e-4f);
+        c1_sc->canvas_screen_match_mode = 2;
+        PROSCENIA_EXPECT_NEAR(proscenia::compute_canvas_scale_factor(c1_go, 3024.0f, 1964.0f),
+                              1964.0f / 1080.0f, 1e-4f);
+    });
+
+    proscenia::test::register_test("engine.aspect_fit_presentation_locks_fullscreen_ratio", [] {
+        // 16:9 game on 14" MacBook Pro 16:10.4 display (3024x1964): horizontal full, vertical letterbox.
+        const auto mbp =
+            proscenia::compute_aspect_fit_presentation(3024u, 1964u, 1920u, 1080u, 4096u);
+        PROSCENIA_EXPECT(mbp.letterboxed);
+        PROSCENIA_EXPECT(mbp.render_width == 3024u);
+        PROSCENIA_EXPECT(mbp.render_height == 1701u);
+        PROSCENIA_EXPECT_NEAR(static_cast<float>(mbp.render_width) /
+                                  static_cast<float>(mbp.render_height),
+                              16.0f / 9.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(mbp.present_rect.x, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(mbp.present_rect.y, 131.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(mbp.present_rect.width, 3024.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(mbp.present_rect.height, 1701.0f, 1e-4f);
+
+        // Pointer inside letterbox bars returns inside=false; inside canvas maps cleanly.
+        float gx = 0.0f, gy = 0.0f;
+        PROSCENIA_EXPECT(!proscenia::map_physical_to_canvas_point(mbp, 500.0f, 50.0f, gx, gy));
+        PROSCENIA_EXPECT(!proscenia::map_physical_to_canvas_point(mbp, 500.0f, 1900.0f, gx, gy));
+        PROSCENIA_EXPECT(proscenia::map_physical_to_canvas_point(mbp, 1512.0f, 131.0f + 850.5f,
+                                                                 gx, gy));
+        PROSCENIA_EXPECT_NEAR(gx, 1512.0f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(gy, 850.5f, 1e-2f);
+
+        // 16:9 game on 21:9 ultrawide (3440x1440): vertical full, horizontal pillarbox.
+        const auto uw =
+            proscenia::compute_aspect_fit_presentation(3440u, 1440u, 1280u, 720u, 4096u);
+        PROSCENIA_EXPECT(uw.letterboxed);
+        PROSCENIA_EXPECT(uw.render_width == 2560u);
+        PROSCENIA_EXPECT(uw.render_height == 1440u);
+        PROSCENIA_EXPECT_NEAR(uw.present_rect.x, 440.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(uw.present_rect.y, 0.0f, 1e-4f);
+        PROSCENIA_EXPECT(!proscenia::map_physical_to_canvas_point(uw, 100.0f, 720.0f, gx, gy));
+        PROSCENIA_EXPECT(proscenia::map_physical_to_canvas_point(uw, 440.0f, 720.0f, gx, gy));
+        PROSCENIA_EXPECT_NEAR(gx, 0.0f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(gy, 720.0f, 1e-2f);
+
+        // Matched 16:9 Retina window (2560x1440): no letterboxing, 1:1 pixels.
+        const auto win =
+            proscenia::compute_aspect_fit_presentation(2560u, 1440u, 1280u, 720u, 4096u);
+        PROSCENIA_EXPECT(!win.letterboxed);
+        PROSCENIA_EXPECT(win.render_width == 2560u && win.render_height == 1440u);
+
+        // 5K display exceeding max_rt_dim=4096 scales render target proportionally keeping 16:9.
+        const auto fivek =
+            proscenia::compute_aspect_fit_presentation(5120u, 2880u, 1920u, 1080u, 4096u);
+        PROSCENIA_EXPECT(!fivek.letterboxed);
+        PROSCENIA_EXPECT(fivek.render_width == 4096u && fivek.render_height == 2304u);
+
+        // Windowed size fitting into smaller usable display bounds preserves aspect ratio.
+        int32_t fw = 0, fh = 0;
+        proscenia::compute_aspect_fit_window_size(1920, 1080, 1512, 944, fw, fh);
+        PROSCENIA_EXPECT(fw == 1512 && fh == 851);
+        proscenia::compute_aspect_fit_window_size(2560, 1440, 1470, 923, fw, fh);
+        PROSCENIA_EXPECT(fw == 1470 && fh == 827);
+        proscenia::compute_aspect_fit_window_size(1280, 720, 1512, 944, fw, fh);
+        PROSCENIA_EXPECT(fw == 1280 && fh == 720);
     });
 
     proscenia::test::register_test("engine.tmp_sdf_font_rasterizes_glyph", [] {
@@ -1284,11 +1360,13 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(r2.char_size[1].mode == 3u && r2.char_size[1].value == 8.0f);
         PROSCENIA_EXPECT(r2.char_size[2].mode == 1u && r2.char_size[2].value == 1.5f);
 
-        // TMPro Baseline (0x0800) maps to bottom (2); Capline (0x2000) maps to top (0).
+        // Per public TMPro.VerticalAlignmentOptions docs, Baseline (0x0800) and Capline (0x2000)
+        // align around the vertical center of the text container (vert = 1), whereas only Top
+        // (0x0100) maps to 0 and Bottom (0x0400) maps to 2.
         const auto al_base = proscenia::map_text_alignment_full(0x0801, true);
-        PROSCENIA_EXPECT(al_base.horiz == 0 && al_base.vert == 2);
+        PROSCENIA_EXPECT(al_base.horiz == 0 && al_base.vert == 1);
         const auto al_cap = proscenia::map_text_alignment_full(0x2002, true);
-        PROSCENIA_EXPECT(al_cap.horiz == 1 && al_cap.vert == 0);
+        PROSCENIA_EXPECT(al_cap.horiz == 1 && al_cap.vert == 1);
 
         proscenia::AssetDatabase assets{""};
         proscenia::UnityObjectBridge bridge;
@@ -1319,5 +1397,741 @@ void register_engine_tests() {
         PROSCENIA_EXPECT_NEAR(last_sizes[0], 54.0f, 1e-3f);
         PROSCENIA_EXPECT_NEAR(last_sizes[1], 30.0f, 1e-3f);
         renderer.destroy_gpu_resources(backend);
+    });
+
+    proscenia::test::register_test("engine.ui_image_filled_horizontal_and_vertical", [] {
+        struct RecordingQuadBackend final : public proscenia::RenderBackend {
+            std::vector<proscenia::QuadDrawCmd> quads;
+            std::string_view name() const noexcept override { return "rec-quad"; }
+            proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(1u);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override { quads.push_back(cmd); }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        const auto* desc = proscenia_mock_backend_descriptor();
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(desc->create_host(&host, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize({}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets{""};
+        proscenia::UnityObjectBridge bridge;
+        bridge.set_screen_size(1920, 1080);
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 7000;
+        auto mk_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto* cv_go = mk_go("FillCanvas");
+        PROSCENIA_EXPECT(cv_go != nullptr && cv_go->transform != nullptr);
+        cv_go->transform->class_id = 224;
+        auto* cv_holder = mk_go("FillCanvasHolder");
+        auto* cv = cv_holder->transform;
+        cv->class_id = 223;
+        cv->owner_go = cv_go;
+        cv->enabled = true;
+        cv->canvas_render_mode = 0;
+        cv_go->components.push_back(cv);
+
+        auto add_fill_img = [&](const char* nm, const char* comp_nm, float amt, int32_t method,
+                                int32_t origin) {
+            auto* g = mk_go(nm);
+            g->transform->class_id = 224;
+            g->transform->parent = cv_go->transform;
+            g->transform->anchor_min = {0.0f, 1.0f};
+            g->transform->anchor_max = {0.0f, 1.0f};
+            g->transform->pivot = {0.0f, 1.0f};
+            g->transform->anchored_position = {100.0f, -100.0f};
+            g->transform->size_delta = {200.0f, 100.0f};
+            cv_go->transform->children.push_back(g->transform);
+            auto* img_holder = mk_go(comp_nm);
+            auto* img = img_holder->transform;
+            img->class_id = 114;
+            img->owner_go = g;
+            img->enabled = true;
+            img->ui_has_graphic = true;
+            img->ui_image_type = 3;
+            img->ui_fill_amount = amt;
+            img->ui_fill_method = method;
+            img->ui_fill_origin = origin;
+            img->ui_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            g->components.push_back(img);
+        };
+        // 0: Horizontal Right-to-Left 50% -> x=200, w=100
+        add_fill_img("HorizRight", "HorizRightImg", 0.5f, 0, 1);
+        // 1: Vertical Bottom-to-Top 25% -> y=175, h=25
+        add_fill_img("VertBottom", "VertBottomImg", 0.25f, 1, 0);
+        // 2: Vertical Top-to-Bottom 50% -> y=100, h=50
+        add_fill_img("VertTop", "VertTopImg", 0.5f, 1, 1);
+        // 3: Zero fill -> skipped
+        add_fill_img("ZeroFill", "ZeroFillImg", 0.0f, 0, 0);
+
+        RecordingQuadBackend backend;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge);
+        std::vector<proscenia::UiHitEntry> hits;
+        (void)renderer.render_frame(backend, host, 1920.0f, 1080.0f, 1920u, 1080u, 1, 16, hits);
+
+        PROSCENIA_EXPECT(backend.quads.size() == 3u);
+        PROSCENIA_EXPECT_NEAR(backend.quads[0].rect.x, 200.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[0].rect.width, 100.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[1].rect.y, 175.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[1].rect.height, 25.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[2].rect.y, 100.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[2].rect.height, 50.0f, 1e-3f);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.player_frame_renderer_compressed_upload_and_lru", [] {
+        struct RecordingCompressedBackend final : public proscenia::RenderBackend {
+            struct CompressedCall {
+                uint32_t w = 0;
+                uint32_t h = 0;
+                proscenia::CompressedTextureFormat fmt = proscenia::CompressedTextureFormat::BC1_RGBA;
+                size_t bytes = 0;
+                bool origin_bottom_left = false;
+                proscenia::TextureHandle handle = proscenia::kNullTextureHandle;
+            };
+            proscenia::TextureHandle next_tex = 100u;
+            std::vector<CompressedCall> compressed_calls;
+            std::vector<std::pair<uint32_t, uint32_t>> rgba_calls;
+            std::vector<proscenia::TextureHandle> destroyed;
+
+            std::string_view name() const noexcept override { return "rec-bcn"; }
+            proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t w, uint32_t h, std::span<const uint8_t>) override {
+                rgba_calls.emplace_back(w, h);
+                return proscenia::Result<proscenia::TextureHandle>::ok(next_tex++);
+            }
+            bool supports_compressed_texture(
+                proscenia::CompressedTextureFormat) const noexcept override {
+                return true;
+            }
+            proscenia::Result<proscenia::TextureHandle> create_texture_compressed(
+                uint32_t w, uint32_t h, proscenia::CompressedTextureFormat fmt,
+                std::span<const uint8_t> blocks, bool origin_bottom_left) override {
+                const proscenia::TextureHandle hndl = next_tex++;
+                compressed_calls.push_back(
+                    CompressedCall{w, h, fmt, blocks.size(), origin_bottom_left, hndl});
+                return proscenia::Result<proscenia::TextureHandle>::ok(hndl);
+            }
+            void destroy_texture(proscenia::TextureHandle h) override { destroyed.push_back(h); }
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        };
+        auto push_i32 = [&](std::vector<uint8_t>& b, int32_t v) {
+            push_u32(b, static_cast<uint32_t>(v));
+        };
+        auto push_u64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+            push_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+            push_u32(b, static_cast<uint32_t>(v >> 32u));
+        };
+        auto push_str = [&](std::vector<uint8_t>& b, const char* s) {
+            const uint32_t len = static_cast<uint32_t>(std::strlen(s));
+            push_u32(b, len);
+            b.insert(b.end(), reinterpret_cast<const uint8_t*>(s),
+                     reinterpret_cast<const uint8_t*>(s) + len);
+            while ((b.size() & 3u) != 0u) b.push_back(0u);
+        };
+        auto make_tex2d_v6 = [&](const char* nm, int32_t w, int32_t h, int32_t fmt,
+                                 const std::vector<uint8_t>& inline_data) {
+            std::vector<uint8_t> buf;
+            push_str(buf, nm);
+            buf.push_back(0u); // m_IsAlphaChannelOptional (Unity 6000.x)
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_i32(buf, w);
+            push_i32(buf, h);
+            push_u32(buf, static_cast<uint32_t>(inline_data.size()));
+            push_i32(buf, 0); // m_MipsStripped
+            push_i32(buf, fmt);
+            push_i32(buf, 1); // m_MipCount
+            buf.push_back(0u); // m_IsReadable
+            buf.push_back(0u); // m_IsPreProcessed
+            buf.push_back(0u); // m_IgnoreMipmapLimit
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_str(buf, ""); // m_MipmapLimitGroupName
+            push_u32(buf, 0u); // m_StreamingMipmaps + pad
+            push_i32(buf, 0);  // m_StreamingMipmapsPriority
+            push_i32(buf, 1);  // m_ImageCount
+            push_i32(buf, 2);  // m_TextureDimension
+            // GLTextureSettings (7 i32s: filter, aniso, mipBias, wrapU, wrapV, wrapW, lightmapFormat -> 6 i32s + lightmap + colorSpace)
+            for (int k = 0; k < 6; ++k) push_i32(buf, 0);
+            push_i32(buf, 0); // lightmapFormat
+            push_i32(buf, 1); // colorSpace
+            push_u32(buf, 0u); // platformBlob len
+            push_u32(buf, static_cast<uint32_t>(inline_data.size()));
+            buf.insert(buf.end(), inline_data.begin(), inline_data.end());
+            while ((buf.size() & 3u) != 0u) buf.push_back(0u);
+            push_u64(buf, 0u); // stream offset
+            push_u32(buf, 0u); // stream size
+            push_str(buf, ""); // stream path
+            return buf;
+        };
+
+        std::vector<uint8_t> raw_sf;
+        proscenia::SerializedFile sf{};
+        sf.header.data_offset = 0u;
+        sf.header.big_endian = false;
+        sf.unity_version = proscenia::UnityVersion::parse("6000.0.1f1").value();
+
+        auto add_obj = [&](int64_t pid, const std::vector<uint8_t>& payload) {
+            proscenia::SerializedObjectInfo oi{};
+            oi.path_id = pid;
+            oi.class_id = 28;
+            oi.byte_start = raw_sf.size();
+            oi.byte_size = static_cast<uint32_t>(payload.size());
+            raw_sf.insert(raw_sf.end(), payload.begin(), payload.end());
+            sf.objects.push_back(oi);
+        };
+        add_obj(101, make_tex2d_v6("CharBC7_4x4", 4, 4, 25, std::vector<uint8_t>(16u, 0xAAu)));
+        add_obj(102, make_tex2d_v6("BgDXT1_4x4", 4, 4, 10, std::vector<uint8_t>(8u, 0xBBu)));
+        // Non-4x4-aligned 6x6 DXT1 -> must fall back cleanly to RGBA8 decode (6*6*4 = 144 B).
+        add_obj(103, make_tex2d_v6("OddDXT1_6x6", 6, 6, 10, std::vector<uint8_t>(32u, 0x00u)));
+        add_obj(104, make_tex2d_v6("CharBC7_8x8", 8, 8, 25, std::vector<uint8_t>(64u, 0xCCu)));
+
+        proscenia::AssetDatabase assets{""};
+        proscenia::AssetBundleDirectory ab_dir{};
+        proscenia::AssetBundleNodeInfo ab_node{};
+        ab_node.path = "cab-bcn-test";
+        ab_dir.nodes.push_back(ab_node);
+        PROSCENIA_EXPECT(assets.register_bundle_file("cab-bcn-test", "/virtual/bcn.bundle",
+                                                     std::move(ab_dir), std::move(raw_sf),
+                                                     std::move(sf))
+                             .has_value());
+
+        proscenia::UnityObjectBridge bridge;
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        cfg.gpu_texture_budget_bytes = 80u;
+        cfg.text_texture_budget_bytes = 2048u; // 8 x (8x8x4 = 256B)
+        cfg.max_text_textures = 16u;
+        cfg.max_alpha_text_textures = 2u;
+
+        proscenia::TextRasterizerOps text_ops{};
+        text_ops.rasterize = [](std::string_view, float, uint32_t, uint32_t, int32_t,
+                                std::string_view, std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                                uint32_t& out_h) -> bool {
+            out_w = 8u;
+            out_h = 8u;
+            out_rgba.assign(8u * 8u * 4u, 255u);
+            return true;
+        };
+        text_ops.rasterize_alpha = [](std::string_view, const std::vector<uint8_t>&, float,
+                                      uint32_t, uint32_t, int32_t, std::string_view,
+                                      std::vector<uint8_t>& out_rgba, uint32_t& out_w,
+                                      uint32_t& out_h) -> bool {
+            out_w = 8u;
+            out_h = 8u;
+            out_rgba.assign(8u * 8u * 4u, 255u);
+            return true;
+        };
+
+        RecordingCompressedBackend backend;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg, std::move(text_ops));
+
+        // 1. upload_queued_textures() must NOT eagerly decode/upload offscreen textures.
+        renderer.enqueue_texture(
+            proscenia::BoundTextureRequest{"cab-bcn-test", 101, -1, nullptr, 4, 4, "CharBC7_4x4"});
+        renderer.upload_queued_textures(backend, 1);
+        PROSCENIA_EXPECT(renderer.tex_uploaded_count() == 0u);
+        PROSCENIA_EXPECT(renderer.cached_texture_count() == 0u);
+
+        // 2. Compressed BC7/BC1 upload with origin_bottom_left=true, non-4x4 falls back to RGBA8.
+        const auto* e101 = renderer.ensure_gpu_texture(backend, "cab-bcn-test", 101, -1, 1);
+        const auto* e102 = renderer.ensure_gpu_texture(backend, "cab-bcn-test", 102, -1, 1);
+        const auto* e103 = renderer.ensure_gpu_texture(backend, "cab-bcn-test", 103, -1, 1);
+        const auto* e104 = renderer.ensure_gpu_texture(backend, "cab-bcn-test", 104, -1, 10);
+        PROSCENIA_EXPECT(e101 != nullptr && e102 != nullptr && e103 != nullptr && e104 != nullptr);
+        PROSCENIA_EXPECT(backend.compressed_calls.size() == 3u);
+        PROSCENIA_EXPECT(backend.compressed_calls[0].fmt ==
+                             proscenia::CompressedTextureFormat::BC7_RGBA &&
+                         backend.compressed_calls[0].bytes == 16u &&
+                         backend.compressed_calls[0].origin_bottom_left);
+        PROSCENIA_EXPECT(backend.compressed_calls[1].fmt ==
+                             proscenia::CompressedTextureFormat::BC1_RGBA &&
+                         backend.compressed_calls[1].bytes == 8u &&
+                         backend.compressed_calls[1].origin_bottom_left);
+        PROSCENIA_EXPECT(backend.compressed_calls[2].fmt ==
+                             proscenia::CompressedTextureFormat::BC7_RGBA &&
+                         backend.compressed_calls[2].bytes == 64u &&
+                         backend.compressed_calls[2].origin_bottom_left);
+        PROSCENIA_EXPECT(backend.rgba_calls.size() == 1u && backend.rgba_calls[0].first == 6u &&
+                         backend.rgba_calls[0].second == 6u);
+        PROSCENIA_EXPECT(renderer.gpu_texture_bytes() == 16u + 8u + 144u + 64u);
+
+        // 3. Byte-budgeted LRU (budget=80B) evicts largest oldest idle entries first (144B then
+        // 16B) at frame 10, bringing total from 232B -> 72B (<= 80B) while keeping 104 (64B) & 102 (8B).
+        std::vector<proscenia::UiHitEntry> hits;
+        (void)renderer.render_frame(backend, nullptr, 1280.0f, 720.0f, 1280u, 720u, 10, 160, hits);
+        PROSCENIA_EXPECT(renderer.gpu_texture_bytes() == 72u);
+        PROSCENIA_EXPECT(renderer.cached_texture_count() == 2u);
+        PROSCENIA_EXPECT(backend.destroyed.size() == 2u);
+
+        // 4. Explicit evict_textures_for_file() releases remaining textures for that bundle key.
+        PROSCENIA_EXPECT(renderer.evict_textures_for_file(backend, "cab-bcn-test") == 2u);
+        PROSCENIA_EXPECT(renderer.cached_texture_count() == 0u);
+        PROSCENIA_EXPECT(renderer.gpu_texture_bytes() == 0u);
+
+        // 5. Explicit evict_texture() frees runtime RGBA8 textures immediately.
+        proscenia::NativeAssetObject rt_tex{};
+        rt_tex.instance_id = 9999;
+        rt_tex.class_id = 28;
+        rt_tex.rt_width = 4;
+        rt_tex.rt_height = 4;
+        rt_tex.runtime_rgba.assign(64u, 255u);
+        PROSCENIA_EXPECT(renderer.ensure_gpu_texture_obj(backend, &rt_tex, -1, 10) != nullptr);
+        PROSCENIA_EXPECT(renderer.gpu_texture_bytes() == 64u);
+        renderer.evict_texture(backend, &rt_tex);
+        PROSCENIA_EXPECT(renderer.gpu_texture_bytes() == 0u);
+
+        // 6. Typewriter <alpha=#XX> text_textures_ LRU caps alpha variants at max_alpha_text_textures
+        // while keeping static labels resident and enforcing byte budget.
+        (void)renderer.get_or_create_text_tex(backend, "StaticTitle", 24.0f, 128u, 32u, 0);
+        for (int step = 0; step < 5; ++step) {
+            (void)renderer.render_frame(backend, nullptr, 1280.0f, 720.0f, 1280u, 720u,
+                                        20 + step, (20 + step) * 16, hits);
+            const std::string line =
+                "Hello<alpha=#" + std::string(step < 10 ? "0" : "") + std::to_string(step) + ">World";
+            (void)renderer.get_or_create_text_tex(backend, line, 24.0f, 128u, 32u, 0);
+        }
+        // StaticTitle (1) + at most 2 alpha variants = <= 3 text textures total.
+        PROSCENIA_EXPECT(renderer.cached_text_texture_count() <= 3u);
+        PROSCENIA_EXPECT(renderer.text_texture_bytes() <= cfg.text_texture_budget_bytes);
+
+        renderer.destroy_gpu_resources(backend);
+    });
+
+    proscenia::test::register_test("engine.solid_builtin_sprite_renderer_draws_sized_quad", [] {
+        struct RecordingQuadBackend final : public proscenia::RenderBackend {
+            std::vector<proscenia::QuadDrawCmd> quads;
+            std::string_view name() const noexcept override { return "rec-quad-sr"; }
+            proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(1u);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override { quads.push_back(cmd); }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        const auto* desc = proscenia_mock_backend_descriptor();
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(desc->create_host(&host, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize({}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_value_t ga[2]{};
+        ga[0].kind = PROSCENIA_VAL_OBJECT;
+        ga[0].as.obj = 8801;
+        const char* nm = "MaskRect";
+        ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        ga[1].as.utf8 = {nm, std::strlen(nm)};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::NativeAssetObject* go = nullptr;
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 1) go = bridge.find_native_mut(up.get());
+        }
+        PROSCENIA_EXPECT(go != nullptr && go->transform != nullptr);
+
+        // Reuse a second created GameObject's transform slot as a SpriteRenderer component on `go`.
+        ga[0].as.obj = 8802;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::NativeAssetObject* sr = nullptr;
+        for (const auto& up : bridge.objects()) {
+            if (up && up->class_id == 4 && up.get() != go->transform) {
+                sr = bridge.find_native_mut(up.get());
+            }
+        }
+        PROSCENIA_EXPECT(sr != nullptr);
+        sr->class_id = 212;
+        sr->owner_go = go;
+        sr->renderer_enabled = true;
+        sr->sr_builtin_white_sprite = true;
+        sr->sr_has_size = true;
+        sr->sr_size = proscenia::Vec2{4.0f, 2.0f};
+        sr->sr_color = proscenia::Color{0.0f, 0.0f, 0.0f, 1.0f};
+        go->components.push_back(sr);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        RecordingQuadBackend backend;
+        std::vector<proscenia::UiHitEntry> hits;
+        const auto stats =
+            renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 1, 16, hits);
+        PROSCENIA_EXPECT(stats.sprite_draws == 1u);
+        PROSCENIA_EXPECT(backend.quads.size() == 1u);
+        PROSCENIA_EXPECT(backend.quads[0].texture == proscenia::kNullTextureHandle);
+        // Default orthoSize=5 -> px_per_unit = 720 / 10 = 72 -> 4x2 units = 288x144 px centered.
+        PROSCENIA_EXPECT_NEAR(backend.quads[0].rect.width, 288.0f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[0].rect.height, 144.0f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(backend.quads[0].tint.a, 1.0f, 1e-4f);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.rotated_nine_slice_and_sprite_mask_r8_depth_skip", [] {
+        // 1. Rotated 9-slice emits 9 rigidly rotated tiles around dest_rect center.
+        {
+            std::vector<proscenia::UiQuadItem> out;
+            const proscenia::Rect dest{100.0f, 50.0f, 200.0f, 100.0f};
+            const proscenia::Rect sp_rect{0.0f, 0.0f, 64.0f, 64.0f};
+            const proscenia::Vec4 border{10.0f, 10.0f, 10.0f, 10.0f};
+            const float rot = 0.2f;
+            proscenia::append_nine_slice_quads(out, 7u, dest, sp_rect, border, 64u, 64u, 1.0f,
+                                               proscenia::Color{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, rot);
+            PROSCENIA_EXPECT(out.size() == 9u);
+            if (out.size() == 9u) {
+                const float dcx = dest.x + dest.width * 0.5f;
+                const float dcy = dest.y + dest.height * 0.5f;
+                // Center tile (index 4) stays centered at (dcx, dcy) with rotation == rot.
+                PROSCENIA_EXPECT_NEAR(out[4].screen_rect.x + out[4].screen_rect.width * 0.5f, dcx,
+                                      1e-3f);
+                PROSCENIA_EXPECT_NEAR(out[4].screen_rect.y + out[4].screen_rect.height * 0.5f, dcy,
+                                      1e-3f);
+                PROSCENIA_EXPECT_NEAR(out[4].rotation_rad, rot, 1e-5f);
+                // Top-left corner (index 0) rotates around (dcx, dcy).
+                const float dx0 = (dest.x + 5.0f) - dcx;
+                const float dy0 = (dest.y + 5.0f) - dcy;
+                const float exp_x = dcx + dx0 * std::cos(rot) - dy0 * std::sin(rot);
+                const float exp_y = dcy + dx0 * std::sin(rot) + dy0 * std::cos(rot);
+                PROSCENIA_EXPECT_NEAR(out[0].screen_rect.x + out[0].screen_rect.width * 0.5f,
+                                      exp_x, 1e-3f);
+                PROSCENIA_EXPECT_NEAR(out[0].screen_rect.y + out[0].screen_rect.height * 0.5f,
+                                      exp_y, 1e-3f);
+            }
+        }
+
+        // 2. DepthMask (_DepthAlphaCutoff without _Opacity) is skipped, while _StencilComp==3
+        //    renders with an R8 SpriteMask render target attached.
+        struct MaskRecordingBackend final : proscenia::RenderBackend {
+            struct TriCall {
+                proscenia::TextureHandle target = proscenia::kNullTextureHandle;
+                proscenia::TextureHandle tex = proscenia::kNullTextureHandle;
+                proscenia::TextureHandle mask = proscenia::kNullTextureHandle;
+                bool invert_mask = false;
+            };
+            proscenia::TextureHandle next_tex = 100u;
+            proscenia::TextureHandle active_rt = proscenia::kNullTextureHandle;
+            proscenia::TextureHandle created_mask_rt = proscenia::kNullTextureHandle;
+            std::vector<TriCall> calls;
+
+            [[nodiscard]] std::string_view name() const noexcept override { return "mask-rec"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(next_tex++);
+            }
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t, uint32_t, bool is_mask) override {
+                const auto h = next_tex++;
+                if (is_mask) created_mask_rt = h;
+                return proscenia::Result<proscenia::TextureHandle>::ok(h);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            [[nodiscard]] bool begin_render_target(proscenia::TextureHandle target, bool,
+                                                   const proscenia::Color&) override {
+                active_rt = target;
+                return true;
+            }
+            void end_render_target() override { active_rt = proscenia::kNullTextureHandle; }
+            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void draw_indexed_triangles_ex(proscenia::TextureHandle texture,
+                                           std::span<const proscenia::Vertex2D>,
+                                           std::span<const uint32_t>,
+                                           const proscenia::Draw2DOptions& opts) override {
+                calls.push_back(TriCall{active_rt, texture, opts.mask_texture, opts.invert_mask});
+            }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 9100u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_native = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            g->active_self = false;
+            return n;
+        };
+
+        auto* cam_go = spawn_go("MainCamera");
+        auto* cam = alloc_native("MainCamera", 20);
+        cam->owner_go = cam_go;
+        cam->enabled = true;
+        cam->cam_ortho = true;
+        cam->cam_ortho_size = 7.2f;
+        cam->cam_culling_mask = -1;
+        cam_go->components.push_back(cam);
+
+        auto* mask_go = spawn_go("SpriteMaskObj");
+        auto* sm = alloc_native("SpriteMaskObj", 331);
+        sm->owner_go = mask_go;
+        sm->enabled = true;
+        sm->renderer_enabled = true;
+        sm->sr_builtin_white_sprite = true;
+        mask_go->components.push_back(sm);
+
+        auto* tex = alloc_native("ActorRT", 84);
+        tex->rt_width = 4;
+        tex->rt_height = 4;
+        tex->runtime_rgba.assign(4u * 4u * 4u, 255u);
+
+        auto* mesh = alloc_native("QuadMesh", 43);
+        const float verts[12]{-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0};
+        const uint32_t tris[6]{0, 1, 2, 0, 2, 3};
+        {
+            struct {
+                int32_t attribute, format, dimension, stream;
+            } pos_attr{0, 0, 3, 0};
+            struct {
+                const void* begin;
+                int32_t length;
+            } attr_span{&pos_attr, 1};
+            proscenia_value_t vp[3]{};
+            vp[0].kind = PROSCENIA_VAL_PTR; vp[0].as.ptr = mesh;
+            vp[1].kind = PROSCENIA_VAL_I32; vp[1].as.i32 = 4;
+            vp[2].kind = PROSCENIA_VAL_PTR; vp[2].as.ptr = &attr_span;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Mesh::SetVertexBufferParamsFromArray_Injected",
+                                 3, vp, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+            proscenia_value_t vd[7]{};
+            vd[0].kind = PROSCENIA_VAL_PTR; vd[0].as.ptr = mesh;
+            vd[1].kind = PROSCENIA_VAL_I32; vd[1].as.i32 = 0;
+            vd[2].kind = PROSCENIA_VAL_PTR; vd[2].as.ptr = const_cast<float*>(verts);
+            vd[3].kind = PROSCENIA_VAL_I32; vd[3].as.i32 = 0;
+            vd[4].kind = PROSCENIA_VAL_I32; vd[4].as.i32 = 0;
+            vd[5].kind = PROSCENIA_VAL_I32; vd[5].as.i32 = 4;
+            vd[6].kind = PROSCENIA_VAL_I32; vd[6].as.i32 = 12;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Mesh::InternalSetVertexBufferData_Injected", 7,
+                                 vd, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+            proscenia_value_t ip[3]{};
+            ip[0].kind = PROSCENIA_VAL_PTR; ip[0].as.ptr = mesh;
+            ip[1].kind = PROSCENIA_VAL_I32; ip[1].as.i32 = 6;
+            ip[2].kind = PROSCENIA_VAL_I32; ip[2].as.i32 = 1; // UInt32
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Mesh::SetIndexBufferParams_Injected", 3, ip,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+            proscenia_value_t id[6]{};
+            id[0].kind = PROSCENIA_VAL_PTR; id[0].as.ptr = mesh;
+            id[1].kind = PROSCENIA_VAL_PTR; id[1].as.ptr = const_cast<uint32_t*>(tris);
+            id[2].kind = PROSCENIA_VAL_I32; id[2].as.i32 = 0;
+            id[3].kind = PROSCENIA_VAL_I32; id[3].as.i32 = 0;
+            id[4].kind = PROSCENIA_VAL_I32; id[4].as.i32 = 6;
+            id[5].kind = PROSCENIA_VAL_I32; id[5].as.i32 = 4;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Mesh::InternalSetIndexBufferData_Injected", 6,
+                                 id, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        }
+
+        auto prop_id = [&](const char* pname) -> int32_t {
+            proscenia_value_t a{};
+            a.kind = PROSCENIA_VAL_UTF8_VIEW;
+            a.as.utf8 = {pname, std::strlen(pname)};
+            proscenia_value_t r{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Shader::PropertyToID",
+                                                        1, &a, &r,
+                                                        nullptr) == PROSCENIA_SCRIPT_OK);
+            return r.as.i32;
+        };
+        const int32_t pid_tex = prop_id("_MainTex");
+        const int32_t pid_op = prop_id("_Opacity");
+        const int32_t pid_cut = prop_id("_DepthAlphaCutoff");
+        const int32_t pid_sc = prop_id("_StencilComp");
+
+        auto set_mat_f = [&](void* m, int32_t pid, float fv) {
+            proscenia_value_t a[3]{};
+            a[0].kind = PROSCENIA_VAL_PTR; a[0].as.ptr = m;
+            a[1].kind = PROSCENIA_VAL_I32; a[1].as.i32 = pid;
+            a[2].kind = PROSCENIA_VAL_F32; a[2].as.f32 = fv;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Material::SetFloatImpl_Injected", 3, a,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+        auto set_mat_t = [&](void* m, int32_t pid, void* t) {
+            proscenia_value_t a[3]{};
+            a[0].kind = PROSCENIA_VAL_PTR; a[0].as.ptr = m;
+            a[1].kind = PROSCENIA_VAL_I32; a[1].as.i32 = pid;
+            a[2].kind = PROSCENIA_VAL_PTR; a[2].as.ptr = t;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Material::SetTextureImpl_Injected", 3, a,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+
+        auto* color_mat = alloc_native("MaskableTransparent", 21);
+        set_mat_t(color_mat, pid_tex, tex);
+        set_mat_f(color_mat, pid_op, 1.0f);
+        set_mat_f(color_mat, pid_sc, 3.0f); // CompareFunction.Equal (VisibleInsideMask)
+
+        auto* depth_mat = alloc_native("Material", 21);
+        set_mat_t(depth_mat, pid_tex, tex);
+        set_mat_f(depth_mat, pid_cut, 0.5f); // DepthMask pass (no _Opacity -> must be skipped)
+
+        float ident[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        auto submit_draw = [&](void* m) {
+            proscenia_value_t da[5]{};
+            da[0].kind = PROSCENIA_VAL_PTR; da[0].as.ptr = mesh;
+            da[1].kind = PROSCENIA_VAL_I32; da[1].as.i32 = 0;
+            da[2].kind = PROSCENIA_VAL_PTR; da[2].as.ptr = ident;
+            da[3].kind = PROSCENIA_VAL_PTR; da[3].as.ptr = m;
+            da[4].kind = PROSCENIA_VAL_I32; da[4].as.i32 = 0;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Graphics::Internal_DrawMesh_Injected", 5, da,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+        submit_draw(color_mat);
+        submit_draw(depth_mat);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        MaskRecordingBackend backend;
+        std::vector<proscenia::UiHitEntry> hits;
+        const auto stats =
+            renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 1, 16, hits);
+        PROSCENIA_EXPECT(stats.world_meshes == 1u); // depth_mat skipped
+        PROSCENIA_EXPECT(backend.created_mask_rt != proscenia::kNullTextureHandle);
+        // 1 draw into R8 mask RT + 1 masked draw to screen.
+        PROSCENIA_EXPECT(backend.calls.size() == 2u);
+        if (backend.calls.size() == 2u) {
+            PROSCENIA_EXPECT(backend.calls[0].target == backend.created_mask_rt);
+            PROSCENIA_EXPECT(backend.calls[1].target == proscenia::kNullTextureHandle);
+            PROSCENIA_EXPECT(backend.calls[1].mask == backend.created_mask_rt);
+            PROSCENIA_EXPECT(!backend.calls[1].invert_mask);
+        }
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
     });
 }

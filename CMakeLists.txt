@@ -116,6 +116,7 @@ add_library(proscenia_engine STATIC
     src/engine/ui_layout.cpp
     src/engine/ui_scene_utils.cpp
     src/engine/tmp_sdf_font.cpp
+    src/engine/image_encode_stb.cpp
     src/engine/player_frame_renderer.cpp
     src/engine/icall_registry.cpp
     src/engine/unity_object_bridge.cpp
@@ -131,6 +132,7 @@ add_library(proscenia_engine STATIC
     src/engine/runtime.cpp
 )
 target_include_directories(proscenia_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(proscenia_engine SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
 target_link_libraries(proscenia_engine PUBLIC proscenia_core proscenia_assets proscenia_script_abi)
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
     target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_GLES=1)

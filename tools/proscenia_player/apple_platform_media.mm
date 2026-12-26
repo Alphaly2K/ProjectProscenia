@@ -209,7 +209,7 @@ struct PlatformMediaAdapter::Impl {
                                                     length:utf8.size()
                                                   encoding:NSUTF8StringEncoding];
             if (!ns || ns.length == 0) return Vec2{0.0f, 0.0f};
-            const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            const CGFloat font_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 320.0f));
             CTFontRef font = create_font(font_name, font_px);
             if (!font) return Vec2{0.0f, 0.0f};
             NSDictionary* attrs = @{(__bridge NSString*)kCTFontAttributeName: (__bridge id)font};
@@ -217,7 +217,7 @@ struct PlatformMediaAdapter::Impl {
                 [[NSAttributedString alloc] initWithString:ns attributes:attrs];
             CTFramesetterRef fs_ref =
                 CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
-            const CGFloat lim_w = (max_w > 16.0f) ? static_cast<CGFloat>(max_w) : 2048.0;
+            const CGFloat lim_w = (max_w > 16.0f) ? static_cast<CGFloat>(max_w) : 4096.0;
             CFRange fit = CFRangeMake(0, 0);
             const CGSize sz = CTFramesetterSuggestFrameSizeWithConstraints(
                 fs_ref, CFRangeMake(0, static_cast<CFIndex>(attr_str.length)), nullptr,
@@ -248,7 +248,7 @@ struct PlatformMediaAdapter::Impl {
 
             const bool use_rgba = (char_rgba && !char_rgba->empty() && (char_rgba->size() % 4u == 0u));
             const bool use_sizes = (char_size_px && !char_size_px->empty());
-            const CGFloat base_req_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            const CGFloat base_req_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 320.0f));
             auto apply_char_styles = [&](NSMutableAttributedString* mas, CGFloat cur_px) {
                 const bool use_alpha = (!use_rgba && char_alpha && !char_alpha->empty());
                 if (use_rgba || use_alpha) {
@@ -357,7 +357,7 @@ struct PlatformMediaAdapter::Impl {
             CTParagraphStyleRef pstyle = CTParagraphStyleCreate(&ps_setting, 1);
             const CGColorRef white = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
 
-            CGFloat cur_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 160.0f));
+            CGFloat cur_px = static_cast<CGFloat>(std::clamp(px_size, 10.0f, 320.0f));
             CTFontRef font = nullptr;
             NSMutableAttributedString* attr_str = nil;
             CTFramesetterRef framesetter = nullptr;
@@ -413,7 +413,7 @@ struct PlatformMediaAdapter::Impl {
 
             const uint32_t w = static_cast<uint32_t>(std::clamp<CGFloat>(
                 std::ceil(std::max<CGFloat>(final_sz.width + kPad * 2.0, 12.0)), 12.0,
-                static_cast<CGFloat>(std::min<uint32_t>(2048u, max_w))));
+                static_cast<CGFloat>(std::min<uint32_t>(4096u, max_w))));
             const CGFloat draw_w = std::max<CGFloat>(1.0, static_cast<CGFloat>(w) - kPad * 2.0);
             const CGFloat layout_h = std::max<CGFloat>(final_sz.height, min_line_h) + 64.0;
 
@@ -452,7 +452,7 @@ struct PlatformMediaAdapter::Impl {
 
             const uint32_t h = static_cast<uint32_t>(std::clamp<CGFloat>(
                 std::ceil(std::max<CGFloat>(tight_h + kPad * 2.0, 16.0)), 16.0,
-                static_cast<CGFloat>(std::min<uint32_t>(1024u, max_h))));
+                static_cast<CGFloat>(std::min<uint32_t>(2048u, max_h))));
 
             out_pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -612,90 +612,6 @@ TextRasterizerOps PlatformMediaAdapter::make_text_ops() const {
                                    char_rgba, char_size_px);
     };
     return ops;
-}
-
-int PlatformMediaAdapter::decode_image_rgba8(const uint8_t* raw_data, size_t raw_len,
-                                             uint8_t* out_buf, int32_t out_len, int32_t stride,
-                                             int32_t* out_w, int32_t* out_h) {
-    if (!raw_data || raw_len == 0u) return 0;
-    @autoreleasepool {
-        NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(raw_data)
-                                            length:raw_len
-                                      freeWhenDone:NO];
-        NSImage* img = [[NSImage alloc] initWithData:data];
-        if (!img) return 0;
-        CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
-        if (!cg) return 0;
-        const size_t w = CGImageGetWidth(cg);
-        const size_t h = CGImageGetHeight(cg);
-        if (w == 0u || h == 0u || w > 8192u || h > 8192u) return 0;
-        if (out_w) *out_w = static_cast<int32_t>(w);
-        if (out_h) *out_h = static_cast<int32_t>(h);
-        if (!out_buf) return 1;
-        const int64_t row_bytes = static_cast<int64_t>(w) * 4;
-        const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
-        if (abs_stride < row_bytes || out_len <= 0) return 0;
-        std::vector<uint8_t> tmp(w * h * 4u, 0u);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(
-            tmp.data(), w, h, 8, w * 4u, cs,
-            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
-        CGColorSpaceRelease(cs);
-        if (!ctx) return 0;
-        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)),
-                           cg);
-        CGContextRelease(ctx);
-        for (size_t i = 0; i < tmp.size(); i += 4u) {
-            const uint32_t a = tmp[i + 3u];
-            if (a > 0u && a < 255u) {
-                tmp[i + 0u] = static_cast<uint8_t>(
-                    std::min<uint32_t>(255u, (tmp[i + 0u] * 255u + a / 2u) / a));
-                tmp[i + 1u] = static_cast<uint8_t>(
-                    std::min<uint32_t>(255u, (tmp[i + 1u] * 255u + a / 2u) / a));
-                tmp[i + 2u] = static_cast<uint8_t>(
-                    std::min<uint32_t>(255u, (tmp[i + 2u] * 255u + a / 2u) / a));
-            }
-        }
-        for (size_t y = 0; y < h; ++y) {
-            uint8_t* dst = out_buf + static_cast<int64_t>(y) * stride;
-            std::memcpy(dst, tmp.data() + y * static_cast<size_t>(row_bytes),
-                        static_cast<size_t>(row_bytes));
-        }
-        return 1;
-    }
-}
-
-bool PlatformMediaAdapter::save_rgba8_png(const std::string& path, uint32_t w, uint32_t h,
-                                          const std::vector<uint8_t>& rgba) {
-    if (w == 0u || h == 0u || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
-        return false;
-    }
-    @autoreleasepool {
-        const fs::path p(path);
-        if (p.has_parent_path()) {
-            std::error_code ec;
-            fs::create_directories(p.parent_path(), ec);
-        }
-        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL
-                          pixelsWide:static_cast<NSInteger>(w)
-                          pixelsHigh:static_cast<NSInteger>(h)
-                       bitsPerSample:8
-                     samplesPerPixel:4
-                            hasAlpha:YES
-                            isPlanar:NO
-                      colorSpaceName:NSDeviceRGBColorSpace
-                        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
-                         bytesPerRow:static_cast<NSInteger>(w * 4u)
-                        bitsPerPixel:32];
-        if (!rep || !rep.bitmapData) return false;
-        std::memcpy(rep.bitmapData, rgba.data(),
-                    static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        if (!png) return false;
-        NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
-        return [png writeToFile:ns_path atomically:YES] == YES;
-    }
 }
 
 } // namespace proscenia

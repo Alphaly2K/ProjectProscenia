@@ -389,6 +389,183 @@ bool populate_managed_anim_curve(proscenia_script_host_t* host, proscenia_vm_obj
     return false;
 }
 
+Color eval_gradient(const NativeGradient& g, float t) {
+    const float ct = std::clamp(t, 0.0f, 1.0f);
+    const uint8_t nck = std::clamp<uint8_t>(g.num_color_keys, 0u, 8u);
+    const uint8_t nak = std::clamp<uint8_t>(g.num_alpha_keys, 0u, 8u);
+    float r = 1.0f, gr = 1.0f, b = 1.0f, a = 1.0f;
+    if (nck > 0u) {
+        if (nck == 1u || ct <= static_cast<float>(g.ctime[0]) / 65535.0f) {
+            r = g.keys[0].r;
+            gr = g.keys[0].g;
+            b = g.keys[0].b;
+        } else if (ct >= static_cast<float>(g.ctime[nck - 1u]) / 65535.0f) {
+            r = g.keys[nck - 1u].r;
+            gr = g.keys[nck - 1u].g;
+            b = g.keys[nck - 1u].b;
+        } else {
+            for (uint8_t i = 0; i + 1u < nck; ++i) {
+                const float t0 = static_cast<float>(g.ctime[i]) / 65535.0f;
+                const float t1 = static_cast<float>(g.ctime[i + 1u]) / 65535.0f;
+                if (ct <= t1 || i + 2u == nck) {
+                    if (g.mode == 1) {
+                        r = g.keys[i + 1u].r;
+                        gr = g.keys[i + 1u].g;
+                        b = g.keys[i + 1u].b;
+                    } else {
+                        const float span = std::max(1e-6f, t1 - t0);
+                        const float u = std::clamp((ct - t0) / span, 0.0f, 1.0f);
+                        r = g.keys[i].r + (g.keys[i + 1u].r - g.keys[i].r) * u;
+                        gr = g.keys[i].g + (g.keys[i + 1u].g - g.keys[i].g) * u;
+                        b = g.keys[i].b + (g.keys[i + 1u].b - g.keys[i].b) * u;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (nak > 0u) {
+        if (nak == 1u || ct <= static_cast<float>(g.atime[0]) / 65535.0f) {
+            a = g.keys[0].a;
+        } else if (ct >= static_cast<float>(g.atime[nak - 1u]) / 65535.0f) {
+            a = g.keys[nak - 1u].a;
+        } else {
+            for (uint8_t i = 0; i + 1u < nak; ++i) {
+                const float t0 = static_cast<float>(g.atime[i]) / 65535.0f;
+                const float t1 = static_cast<float>(g.atime[i + 1u]) / 65535.0f;
+                if (ct <= t1 || i + 2u == nak) {
+                    if (g.mode == 1) {
+                        a = g.keys[i + 1u].a;
+                    } else {
+                        const float span = std::max(1e-6f, t1 - t0);
+                        const float u = std::clamp((ct - t0) / span, 0.0f, 1.0f);
+                        a = g.keys[i].a + (g.keys[i + 1u].a - g.keys[i].a) * u;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return Color{r, gr, b, a};
+}
+
+// Unity Gradient binary layout:
+// - Unity 2022.2+: 8 x ColorRGBAf (128B) + 8 x uint16 ctime (16B) + 8 x uint16 atime (16B) +
+//   uint8 m_Mode + int8 m_ColorSpace + uint8 m_NumColorKeys + uint8 m_NumAlphaKeys = 164B.
+// - Pre-2022.2: 8 x Color32 (32B) + 8 x uint16 ctime (16B) + 8 x uint16 atime (16B) +
+//   int32 m_Mode + uint8 m_NumColorKeys + uint8 m_NumAlphaKeys + 2B align = 72B.
+bool read_gradient_binary(BinaryReader& r, const UnityVersion& ver, NativeGradient& out,
+                          std::string& stop_reason) {
+    const bool hdr_keys = (ver.major > 2022) || (ver.major == 2022 && ver.minor >= 2);
+    const size_t need = hdr_keys ? 164u : 72u;
+    if (r.remaining() < need) {
+        stop_reason = "eof_gradient";
+        return false;
+    }
+    if (hdr_keys) {
+        for (int i = 0; i < 8; ++i) {
+            auto c0 = r.read_f32();
+            auto c1 = r.read_f32();
+            auto c2 = r.read_f32();
+            auto c3 = r.read_f32();
+            if (!c0 || !c1 || !c2 || !c3) {
+                stop_reason = "eof_gradient_key";
+                return false;
+            }
+            out.keys[i] = Color{c0.value(), c1.value(), c2.value(), c3.value()};
+        }
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            auto rgba = r.read_u32();
+            if (!rgba) {
+                stop_reason = "eof_gradient_key";
+                return false;
+            }
+            const uint32_t v = rgba.value();
+            out.keys[i] = Color{
+                static_cast<float>(v & 0xFFu) / 255.0f,
+                static_cast<float>((v >> 8u) & 0xFFu) / 255.0f,
+                static_cast<float>((v >> 16u) & 0xFFu) / 255.0f,
+                static_cast<float>((v >> 24u) & 0xFFu) / 255.0f,
+            };
+        }
+    }
+    auto read_u16_ord = [&]() -> std::optional<uint16_t> {
+        auto b0 = r.read_u8();
+        auto b1 = r.read_u8();
+        if (!b0 || !b1) return std::nullopt;
+        if (r.byte_order() == ByteOrder::Big) {
+            return static_cast<uint16_t>((static_cast<uint16_t>(b0.value()) << 8u) | b1.value());
+        }
+        return static_cast<uint16_t>(b0.value() | (static_cast<uint16_t>(b1.value()) << 8u));
+    };
+    for (int i = 0; i < 8; ++i) {
+        auto ct = read_u16_ord();
+        if (!ct) {
+            stop_reason = "eof_gradient_ctime";
+            return false;
+        }
+        out.ctime[i] = ct.value();
+    }
+    for (int i = 0; i < 8; ++i) {
+        auto at = read_u16_ord();
+        if (!at) {
+            stop_reason = "eof_gradient_atime";
+            return false;
+        }
+        out.atime[i] = at.value();
+    }
+    if (hdr_keys) {
+        auto mode = r.read_u8();
+        auto cs = r.read_u8();
+        auto nck = r.read_u8();
+        auto nak = r.read_u8();
+        if (!mode || !cs || !nck || !nak) {
+            stop_reason = "eof_gradient_tail";
+            return false;
+        }
+        out.mode = static_cast<int32_t>(mode.value());
+        out.color_space = static_cast<int8_t>(cs.value());
+        out.num_color_keys = std::min<uint8_t>(nck.value(), 8u);
+        out.num_alpha_keys = std::min<uint8_t>(nak.value(), 8u);
+    } else {
+        auto mode = r.read_i32();
+        auto nck = r.read_u8();
+        auto nak = r.read_u8();
+        if (!mode || !nck || !nak) {
+            stop_reason = "eof_gradient_tail";
+            return false;
+        }
+        out.mode = mode.value();
+        out.color_space = -1;
+        out.num_color_keys = std::min<uint8_t>(nck.value(), 8u);
+        out.num_alpha_keys = std::min<uint8_t>(nak.value(), 8u);
+        if (!r.align(4u)) {
+            stop_reason = "eof_gradient_align";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool populate_managed_gradient(proscenia_script_host_t* host, proscenia_vm_object_t obj,
+                               const NativeGradient& parsed) {
+    if (!host || !host->vtable || obj == PROSCENIA_VM_HANDLE_NULL) return false;
+    void* ptr = nullptr;
+    if (host->vtable->get_field_ptr &&
+        host->vtable->get_field_ptr(host, obj, "m_Ptr", &ptr) == PROSCENIA_SCRIPT_OK && ptr) {
+        *static_cast<NativeGradient*>(ptr) = parsed;
+        return true;
+    }
+    auto* grad = new NativeGradient(parsed);
+    if (host->vtable->set_field_ptr &&
+        host->vtable->set_field_ptr(host, obj, "m_Ptr", grad) == PROSCENIA_SCRIPT_OK) {
+        return true;
+    }
+    delete grad;
+    return false;
+}
+
 uint32_t unity_string_to_hash(std::string_view s) {
     // Public Unity Animator.StringToHash matches CRC-32 (IEEE 802.3 polynomial 0xEDB88320).
     return unity_crc32(s);
@@ -540,6 +717,7 @@ public:
         skip_ws();
         if (peek() == '}') {
             ++pos_;
+            invoke_after_deserialize();
             return true;
         }
         while (pos_ < src_.size()) {
@@ -558,6 +736,17 @@ public:
                     host_->vtable->set_field_list_or_array) {
                     if (!consume('[')) return false;
                     std::vector<proscenia_value_t> elems;
+                    std::vector<proscenia_vm_gc_handle_t> elem_pins;
+                    auto release_elem_pins = [&]() {
+                        if (host_ && host_->vtable && host_->vtable->release_handle) {
+                            for (auto gh : elem_pins) {
+                                if (gh != PROSCENIA_VM_HANDLE_NULL) {
+                                    (void)host_->vtable->release_handle(host_, gh);
+                                }
+                            }
+                        }
+                        elem_pins.clear();
+                    };
                     skip_ws();
                     if (!consume(']')) {
                         while (pos_ < src_.size()) {
@@ -567,16 +756,106 @@ public:
                                 if (host_->vtable->create_object(host_, fd->value_class, &elem_obj,
                                                                  out_err) == PROSCENIA_SCRIPT_OK &&
                                     elem_obj != PROSCENIA_VM_HANDLE_NULL) {
+                                    if (host_->vtable->retain_handle) {
+                                        proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
+                                        if (host_->vtable->retain_handle(host_, elem_obj, 0, &gh) ==
+                                                PROSCENIA_SCRIPT_OK &&
+                                            gh != PROSCENIA_VM_HANDLE_NULL) {
+                                            elem_pins.push_back(gh);
+                                        }
+                                    }
+                                    if (fd->elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
+                                        invoke_default_ctor(fd->value_class, elem_obj);
+                                    }
                                     SimpleJsonPopulator sub(src_.substr(pos_), host_, elem_obj);
-                                    if (!sub.populate_object(out_err)) return false;
+                                    if (!sub.populate_object(out_err)) {
+                                        release_elem_pins();
+                                        return false;
+                                    }
                                     pos_ += sub.pos_;
                                     proscenia_value_t ev{};
                                     ev.kind = PROSCENIA_VAL_OBJECT;
                                     ev.as.obj = elem_obj;
                                     elems.push_back(ev);
                                 } else {
-                                    if (!skip_value()) return false;
+                                    if (!skip_value()) {
+                                        release_elem_pins();
+                                        return false;
+                                    }
                                 }
+                            } else {
+                                if (!skip_value()) {
+                                    release_elem_pins();
+                                    return false;
+                                }
+                            }
+                            skip_ws();
+                            if (consume(',')) continue;
+                            if (!consume(']')) {
+                                release_elem_pins();
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                    (void)host_->vtable->set_field_list_or_array(
+                        host_, target_, fd->field_id, fd->kind, fd->value_class, fd->elem_kind,
+                        elems.data(), elems.size());
+                    release_elem_pins();
+                } else if (fd && (fd->kind == PROSCENIA_FIELD_ARRAY || fd->kind == PROSCENIA_FIELD_LIST) &&
+                           fd->elem_kind != PROSCENIA_FIELD_STRING &&
+                           fd->elem_kind != PROSCENIA_FIELD_UNSUPPORTED &&
+                           host_->vtable->set_field_list_or_array) {
+                    if (!consume('[')) return false;
+                    std::vector<proscenia_value_t> elems;
+                    skip_ws();
+                    if (!consume(']')) {
+                        while (pos_ < src_.size()) {
+                            skip_ws();
+                            const char ec = peek();
+                            proscenia_value_t ev{};
+                            if (fd->elem_kind == PROSCENIA_FIELD_BOOL && (ec == 't' || ec == 'f')) {
+                                std::string tok;
+                                if (!parse_literal(tok)) return false;
+                                ev.kind = PROSCENIA_VAL_BOOL;
+                                ev.as.b = (tok == "true") ? 1u : 0u;
+                                elems.push_back(ev);
+                            } else if ((fd->elem_kind == PROSCENIA_FIELD_F32 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_F64) &&
+                                       (ec == '-' || (ec >= '0' && ec <= '9'))) {
+                                std::string tok;
+                                if (!parse_literal(tok)) return false;
+                                if (fd->elem_kind == PROSCENIA_FIELD_F32) {
+                                    ev.kind = PROSCENIA_VAL_F32;
+                                    ev.as.f32 = std::strtof(tok.c_str(), nullptr);
+                                } else {
+                                    ev.kind = PROSCENIA_VAL_F64;
+                                    ev.as.f64 = std::strtod(tok.c_str(), nullptr);
+                                }
+                                elems.push_back(ev);
+                            } else if ((fd->elem_kind == PROSCENIA_FIELD_I8 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_U8 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_I16 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_U16 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_CHAR ||
+                                        fd->elem_kind == PROSCENIA_FIELD_I32 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_U32 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_I64 ||
+                                        fd->elem_kind == PROSCENIA_FIELD_U64) &&
+                                       (ec == '-' || (ec >= '0' && ec <= '9'))) {
+                                std::string tok;
+                                if (!parse_literal(tok)) return false;
+                                if (fd->elem_kind == PROSCENIA_FIELD_U64) {
+                                    ev.kind = PROSCENIA_VAL_U64;
+                                    ev.as.u64 = std::strtoull(tok.c_str(), nullptr, 10);
+                                } else if (fd->elem_kind == PROSCENIA_FIELD_I64) {
+                                    ev.kind = PROSCENIA_VAL_I64;
+                                    ev.as.i64 = std::strtoll(tok.c_str(), nullptr, 10);
+                                } else {
+                                    ev.kind = PROSCENIA_VAL_I32;
+                                    ev.as.i32 = static_cast<int32_t>(std::strtoll(tok.c_str(), nullptr, 10));
+                                }
+                                elems.push_back(ev);
                             } else {
                                 if (!skip_value()) return false;
                             }
@@ -631,11 +910,25 @@ public:
                     if (host_->vtable->create_object(host_, fd->value_class, &sub_obj, out_err) ==
                             PROSCENIA_SCRIPT_OK &&
                         sub_obj != PROSCENIA_VM_HANDLE_NULL) {
+                        proscenia_vm_gc_handle_t sub_pin = PROSCENIA_VM_HANDLE_NULL;
+                        if (host_->vtable->retain_handle) {
+                            (void)host_->vtable->retain_handle(host_, sub_obj, 0, &sub_pin);
+                        }
+                        if (fd->kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
+                            invoke_default_ctor(fd->value_class, sub_obj);
+                        }
                         SimpleJsonPopulator sub(src_.substr(pos_), host_, sub_obj);
-                        if (!sub.populate_object(out_err)) return false;
-                        pos_ += sub.pos_;
-                        (void)host_->vtable->set_field_data(host_, target_, fd->field_id, fd->kind,
-                                                            &sub_obj, sizeof(sub_obj));
+                        const bool sub_ok = sub.populate_object(out_err);
+                        if (sub_ok) {
+                            pos_ += sub.pos_;
+                            (void)host_->vtable->set_field_data(host_, target_, fd->field_id,
+                                                                fd->kind, &sub_obj,
+                                                                sizeof(sub_obj));
+                        }
+                        if (sub_pin != PROSCENIA_VM_HANDLE_NULL && host_->vtable->release_handle) {
+                            (void)host_->vtable->release_handle(host_, sub_pin);
+                        }
+                        if (!sub_ok) return false;
                     } else {
                         if (!skip_value()) return false;
                     }
@@ -691,12 +984,60 @@ public:
                 skip_ws();
                 continue;
             }
-            return consume('}');
+            if (!consume('}')) return false;
+            invoke_after_deserialize();
+            return true;
         }
         return false;
     }
 
 private:
+    void invoke_default_ctor(proscenia_vm_class_t cls, proscenia_vm_object_t obj) {
+        if (!host_ || !host_->vtable || !host_->vtable->find_method ||
+            !host_->vtable->invoke_method || cls == PROSCENIA_VM_HANDLE_NULL ||
+            obj == PROSCENIA_VM_HANDLE_NULL) {
+            return;
+        }
+        proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+        if (host_->vtable->find_method(host_, cls, ".ctor", 0u, &m) == PROSCENIA_SCRIPT_OK &&
+            m != PROSCENIA_VM_HANDLE_NULL) {
+            char ebuf[128] = {};
+            proscenia_error_buf_t err{ebuf, sizeof(ebuf)};
+            (void)host_->vtable->invoke_method(host_, m, obj, 0u, nullptr, nullptr, &err);
+        }
+    }
+
+    void invoke_after_deserialize() {
+        if (!host_ || !host_->vtable || !host_->vtable->get_object_class ||
+            !host_->vtable->find_method || !host_->vtable->invoke_method ||
+            target_ == PROSCENIA_VM_HANDLE_NULL) {
+            return;
+        }
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        if (host_->vtable->get_object_class(host_, target_, &cls) != PROSCENIA_SCRIPT_OK ||
+            cls == PROSCENIA_VM_HANDLE_NULL) {
+            return;
+        }
+        static const char* kNames[2] = {
+            "OnAfterDeserialize",
+            "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize",
+        };
+        for (const char* nm : kNames) {
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host_->vtable->find_method(host_, cls, nm, 0u, &m) == PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char ebuf[256] = {};
+                proscenia_error_buf_t err{ebuf, sizeof(ebuf)};
+                if (host_->vtable->invoke_method(host_, m, target_, 0u, nullptr, nullptr, &err) !=
+                    PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Warning,
+                                std::string("JsonUtility.OnAfterDeserialize warning: ") + ebuf);
+                }
+                return;
+            }
+        }
+    }
+
     const proscenia_field_desc_t* find_field(const std::string& name) const noexcept {
         for (const auto& f : fields_) {
             if (f.name && name == f.name) return &f;
@@ -862,6 +1203,416 @@ bool populate_json_object(std::string_view src, proscenia_script_host_t* host,
                           proscenia_vm_object_t target, proscenia_error_buf_t* out_err) {
     SimpleJsonPopulator pop(src, host, target);
     return pop.populate_object(out_err);
+}
+
+namespace {
+
+class SimpleJsonSerializer {
+public:
+    SimpleJsonSerializer(const UnityObjectBridge* bridge, proscenia_script_host_t* host,
+                         bool pretty)
+        : bridge_(bridge), host_(host), pretty_(pretty) {}
+
+    std::string serialize_root(proscenia_vm_object_t obj) {
+        out_.clear();
+        if (!host_ || !host_->vtable || obj == PROSCENIA_VM_HANDLE_NULL) {
+            return "{}";
+        }
+        serialize_object(obj, 0);
+        return out_.empty() ? std::string("{}") : out_;
+    }
+
+private:
+    void write_indent(int depth) {
+        if (!pretty_) return;
+        out_.push_back('\n');
+        out_.append(static_cast<size_t>(depth * 4), ' ');
+    }
+
+    void append_escaped_string(std::string_view s) {
+        out_.push_back('"');
+        for (char raw_ch : s) {
+            const unsigned char ch = static_cast<unsigned char>(raw_ch);
+            switch (ch) {
+                case '"': out_ += "\\\""; break;
+                case '\\': out_ += "\\\\"; break;
+                case '\b': out_ += "\\b"; break;
+                case '\f': out_ += "\\f"; break;
+                case '\n': out_ += "\\n"; break;
+                case '\r': out_ += "\\r"; break;
+                case '\t': out_ += "\\t"; break;
+                default:
+                    if (ch < 0x20u) {
+                        char hex[8];
+                        std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(ch));
+                        out_ += hex;
+                    } else {
+                        out_.push_back(static_cast<char>(ch));
+                    }
+                    break;
+            }
+        }
+        out_.push_back('"');
+    }
+
+    std::string read_vm_string(proscenia_vm_object_t str_obj) {
+        if (str_obj == PROSCENIA_VM_HANDLE_NULL || !host_ || !host_->vtable) return {};
+        if (host_->vtable->read_string_utf8) {
+            size_t len = 0u;
+            if (host_->vtable->read_string_utf8(host_, str_obj, nullptr, 0u, &len) ==
+                    PROSCENIA_SCRIPT_OK &&
+                len > 0u) {
+                std::string buf(len, '\0');
+                size_t got = 0u;
+                if (host_->vtable->read_string_utf8(host_, str_obj, buf.data(), buf.size(), &got) ==
+                    PROSCENIA_SCRIPT_OK) {
+                    buf.resize(std::min(buf.size(), got));
+                    return buf;
+                }
+            }
+            return {};
+        }
+        return read_managed_string_utf8(host_, str_obj, 65536u);
+    }
+
+    void append_scalar_bytes(proscenia_field_kind_t kind, const void* ptr, size_t sz) {
+        char num[64];
+        switch (kind) {
+            case PROSCENIA_FIELD_BOOL: {
+                const uint8_t b = (sz >= 1u) ? *static_cast<const uint8_t*>(ptr) : 0u;
+                out_ += (b != 0u) ? "true" : "false";
+                break;
+            }
+            case PROSCENIA_FIELD_I8: {
+                int8_t v = 0;
+                if (sz >= 1u) std::memcpy(&v, ptr, 1u);
+                std::snprintf(num, sizeof(num), "%d", static_cast<int>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_U8: {
+                uint8_t v = 0;
+                if (sz >= 1u) std::memcpy(&v, ptr, 1u);
+                std::snprintf(num, sizeof(num), "%u", static_cast<unsigned>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_I16: {
+                int16_t v = 0;
+                if (sz >= 2u) std::memcpy(&v, ptr, 2u);
+                std::snprintf(num, sizeof(num), "%d", static_cast<int>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_U16:
+            case PROSCENIA_FIELD_CHAR: {
+                uint16_t v = 0;
+                if (sz >= 2u) std::memcpy(&v, ptr, 2u);
+                std::snprintf(num, sizeof(num), "%u", static_cast<unsigned>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_I32: {
+                int32_t v = 0;
+                if (sz >= 4u) std::memcpy(&v, ptr, 4u);
+                std::snprintf(num, sizeof(num), "%d", v);
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_U32: {
+                uint32_t v = 0;
+                if (sz >= 4u) std::memcpy(&v, ptr, 4u);
+                std::snprintf(num, sizeof(num), "%u", v);
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_I64: {
+                int64_t v = 0;
+                if (sz >= 8u) std::memcpy(&v, ptr, 8u);
+                std::snprintf(num, sizeof(num), "%lld", static_cast<long long>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_U64: {
+                uint64_t v = 0;
+                if (sz >= 8u) std::memcpy(&v, ptr, 8u);
+                std::snprintf(num, sizeof(num), "%llu", static_cast<unsigned long long>(v));
+                out_ += num;
+                break;
+            }
+            case PROSCENIA_FIELD_F32: {
+                float v = 0.0f;
+                if (sz >= 4u) std::memcpy(&v, ptr, 4u);
+                if (!std::isfinite(v)) {
+                    out_ += "0.0";
+                } else {
+                    std::snprintf(num, sizeof(num), "%.9g", static_cast<double>(v));
+                    out_ += num;
+                }
+                break;
+            }
+            case PROSCENIA_FIELD_F64: {
+                double v = 0.0;
+                if (sz >= 8u) std::memcpy(&v, ptr, 8u);
+                if (!std::isfinite(v)) {
+                    out_ += "0.0";
+                } else {
+                    std::snprintf(num, sizeof(num), "%.17g", v);
+                    out_ += num;
+                }
+                break;
+            }
+            default: out_ += "0"; break;
+        }
+    }
+
+    void append_unity_obj_ref(proscenia_vm_object_t uobj) {
+        int32_t iid = 0;
+        if (uobj != PROSCENIA_VM_HANDLE_NULL && bridge_ && host_ && host_->vtable &&
+            host_->vtable->get_field_ptr) {
+            void* ptr = nullptr;
+            if (host_->vtable->get_field_ptr(host_, uobj, "m_CachedPtr", &ptr) ==
+                    PROSCENIA_SCRIPT_OK &&
+                ptr) {
+                if (const auto* nat = bridge_->find_native(ptr)) {
+                    iid = nat->instance_id;
+                }
+            }
+        }
+        out_ += "{\"instanceID\":";
+        out_ += std::to_string(iid);
+        out_.push_back('}');
+    }
+
+    void invoke_before_serialize(proscenia_vm_class_t cls, proscenia_vm_object_t obj) {
+        if (!host_ || !host_->vtable || !host_->vtable->find_method ||
+            !host_->vtable->invoke_method || cls == PROSCENIA_VM_HANDLE_NULL ||
+            obj == PROSCENIA_VM_HANDLE_NULL) {
+            return;
+        }
+        static const char* kNames[2] = {
+            "OnBeforeSerialize",
+            "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize",
+        };
+        for (const char* nm : kNames) {
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host_->vtable->find_method(host_, cls, nm, 0u, &m) == PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char ebuf[256] = {};
+                proscenia_error_buf_t err{ebuf, sizeof(ebuf)};
+                if (host_->vtable->invoke_method(host_, m, obj, 0u, nullptr, nullptr, &err) !=
+                    PROSCENIA_SCRIPT_OK) {
+                    log_message(LogLevel::Warning,
+                                std::string("JsonUtility.OnBeforeSerialize warning: ") + ebuf);
+                }
+                return;
+            }
+        }
+    }
+
+    void serialize_array_elements(proscenia_vm_object_t arr_obj, size_t limit_count,
+                                  proscenia_field_kind_t elem_kind,
+                                  proscenia_vm_class_t elem_class, int depth) {
+        out_.push_back('[');
+        if (arr_obj == PROSCENIA_VM_HANDLE_NULL || !host_->vtable->get_array_data ||
+            limit_count == 0u) {
+            out_.push_back(']');
+            return;
+        }
+        const void* raw_data = nullptr;
+        size_t arr_len = 0u, elem_sz = 0u;
+        if (host_->vtable->get_array_data(host_, arr_obj, &raw_data, &arr_len, &elem_sz) !=
+                PROSCENIA_SCRIPT_OK ||
+            !raw_data || elem_sz == 0u) {
+            out_.push_back(']');
+            return;
+        }
+        const size_t n = std::min(limit_count, arr_len);
+        if (n == 0u) {
+            out_.push_back(']');
+            return;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(raw_data);
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0u) out_.push_back(',');
+            if (pretty_) write_indent(depth + 1);
+            const uint8_t* ep = bytes + i * elem_sz;
+            if (elem_kind == PROSCENIA_FIELD_STRING) {
+                proscenia_vm_object_t sobj = PROSCENIA_VM_HANDLE_NULL;
+                if (elem_sz >= sizeof(sobj)) std::memcpy(&sobj, ep, sizeof(sobj));
+                append_escaped_string(read_vm_string(sobj));
+            } else if (elem_kind == PROSCENIA_FIELD_UNITY_OBJECT) {
+                proscenia_vm_object_t uobj = PROSCENIA_VM_HANDLE_NULL;
+                if (elem_sz >= sizeof(uobj)) std::memcpy(&uobj, ep, sizeof(uobj));
+                append_unity_obj_ref(uobj);
+            } else if (elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
+                proscenia_vm_object_t sub = PROSCENIA_VM_HANDLE_NULL;
+                if (elem_sz >= sizeof(sub)) std::memcpy(&sub, ep, sizeof(sub));
+                if (sub != PROSCENIA_VM_HANDLE_NULL) {
+                    serialize_object(sub, depth + 1);
+                } else {
+                    out_ += "{}";
+                }
+            } else if (elem_kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) {
+                proscenia_vm_object_t boxed = PROSCENIA_VM_HANDLE_NULL;
+                if (elem_class != PROSCENIA_VM_HANDLE_NULL && host_->vtable->box_value_bytes &&
+                    host_->vtable->box_value_bytes(host_, elem_class, ep, elem_sz, &boxed) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    boxed != PROSCENIA_VM_HANDLE_NULL) {
+                    serialize_object(boxed, depth + 1);
+                } else {
+                    out_ += "{}";
+                }
+            } else {
+                append_scalar_bytes(elem_kind, ep, elem_sz);
+            }
+        }
+        if (pretty_) write_indent(depth);
+        out_.push_back(']');
+    }
+
+    void serialize_object(proscenia_vm_object_t obj, int depth) {
+        if (depth > 16 || obj == PROSCENIA_VM_HANDLE_NULL || !host_->vtable->get_object_class ||
+            !host_->vtable->get_serializable_fields || !host_->vtable->get_field_data) {
+            out_ += "{}";
+            return;
+        }
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        if (host_->vtable->get_object_class(host_, obj, &cls) != PROSCENIA_SCRIPT_OK ||
+            cls == PROSCENIA_VM_HANDLE_NULL) {
+            out_ += "{}";
+            return;
+        }
+        invoke_before_serialize(cls, obj);
+
+        size_t need = 0u;
+        if (host_->vtable->get_serializable_fields(host_, cls, nullptr, 0u, &need) !=
+                PROSCENIA_SCRIPT_OK ||
+            need == 0u) {
+            out_ += "{}";
+            return;
+        }
+        std::vector<proscenia_field_desc_t> fields(need);
+        if (host_->vtable->get_serializable_fields(host_, cls, fields.data(), need, &need) !=
+            PROSCENIA_SCRIPT_OK) {
+            out_ += "{}";
+            return;
+        }
+        fields.resize(need);
+
+        out_.push_back('{');
+        bool first = true;
+        for (const auto& f : fields) {
+            if (!f.name || f.kind == PROSCENIA_FIELD_UNSUPPORTED) continue;
+            if (!first) out_.push_back(',');
+            first = false;
+            if (pretty_) write_indent(depth + 1);
+            append_escaped_string(f.name);
+            out_.push_back(':');
+            if (pretty_) out_.push_back(' ');
+
+            if (f.kind == PROSCENIA_FIELD_STRING) {
+                if (host_->vtable->read_string_utf8) {
+                    proscenia_vm_object_t sobj = PROSCENIA_VM_HANDLE_NULL;
+                    size_t got = 0u;
+                    if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, &sobj,
+                                                      sizeof(sobj), &got) == PROSCENIA_SCRIPT_OK) {
+                        append_escaped_string(read_vm_string(sobj));
+                    } else {
+                        out_ += "\"\"";
+                    }
+                } else {
+                    // Mock host stores UTF-8 bytes directly in field_bytes.
+                    char sbuf[512]{};
+                    size_t got = 0u;
+                    if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, sbuf,
+                                                      sizeof(sbuf), &got) == PROSCENIA_SCRIPT_OK) {
+                        append_escaped_string(std::string_view(sbuf, got));
+                    } else {
+                        out_ += "\"\"";
+                    }
+                }
+            } else if (f.kind == PROSCENIA_FIELD_UNITY_OBJECT) {
+                proscenia_vm_object_t uobj = PROSCENIA_VM_HANDLE_NULL;
+                size_t got = 0u;
+                (void)host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, &uobj,
+                                                    sizeof(uobj), &got);
+                append_unity_obj_ref(uobj);
+            } else if (f.kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS ||
+                       f.kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE) {
+                proscenia_vm_object_t sub = PROSCENIA_VM_HANDLE_NULL;
+                size_t got = 0u;
+                if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, &sub, sizeof(sub),
+                                                  &got) == PROSCENIA_SCRIPT_OK &&
+                    sub != PROSCENIA_VM_HANDLE_NULL) {
+                    serialize_object(sub, depth + 1);
+                } else {
+                    out_ += "{}";
+                }
+            } else if (f.kind == PROSCENIA_FIELD_ARRAY) {
+                proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                size_t got = 0u;
+                if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, &arr, sizeof(arr),
+                                                  &got) == PROSCENIA_SCRIPT_OK &&
+                    arr != PROSCENIA_VM_HANDLE_NULL) {
+                    serialize_array_elements(arr, static_cast<size_t>(-1), f.elem_kind,
+                                             f.value_class, depth + 1);
+                } else {
+                    out_ += "[]";
+                }
+            } else if (f.kind == PROSCENIA_FIELD_LIST) {
+                proscenia_vm_object_t list_obj = PROSCENIA_VM_HANDLE_NULL;
+                size_t got = 0u;
+                if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, &list_obj,
+                                                  sizeof(list_obj), &got) == PROSCENIA_SCRIPT_OK &&
+                    list_obj != PROSCENIA_VM_HANDLE_NULL && host_->vtable->get_field_bytes) {
+                    int32_t count = 0;
+                    size_t csz = 0u;
+                    proscenia_vm_object_t items_arr = PROSCENIA_VM_HANDLE_NULL;
+                    size_t isz = 0u;
+                    if (host_->vtable->get_field_bytes(host_, list_obj, "_size", &count,
+                                                       sizeof(count), &csz) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        count > 0 &&
+                        host_->vtable->get_field_bytes(host_, list_obj, "_items", &items_arr,
+                                                       sizeof(items_arr), &isz) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        items_arr != PROSCENIA_VM_HANDLE_NULL) {
+                        serialize_array_elements(items_arr, static_cast<size_t>(count), f.elem_kind,
+                                                 f.value_class, depth + 1);
+                    } else {
+                        out_ += "[]";
+                    }
+                } else {
+                    out_ += "[]";
+                }
+            } else {
+                uint8_t sbuf[16]{};
+                size_t got = 0u;
+                if (host_->vtable->get_field_data(host_, obj, f.field_id, f.kind, sbuf,
+                                                  sizeof(sbuf), &got) == PROSCENIA_SCRIPT_OK) {
+                    append_scalar_bytes(f.kind, sbuf, got);
+                } else {
+                    out_ += (f.kind == PROSCENIA_FIELD_BOOL) ? "false" : "0";
+                }
+            }
+        }
+        if (!first && pretty_) write_indent(depth);
+        out_.push_back('}');
+    }
+
+    const UnityObjectBridge* bridge_ = nullptr;
+    proscenia_script_host_t* host_ = nullptr;
+    bool pretty_ = false;
+    std::string out_;
+};
+
+} // namespace
+
+std::string serialize_json_object(const UnityObjectBridge* bridge, proscenia_script_host_t* host,
+                                  proscenia_vm_object_t obj, bool pretty_print) {
+    SimpleJsonSerializer ser(bridge, host, pretty_print);
+    return ser.serialize_root(obj);
 }
 
 proscenia_script_status_t app_get_is_editor(void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,

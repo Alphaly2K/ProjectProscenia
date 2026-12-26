@@ -72,8 +72,12 @@ inline size_t win64_span_elem_size(std::string_view signature, size_t param_idx,
         if (param_idx == 0u) return 4u; // uint32_t[] glyphIndexes
         if (param_idx == 9u) {
             if (out_in_place) *out_in_place = true;
-            return 52u; // GlyphMarshallingStruct[]
+            return 48u; // GlyphMarshallingStruct[]
         }
+    }
+    if (signature.find("ImageConversion::LoadImage") != std::string_view::npos &&
+        param_idx == 1u) {
+        return 1u; // byte[] image payload span
     }
     if (signature.find("Mesh::SetVertexBufferParamsFromArray") != std::string_view::npos &&
         param_idx == 2u) {

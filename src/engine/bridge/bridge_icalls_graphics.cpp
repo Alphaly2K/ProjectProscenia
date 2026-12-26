@@ -89,6 +89,9 @@ GlMat4 gl_from_pos_rot(const Vec3& p, const Quat& q) noexcept {
 
 struct ImmediateGfxBridgeState {
     std::vector<ImmediateMeshDraw> pending_draws;
+    std::vector<ImmediateMeshDraw> last_draws;
+    float font_engine_point_size = 90.0f;
+    std::unordered_map<const NativeAssetObject*, std::array<int32_t, 13>> rt_descriptors;
     // Ordered list of RenderTexture render passes recorded this frame so ping-pong
     // blit chains (e.g. Naninovel.FX.Blur: rt0 -> rtA -> rtB -> rtA -> rt0) execute
     // chronologically instead of overwriting earlier passes targeting the same RT.
@@ -264,8 +267,18 @@ std::vector<ImmediateMeshDraw> drain_immediate_mesh_draws(const UnityObjectBridg
     auto it = imm_gfx_states().find(bridge);
     if (it != imm_gfx_states().end()) {
         out.swap(it->second.pending_draws);
+        if (!out.empty()) {
+            it->second.last_draws = out;
+        }
     }
     return out;
+}
+
+std::vector<ImmediateMeshDraw> get_immediate_mesh_draws_snapshot(const UnityObjectBridge* bridge) {
+    auto it = imm_gfx_states().find(bridge);
+    if (it == imm_gfx_states().end()) return {};
+    if (!it->second.pending_draws.empty()) return it->second.pending_draws;
+    return it->second.last_draws;
 }
 
 void collect_dirty_rt_draw_batches(
@@ -287,9 +300,35 @@ struct DecodedSpriteRdMesh {
     std::vector<uint16_t> triangles;
 };
 
+static std::unordered_map<const NativeAssetObject*, DecodedSpriteRdMesh>& sprite_rd_mesh_cache() {
+    static std::unordered_map<const NativeAssetObject*, DecodedSpriteRdMesh> cache;
+    return cache;
+}
+
+namespace bridge_detail {
+
+void erase_rt_descriptor(const UnityObjectBridge* bridge, const NativeAssetObject* nat) {
+    if (!nat) return;
+    sprite_rd_mesh_cache().erase(nat);
+    if (!bridge) return;
+    auto it = imm_gfx_states().find(bridge);
+    if (it == imm_gfx_states().end()) return;
+    it->second.rt_descriptors.erase(nat);
+    if (it->second.active_material == nat) {
+        it->second.active_material = nullptr;
+    }
+}
+
+void clear_immediate_gfx_state(const UnityObjectBridge* bridge) {
+    if (!bridge) return;
+    imm_gfx_states().erase(bridge);
+}
+
+} // namespace bridge_detail
+
 static const DecodedSpriteRdMesh* get_sprite_rd_mesh(AssetDatabase* assets,
                                                      const NativeAssetObject* sprite) {
-    static std::unordered_map<const NativeAssetObject*, DecodedSpriteRdMesh> cache;
+    auto& cache = sprite_rd_mesh_cache();
     if (!assets || !sprite || sprite->class_id != 213) return nullptr;
     auto& entry = cache[sprite];
     if (entry.attempted) return entry.has_mesh ? &entry : nullptr;
@@ -822,6 +861,67 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto sr_set_size = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                    std::memcpy(&n->sr_size, argv[1].as.ptr, sizeof(Vec2));
+                    n->sr_has_size = true;
+                } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                    n->sr_size = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                    n->sr_has_size = true;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sr_get_size = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            Vec2 sz{0.0f, 0.0f};
+            if (const auto* n = self ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr) {
+                if (n->sr_has_size) {
+                    sz = n->sr_size;
+                } else if (n->sr_sprite) {
+                    const float ppu = n->sr_sprite->sprite_pixels_to_units > 0.0f
+                                          ? n->sr_sprite->sprite_pixels_to_units
+                                          : 100.0f;
+                    sz.x = n->sr_sprite->sprite_rect.width / ppu;
+                    sz.y = n->sr_sprite->sprite_rect.height / ppu;
+                }
+            }
+            std::memcpy(argv[1].as.ptr, &sz, sizeof(Vec2));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sr_set_draw_mode = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t*,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                n->sr_draw_mode = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sr_get_draw_mode = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.i32 = n ? n->sr_draw_mode : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto quality_active_color_space = [](void*, proscenia_script_host_t*, uint32_t,
                                          const proscenia_value_t*, proscenia_value_t* out_res,
                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -840,6 +940,99 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct FontEngineOps {
+        static void capture_point_size(void* ud, const proscenia_value_t& v) noexcept {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self) return;
+            float ps = 0.0f;
+            if (v.kind == PROSCENIA_VAL_F32) ps = v.as.f32;
+            else if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) {
+                ps = static_cast<float>(v.as.i32);
+            }
+            if (ps >= 8.0f && ps <= 512.0f) {
+                imm_gfx_states()[self].font_engine_point_size = ps;
+            }
+        }
+        static float current_point_size(void* ud) noexcept {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self) {
+                if (auto it = imm_gfx_states().find(self); it != imm_gfx_states().end()) {
+                    return std::clamp(it->second.font_engine_point_size, 8.0f, 512.0f);
+                }
+            }
+            return 90.0f;
+        }
+        // Public UnityEngine.TextCore.LowLevel.GlyphMarshallingStruct layout (48 bytes):
+        //   uint32 index, GlyphMetrics(5*f32: w, h, bx, by, adv), GlyphRect(4*i32: x, y, w, h),
+        //   float scale, int32 atlasIndex.
+        struct GlyphMarshalling {
+            uint32_t index;
+            float width;
+            float height;
+            float bearing_x;
+            float bearing_y;
+            float advance;
+            int32_t rect_x;
+            int32_t rect_y;
+            int32_t rect_w;
+            int32_t rect_h;
+            float scale;
+            int32_t atlas_index;
+        };
+        static_assert(sizeof(GlyphMarshalling) == 48u);
+        static GlyphMarshalling synthesize_glyph(uint32_t id, float ps, int32_t rx,
+                                                 int32_t ry) noexcept {
+            const bool is_ascii = (id < 0x80u);
+            const bool is_space = (id == 0x20u || id == 0xA0u);
+            const float adv = is_space ? (ps * 0.30f) : (is_ascii ? (ps * 0.55f) : ps);
+            const float gw = is_space ? 0.0f : (is_ascii ? (ps * 0.50f) : (ps * 0.92f));
+            const float gh = is_space ? 0.0f : (is_ascii ? (ps * 0.78f) : (ps * 0.92f));
+            GlyphMarshalling g{};
+            g.index = id;
+            g.width = gw;
+            g.height = gh;
+            g.bearing_x = is_space ? 0.0f : (ps * 0.04f);
+            g.bearing_y = is_space ? 0.0f : (ps * 0.80f);
+            g.advance = adv;
+            g.rect_x = rx;
+            g.rect_y = ry;
+            g.rect_w = static_cast<int32_t>(std::lround(gw));
+            g.rect_h = static_cast<int32_t>(std::lround(gh));
+            g.scale = 1.0f;
+            g.atlas_index = 0;
+            return g;
+        }
+    };
+    auto font_engine_load_size_arg1 = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 2) FontEngineOps::capture_point_size(ud, argv[1]);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto font_engine_load_size_arg2 = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 3) FontEngineOps::capture_point_size(ud, argv[2]);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto font_engine_set_face_size = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (argc >= 1) FontEngineOps::capture_point_size(ud, argv[0]);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto font_engine_get_glyph_index = [](void*, proscenia_script_host_t*, uint32_t argc,
                                           const proscenia_value_t* argv,
                                           proscenia_value_t* out_res,
@@ -854,10 +1047,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    // Public UnityEngine.TextCore.LowLevel.GlyphMarshallingStruct layout (48 bytes):
-    //   uint32 index, GlyphMetrics(5*f32: w, h, bx, by, adv), GlyphRect(4*i32: x, y, w, h),
-    //   float scale, int32 atlasIndex, uint32 classDefinitionType.
-    auto font_engine_try_get_glyph = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto font_engine_try_get_glyph = [](void* ud, proscenia_script_host_t*, uint32_t argc,
                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
         if (out_res) {
@@ -869,42 +1059,14 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         if (id == 0u) return PROSCENIA_SCRIPT_OK;
         void* glyph_ptr = (argv[2].kind == PROSCENIA_VAL_PTR) ? argv[2].as.ptr : nullptr;
         if (glyph_ptr) {
-            struct GlyphMarshalling {
-                uint32_t index;
-                float width;
-                float height;
-                float bearing_x;
-                float bearing_y;
-                float advance;
-                int32_t rect_x;
-                int32_t rect_y;
-                int32_t rect_w;
-                int32_t rect_h;
-                float scale;
-                int32_t atlas_index;
-                uint32_t class_def_type;
-            };
-            const bool is_ascii = (id < 0x80u);
-            GlyphMarshalling g{};
-            g.index = id;
-            g.width = is_ascii ? 18.0f : 32.0f;
-            g.height = 32.0f;
-            g.bearing_x = 1.0f;
-            g.bearing_y = 26.0f;
-            g.advance = is_ascii ? 20.0f : 34.0f;
-            g.rect_x = 0;
-            g.rect_y = 0;
-            g.rect_w = is_ascii ? 18 : 32;
-            g.rect_h = 32;
-            g.scale = 1.0f;
-            g.atlas_index = 0;
-            g.class_def_type = 1u;
+            const auto g =
+                FontEngineOps::synthesize_glyph(id, FontEngineOps::current_point_size(ud), 0, 0);
             std::memcpy(glyph_ptr, &g, sizeof(g));
         }
         if (out_res) out_res->as.b = 1;
         return PROSCENIA_SCRIPT_OK;
     };
-    auto font_engine_try_add_glyph = [](void*, proscenia_script_host_t*, uint32_t argc,
+    auto font_engine_try_add_glyph = [](void* ud, proscenia_script_host_t*, uint32_t argc,
                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
         // TryAddGlyphToTexture_Internal_Injected(uint glyphIndex, int padding, int packingMode,
@@ -921,36 +1083,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                           : (argc >= 8 && argv[7].kind == PROSCENIA_VAL_PTR) ? argv[7].as.ptr
                                                                              : nullptr;
         if (glyph_ptr) {
-            struct GlyphMarshalling {
-                uint32_t index;
-                float width;
-                float height;
-                float bearing_x;
-                float bearing_y;
-                float advance;
-                int32_t rect_x;
-                int32_t rect_y;
-                int32_t rect_w;
-                int32_t rect_h;
-                float scale;
-                int32_t atlas_index;
-                uint32_t class_def_type;
-            };
-            const bool is_ascii = (id < 0x80u);
-            GlyphMarshalling g{};
-            g.index = id;
-            g.width = is_ascii ? 18.0f : 32.0f;
-            g.height = 32.0f;
-            g.bearing_x = 1.0f;
-            g.bearing_y = 26.0f;
-            g.advance = is_ascii ? 20.0f : 34.0f;
-            g.rect_x = 1;
-            g.rect_y = 1;
-            g.rect_w = is_ascii ? 18 : 32;
-            g.rect_h = 32;
-            g.scale = 1.0f;
-            g.atlas_index = 0;
-            g.class_def_type = 1u;
+            const auto g =
+                FontEngineOps::synthesize_glyph(id, FontEngineOps::current_point_size(ud), 1, 1);
             std::memcpy(glyph_ptr, &g, sizeof(g));
         }
         if (out_res) out_res->as.b = 1;
@@ -970,7 +1104,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto font_engine_try_add_glyphs = [](void*, proscenia_script_host_t* h, uint32_t argc,
+    auto font_engine_try_add_glyphs = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
         // TryAddGlyphsToTexture_Internal[_Injected](uint[] glyphIndexes, int padding,
@@ -985,7 +1119,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         const void* id_raw = nullptr;
         size_t id_len = 0, id_esz = 4u;
         const void* out_raw = nullptr;
-        size_t out_len = 0, out_esz = 52u;
+        size_t out_len = 0, out_esz = sizeof(FontEngineOps::GlyphMarshalling);
         if (argv[0].kind == PROSCENIA_VAL_OBJECT && h->vtable->get_array_data) {
             if (h->vtable->get_array_data(h, argv[0].as.obj, &id_raw, &id_len, &id_esz) !=
                 PROSCENIA_SCRIPT_OK) {
@@ -1006,47 +1140,20 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             const auto* span = static_cast<const ManagedSpanWrapper*>(argv[9].as.ptr);
             out_raw = span->begin;
             out_len = (span->length > 0) ? static_cast<size_t>(span->length) : 0u;
-            out_esz = 52u;
+            out_esz = sizeof(FontEngineOps::GlyphMarshalling);
         }
-        if (!id_raw || !out_raw || id_esz != 4u || out_esz < 52u) {
+        if (!id_raw || !out_raw || id_esz != 4u ||
+            out_esz < sizeof(FontEngineOps::GlyphMarshalling)) {
             return PROSCENIA_SCRIPT_OK;
         }
-        struct GlyphMarshalling {
-            uint32_t index;
-            float width;
-            float height;
-            float bearing_x;
-            float bearing_y;
-            float advance;
-            int32_t rect_x;
-            int32_t rect_y;
-            int32_t rect_w;
-            int32_t rect_h;
-            float scale;
-            int32_t atlas_index;
-            uint32_t class_def_type;
-        };
+        const float ps = FontEngineOps::current_point_size(ud);
         const auto* ids = static_cast<const uint32_t*>(id_raw);
         auto* dst_bytes = const_cast<uint8_t*>(static_cast<const uint8_t*>(out_raw));
         int32_t added = 0;
         for (size_t i = 0; i < id_len && static_cast<size_t>(added) < out_len; ++i) {
             const uint32_t id = ids[i];
             if (id == 0u) break;
-            const bool is_ascii = (id < 0x80u);
-            GlyphMarshalling g{};
-            g.index = id;
-            g.width = is_ascii ? 18.0f : 32.0f;
-            g.height = 32.0f;
-            g.bearing_x = 1.0f;
-            g.bearing_y = 26.0f;
-            g.advance = is_ascii ? 20.0f : 34.0f;
-            g.rect_x = 1;
-            g.rect_y = 1;
-            g.rect_w = is_ascii ? 18 : 32;
-            g.rect_h = 32;
-            g.scale = 1.0f;
-            g.atlas_index = 0;
-            g.class_def_type = 1u;
+            const auto g = FontEngineOps::synthesize_glyph(id, ps, 1, 1);
             std::memcpy(dst_bytes + static_cast<size_t>(added) * out_esz, &g, sizeof(g));
             ++added;
         }
@@ -1156,6 +1263,68 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct TempRtPoolOps {
+        static NativeAssetObject* acquire(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                          uint32_t argc, const proscenia_value_t* argv,
+                                          proscenia_error_buf_t* out_err,
+                                          proscenia_vm_object_t& out_obj) {
+            out_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (!self || !h) return nullptr;
+            std::array<int32_t, 13> desc{};
+            bool has_desc = false;
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(desc.data(), argv[0].as.ptr, sizeof(desc));
+                has_desc = true;
+            }
+            const int32_t req_w = (has_desc && desc[0] > 0) ? desc[0] : 0;
+            const int32_t req_h = (has_desc && desc[1] > 0) ? desc[1] : 0;
+            const int32_t req_fmt = has_desc ? desc[5] : 0;
+            const int32_t req_depth = has_desc ? desc[7] : 0;
+
+            if (h->vtable->resolve_handle) {
+                for (auto it = self->temp_rt_pool_.rbegin(); it != self->temp_rt_pool_.rend();
+                     ++it) {
+                    NativeAssetObject* cand = it->nat;
+                    if (!cand || cand->destroyed || cand->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                        continue;
+                    }
+                    if (it->width == req_w && it->height == req_h &&
+                        it->graphics_format == req_fmt && it->depth_format == req_depth) {
+                        proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
+                        if (h->vtable->resolve_handle(h, cand->gc_handle, &resolved) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            resolved != PROSCENIA_VM_HANDLE_NULL) {
+                            self->temp_rt_pool_.erase(std::next(it).base());
+                            if (has_desc) {
+                                imm_gfx_states()[self].rt_descriptors[cand] = desc;
+                            }
+                            out_obj = resolved;
+                            return cand;
+                        }
+                    }
+                }
+            }
+            if (!h->vtable->create_object) return nullptr;
+            const auto cls_rt =
+                self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "RenderTexture");
+            if (cls_rt == PROSCENIA_VM_HANDLE_NULL) return nullptr;
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_object(h, cls_rt, &obj, out_err) != PROSCENIA_SCRIPT_OK ||
+                obj == PROSCENIA_VM_HANDLE_NULL) {
+                return nullptr;
+            }
+            NativeAssetObject* nat = self->attach_native(h, obj, 84, "TemporaryRenderTexture");
+            nat->rt_width = req_w;
+            nat->rt_height = req_h;
+            nat->rt_graphics_format = req_fmt;
+            nat->rt_depth_format = req_depth;
+            if (has_desc) {
+                imm_gfx_states()[self].rt_descriptors[nat] = desc;
+            }
+            out_obj = obj;
+            return nat;
+        }
+    };
     auto rt_get_temporary_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
                                    proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -1164,25 +1333,11 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || !h->vtable->create_object || !out_res) {
-            return PROSCENIA_SCRIPT_OK;
-        }
-        const auto cls_rt =
-            self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "RenderTexture");
-        if (cls_rt == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+        if (!self || !h || !out_res) return PROSCENIA_SCRIPT_OK;
         proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
-        if (h->vtable->create_object(h, cls_rt, &obj, out_err) != PROSCENIA_SCRIPT_OK ||
-            obj == PROSCENIA_VM_HANDLE_NULL) {
-            return PROSCENIA_SCRIPT_OK;
+        if (TempRtPoolOps::acquire(self, h, argc, argv, out_err, obj) != nullptr) {
+            out_res->as.obj = obj;
         }
-        NativeAssetObject* nat = self->attach_native(h, obj, 84, "TemporaryRenderTexture");
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            int32_t wh[2]{};
-            std::memcpy(wh, argv[0].as.ptr, sizeof(wh));
-            if (wh[0] > 0) nat->rt_width = wh[0];
-            if (wh[1] > 0) nat->rt_height = wh[1];
-        }
-        out_res->as.obj = obj;
         return PROSCENIA_SCRIPT_OK;
     };
     auto rt_get_temporary_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -1193,29 +1348,66 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             out_res->as.ptr = nullptr;
         }
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || !h->vtable->create_object || !h->vtable->get_gc_handle_intptr ||
-            !out_res) {
+        if (!self || !h || !h->vtable->get_gc_handle_intptr || !out_res) {
             return PROSCENIA_SCRIPT_OK;
         }
-        const auto cls_rt =
-            self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "RenderTexture");
-        if (cls_rt == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
         proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
-        if (h->vtable->create_object(h, cls_rt, &obj, out_err) != PROSCENIA_SCRIPT_OK ||
-            obj == PROSCENIA_VM_HANDLE_NULL) {
+        NativeAssetObject* nat = TempRtPoolOps::acquire(self, h, argc, argv, out_err, obj);
+        if (!nat || nat->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
             return PROSCENIA_SCRIPT_OK;
-        }
-        NativeAssetObject* nat = self->attach_native(h, obj, 84, "TemporaryRenderTexture");
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            int32_t wh[2]{};
-            std::memcpy(wh, argv[0].as.ptr, sizeof(wh));
-            if (wh[0] > 0) nat->rt_width = wh[0];
-            if (wh[1] > 0) nat->rt_height = wh[1];
         }
         void* gc_ptr = nullptr;
         if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &gc_ptr) == PROSCENIA_SCRIPT_OK) {
             out_res->as.ptr = gc_ptr;
         }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_set_descriptor = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                std::array<int32_t, 13> desc{};
+                std::memcpy(desc.data(), argv[1].as.ptr, sizeof(desc));
+                if (desc[0] > 0) nat->rt_width = desc[0];
+                if (desc[1] > 0) nat->rt_height = desc[1];
+                imm_gfx_states()[self].rt_descriptors[nat] = desc;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_get_descriptor = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2 || argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+        std::array<int32_t, 13> desc{};
+        auto& map = imm_gfx_states()[self].rt_descriptors;
+        if (nat && map.count(nat)) {
+            desc = map.at(nat);
+            if (nat->rt_width > 0) desc[0] = nat->rt_width;
+            if (nat->rt_height > 0) desc[1] = nat->rt_height;
+        } else {
+            // Public UnityEngine.RenderTextureDescriptor 52-byte layout (13 x 32-bit fields):
+            // width, height, msaaSamples, volumeDepth, mipCount, graphicsFormat(R8G8B8A8_UNorm=8),
+            // stencilFormat(None=0), depthStencilFormat(None=0), dimension(Tex2D=2),
+            // shadowSamplingMode(None=2), vrUsage(0), flags(0), memoryless(0).
+            desc[0] = (nat && nat->rt_width > 0) ? nat->rt_width : 256;
+            desc[1] = (nat && nat->rt_height > 0) ? nat->rt_height : 256;
+            desc[2] = 1;
+            desc[3] = 1;
+            desc[4] = 0;
+            desc[5] = 8;
+            desc[6] = 0;
+            desc[7] = 0;
+            desc[8] = 2;
+            desc[9] = 2;
+        }
+        std::memcpy(argv[1].as.ptr, desc.data(), sizeof(desc));
         return PROSCENIA_SCRIPT_OK;
     };
     auto rt_set_width = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -4214,9 +4406,47 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                               const proscenia_value_t* argv, proscenia_value_t*,
                               proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (self && h && argc >= 1 && self->active_rt_ptr_ &&
-            extract_native_ptr(h, argv[0]) == self->active_rt_ptr_) {
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        void* ptr = extract_native_ptr(h, argv[0]);
+        if (self->active_rt_ptr_ && ptr == self->active_rt_ptr_) {
             self->active_rt_ptr_ = nullptr;
+        }
+        auto* nat = self->find_native_mut(ptr);
+        if (!nat || nat->destroyed || nat->class_id != 84) return PROSCENIA_SCRIPT_OK;
+        std::vector<uint8_t>().swap(nat->runtime_rgba);
+        const bool already_pooled = std::any_of(
+            self->temp_rt_pool_.begin(), self->temp_rt_pool_.end(),
+            [nat](const UnityObjectBridge::TempRtPoolEntry& e) { return e.nat == nat; });
+        if (!already_pooled) {
+            self->temp_rt_pool_.push_back(UnityObjectBridge::TempRtPoolEntry{
+                nat, nat->rt_width, nat->rt_height, nat->rt_graphics_format,
+                nat->rt_depth_format});
+            constexpr size_t kMaxTempRtPool = 16u;
+            while (self->temp_rt_pool_.size() > kMaxTempRtPool) {
+                NativeAssetObject* oldest = self->temp_rt_pool_.front().nat;
+                self->temp_rt_pool_.erase(self->temp_rt_pool_.begin());
+                if (oldest && !oldest->destroyed) {
+                    self->destroy_native_object(h, oldest);
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto rt_release = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                         const proscenia_value_t* argv, proscenia_value_t*,
+                         proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        void* ptr = extract_native_ptr(h, argv[0]);
+        if (self->active_rt_ptr_ && ptr == self->active_rt_ptr_) {
+            self->active_rt_ptr_ = nullptr;
+        }
+        if (auto* nat = self->find_native_mut(ptr); nat && !nat->destroyed && nat->class_id == 84) {
+            std::vector<uint8_t>().swap(nat->runtime_rgba);
+            ++nat->runtime_tex_gen;
+            if (self->texture_destroyed_cb_) {
+                self->texture_destroyed_cb_(*nat);
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -4640,7 +4870,13 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         auto tint_opt = self->get_material_color(mat, "_TintColor");
         if (!tint_opt) tint_opt = self->get_material_color(mat, "_Color");
         cmd.tint = tint_opt.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-        cmd.opacity = self->get_material_float(mat, "_Opacity").value_or(1.0f);
+        auto op_opt = self->get_material_float(mat, "_Opacity");
+        cmd.opacity = op_opt.value_or(1.0f);
+        bool has_opacity = op_opt.has_value();
+        bool has_depth_cutoff = self->get_material_float(mat, "_DepthAlphaCutoff").has_value();
+        if (auto sc_opt = self->get_material_int(mat, "_StencilComp"); sc_opt) {
+            cmd.stencil_comp = sc_opt.value();
+        }
 
         if (argc >= 7 && argv[6].kind == PROSCENIA_VAL_PTR && argv[6].as.ptr) {
             const auto* mpb = static_cast<const NativePropBlock*>(argv[6].as.ptr);
@@ -4653,10 +4889,36 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                 const auto pname = self->shader_prop_name(pid);
                 if (pname == "_TintColor" || pname == "_Color") cmd.tint = c;
             }
+            for (const auto& [pid, iv] : mpb->ints) {
+                if (self->shader_prop_name(pid) == "_StencilComp") {
+                    cmd.stencil_comp = iv;
+                }
+            }
             for (const auto& [pid, fv] : mpb->floats) {
                 const auto pname = self->shader_prop_name(pid);
                 if (pname == "_TransitionProgress") cmd.trans_progress = fv;
-                else if (pname == "_Opacity") cmd.opacity = fv;
+                else if (pname == "_Opacity") {
+                    cmd.opacity = fv;
+                    has_opacity = true;
+                } else if (pname == "_DepthAlphaCutoff") {
+                    has_depth_cutoff = true;
+                } else if (pname == "_StencilComp") {
+                    cmd.stencil_comp = static_cast<int32_t>(std::lround(fv));
+                }
+            }
+        }
+        // Depth-only pass (e.g. Naninovel DepthMask shader with ColorMask 0 and _DepthAlphaCutoff)
+        // writes only to the depth buffer and must not be rendered as a color quad.
+        if (has_depth_cutoff && !has_opacity) {
+            cmd.is_depth_only = true;
+        } else {
+            std::string mlow = cmd.mat_name;
+            for (char& ch : mlow) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (mlow.find("depthmask") != std::string::npos ||
+                mlow.find("depthonly") != std::string::npos) {
+                cmd.is_depth_only = true;
             }
         }
         cmd.positions = md->positions;
@@ -4763,6 +5025,60 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::set_clearFlags_Injected", cam_set_clear},
         {"UnityEngine.Camera::get_clearFlags", cam_get_clear},
         {"UnityEngine.Camera::get_clearFlags_Injected", cam_get_clear},
+        {"UnityEngine.Camera::get_cameraType",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             int32_t ct = 1; // UnityEngine.CameraType.Game
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && h && argc >= 1) {
+                 if (const auto* cam = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     ct = cam->cam_type;
+                 }
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = ct;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Camera::get_cameraType_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             int32_t ct = 1; // UnityEngine.CameraType.Game
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && h && argc >= 1) {
+                 if (const auto* cam = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     ct = cam->cam_type;
+                 }
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = ct;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Camera::set_cameraType",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && h && argc >= 2) {
+                 if (auto* cam = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     cam->cam_type = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Camera::set_cameraType_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && h && argc >= 2) {
+                 if (auto* cam = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     cam->cam_type = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Camera::set_backgroundColor", cam_set_bg},
         {"UnityEngine.Camera::set_backgroundColor_Injected", cam_set_bg},
         {"UnityEngine.Camera::get_backgroundColor", cam_get_bg},
@@ -5142,21 +5458,24 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.QualitySettings::set_enableLODCrossFade", tr_noop},
         {"UnityEngine.QualitySettings::get_billboardsFaceCameraPosition", rt_false},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal",
-         font_engine_ok},
+         font_engine_load_size_arg1},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_and_FaceIndex_FromFont_Internal_Injected",
-         font_engine_ok},
+         font_engine_load_size_arg1},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal",
-         font_engine_ok},
+         font_engine_load_size_arg1},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_FromFont_Internal_Injected",
-         font_engine_ok},
+         font_engine_load_size_arg1},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal",
-         font_engine_ok},
+         font_engine_load_size_arg2},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_by_FamilyName_and_StyleName_Internal_Injected",
-         font_engine_ok},
+         font_engine_load_size_arg2},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal",
-         font_engine_ok},
+         font_engine_load_size_arg1},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_With_Size_Internal_Injected",
-         font_engine_ok},
+         font_engine_load_size_arg1},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::SetFaceSize", font_engine_set_face_size},
+        {"UnityEngine.TextCore.LowLevel.FontEngine::SetFaceSize_Injected",
+         font_engine_set_face_size},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_Internal", font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::LoadFontFace_Internal_Injected", font_engine_ok},
         {"UnityEngine.TextCore.LowLevel.FontEngine::InitializeFontEngine_Internal", font_engine_ok},
@@ -5250,8 +5569,60 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
          gfx_tex_format},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetGraphicsFormat_Native_RenderTextureFormat",
          gfx_rt_format},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetRenderTextureFormat",
+         cam_zero_i32},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetTextureFormat",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 4; // TextureFormat.RGBA32
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetDepthStencilFormatFromBitsLegacy_Native",
          gfx_depth_from_bits},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetDepthBits",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             int32_t bits = 0;
+             if (argc >= 1) {
+                 const int32_t f = argv[0].as.i32;
+                 if (f == 90) bits = 16;
+                 else if (f == 91 || f == 92) bits = 24;
+                 else if (f == 93 || f == 94) bits = 32;
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = bits;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetStencilBits", cam_zero_i32},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetSRGBFormat",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = (argc >= 1 && argv[0].as.i32 == 8) ? 4 : (argc >= 1 ? argv[0].as.i32 : 4);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::GetLinearFormat",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = (argc >= 1 && argv[0].as.i32 == 4) ? 8 : (argc >= 1 ? argv[0].as.i32 : 8);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::HasAlphaChannel", rt_true},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsUNormFormat", rt_true},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsSNormFormat", rt_false},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsFloatFormat", rt_false},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsHalfFormat", rt_false},
+        {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsAlphaOnlyFormat", rt_false},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsSRGBFormat", gfx_is_srgb},
         {"UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsDepthStencilFormat",
          gfx_is_depth_stencil},
@@ -5282,11 +5653,80 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.RenderTexture::get_height_Injected", rt_get_height},
         {"UnityEngine.RenderTexture::set_format", rt_set_gfx_fmt},
         {"UnityEngine.RenderTexture::get_format", rt_get_gfx_fmt},
+        {"UnityEngine.RenderTexture::set_graphicsFormat", rt_set_gfx_fmt},
         {"UnityEngine.RenderTexture::set_graphicsFormat_Injected", rt_set_gfx_fmt},
+        {"UnityEngine.RenderTexture::get_graphicsFormat",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 const auto* nat = (self && argc >= 1)
+                                       ? self->find_native(extract_native_ptr(h, argv[0]))
+                                       : nullptr;
+                 out_res->as.i32 =
+                     (nat && nat->rt_graphics_format != 0) ? nat->rt_graphics_format : 8;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.RenderTexture::get_graphicsFormat_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 const auto* nat = (self && argc >= 1)
+                                       ? self->find_native(extract_native_ptr(h, argv[0]))
+                                       : nullptr;
+                 out_res->as.i32 =
+                     (nat && nat->rt_graphics_format != 0) ? nat->rt_graphics_format : 8;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.RenderTexture::GetColorFormat",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 const auto* nat = (self && argc >= 1)
+                                       ? self->find_native(extract_native_ptr(h, argv[0]))
+                                       : nullptr;
+                 out_res->as.i32 =
+                     (nat && nat->rt_graphics_format != 0) ? nat->rt_graphics_format : 8;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.RenderTexture::GetColorFormat_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 const auto* nat = (self && argc >= 1)
+                                       ? self->find_native(extract_native_ptr(h, argv[0]))
+                                       : nullptr;
+                 out_res->as.i32 =
+                     (nat && nat->rt_graphics_format != 0) ? nat->rt_graphics_format : 8;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.RenderTexture::SetColorFormat", rt_set_gfx_fmt},
         {"UnityEngine.RenderTexture::SetColorFormat_Injected", rt_set_gfx_fmt},
         {"UnityEngine.RenderTexture::set_depth", rt_set_depth_fmt},
         {"UnityEngine.RenderTexture::get_depth", rt_get_depth_fmt},
+        {"UnityEngine.RenderTexture::get_depthStencilFormat", rt_get_depth_fmt},
+        {"UnityEngine.RenderTexture::get_depthStencilFormat_Injected", rt_get_depth_fmt},
+        {"UnityEngine.RenderTexture::set_depthStencilFormat", rt_set_depth_fmt},
         {"UnityEngine.RenderTexture::set_depthStencilFormat_Injected", rt_set_depth_fmt},
+        {"UnityEngine.RenderTexture::get_sRGB", rt_false},
+        {"UnityEngine.RenderTexture::get_sRGB_Injected", rt_false},
+        {"UnityEngine.RenderTexture::get_useMipMap", rt_false},
+        {"UnityEngine.RenderTexture::get_useMipMap_Injected", rt_false},
+        {"UnityEngine.RenderTexture::get_autoGenerateMips", rt_false},
+        {"UnityEngine.RenderTexture::get_autoGenerateMips_Injected", rt_false},
+        {"UnityEngine.RenderTexture::get_antiAliasing", rt_true},
+        {"UnityEngine.RenderTexture::get_antiAliasing_Injected", rt_true},
         {"UnityEngine.RenderTexture::SetMipMapCount_Injected", rt_set_mip_count},
         {"UnityEngine.RenderTexture::set_useMipMap", rt_noop},
         {"UnityEngine.RenderTexture::set_useMipMap_Injected", rt_noop},
@@ -5338,17 +5778,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.RenderTexture::SetActive_Injected", rt_set_active},
         {"UnityEngine.RenderTexture::Create", rt_true},
         {"UnityEngine.RenderTexture::Create_Injected", rt_true},
-        {"UnityEngine.RenderTexture::Release", rt_noop},
-        {"UnityEngine.RenderTexture::Release_Injected", rt_noop},
+        {"UnityEngine.RenderTexture::Release", rt_release},
+        {"UnityEngine.RenderTexture::Release_Injected", rt_release},
         {"UnityEngine.RenderTexture::IsCreated", rt_true},
         {"UnityEngine.RenderTexture::IsCreated_Injected", rt_true},
         {"UnityEngine.RenderTexture::DiscardContents", rt_noop},
         {"UnityEngine.RenderTexture::MarkRestoreExpected", rt_noop},
         {"UnityEngine.RenderTexture::GenerateMips", rt_noop},
-        {"UnityEngine.RenderTexture::INTERNAL_CALL_SetRenderTextureDescriptor", rt_noop},
-        {"UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected", rt_noop},
-        {"UnityEngine.RenderTexture::INTERNAL_CALL_GetDescriptor", rt_noop},
-        {"UnityEngine.RenderTexture::GetDescriptor_Injected", rt_noop},
+        {"UnityEngine.RenderTexture::INTERNAL_CALL_SetRenderTextureDescriptor", rt_set_descriptor},
+        {"UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected", rt_set_descriptor},
+        {"UnityEngine.RenderTexture::INTERNAL_CALL_GetDescriptor", rt_get_descriptor},
+        {"UnityEngine.RenderTexture::GetDescriptor_Injected", rt_get_descriptor},
         {"UnityEngine.RenderTexture::GetColorBuffer", rt_get_color_buf},
         {"UnityEngine.RenderTexture::GetColorBuffer_Injected", rt_get_color_buf},
         {"UnityEngine.RenderTexture::GetDepthBuffer", tr_noop},
@@ -5553,6 +5993,27 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Material::HasProperty_Injected", mat_has_property},
         {"UnityEngine.Material::SetPass", mat_set_pass},
         {"UnityEngine.Material::SetPass_Injected", mat_set_pass},
+        {"UnityEngine.Material::get_passCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Material::get_passCount_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Material::FindPass", mat_minus_one_i32},
+        {"UnityEngine.Material::FindPass_Injected", mat_minus_one_i32},
+        {"UnityEngine.Texture2DArray::get_allSlices", mat_minus_one_i32},
         {"UnityEngine.Material::CopyPropertiesFromMaterial_Injected", tr_noop},
         {"UnityEngine.Material::CopyMatchingPropertiesFromMaterial_Injected", tr_noop},
         {"UnityEngine.Material::ComputeCRC", mat_compute_crc},
@@ -5615,6 +6076,56 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Rendering.CommandBuffer::EndSample_Injected", tr_noop},
         {"UnityEngine.Rendering.CommandBuffer::BeginSample", tr_noop},
         {"UnityEngine.Rendering.CommandBuffer::EndSample", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ValidateAgainstExecutionFlags", rt_true},
+        {"UnityEngine.Rendering.CommandBuffer::ValidateAgainstExecutionFlags_Injected", rt_true},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetSingle_Internal", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetSingle_Internal_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetColorDepth_Internal", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetColorDepth_Internal_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetMulti_Internal", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetRenderTargetMulti_Internal_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTarget", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTarget_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTargetSingle_Internal", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTargetSingle_Internal_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTargetMultiple_Internal", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ClearRenderTargetMultiple_Internal_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetViewProjectionMatrices", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetViewProjectionMatrices_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetViewport", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetViewport_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::EnableScissorRect", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::EnableScissorRect_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::DisableScissorRect", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::DisableScissorRect_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalFloat", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalFloat_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalInt", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalInt_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalVector", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalVector_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalColor", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalColor_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalMatrix", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalMatrix_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalTexture_Impl", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::SetGlobalTexture_Impl_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Internal_DrawMesh_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Internal_DrawRenderer", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Internal_DrawRenderer_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Blit_Identifier", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Blit_Identifier_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Blit_Texture", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::Blit_Texture_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::GetTemporaryRT", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::GetTemporaryRT_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::GetTemporaryRTWithDescriptor", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::GetTemporaryRTWithDescriptor_Injected", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ReleaseTemporaryRT", tr_noop},
+        {"UnityEngine.Rendering.CommandBuffer::ReleaseTemporaryRT_Injected", tr_noop},
+        {"UnityEngine.Graphics::ExecuteCommandBuffer", tr_noop},
+        {"UnityEngine.Graphics::ExecuteCommandBuffer_Injected", tr_noop},
         {"UnityEngine.ColorUtility::DoTryParseHtmlColor_Injected",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -5683,26 +6194,40 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Gradient::Init",
-         [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
-             auto* self = static_cast<UnityObjectBridge*>(ud);
              if (out_res) {
                  out_res->kind = PROSCENIA_VAL_PTR;
-                 out_res->as.ptr =
-                     (self && h) ? self->attach_native(h, PROSCENIA_VM_HANDLE_NULL, 0, "Gradient")
-                                 : nullptr;
+                 out_res->as.ptr = new NativeGradient{};
              }
              return PROSCENIA_SCRIPT_OK;
          }},
-        {"UnityEngine.Gradient::Cleanup", tr_noop},
-        {"UnityEngine.Gradient::Cleanup_Injected", tr_noop},
+        {"UnityEngine.Gradient::Cleanup",
+         [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             void* ptr = (argc >= 1) ? extract_native_ptr(h, argv[0]) : nullptr;
+             delete static_cast<NativeGradient*>(ptr);
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Gradient::Cleanup_Injected",
+         [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             void* ptr = (argc >= 1) ? extract_native_ptr(h, argv[0]) : nullptr;
+             delete static_cast<NativeGradient*>(ptr);
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Gradient::Internal_Equals_Injected", rt_false},
         {"UnityEngine.Gradient::Evaluate_Injected",
-         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+         [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
-                 const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                 std::memcpy(argv[2].as.ptr, white, sizeof(white));
+                 void* ptr = extract_native_ptr(h, argv[0]);
+                 const float t = (argv[1].kind == PROSCENIA_VAL_F32) ? argv[1].as.f32 : 0.0f;
+                 const Color c =
+                     ptr ? eval_gradient(*static_cast<const NativeGradient*>(ptr), t)
+                         : Color{1.0f, 1.0f, 1.0f, 1.0f};
+                 const float rgba[4] = {c.r, c.g, c.b, c.a};
+                 std::memcpy(argv[2].as.ptr, rgba, sizeof(rgba));
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -5818,6 +6343,208 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.SpriteRenderer::get_flipX_Injected", sr_get_flip_x},
         {"UnityEngine.SpriteRenderer::set_flipY_Injected", sr_set_flip_y},
         {"UnityEngine.SpriteRenderer::get_flipY_Injected", sr_get_flip_y},
+        {"UnityEngine.SpriteRenderer::set_size", sr_set_size},
+        {"UnityEngine.SpriteRenderer::set_size_Injected", sr_set_size},
+        {"UnityEngine.SpriteRenderer::get_size", sr_get_size},
+        {"UnityEngine.SpriteRenderer::get_size_Injected", sr_get_size},
+        {"UnityEngine.SpriteRenderer::set_drawMode", sr_set_draw_mode},
+        {"UnityEngine.SpriteRenderer::set_drawMode_Injected", sr_set_draw_mode},
+        {"UnityEngine.SpriteRenderer::get_drawMode", sr_get_draw_mode},
+        {"UnityEngine.SpriteRenderer::get_drawMode_Injected", sr_get_draw_mode},
+        {"UnityEngine.SpriteMask::set_sprite", sr_set_sprite},
+        {"UnityEngine.SpriteMask::set_sprite_Injected", sr_set_sprite},
+        {"UnityEngine.SpriteMask::get_sprite", sr_get_sprite_obj},
+        {"UnityEngine.SpriteMask::get_sprite_Injected", sr_get_sprite},
+        {"UnityEngine.SpriteMask::get_alphaCutoff",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             float v = 0.2f;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_alpha_cutoff;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_F32;
+                 res->as.f32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_alphaCutoff_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             float v = 0.2f;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_alpha_cutoff;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_F32;
+                 res->as.f32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_alphaCutoff",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_F32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_alpha_cutoff = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_alphaCutoff_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_F32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_alpha_cutoff = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_isCustomRangeActive_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool v = false;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_custom_range;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_BOOL;
+                 res->as.b = v ? 1u : 0u;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_isCustomRangeActive_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_custom_range = (argv[1].kind == PROSCENIA_VAL_BOOL) ? (argv[1].as.b != 0u)
+                                                                               : (argv[1].as.i32 != 0);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_frontSortingOrder_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t v = 0;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_front_sorting_order;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_I32;
+                 res->as.i32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_frontSortingOrder_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_front_sorting_order = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_backSortingOrder_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t v = 0;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_back_sorting_order;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_I32;
+                 res->as.i32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_backSortingOrder_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_back_sorting_order = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_frontSortingLayerID_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t v = 0;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_front_sorting_layer_id;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_I32;
+                 res->as.i32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_frontSortingLayerID_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_front_sorting_layer_id = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::get_backSortingLayerID_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t v = 0;
+             if (self && argc >= 1) {
+                 if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]))) {
+                     v = n->sm_back_sorting_layer_id;
+                 }
+             }
+             if (res) {
+                 res->kind = PROSCENIA_VAL_I32;
+                 res->as.i32 = v;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.SpriteMask::set_backSortingLayerID_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_I32) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->sm_back_sorting_layer_id = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Renderer::set_forceRenderingOff_Injected", tr_noop},
         {"UnityEngine.Renderer::get_forceRenderingOff_Injected", app_get_is_editor},
         {"UnityEngine.Renderer::Internal_SetPropertyBlock_Injected", rend_set_mpb},
