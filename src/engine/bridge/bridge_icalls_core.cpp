@@ -4145,6 +4145,253 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct QuatOps {
+        static Quat read_quat(const proscenia_value_t& v) noexcept {
+            Quat q{0.0f, 0.0f, 0.0f, 1.0f};
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&q, v.as.ptr, sizeof(Quat));
+            } else if (v.kind == PROSCENIA_VAL_QUAT || v.kind == PROSCENIA_VAL_VEC4) {
+                q = Quat{v.as.v4.x, v.as.v4.y, v.as.v4.z, v.as.v4.w};
+            }
+            return q;
+        }
+        static Vec3 read_vec3(const proscenia_value_t& v) noexcept {
+            Vec3 r = Vec3::zero();
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&r, v.as.ptr, sizeof(Vec3));
+            } else if (v.kind == PROSCENIA_VAL_VEC3) {
+                r = Vec3{v.as.v3.x, v.as.v3.y, v.as.v3.z};
+            }
+            return r;
+        }
+        static Quat norm(Quat q) noexcept {
+            const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (n2 > 1e-12f) {
+                const float inv = 1.0f / std::sqrt(n2);
+                return Quat{q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+            }
+            return Quat{0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        static void write_out(uint32_t argc, const proscenia_value_t* argv, uint32_t out_idx,
+                              proscenia_value_t* out_res, const Quat& q) noexcept {
+            if (argc > out_idx && argv[out_idx].kind == PROSCENIA_VAL_PTR && argv[out_idx].as.ptr) {
+                std::memcpy(argv[out_idx].as.ptr, &q, sizeof(Quat));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_QUAT;
+                out_res->as.v4 = {q.x, q.y, q.z, q.w};
+            }
+        }
+        static proscenia_script_status_t lerp_impl(uint32_t argc, const proscenia_value_t* argv,
+                                                   proscenia_value_t* out_res,
+                                                   bool clamped) noexcept {
+            if (argc < 3) return PROSCENIA_SCRIPT_OK;
+            Quat a = norm(read_quat(argv[0]));
+            Quat b = norm(read_quat(argv[1]));
+            float t = (argv[2].kind == PROSCENIA_VAL_F32) ? argv[2].as.f32
+                                                          : static_cast<float>(argv[2].as.f64);
+            if (clamped) t = std::clamp(t, 0.0f, 1.0f);
+            const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            if (dot < 0.0f) {
+                b.x = -b.x;
+                b.y = -b.y;
+                b.z = -b.z;
+                b.w = -b.w;
+            }
+            const float om = 1.0f - t;
+            const Quat r = norm(Quat{a.x * om + b.x * t, a.y * om + b.y * t, a.z * om + b.z * t,
+                                     a.w * om + b.w * t});
+            write_out(argc, argv, 3u, out_res, r);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t lerp(void*, proscenia_script_host_t*, uint32_t argc,
+                                              const proscenia_value_t* argv,
+                                              proscenia_value_t* out_res, proscenia_error_buf_t*) {
+            return lerp_impl(argc, argv, out_res, true);
+        }
+        static proscenia_script_status_t lerp_unclamped(void*, proscenia_script_host_t*,
+                                                        uint32_t argc,
+                                                        const proscenia_value_t* argv,
+                                                        proscenia_value_t* out_res,
+                                                        proscenia_error_buf_t*) {
+            return lerp_impl(argc, argv, out_res, false);
+        }
+        static proscenia_script_status_t slerp_impl(uint32_t argc, const proscenia_value_t* argv,
+                                                    proscenia_value_t* out_res,
+                                                    bool clamped) noexcept {
+            if (argc < 3) return PROSCENIA_SCRIPT_OK;
+            Quat a = norm(read_quat(argv[0]));
+            Quat b = norm(read_quat(argv[1]));
+            float t = (argv[2].kind == PROSCENIA_VAL_F32) ? argv[2].as.f32
+                                                          : static_cast<float>(argv[2].as.f64);
+            if (clamped) t = std::clamp(t, 0.0f, 1.0f);
+            float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            if (dot < 0.0f) {
+                dot = -dot;
+                b.x = -b.x;
+                b.y = -b.y;
+                b.z = -b.z;
+                b.w = -b.w;
+            }
+            Quat r{};
+            if (dot > 0.9995f) {
+                const float om = 1.0f - t;
+                r = norm(Quat{a.x * om + b.x * t, a.y * om + b.y * t, a.z * om + b.z * t,
+                              a.w * om + b.w * t});
+            } else {
+                const float theta = std::acos(std::clamp(dot, -1.0f, 1.0f));
+                const float sin_theta = std::sin(theta);
+                const float w0 = std::sin((1.0f - t) * theta) / sin_theta;
+                const float w1 = std::sin(t * theta) / sin_theta;
+                r = norm(Quat{a.x * w0 + b.x * w1, a.y * w0 + b.y * w1, a.z * w0 + b.z * w1,
+                              a.w * w0 + b.w * w1});
+            }
+            write_out(argc, argv, 3u, out_res, r);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t slerp(void*, proscenia_script_host_t*, uint32_t argc,
+                                               const proscenia_value_t* argv,
+                                               proscenia_value_t* out_res, proscenia_error_buf_t*) {
+            return slerp_impl(argc, argv, out_res, true);
+        }
+        static proscenia_script_status_t slerp_unclamped(void*, proscenia_script_host_t*,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t* out_res,
+                                                         proscenia_error_buf_t*) {
+            return slerp_impl(argc, argv, out_res, false);
+        }
+        static proscenia_script_status_t angle_axis(void*, proscenia_script_host_t*, uint32_t argc,
+                                                    const proscenia_value_t* argv,
+                                                    proscenia_value_t* out_res,
+                                                    proscenia_error_buf_t*) {
+            if (argc < 2) return PROSCENIA_SCRIPT_OK;
+            const float deg = (argv[0].kind == PROSCENIA_VAL_F32)
+                                  ? argv[0].as.f32
+                                  : static_cast<float>(argv[0].as.f64);
+            Vec3 axis = read_vec3(argv[1]);
+            const float n2 = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+            Quat q{0.0f, 0.0f, 0.0f, 1.0f};
+            if (n2 > 1e-12f) {
+                const float inv = 1.0f / std::sqrt(n2);
+                const float half = deg * (3.14159265358979323846f / 360.0f);
+                const float s = std::sin(half);
+                q = Quat{axis.x * inv * s, axis.y * inv * s, axis.z * inv * s, std::cos(half)};
+            }
+            write_out(argc, argv, 2u, out_res, q);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t look_rotation(void*, proscenia_script_host_t*,
+                                                       uint32_t argc, const proscenia_value_t* argv,
+                                                       proscenia_value_t* out_res,
+                                                       proscenia_error_buf_t*) {
+            if (argc < 1) return PROSCENIA_SCRIPT_OK;
+            Vec3 fwd = read_vec3(argv[0]);
+            Vec3 up = (argc >= 2) ? read_vec3(argv[1]) : Vec3{0.0f, 1.0f, 0.0f};
+            const float fn = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+            Quat q{0.0f, 0.0f, 0.0f, 1.0f};
+            if (fn > 1e-6f) {
+                Vec3 z{fwd.x / fn, fwd.y / fn, fwd.z / fn};
+                Vec3 x{up.y * z.z - up.z * z.y, up.z * z.x - up.x * z.z, up.x * z.y - up.y * z.x};
+                float xn = std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
+                if (xn <= 1e-6f) {
+                    up = (std::fabs(z.y) < 0.99f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+                    x = Vec3{up.y * z.z - up.z * z.y, up.z * z.x - up.x * z.z,
+                             up.x * z.y - up.y * z.x};
+                    xn = std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
+                }
+                if (xn > 1e-6f) {
+                    x.x /= xn;
+                    x.y /= xn;
+                    x.z /= xn;
+                    const Vec3 y{z.y * x.z - z.z * x.y, z.z * x.x - z.x * x.z,
+                                 z.x * x.y - z.y * x.x};
+                    const float m00 = x.x, m01 = y.x, m02 = z.x;
+                    const float m10 = x.y, m11 = y.y, m12 = z.y;
+                    const float m20 = x.z, m21 = y.z, m22 = z.z;
+                    const float tr = m00 + m11 + m22;
+                    if (tr > 0.0f) {
+                        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+                        q = Quat{(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s};
+                    } else if (m00 > m11 && m00 > m22) {
+                        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+                        q = Quat{0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s};
+                    } else if (m11 > m22) {
+                        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+                        q = Quat{(m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s};
+                    } else {
+                        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+                        q = Quat{(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
+                    }
+                    q = norm(q);
+                }
+            }
+            write_out(argc, argv, 2u, out_res, q);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t from_to(void*, proscenia_script_host_t*, uint32_t argc,
+                                                 const proscenia_value_t* argv,
+                                                 proscenia_value_t* out_res,
+                                                 proscenia_error_buf_t*) {
+            if (argc < 2) return PROSCENIA_SCRIPT_OK;
+            Vec3 a = read_vec3(argv[0]);
+            Vec3 b = read_vec3(argv[1]);
+            const float na = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            const float nb = std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z);
+            Quat q{0.0f, 0.0f, 0.0f, 1.0f};
+            if (na > 1e-6f && nb > 1e-6f) {
+                a.x /= na; a.y /= na; a.z /= na;
+                b.x /= nb; b.y /= nb; b.z /= nb;
+                const float dot = std::clamp(a.x * b.x + a.y * b.y + a.z * b.z, -1.0f, 1.0f);
+                if (dot < -0.999999f) {
+                    Vec3 ortho = (std::fabs(a.x) < 0.9f) ? Vec3{1.0f, 0.0f, 0.0f}
+                                                         : Vec3{0.0f, 1.0f, 0.0f};
+                    Vec3 axis{a.y * ortho.z - a.z * ortho.y, a.z * ortho.x - a.x * ortho.z,
+                              a.x * ortho.y - a.y * ortho.x};
+                    const float an = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+                    if (an > 1e-6f) q = Quat{axis.x / an, axis.y / an, axis.z / an, 0.0f};
+                } else {
+                    const Vec3 c{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z,
+                                 a.x * b.y - a.y * b.x};
+                    q = norm(Quat{c.x, c.y, c.z, 1.0f + dot});
+                }
+            }
+            write_out(argc, argv, 2u, out_res, q);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t to_axis_angle_rad(void*, proscenia_script_host_t*,
+                                                           uint32_t argc,
+                                                           const proscenia_value_t* argv,
+                                                           proscenia_value_t*,
+                                                           proscenia_error_buf_t*) {
+            if (argc < 3) return PROSCENIA_SCRIPT_OK;
+            Quat q = norm(read_quat(argv[0]));
+            if (q.w < 0.0f) {
+                q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w;
+            }
+            const float angle = 2.0f * std::acos(std::clamp(q.w, -1.0f, 1.0f));
+            const float s = std::sqrt(std::max(0.0f, 1.0f - q.w * q.w));
+            const Vec3 axis = (s > 1e-6f) ? Vec3{q.x / s, q.y / s, q.z / s} : Vec3{1.0f, 0.0f, 0.0f};
+            if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                std::memcpy(argv[1].as.ptr, &axis, sizeof(Vec3));
+            }
+            if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                std::memcpy(argv[2].as.ptr, &angle, sizeof(float));
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t inverse(void*, proscenia_script_host_t*, uint32_t argc,
+                                                 const proscenia_value_t* argv,
+                                                 proscenia_value_t* out_res,
+                                                 proscenia_error_buf_t*) {
+            if (argc < 1) return PROSCENIA_SCRIPT_OK;
+            const Quat q = read_quat(argv[0]);
+            const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            const float inv = (n2 > 1e-12f) ? (1.0f / n2) : 1.0f;
+            const Quat r{-q.x * inv, -q.y * inv, -q.z * inv, q.w * inv};
+            write_out(argc, argv, 1u, out_res, r);
+            return PROSCENIA_SCRIPT_OK;
+        }
+    };
     auto input_zero_f32 = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
                              proscenia_value_t* out_res,
                              proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -5858,20 +6105,24 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Quaternion::Internal_ToEulerRad_Injected", quat_to_euler_rad},
         {"UnityEngine.Quaternion::Internal_FromEulerRad", quat_from_euler_rad},
         {"UnityEngine.Quaternion::Internal_FromEulerRad_Injected", quat_from_euler_rad},
-        {"UnityEngine.Quaternion::Inverse_Injected",
-         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
-            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
-             if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
-                 argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-                 float q[4]{};
-                 std::memcpy(q, argv[0].as.ptr, sizeof(q));
-                 const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-                 const float inv = (n2 > 1e-12f) ? (1.0f / n2) : 1.0f;
-                 const float r[4]{-q[0] * inv, -q[1] * inv, -q[2] * inv, q[3] * inv};
-                 std::memcpy(argv[1].as.ptr, r, sizeof(r));
-             }
-             return PROSCENIA_SCRIPT_OK;
-         }},
+        {"UnityEngine.Quaternion::Internal_ToAxisAngleRad", &QuatOps::to_axis_angle_rad},
+        {"UnityEngine.Quaternion::Internal_ToAxisAngleRad_Injected", &QuatOps::to_axis_angle_rad},
+        {"UnityEngine.Quaternion::Inverse", &QuatOps::inverse},
+        {"UnityEngine.Quaternion::Inverse_Injected", &QuatOps::inverse},
+        {"UnityEngine.Quaternion::Lerp", &QuatOps::lerp},
+        {"UnityEngine.Quaternion::Lerp_Injected", &QuatOps::lerp},
+        {"UnityEngine.Quaternion::LerpUnclamped", &QuatOps::lerp_unclamped},
+        {"UnityEngine.Quaternion::LerpUnclamped_Injected", &QuatOps::lerp_unclamped},
+        {"UnityEngine.Quaternion::Slerp", &QuatOps::slerp},
+        {"UnityEngine.Quaternion::Slerp_Injected", &QuatOps::slerp},
+        {"UnityEngine.Quaternion::SlerpUnclamped", &QuatOps::slerp_unclamped},
+        {"UnityEngine.Quaternion::SlerpUnclamped_Injected", &QuatOps::slerp_unclamped},
+        {"UnityEngine.Quaternion::AngleAxis", &QuatOps::angle_axis},
+        {"UnityEngine.Quaternion::AngleAxis_Injected", &QuatOps::angle_axis},
+        {"UnityEngine.Quaternion::LookRotation", &QuatOps::look_rotation},
+        {"UnityEngine.Quaternion::LookRotation_Injected", &QuatOps::look_rotation},
+        {"UnityEngine.Quaternion::FromToRotation", &QuatOps::from_to},
+        {"UnityEngine.Quaternion::FromToRotation_Injected", &QuatOps::from_to},
         {"UnityEngine.Matrix4x4::TRS_Injected",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {

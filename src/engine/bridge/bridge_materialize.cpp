@@ -1648,7 +1648,49 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->canvas_blocks_raycasts = cg.blocks_raycasts;
                     nat->canvas_ignore_parent_groups = cg.ignore_parent_groups;
                 }
-            } else if (cid == 23 || cid == 33) {
+            } else if (cid == 23) {
+                if (auto mr_r = decode_mesh_renderer(ref.payload, ref.file->file.unity_version, be);
+                    mr_r) {
+                    const auto& mr = mr_r.value();
+                    nat->enabled = mr.enabled;
+                    nat->renderer_enabled = mr.enabled;
+                    nat->sorting_layer_id = mr.sorting_layer_id;
+                    nat->sorting_order = static_cast<int32_t>(mr.sorting_order);
+                    if (mr.game_object.path_id != 0) {
+                        if (auto go_ref = assets_->resolve_pptr(*ref.file, mr.game_object); go_ref) {
+                            if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                                   depth + 1, clone_cache);
+                                go_nat && go_nat.value()) {
+                                nat->owner_go = go_nat.value();
+                            }
+                        }
+                    }
+                    for (const auto& mp : mr.materials) {
+                        if (mp.path_id == 0) continue;
+                        if (auto m_ref = assets_->resolve_pptr(*ref.file, mp); m_ref) {
+                            if (auto m_nat =
+                                    materialize_object(host, m_ref.value(), out_err, depth + 1);
+                                m_nat && m_nat.value()) {
+                                nat->renderer_materials.push_back(m_nat.value());
+                            }
+                        }
+                    }
+                } else {
+                    BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                    auto fid_r = r.read_i32();
+                    auto pid_r = r.read_i64();
+                    if (fid_r && pid_r && pid_r.value() != 0) {
+                        const PPtr go_pptr{fid_r.value(), pid_r.value()};
+                        if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pptr); go_ref) {
+                            if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                                   depth + 1, clone_cache);
+                                go_nat && go_nat.value()) {
+                                nat->owner_go = go_nat.value();
+                            }
+                        }
+                    }
+                }
+            } else if (cid == 33) {
                 BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
                 auto fid_r = r.read_i32();
                 auto pid_r = r.read_i64();
@@ -1662,17 +1704,42 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                         }
                     }
                 }
-                if (cid == 33) {
-                    auto mfid_r = r.read_i32();
-                    auto mpid_r = r.read_i64();
-                    if (mfid_r && mpid_r && mpid_r.value() != 0) {
-                        const PPtr mesh_pptr{mfid_r.value(), mpid_r.value()};
-                        if (auto m_ref = assets_->resolve_pptr(*ref.file, mesh_pptr); m_ref) {
-                            if (auto m_nat = materialize_object(host, m_ref.value(), out_err,
-                                                                depth + 1, clone_cache);
-                                m_nat && m_nat.value()) {
-                                nat->mesh_filter_mesh = m_nat.value();
-                            }
+                auto mfid_r = r.read_i32();
+                auto mpid_r = r.read_i64();
+                if (mfid_r && mpid_r && mpid_r.value() != 0) {
+                    const PPtr mesh_pptr{mfid_r.value(), mpid_r.value()};
+                    if (auto m_ref = assets_->resolve_pptr(*ref.file, mesh_pptr); m_ref) {
+                        if (auto m_nat = materialize_object(host, m_ref.value(), out_err,
+                                                            depth + 1, clone_cache);
+                            m_nat && m_nat.value()) {
+                            nat->mesh_filter_mesh = m_nat.value();
+                        }
+                    }
+                }
+            } else if (cid == 43) {
+                if (auto m_r = decode_mesh(ref.payload, ref.file->file.unity_version, be); m_r) {
+                    const auto& ma = m_r.value();
+                    if (!ma.name.empty()) nat->name_utf8 = ma.name;
+                    std::vector<uint8_t> streamed_vb;
+                    std::span<const uint8_t> vb = ma.inline_vertex_data;
+                    if (vb.empty() && !ma.stream_data.path.empty() && ma.stream_data.size > 0u) {
+                        auto slice_r = assets_->read_stream_slice(
+                            ma.stream_data.path, ma.stream_data.offset, ma.stream_data.size);
+                        if (!slice_r && slice_r.error().code == ErrorCode::NotFound) {
+                            slice_r = assets_->read_stream_slice(
+                                ref.file->key + ".resS", ma.stream_data.offset, ma.stream_data.size);
+                        }
+                        if (slice_r) {
+                            streamed_vb = std::move(slice_r.value());
+                            vb = streamed_vb;
+                        }
+                    }
+                    if (!vb.empty()) {
+                        NativeMeshData md{};
+                        unpack_mesh_asset_geometry(ma, vb, ref.file->file.unity_version,
+                                                   md.positions, md.uvs, md.colors, md.indices);
+                        if (!md.positions.empty() && md.indices.size() >= 3u) {
+                            meshes_[nat] = std::move(md);
                         }
                     }
                 }

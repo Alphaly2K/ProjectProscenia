@@ -3937,4 +3937,161 @@ void register_script_abi_tests() {
         host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.quaternion_light_and_playable_director", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        static std::unordered_map<proscenia_vm_object_t, void*> s_ptrs;
+        s_ptrs.clear();
+        const auto* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t vt = *orig_vt;
+        vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj, const char*,
+                              void* val) -> proscenia_script_status_t {
+            s_ptrs[obj] = val;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj, const char*,
+                              void** out_val) -> proscenia_script_status_t {
+            auto it = s_ptrs.find(obj);
+            if (out_val) *out_val = (it != s_ptrs.end()) ? it->second : nullptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        host->vtable = &vt;
+
+        proscenia::AssetDatabase db(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &db, asm_core).has_value());
+
+        auto make_nat = [&](const char* name, int32_t class_id) -> proscenia::NativeAssetObject* {
+            proscenia_vm_object_t go_obj = 0;
+            PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            proscenia_value_t args[2]{};
+            args[0].kind = PROSCENIA_VAL_OBJECT;
+            args[0].as.obj = go_obj;
+            args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            args[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, args,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            void* raw = nullptr;
+            (void)host->vtable->get_field_ptr(host, go_obj, "m_CachedPtr", &raw);
+            auto* nat = bridge.find_native_mut(raw);
+            if (nat) nat->class_id = class_id;
+            return nat;
+        };
+
+        // 1. Quaternion::LerpUnclamped_Injected, Slerp_Injected, AngleAxis_Injected.
+        proscenia::Quat qa{0.0f, 0.0f, 0.0f, 1.0f};
+        proscenia::Quat qb{0.0f, 0.70710678f, 0.0f, 0.70710678f}; // +90 deg around Y
+        proscenia::Quat qout{};
+        proscenia_value_t lerp_args[4]{};
+        lerp_args[0].kind = PROSCENIA_VAL_PTR; lerp_args[0].as.ptr = &qa;
+        lerp_args[1].kind = PROSCENIA_VAL_PTR; lerp_args[1].as.ptr = &qb;
+        lerp_args[2].kind = PROSCENIA_VAL_F32; lerp_args[2].as.f32 = 0.5f;
+        lerp_args[3].kind = PROSCENIA_VAL_PTR; lerp_args[3].as.ptr = &qout;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Quaternion::LerpUnclamped_Injected", 4, lerp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(qout.y, 0.3826834f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(qout.w, 0.9238795f, 1e-4f);
+
+        qout = {};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Quaternion::Slerp_Injected", 4, lerp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(qout.y, 0.3826834f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(qout.w, 0.9238795f, 1e-4f);
+
+        proscenia::Vec3 axis_y{0.0f, 1.0f, 0.0f};
+        proscenia_value_t aa_args[3]{};
+        aa_args[0].kind = PROSCENIA_VAL_F32; aa_args[0].as.f32 = 90.0f;
+        aa_args[1].kind = PROSCENIA_VAL_PTR; aa_args[1].as.ptr = &axis_y;
+        aa_args[2].kind = PROSCENIA_VAL_PTR; aa_args[2].as.ptr = &qout;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Quaternion::AngleAxis_Injected", 3, aa_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(qout.y, 0.70710678f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(qout.w, 0.70710678f, 1e-4f);
+
+        // 2. Light::set_color_Injected / get_color_Injected.
+        auto* light_nat = make_nat("CourtLight", 108);
+        PROSCENIA_EXPECT(light_nat != nullptr);
+        proscenia::Color want_col{0.9f, 0.6f, 0.3f, 1.0f};
+        proscenia_value_t lc_args[2]{};
+        lc_args[0].kind = PROSCENIA_VAL_PTR; lc_args[0].as.ptr = light_nat;
+        lc_args[1].kind = PROSCENIA_VAL_PTR; lc_args[1].as.ptr = &want_col;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Light::set_color_Injected",
+                                                    2, lc_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Color got_col{};
+        lc_args[1].as.ptr = &got_col;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Light::get_color_Injected",
+                                                    2, lc_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(got_col.r, 0.9f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(got_col.g, 0.6f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(got_col.b, 0.3f, 1e-5f);
+
+        // 3. PlayableDirector::GetGraphHandle_Injected + Play + PlayableGraph/Handle + tick stop.
+        auto* pd_nat = make_nat("TrialBannerPD", 320);
+        PROSCENIA_EXPECT(pd_nat != nullptr);
+        pd_nat->pd_duration = 0.05;
+        struct GraphMem { void* handle; uint32_t version; uint32_t pad; } graph{};
+        proscenia_value_t gh_args[2]{};
+        gh_args[0].kind = PROSCENIA_VAL_PTR; gh_args[0].as.ptr = pd_nat;
+        gh_args[1].kind = PROSCENIA_VAL_PTR; gh_args[1].as.ptr = &graph;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected",
+                             2, gh_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(graph.handle == pd_nat && graph.version >= 1u);
+
+        proscenia_value_t g_arg{};
+        g_arg.kind = PROSCENIA_VAL_PTR; g_arg.as.ptr = &graph;
+        proscenia_value_t res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableGraph::IsValid_Injected", 1,
+                             &g_arg, &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_BOOL && res.as.b == 1);
+
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableDirector::Play_Injected", 1,
+                             &gh_args[0], nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableDirector::GetPlayState_Injected",
+                             1, &gh_args[0], &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_I32 && res.as.i32 == 1);
+
+        for (int f = 0; f < 6; ++f) {
+            bridge.tick_behaviour_update(host);
+        }
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableDirector::GetPlayState_Injected",
+                             1, &gh_args[0], &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_I32 && res.as.i32 == 0);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Playables.PlayableGraph::IsDone_Injected", 1,
+                             &g_arg, &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_BOOL && res.as.b == 1);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
 }

@@ -2196,6 +2196,1024 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AnimationClip::EnsureQuaternionContinuity_Injected", tr_noop},
         {"UnityEngine.AnimationClip::ClearCurves", tr_noop},
         {"UnityEngine.AnimationClip::ClearCurves_Injected", tr_noop},
+        // UnityEngine.Playables.PlayableDirector / PlayableGraph / PlayableHandle icalls.
+        {"UnityEngine.Playables.PlayableDirector::GetGraphHandle",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 struct GraphLayout { void* handle; uint32_t version; uint32_t pad; } g{
+                     static_cast<void*>(n), n ? std::max(1u, n->pd_graph_version) : 0u, 0u};
+                 std::memcpy(argv[1].as.ptr, &g, sizeof(g));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 struct GraphLayout { void* handle; uint32_t version; uint32_t pad; } g{
+                     static_cast<void*>(n), n ? std::max(1u, n->pd_graph_version) : 0u, 0u};
+                 std::memcpy(argv[1].as.ptr, &g, sizeof(g));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetPlayState",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_state : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetPlayState_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_state : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Play",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 1;
+                 n->pd_done = false;
+                 n->pd_time = n->pd_initial_time;
+                 n->pd_prev_time = n->pd_initial_time;
+                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Play_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 1;
+                 n->pd_done = false;
+                 n->pd_time = n->pd_initial_time;
+                 n->pd_prev_time = n->pd_initial_time;
+                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::PlayOnFrame_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 1;
+                 n->pd_done = false;
+                 n->pd_time = n->pd_initial_time;
+                 n->pd_prev_time = n->pd_initial_time;
+                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Stop",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 0;
+                 n->pd_done = true;
+                 n->pd_time = 0.0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Stop_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 0;
+                 n->pd_done = true;
+                 n->pd_time = 0.0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Pause",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Pause_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Resume",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 1;
+                 n->pd_done = false;
+                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Resume_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_state = 1;
+                 n->pd_done = false;
+                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Evaluate", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::Evaluate_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::RebuildGraph", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::RebindPlayableGraphOutputs", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::RebindPlayableGraphOutputs_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::get_time",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? n->pd_time : 0.0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_time_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? n->pd_time : 0.0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_time",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_prev_time = n->pd_time;
+                 n->pd_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_time_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_prev_time = n->pd_time;
+                 n->pd_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_initialTime",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? n->pd_initial_time : 0.0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_initialTime_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? n->pd_initial_time : 0.0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_initialTime",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_initial_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_initialTime_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_initial_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_duration",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = (n && n->pd_duration > 0.0) ? n->pd_duration : 0.25; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_duration_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = (n && n->pd_duration > 0.0) ? n->pd_duration : 0.25; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetWrapMode",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_wrap_mode : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetWrapMode_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_wrap_mode : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetWrapMode",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_wrap_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetWrapMode_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_wrap_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetPlayOnAwake",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (!n || n->pd_play_on_awake) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetPlayOnAwake_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (!n || n->pd_play_on_awake) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetPlayOnAwake",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_play_on_awake = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetPlayOnAwake_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_play_on_awake = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_timeUpdateMode",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_time_update_mode : 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::get_timeUpdateMode_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->pd_time_update_mode : 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_timeUpdateMode",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_time_update_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::set_timeUpdateMode_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_time_update_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Internal_GetPlayableAsset",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_OBJECT; out_res->as.obj = PROSCENIA_VM_HANDLE_NULL; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (n && n->pd_playable_asset && n->pd_playable_asset->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res && h->vtable->resolve_handle) {
+                 proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->resolve_handle(h, n->pd_playable_asset->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                     out_res->as.obj = obj;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Internal_GetPlayableAsset_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = nullptr; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (n && n->pd_playable_asset && n->pd_playable_asset->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res && h->vtable->get_gc_handle_intptr) {
+                 void* gc_ptr = nullptr;
+                 if (h->vtable->get_gc_handle_intptr(h, n->pd_playable_asset->gc_handle, &gc_ptr) == PROSCENIA_SCRIPT_OK) {
+                     out_res->as.ptr = gc_ptr;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Internal_SetPlayableAsset",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_playable_asset = self->find_native_mut(extract_native_ptr(h, argv[1]));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Internal_SetPlayableAsset_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->pd_playable_asset = self->find_native_mut(extract_native_ptr(h, argv[1]));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding", null_obj},
+        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected", canvas_null_ptr},
+        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding", rt_false},
+        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injected", rt_false},
+        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue", null_obj},
+        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected", canvas_null_ptr},
+        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injected", tr_noop},
+        // UnityEngine.Playables.PlayableGraph icalls (both plain and _Injected).
+        {"UnityEngine.Playables.PlayableGraph::IsValid",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool ok = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 uint32_t ver = 0u;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 std::memcpy(&ver, static_cast<const uint8_t*>(argv[0].as.ptr) + sizeof(handle), sizeof(ver));
+                 ok = (handle != nullptr && ver != 0u && self->find_native(handle) != nullptr);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = ok ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::IsValid_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool ok = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 uint32_t ver = 0u;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 std::memcpy(&ver, static_cast<const uint8_t*>(argv[0].as.ptr) + sizeof(handle), sizeof(ver));
+                 ok = (handle != nullptr && ver != 0u && self->find_native(handle) != nullptr);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = ok ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::IsPlaying",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool playing = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) playing = (n->pd_state == 1);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = playing ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::IsPlaying_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool playing = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) playing = (n->pd_state == 1);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = playing ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::IsDone",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool done = true;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) done = n->pd_done || (n->pd_state == 0);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = done ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::IsDone_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool done = true;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) done = n->pd_done || (n->pd_state == 0);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = done ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Play",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 1;
+                     n->pd_done = false;
+                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Play_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 1;
+                     n->pd_done = false;
+                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Stop",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 0;
+                     n->pd_done = true;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Stop_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 0;
+                     n->pd_done = true;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Evaluate", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::Evaluate_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::Destroy", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::Destroy_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::GetPlayableCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetPlayableCount_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetRootPlayableCount",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetRootPlayableCount_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = 1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetRootPlayableInternal",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, argv[0].as.ptr, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetRootPlayableInternal_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 3 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, argv[0].as.ptr, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetOutputCount", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableGraph::GetOutputCount_Injected", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableGraph::GetOutputCountByTypeInternal", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableGraph::GetOutputCountByTypeInternal_Injected", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableGraph::GetTimeUpdateMode",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t m = 1;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) m = n->pd_time_update_mode;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = m; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::GetTimeUpdateMode_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t m = 1;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) m = n->pd_time_update_mode;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = m; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::SetTimeUpdateMode",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_time_update_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::SetTimeUpdateMode_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_time_update_mode = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::ConnectInternal", rt_true},
+        {"UnityEngine.Playables.PlayableGraph::ConnectInternal_Injected", rt_true},
+        {"UnityEngine.Playables.PlayableGraph::DisconnectInternal", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::DisconnectInternal_Injected", tr_noop},
+        // UnityEngine.Playables.PlayableHandle icalls (both plain and _Injected).
+        {"UnityEngine.Playables.PlayableHandle::IsValid",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool ok = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 uint32_t ver = 0u;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 std::memcpy(&ver, static_cast<const uint8_t*>(argv[0].as.ptr) + sizeof(handle), sizeof(ver));
+                 ok = (handle != nullptr && ver != 0u && self->find_native(handle) != nullptr);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = ok ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::IsValid_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool ok = false;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 uint32_t ver = 0u;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 std::memcpy(&ver, static_cast<const uint8_t*>(argv[0].as.ptr) + sizeof(handle), sizeof(ver));
+                 ok = (handle != nullptr && ver != 0u && self->find_native(handle) != nullptr);
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = ok ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetPlayState",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t st = 0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) st = n->pd_state;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = st; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetPlayState_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             int32_t st = 0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) st = n->pd_state;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = st; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::Play",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 1;
+                     n->pd_done = false;
+                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::Play_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_state = 1;
+                     n->pd_done = false;
+                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::Pause",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_state = 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::Pause_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_state = 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetSpeed",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double sp = 1.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) sp = n->pd_speed;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = sp; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetSpeed_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double sp = 1.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) sp = n->pd_speed;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = sp; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetSpeed",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_speed = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetSpeed_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_speed = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetTime",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double t = 0.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) t = n->pd_time;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = t; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetTime_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double t = 0.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) t = n->pd_time;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = t; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetTime",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_prev_time = n->pd_time;
+                     n->pd_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetTime_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_prev_time = n->pd_time;
+                     n->pd_time = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetPreviousTime",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double t = 0.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) t = n->pd_prev_time;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = t; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetPreviousTime_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double t = 0.0;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) t = n->pd_prev_time;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = t; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::IsDone",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool d = true;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) d = n->pd_done;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = d ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::IsDone_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool d = true;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle)) d = n->pd_done;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = d ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetDone",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_done = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetDone_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) n->pd_done = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetDuration",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double d = 0.25;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle); n && n->pd_duration > 0.0) d = n->pd_duration;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = d; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetDuration_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             double d = 0.25;
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (const auto* n = self->find_native(handle); n && n->pd_duration > 0.0) d = n->pd_duration;
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = d; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetDuration",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_duration = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::SetDuration_Injected",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     n->pd_duration = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetInputCount", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableHandle::GetInputCount_Injected", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableHandle::SetInputCount", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::SetInputCount_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::GetOutputCount", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableHandle::GetOutputCount_Injected", cam_zero_i32},
+        {"UnityEngine.Playables.PlayableHandle::SetOutputCount", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::SetOutputCount_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::GetGraph",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, argv[0].as.ptr, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetGraph_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                 argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, argv[0].as.ptr, 16u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableHandle::GetPropagateSetTime", rt_false},
+        {"UnityEngine.Playables.PlayableHandle::GetPropagateSetTime_Injected", rt_false},
+        {"UnityEngine.Playables.PlayableHandle::SetPropagateSetTime", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::SetPropagateSetTime_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::GetLeadTime", shader_zero_f32},
+        {"UnityEngine.Playables.PlayableHandle::GetLeadTime_Injected", shader_zero_f32},
+        {"UnityEngine.Playables.PlayableHandle::SetLeadTime", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::SetLeadTime_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::Destroy", tr_noop},
+        {"UnityEngine.Playables.PlayableHandle::Destroy_Injected", tr_noop},
     };
     for (const auto& b : bindings) {
         out.add(b.sig, b.fn);

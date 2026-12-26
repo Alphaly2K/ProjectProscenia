@@ -33,6 +33,7 @@ namespace proscenia {
         case 94: return "ScriptMapper";
         case 98: return "DelayedCallManager";
         case 104: return "RenderSettings";
+        case 108: return "Light";
         case 114: return "MonoBehaviour";
         case 115: return "MonoScript";
         case 116: return "MonoManager";
@@ -55,8 +56,10 @@ namespace proscenia {
         case 241: return "AudioMixerController";
         case 243: return "AudioMixerGroupController";
         case 245: return "AudioMixerSnapshotController";
+        case 320: return "PlayableDirector";
         case 328: return "VideoPlayer";
         case 329: return "VideoClip";
+        case 331: return "SpriteMask";
         default: return "Unknown";
     }
 }

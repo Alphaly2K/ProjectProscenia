@@ -425,9 +425,11 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
     }
     auto meta_r = decode_texture2d_meta(ref_r.value().payload, sf_r.value()->file.unity_version,
                                         sf_r.value()->file.header.big_endian);
-    const int32_t max_dim = static_cast<int32_t>(std::max<uint32_t>(64u, config_.max_texture_dim));
+    constexpr int32_t kHardMaxTextureMetaDim = 32768;
+    const uint32_t max_dim = std::max<uint32_t>(64u, config_.max_texture_dim);
     if (!meta_r || meta_r.value().width < 1 || meta_r.value().height < 1 ||
-        meta_r.value().width > max_dim || meta_r.value().height > max_dim) {
+        meta_r.value().width > kHardMaxTextureMetaDim ||
+        meta_r.value().height > kHardMaxTextureMetaDim) {
         if (config_.log_texture_failures) {
             std::printf("[TEX-FAIL] %s meta: %s\n", key.c_str(),
                         meta_r ? ("dim=" + std::to_string(meta_r.value().width) + "x" +
@@ -453,8 +455,8 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
     if ((mw % 4u) == 0u && (mh % 4u) == 0u) {
         if (auto want_comp = unity_format_to_compressed(meta.texture_format);
             want_comp && backend.supports_compressed_texture(*want_comp)) {
-            auto mip0_r =
-                assets_.extract_texture_mip0(*sf_r.value(), meta, ref_r.value().payload);
+            auto mip0_r = assets_.extract_texture_mip0(*sf_r.value(), meta, ref_r.value().payload,
+                                                       max_dim);
             if (mip0_r) {
                 const auto& c = mip0_r.value();
                 auto actual_comp = unity_format_to_compressed(c.unity_format);
@@ -474,7 +476,8 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
     }
 
     if (uploaded_handle == kNullTextureHandle) {
-        auto dec_r = assets_.decode_texture_rgba8(*sf_r.value(), meta, ref_r.value().payload);
+        auto dec_r =
+            assets_.decode_texture_rgba8(*sf_r.value(), meta, ref_r.value().payload, max_dim);
         if (!dec_r) {
             if (config_.log_texture_failures) {
                 std::printf("[TEX-FAIL] %s name=\"%s\" %dx%d fmt=%s(%d): %s\n", key.c_str(),
@@ -499,12 +502,18 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
 
     ++tex_uploaded_;
     gpu_tex_bytes_ += gpu_bytes;
+    // Preserve logical Texture2D dimensions (mw, mh) on the cache entry so Sprite.m_Rect pixel
+    // coordinates continue to map accurately to normalized [0..1] UVs even when a lower mip or
+    // downsampled copy was uploaded to fit config_.max_texture_dim.
     auto [it, _] = gpu_textures_.emplace(
-        key, GpuTextureEntry{uploaded_handle, uploaded_w, uploaded_h, meta.name, frame_idx,
+        key, GpuTextureEntry{uploaded_handle, mw, mh, meta.name, frame_idx,
                              gpu_bytes, /*evictable=*/true});
     if (config_.log_texture_uploads) {
-        std::printf("[TEX] uploaded \"%s\" (%s) %ux%u fmt=%s gpu=%s (%.2f MB) name_id=%d frame=%d\n",
-                    meta.name.c_str(), key.c_str(), uploaded_w, uploaded_h,
+        std::printf("[TEX] uploaded \"%s\" (%s) %ux%u", meta.name.c_str(), key.c_str(), mw, mh);
+        if (uploaded_w != mw || uploaded_h != mh) {
+            std::printf(" (gpu=%ux%u)", uploaded_w, uploaded_h);
+        }
+        std::printf(" fmt=%s gpu=%s (%.2f MB) name_id=%d frame=%d\n",
                     texture_format_name(meta.texture_format), gpu_fmt_label,
                     static_cast<double>(gpu_bytes) / (1024.0 * 1024.0), name_id, frame_idx);
     }
@@ -898,15 +907,40 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     out_ui_hits.clear();
     current_frame_idx_ = frame_idx;
 
-    // 1. Collect active cameras (for world-space MeshRenderer & Camera.targetTexture passes).
+    // 1. Collect active cameras (for world-space MeshRenderer, SpriteRenderer, & targetTexture).
     struct CamInfo {
         const NativeAssetObject* cam = nullptr;
         float depth = 0.0f;
         int32_t culling_mask = -1;
         bool ortho = true;
         float ortho_size = 5.0f;
+        float fov_deg = 60.0f;
+        float near_clip = 0.1f;
+        float far_clip = 1000.0f;
         float cx = 0.0f;
         float cy = 0.0f;
+        double pos[3]{0.0, 0.0, 0.0};
+        double right[3]{1.0, 0.0, 0.0};
+        double up[3]{0.0, 1.0, 0.0};
+        double forward[3]{0.0, 0.0, 1.0};
+
+        void world_to_view(double wx, double wy, double wz, double& vx, double& vy,
+                           double& vz) const noexcept {
+            const double dx = wx - pos[0];
+            const double dy = wy - pos[1];
+            const double dz = wz - pos[2];
+            vx = dx * right[0] + dy * right[1] + dz * right[2];
+            vy = dx * up[0] + dy * up[1] + dz * up[2];
+            vz = dx * forward[0] + dy * forward[1] + dz * forward[2];
+        }
+    };
+    auto norm3 = [](double v[3], double fx, double fy, double fz) noexcept {
+        const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n > 1e-9) {
+            v[0] /= n; v[1] /= n; v[2] /= n;
+        } else {
+            v[0] = fx; v[1] = fy; v[2] = fz;
+        }
     };
     std::vector<CamInfo> active_cams;
     for (const auto& up : bridge_.objects()) {
@@ -918,8 +952,19 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         ci.culling_mask = c->cam_culling_mask;
         ci.ortho = c->cam_ortho;
         ci.ortho_size = c->cam_ortho_size > 0.01f ? c->cam_ortho_size : 5.0f;
-        float cz = 0.0f, sx = 1.0f, sy = 1.0f, rot = 0.0f;
-        compute_world_trs_2d(c->owner_go, ci.cx, ci.cy, cz, sx, sy, rot);
+        ci.fov_deg = std::clamp(c->cam_fov > 1.0f ? c->cam_fov : 60.0f, 1.0f, 175.0f);
+        ci.near_clip = std::max(0.01f, c->cam_near);
+        ci.far_clip = std::max(ci.near_clip + 1.0f, c->cam_far);
+        const Mat4d cw = compute_world_mat4d(c->owner_go);
+        ci.pos[0] = cw.m[12]; ci.pos[1] = cw.m[13]; ci.pos[2] = cw.m[14];
+        ci.right[0] = cw.m[0]; ci.right[1] = cw.m[1]; ci.right[2] = cw.m[2];
+        ci.up[0] = cw.m[4]; ci.up[1] = cw.m[5]; ci.up[2] = cw.m[6];
+        ci.forward[0] = cw.m[8]; ci.forward[1] = cw.m[9]; ci.forward[2] = cw.m[10];
+        norm3(ci.right, 1.0, 0.0, 0.0);
+        norm3(ci.up, 0.0, 1.0, 0.0);
+        norm3(ci.forward, 0.0, 0.0, 1.0);
+        ci.cx = static_cast<float>(ci.pos[0]);
+        ci.cy = static_cast<float>(ci.pos[1]);
         active_cams.push_back(ci);
     }
 
@@ -1101,9 +1146,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         const auto* mesh_nat = bridge_.find_mesh_filter_mesh(mr->owner_go);
         const auto* mat = bridge_.get_renderer_material(mr);
         const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
+        if (!tex) tex = bridge_.get_renderer_texture(mr, "_BaseMap");
         std::optional<float> opt_op = bridge_.get_renderer_float(mr, "_Opacity");
         std::optional<Color> opt_col = bridge_.get_renderer_color(mr, "_Color");
         if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_TintColor");
+        if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_BaseColor");
         if (mat) {
             const auto* trans_tex = bridge_.get_material_texture(mat, "_TransitionTex");
             const float trans_prog =
@@ -1128,9 +1175,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
         const float opacity = opt_op.value_or(1.0f);
         if (opacity <= 0.005f) continue;
-        if (!tex || (tex->class_id != 28 && tex->class_id != 84)) continue;
+        const bool has_valid_tex = (tex && (tex->class_id == 28 || tex->class_id == 84));
         const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
-        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos) continue;
+        if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos ||
+            mlow.find("depthmask") != std::string::npos) {
+            continue;
+        }
         BlendMode blend = BlendMode::Alpha;
         if (opt_blend.has_value()) {
             if (opt_blend.value() == 1) blend = BlendMode::Additive;
@@ -1162,15 +1212,16 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             }
         }
         if (!found) continue;
+        if (!has_valid_tex && (chosen.ortho || !mat)) continue;
         const Color col = opt_col.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
         if (col.a * opacity <= 0.005f) continue;
         std::sort(mask_gos.begin(), mask_gos.end());
         mask_gos.erase(std::unique(mask_gos.begin(), mask_gos.end()), mask_gos.end());
         world_meshes.push_back(WorldMeshItem{
-            mr, &md->positions, &md->uvs, &md->colors, &md->indices, mat, tex, chosen,
-            compute_world_mat4d(mr->owner_go), opacity, mr->sorting_layer_id,
-            opt_sort.value_or(mr->sorting_order), mr->instance_id, col, mult_col, scr_col, blend,
-            invert_mask, std::move(mask_gos), kNullTextureHandle,
+            mr, &md->positions, &md->uvs, &md->colors, &md->indices, mat,
+            has_valid_tex ? tex : nullptr, chosen, compute_world_mat4d(mr->owner_go), opacity,
+            mr->sorting_layer_id, opt_sort.value_or(mr->sorting_order), mr->instance_id, col,
+            mult_col, scr_col, blend, invert_mask, std::move(mask_gos), kNullTextureHandle,
             bridge_.get_material_int(mat, "_StencilComp").value_or(8)});
     }
 
@@ -1260,9 +1311,15 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                          if (a.sort_order != b.sort_order) {
                              return a.sort_order < b.sort_order;
                          }
-                         const double az = a.world.wz();
-                         const double bz = b.world.wz();
-                         if (std::fabs(az - bz) > 1e-9) return az > bz;
+                         double avx = 0.0, avy = 0.0, avz = a.world.wz();
+                         double bvx = 0.0, bvy = 0.0, bvz = b.world.wz();
+                         if (!a.cam.ortho && !b.cam.ortho) {
+                             a.cam.world_to_view(a.world.m[12], a.world.m[13], a.world.m[14], avx,
+                                                 avy, avz);
+                             b.cam.world_to_view(b.world.m[12], b.world.m[13], b.world.m[14], bvx,
+                                                 bvy, bvz);
+                         }
+                         if (std::fabs(avz - bvz) > 1e-6) return avz > bvz;
                          return a.tie_id < b.tie_id;
                      });
     stats.world_meshes = world_meshes.size();
@@ -1552,29 +1609,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
 
     auto draw_world_mesh_to = [&](const WorldMeshItem& wm, float target_w, float target_h) {
         if (!wm.positions || !wm.indices || wm.positions->empty() || wm.indices->size() < 3u) return;
-        const auto* te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
-        if (!te) return;
-        const double ppu =
-            static_cast<double>(target_h) / (2.0 * static_cast<double>(wm.cam.ortho_size));
+        const GpuTextureEntry* te = nullptr;
+        if (wm.tex) {
+            te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
+            if (!te) return;
+        }
         const size_t vc = wm.positions->size();
         const bool has_uv = (wm.uvs && wm.uvs->size() >= vc);
         const bool has_col = (wm.colors && wm.colors->size() >= vc);
-        mesh_verts_.resize(vc);
-        for (size_t vi = 0; vi < vc; ++vi) {
-            const auto& p = (*wm.positions)[vi];
-            double wx = 0.0, wy = 0.0, wz = 0.0;
-            wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
-            const float sx = static_cast<float>(target_w * 0.5 + (wx - wm.cam.cx) * ppu);
-            const float sy = static_cast<float>(target_h * 0.5 - (wy - wm.cam.cy) * ppu);
-            const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
-            const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
-            const Color vc_col =
-                has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
-            mesh_verts_[vi] =
-                Vertex2D{sx, sy, u, v,
-                         Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
-                               wm.color.b * vc_col.b, wm.color.a * vc_col.a * wm.opacity}};
-        }
         Draw2DOptions opts{};
         opts.blend = wm.blend;
         opts.multiply_color = wm.multiply_color;
@@ -1582,7 +1624,134 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         opts.premultiplied_texture = (wm.tex && wm.tex->class_id == 84);
         opts.mask_texture = wm.mask_rt;
         opts.invert_mask = wm.invert_mask;
-        backend.draw_indexed_triangles_ex(te->handle, mesh_verts_, *wm.indices, opts);
+        const TextureHandle th = te ? te->handle : kNullTextureHandle;
+
+        if (wm.cam.ortho) {
+            const double ppu =
+                static_cast<double>(target_h) / (2.0 * static_cast<double>(wm.cam.ortho_size));
+            mesh_verts_.resize(vc);
+            for (size_t vi = 0; vi < vc; ++vi) {
+                const auto& p = (*wm.positions)[vi];
+                double wx = 0.0, wy = 0.0, wz = 0.0;
+                wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+                double vx = 0.0, vy = 0.0, vz = 0.0;
+                wm.cam.world_to_view(wx, wy, wz, vx, vy, vz);
+                const float sx = static_cast<float>(target_w * 0.5 + vx * ppu);
+                const float sy = static_cast<float>(target_h * 0.5 - vy * ppu);
+                const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
+                const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
+                const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+                mesh_verts_[vi] =
+                    Vertex2D{sx, sy, u, v,
+                             Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
+                                   wm.color.b * vc_col.b, wm.color.a * vc_col.a * wm.opacity}};
+            }
+            backend.draw_indexed_triangles_ex(th, mesh_verts_, *wm.indices, opts);
+            ++stats.mesh_draws;
+            return;
+        }
+
+        // Perspective 3D projection with near-plane clipping and back-to-front painter's sort.
+        struct ViewVert {
+            double x, y, z;
+            float u, v;
+            Color c;
+        };
+        std::vector<ViewVert> vbuf(vc);
+        for (size_t vi = 0; vi < vc; ++vi) {
+            const auto& p = (*wm.positions)[vi];
+            double wx = 0.0, wy = 0.0, wz = 0.0;
+            wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+            double vx = 0.0, vy = 0.0, vz = 0.0;
+            wm.cam.world_to_view(wx, wy, wz, vx, vy, vz);
+            const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
+            const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
+            const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+            vbuf[vi] = ViewVert{
+                vx, vy, vz, u, v,
+                Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g, wm.color.b * vc_col.b,
+                      wm.color.a * vc_col.a * wm.opacity}};
+        }
+
+        const double near_z = static_cast<double>(wm.cam.near_clip);
+        const double far_z = static_cast<double>(wm.cam.far_clip);
+        const double fov_rad = static_cast<double>(wm.cam.fov_deg) * (3.14159265358979323846 / 180.0);
+        const double fy = 1.0 / std::tan(fov_rad * 0.5);
+        const double aspect = static_cast<double>(target_w) / std::max(1.0, static_cast<double>(target_h));
+        const double fx = fy / aspect;
+        const double half_w = static_cast<double>(target_w) * 0.5;
+        const double half_h = static_cast<double>(target_h) * 0.5;
+
+        auto interp_vv = [](const ViewVert& a, const ViewVert& b, double t) noexcept -> ViewVert {
+            const float ft = static_cast<float>(t);
+            const float om = 1.0f - ft;
+            return ViewVert{a.x + (b.x - a.x) * t,
+                            a.y + (b.y - a.y) * t,
+                            a.z + (b.z - a.z) * t,
+                            a.u * om + b.u * ft,
+                            a.v * om + b.v * ft,
+                            Color{a.c.r * om + b.c.r * ft, a.c.g * om + b.c.g * ft,
+                                  a.c.b * om + b.c.b * ft, a.c.a * om + b.c.a * ft}};
+        };
+        auto project_vv = [&](const ViewVert& vv) noexcept -> Vertex2D {
+            const double inv_z = 1.0 / std::max(near_z, vv.z);
+            const float sx = static_cast<float>(half_w * (1.0 + vv.x * fx * inv_z));
+            const float sy = static_cast<float>(half_h * (1.0 - vv.y * fy * inv_z));
+            return Vertex2D{sx, sy, vv.u, vv.v, vv.c};
+        };
+
+        struct ProjTri {
+            double depth;
+            Vertex2D v[3];
+        };
+        std::vector<ProjTri> tris;
+        const size_t ic = wm.indices->size();
+        tris.reserve(ic / 3u);
+        for (size_t ti = 0; ti + 2u < ic; ti += 3u) {
+            const uint32_t i0 = (*wm.indices)[ti];
+            const uint32_t i1 = (*wm.indices)[ti + 1u];
+            const uint32_t i2 = (*wm.indices)[ti + 2u];
+            if (i0 >= vc || i1 >= vc || i2 >= vc) continue;
+            const ViewVert in_v[3]{vbuf[i0], vbuf[i1], vbuf[i2]};
+            if (in_v[0].z > far_z && in_v[1].z > far_z && in_v[2].z > far_z) continue;
+            ViewVert poly[4];
+            size_t poly_n = 0u;
+            for (size_t e = 0; e < 3u; ++e) {
+                const ViewVert& cur = in_v[e];
+                const ViewVert& nxt = in_v[(e + 1u) % 3u];
+                const bool cur_in = (cur.z >= near_z);
+                const bool nxt_in = (nxt.z >= near_z);
+                if (cur_in) poly[poly_n++] = cur;
+                if (cur_in != nxt_in) {
+                    const double denom = nxt.z - cur.z;
+                    const double t = (std::fabs(denom) > 1e-9) ? ((near_z - cur.z) / denom) : 0.0;
+                    poly[poly_n++] = interp_vv(cur, nxt, std::clamp(t, 0.0, 1.0));
+                }
+            }
+            if (poly_n < 3u) continue;
+            for (size_t k = 1u; k + 1u < poly_n; ++k) {
+                const double cz = (poly[0].z + poly[k].z + poly[k + 1u].z) / 3.0;
+                tris.push_back(ProjTri{cz, {project_vv(poly[0]), project_vv(poly[k]),
+                                            project_vv(poly[k + 1u])}});
+            }
+        }
+        if (tris.empty()) return;
+        std::sort(tris.begin(), tris.end(),
+                  [](const ProjTri& a, const ProjTri& b) { return a.depth > b.depth; });
+        mesh_verts_.clear();
+        mesh_verts_.reserve(tris.size() * 3u);
+        std::vector<uint32_t> tri_indices;
+        tri_indices.reserve(tris.size() * 3u);
+        for (const auto& t : tris) {
+            const uint32_t base = static_cast<uint32_t>(mesh_verts_.size());
+            mesh_verts_.push_back(t.v[0]);
+            mesh_verts_.push_back(t.v[1]);
+            mesh_verts_.push_back(t.v[2]);
+            tri_indices.push_back(base);
+            tri_indices.push_back(base + 1u);
+            tri_indices.push_back(base + 2u);
+        }
+        backend.draw_indexed_triangles_ex(th, mesh_verts_, tri_indices, opts);
         ++stats.mesh_draws;
     };
 
@@ -1944,35 +2113,18 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     // depth order with world_meshes and root Canvases (Pass 7) and support SpriteDrawMode.Sliced.
     struct WorldSpriteItem {
         const NativeAssetObject* sr = nullptr;
+        CamInfo cam{};
+        Mat4d world{};
         float cam_depth = 0.0f;
         float cam_x = 0.0f;
         float cam_y = 0.0f;
         float ortho_size = 5.0f;
         float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+        double view_z = 0.0;
         float sx = 1.0f, sy = 1.0f, rot = 0.0f;
     };
     std::vector<WorldSpriteItem> world_sprites;
     {
-        float cam_x = 0.0f, cam_y = 0.0f, ortho_size = 5.0f;
-        uint32_t main_mask = 0xFFFFFFFFu;
-        bool found_cam = false;
-        float best_depth = -1e9f;
-        for (const auto& up : bridge_.objects()) {
-            const auto* c = up.get();
-            if (!c || c->class_id != 20 || !c->enabled || c->cam_target_texture || !c->owner_go ||
-                !c->owner_go->active_self || c->owner_go->is_prefab_template) {
-                continue;
-            }
-            if (!found_cam || c->cam_depth > best_depth) {
-                found_cam = true;
-                best_depth = c->cam_depth;
-                main_mask = static_cast<uint32_t>(c->cam_culling_mask);
-                if (c->cam_ortho && c->cam_ortho_size > 0.01f) ortho_size = c->cam_ortho_size;
-                float dummy_z = 0.0f, dsx = 1.0f, dsy = 1.0f, drot = 0.0f;
-                compute_world_trs_2d(c->owner_go, cam_x, cam_y, dummy_z, dsx, dsy, drot);
-            }
-        }
-        const float sprite_cam_depth = found_cam ? best_depth : 0.0f;
         for (const auto& up : bridge_.objects()) {
             const auto* sr = up.get();
             if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
@@ -1985,15 +2137,33 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 (sr->sr_has_size && sr->sr_size.x > 0.0f && sr->sr_size.y > 0.0f);
             if (!has_valid_sprite && !allow_solid) continue;
             const uint32_t lb = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
-            if ((main_mask & lb) == 0u) continue;
+            CamInfo chosen{};
+            bool found_cam = false;
+            for (const auto& ci : active_cams) {
+                if (ci.cam && ci.cam->cam_target_texture) continue;
+                if ((static_cast<uint32_t>(ci.culling_mask) & lb) == 0u) continue;
+                if (!found_cam || ci.depth > chosen.depth) {
+                    chosen = ci;
+                    found_cam = true;
+                }
+            }
+            if (!found_cam && !active_cams.empty()) continue;
             WorldSpriteItem item{};
             item.sr = sr;
-            item.cam_depth = sprite_cam_depth;
-            item.cam_x = cam_x;
-            item.cam_y = cam_y;
-            item.ortho_size = ortho_size;
+            item.cam = chosen;
+            item.world = compute_world_mat4d(sr->owner_go);
+            item.cam_depth = chosen.depth;
+            item.cam_x = chosen.cx;
+            item.cam_y = chosen.cy;
+            item.ortho_size = chosen.ortho_size;
             compute_world_trs_2d(sr->owner_go, item.wx, item.wy, item.wz, item.sx, item.sy,
                                  item.rot);
+            double vx = 0.0, vy = 0.0, vz = item.wz;
+            if (found_cam) {
+                chosen.world_to_view(item.world.m[12], item.world.m[13], item.world.m[14], vx, vy,
+                                     vz);
+            }
+            item.view_z = vz;
             world_sprites.push_back(item);
         }
         if (!world_sprites.empty()) {
@@ -2008,7 +2178,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                  if (a.sr->sorting_order != b.sr->sorting_order) {
                                      return a.sr->sorting_order < b.sr->sorting_order;
                                  }
-                                 return a.wz > b.wz;
+                                 return (!a.cam.ortho && !b.cam.ortho) ? (a.view_z > b.view_z)
+                                                                       : (a.wz > b.wz);
                              });
         }
     }
@@ -2027,7 +2198,6 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             ws.sr->sr_builtin_white_sprite ||
             (ws.sr->sr_has_size && ws.sr->sr_size.x > 0.0f && ws.sr->sr_size.y > 0.0f);
         if (!te && !allow_solid) return;
-        const float px_per_unit = vh / (2.0f * ws.ortho_size);
         const float ppu = (sp && sp->sprite_pixels_to_units > 0.0f) ? sp->sprite_pixels_to_units
                                                                     : 100.0f;
         const float unit_w =
@@ -2039,6 +2209,46 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 ? ws.sr->sr_size.y
                 : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu : 1.0f);
         const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+
+        if (!ws.cam.ortho) {
+            const double lx0 = -static_cast<double>(unit_w * pivot.x);
+            const double lx1 = static_cast<double>(unit_w * (1.0f - pivot.x));
+            const double ly0 = -static_cast<double>(unit_h * pivot.y);
+            const double ly1 = static_cast<double>(unit_h * (1.0f - pivot.y));
+            Rect uv = (te && sp)
+                          ? sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height)
+                          : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+            if (ws.sr->sr_flip_x) { uv.x += uv.width; uv.width = -uv.width; }
+            if (ws.sr->sr_flip_y) { uv.y += uv.height; uv.height = -uv.height; }
+            const float u0 = uv.x, u1 = uv.x + uv.width;
+            const float v0 = uv.y, v1 = uv.y + uv.height;
+            const double corners[4][2]{{lx0, ly1}, {lx1, ly1}, {lx1, ly0}, {lx0, ly0}};
+            const float uvs[4][2]{{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+            const double near_z = static_cast<double>(ws.cam.near_clip);
+            const double fov_rad =
+                static_cast<double>(ws.cam.fov_deg) * (3.14159265358979323846 / 180.0);
+            const double fy = 1.0 / std::tan(fov_rad * 0.5);
+            const double fx = fy / (static_cast<double>(vw) / std::max(1.0, static_cast<double>(vh)));
+            std::array<Vertex2D, 4> qv{};
+            for (size_t ci = 0; ci < 4u; ++ci) {
+                double wx = 0.0, wy = 0.0, wz = 0.0;
+                ws.world.transform_point(corners[ci][0], corners[ci][1], 0.0, wx, wy, wz);
+                double vx = 0.0, vy = 0.0, vz = 0.0;
+                ws.cam.world_to_view(wx, wy, wz, vx, vy, vz);
+                if (vz < near_z) return;
+                const float sx = static_cast<float>(vw * 0.5 * (1.0 + (vx * fx) / vz));
+                const float sy = static_cast<float>(vh * 0.5 * (1.0 - (vy * fy) / vz));
+                qv[ci] = Vertex2D{sx, sy, uvs[ci][0], uvs[ci][1], ws.sr->sr_color};
+            }
+            static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u, 0u, 2u, 3u};
+            Draw2DOptions sopts{};
+            backend.draw_indexed_triangles_ex(te ? te->handle : kNullTextureHandle, qv, kQuadIdx,
+                                              sopts);
+            ++stats.sprite_draws;
+            return;
+        }
+
+        const float px_per_unit = vh / (2.0f * ws.ortho_size);
         const float sw_px = unit_w * std::fabs(ws.sx) * px_per_unit;
         const float sh_px = unit_h * std::fabs(ws.sy) * px_per_unit;
         const float cx = vw * 0.5f + (ws.wx - ws.cam_x) * px_per_unit;

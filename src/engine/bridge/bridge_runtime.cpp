@@ -2046,9 +2046,50 @@ void UnityObjectBridge::tick_behaviour_update(proscenia_script_host_t* host,
     invoke_named("FixedUpdate");
     invoke_named("Update");
     step_animators(host, last_delta_time_);
+    step_playable_directors(host, last_delta_time_);
     invoke_named("LateUpdate");
     invoke_player_loop_callbacks(host);
     invoke_canvas_will_render(host);
+}
+
+void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, float dt) {
+    if (dt <= 0.0f) return;
+    const size_t n = objects_.size();
+    for (size_t i = 0; i < n; ++i) {
+        auto* pd = objects_[i].get();
+        if (!pd || pd->destroyed || pd->is_prefab_template || pd->pd_state != 1) continue;
+        if (pd->owner_go && !is_go_hierarchy_active(pd->owner_go)) continue;
+        pd->pd_prev_time = pd->pd_time;
+        pd->pd_time += static_cast<double>(dt) * pd->pd_speed;
+        const double dur = (pd->pd_duration > 0.0) ? pd->pd_duration : 0.25;
+        if (pd->pd_time >= dur) {
+            if (pd->pd_wrap_mode == 1) { // DirectorWrapMode.Loop
+                pd->pd_time = std::fmod(pd->pd_time, dur);
+            } else {
+                pd->pd_time = (pd->pd_wrap_mode == 0) ? dur : 0.0;
+                pd->pd_state = 0;
+                pd->pd_done = true;
+                if (host && host->vtable && host->vtable->resolve_handle &&
+                    host->vtable->get_object_class && host->vtable->find_method &&
+                    host->vtable->invoke_method && pd->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                    proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+                    proscenia_vm_method_t m_stop = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->resolve_handle(host, pd->gc_handle, &obj) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        obj != PROSCENIA_VM_HANDLE_NULL &&
+                        host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+                        cls != PROSCENIA_VM_HANDLE_NULL &&
+                        host->vtable->find_method(host, cls, "SendOnPlayableDirectorStop", 0u,
+                                                  &m_stop) == PROSCENIA_SCRIPT_OK &&
+                        m_stop != PROSCENIA_VM_HANDLE_NULL) {
+                        (void)host->vtable->invoke_method(host, m_stop, obj, 0u, nullptr, nullptr,
+                                                          nullptr);
+                    }
+                }
+            }
+        }
+    }
 }
 
 bool UnityObjectBridge::is_selectable_interactable(proscenia_script_host_t* host,

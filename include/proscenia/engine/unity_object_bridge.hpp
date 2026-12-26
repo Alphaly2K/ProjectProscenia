@@ -96,6 +96,41 @@ struct NativeAssetObject {
     double vp_time = 0.0;
     uint32_t vp_generation = 0;
     NativeAssetObject* vp_clip = nullptr;
+
+    // Light state (class_id == 108).
+    Color light_color{1.0f, 1.0f, 1.0f, 1.0f};
+    float light_intensity = 1.0f;
+    float light_range = 10.0f;
+    int32_t light_type = 2; // 0=Spot, 1=Directional, 2=Point
+    float light_spot_angle = 30.0f;
+    float light_inner_spot_angle = 21.80208f;
+    float light_color_temp = 6570.0f;
+    bool light_use_color_temp = false;
+    int32_t light_shadows = 0;
+    float light_shadow_strength = 1.0f;
+    int32_t light_culling_mask = -1;
+    uint32_t light_rendering_layer_mask = 1u;
+    float light_cookie_size = 10.0f;
+    float light_bounce_intensity = 1.0f;
+    bool light_use_bounding_sphere_override = false;
+    Vec4 light_bounding_sphere_override{0.0f, 0.0f, 0.0f, 0.0f};
+    NativeAssetObject* light_cookie = nullptr;
+
+    // PlayableDirector / PlayableGraph state (class_id == 320).
+    int32_t pd_state = 0; // PlayState: 0=Paused, 1=Playing
+    bool pd_done = false;
+    bool pd_play_on_awake = true;
+    int32_t pd_wrap_mode = 0;        // DirectorWrapMode: 0=Hold, 1=Loop, 2=None
+    int32_t pd_time_update_mode = 1; // DirectorUpdateMode: 0=DSPClock, 1=GameTime, 2=Unscaled, 3=Manual
+    uint32_t pd_graph_version = 1u;
+    double pd_time = 0.0;
+    double pd_prev_time = 0.0;
+    double pd_initial_time = 0.0;
+    double pd_duration = 0.0;
+    double pd_speed = 1.0;
+    double pd_lead_time = 0.0;
+    bool pd_propagate_set_time = false;
+    NativeAssetObject* pd_playable_asset = nullptr;
     float canvas_alpha = 1.0f;
     float cr_alpha = 1.0f;
     Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -675,6 +710,7 @@ private:
     bool in_canvas_will_render_ = false;
     void step_audio_sources(float dt) noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);
+    void step_playable_directors(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);
     void invoke_canvas_will_render(proscenia_script_host_t* host);
     const NativeAssetObject* find_by_instance_id(int32_t instance_id) const noexcept;

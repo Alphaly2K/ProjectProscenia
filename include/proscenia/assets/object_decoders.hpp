@@ -186,6 +186,41 @@ struct SpriteRendererAsset {
     std::vector<PPtr> materials;
 };
 
+struct MeshRendererAsset {
+    PPtr game_object;
+    bool enabled = true;
+    std::vector<PPtr> materials;
+    int32_t sorting_layer_id = 0;
+    int16_t sorting_order = 0;
+};
+
+struct MeshChannelDesc {
+    uint8_t stream = 0;
+    uint8_t offset = 0;
+    uint8_t format = 0;
+    uint8_t dimension = 0;
+};
+
+struct MeshSubMeshDesc {
+    uint32_t first_byte = 0;
+    uint32_t index_count = 0;
+    int32_t topology = 0;
+    uint32_t base_vertex = 0;
+    uint32_t first_vertex = 0;
+    uint32_t vertex_count = 0;
+};
+
+struct MeshAsset {
+    std::string name;
+    uint32_t vertex_count = 0;
+    int32_t index_format = 0; // 0=UInt16, 1=UInt32
+    std::vector<MeshSubMeshDesc> sub_meshes;
+    std::vector<MeshChannelDesc> channels;
+    std::vector<uint8_t> index_buffer;
+    std::vector<uint8_t> inline_vertex_data;
+    StreamingInfo stream_data;
+};
+
 struct SpriteMaskAsset {
     PPtr game_object;
     bool enabled = true;
@@ -263,6 +298,14 @@ struct TagManagerAsset {
                                                            bool big_endian = false);
 [[nodiscard]] Result<SpriteRendererAsset> decode_sprite_renderer(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
+[[nodiscard]] Result<MeshRendererAsset> decode_mesh_renderer(
+    std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
+[[nodiscard]] Result<MeshAsset> decode_mesh(
+    std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
+void unpack_mesh_asset_geometry(const MeshAsset& mesh, std::span<const uint8_t> vertex_bytes,
+                                const UnityVersion& version, std::vector<Vec3>& out_positions,
+                                std::vector<Vec2>& out_uvs, std::vector<Color>& out_colors,
+                                std::vector<uint32_t>& out_indices);
 [[nodiscard]] Result<SpriteMaskAsset> decode_sprite_mask(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,

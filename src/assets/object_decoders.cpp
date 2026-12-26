@@ -643,6 +643,427 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
     });
 }
 
+Result<MeshRendererAsset> decode_mesh_renderer(std::span<const uint8_t> payload,
+                                               const UnityVersion& version, bool big_endian) {
+    // Public Unity MeshRenderer (class_id 23) shares the base Renderer header with SpriteRenderer.
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (!go_r || !en_r) {
+        return Result<MeshRendererAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated MeshRenderer header");
+    }
+    if (!skip_renderer_flags_and_mask(r, version)) {
+        return Result<MeshRendererAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated MeshRenderer flags/mask");
+    }
+    if (!r.skip(36u)) {
+        return Result<MeshRendererAsset>::fail(ErrorCode::FormatError,
+                                               "Truncated MeshRenderer lightmap data");
+    }
+    auto mat_count_r = r.read_u32();
+    if (!mat_count_r || mat_count_r.value() > 1024u) {
+        return Result<MeshRendererAsset>::fail(ErrorCode::FormatError,
+                                               "Invalid MeshRenderer material count");
+    }
+    std::vector<PPtr> materials;
+    materials.reserve(mat_count_r.value());
+    for (uint32_t i = 0; i < mat_count_r.value(); ++i) {
+        auto mp = read_pptr(r);
+        if (!mp) {
+            return Result<MeshRendererAsset>::fail(ErrorCode::FormatError,
+                                                   "Truncated MeshRenderer materials");
+        }
+        materials.push_back(mp.value());
+    }
+    int32_t sort_layer_id = 0;
+    int16_t sort_order = 0;
+    if (r.remaining() >= 48u && r.skip(40u)) {
+        auto slid = r.read_i32();
+        auto sl = r.read_bytes(2u);
+        auto so = r.read_bytes(2u);
+        if (slid && sl && so) {
+            sort_layer_id = slid.value();
+            const auto sob = so.value();
+            const uint16_t raw_ord = big_endian ? static_cast<uint16_t>((sob[0] << 8u) | sob[1])
+                                                : static_cast<uint16_t>(sob[0] | (sob[1] << 8u));
+            sort_order = static_cast<int16_t>(raw_ord);
+        }
+    }
+    return Result<MeshRendererAsset>::ok(
+        MeshRendererAsset{go_r.value(), en_r.value(), std::move(materials), sort_layer_id,
+                          sort_order});
+}
+
+namespace {
+
+bool skip_packed_bit_vector_int(BinaryReader& r) noexcept {
+    auto n_items = r.read_u32();
+    auto data_sz = r.read_u32();
+    if (!n_items || !data_sz) return false;
+    if (!r.skip(data_sz.value()) || !r.align(4u)) return false;
+    auto bit_sz = r.read_u8();
+    if (!bit_sz || !r.align(4u)) return false;
+    return true;
+}
+
+bool skip_packed_bit_vector_float(BinaryReader& r) noexcept {
+    auto n_items = r.read_u32();
+    if (!n_items || !r.skip(8u)) return false; // m_Range + m_Start
+    auto data_sz = r.read_u32();
+    if (!data_sz || !r.skip(data_sz.value()) || !r.align(4u)) return false;
+    auto bit_sz = r.read_u8();
+    if (!bit_sz || !r.align(4u)) return false;
+    return true;
+}
+
+float half_to_float(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t fbits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            fbits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            fbits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        fbits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        fbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &fbits, sizeof(out));
+    return out;
+}
+
+uint32_t vertex_format_comp_bytes(uint8_t fmt, bool v2019_plus) noexcept {
+    if (v2019_plus) {
+        switch (fmt) {
+            case 0: case 10: case 11: return 4u;
+            case 1: case 4: case 5: case 8: case 9: return 2u;
+            case 2: case 3: case 6: case 7: return 1u;
+            default: return 4u;
+        }
+    }
+    switch (fmt) {
+        case 0: case 4: return 4u;
+        case 1: return 2u;
+        case 2: case 3: return 1u;
+        default: return 4u;
+    }
+}
+
+float read_vertex_comp_float(const uint8_t* ptr, uint8_t fmt, bool v2019_plus) noexcept {
+    if (v2019_plus) {
+        switch (fmt) {
+            case 0: { float v = 0.0f; std::memcpy(&v, ptr, 4u); return v; }
+            case 1: { uint16_t h = 0u; std::memcpy(&h, ptr, 2u); return half_to_float(h); }
+            case 2: return static_cast<float>(ptr[0]) / 255.0f;
+            case 3: return std::max(-1.0f, static_cast<float>(static_cast<int8_t>(ptr[0])) / 127.0f);
+            case 4: { uint16_t u = 0u; std::memcpy(&u, ptr, 2u); return static_cast<float>(u) / 65535.0f; }
+            case 5: { int16_t s = 0; std::memcpy(&s, ptr, 2u); return std::max(-1.0f, static_cast<float>(s) / 32767.0f); }
+            default: return 0.0f;
+        }
+    }
+    switch (fmt) {
+        case 0: { float v = 0.0f; std::memcpy(&v, ptr, 4u); return v; }
+        case 1: { uint16_t h = 0u; std::memcpy(&h, ptr, 2u); return half_to_float(h); }
+        case 2:
+        case 3: return static_cast<float>(ptr[0]) / 255.0f;
+        default: return 0.0f;
+    }
+}
+
+} // namespace
+
+Result<MeshAsset> decode_mesh(std::span<const uint8_t> payload, const UnityVersion& version,
+                              bool big_endian) {
+    // Public Unity Mesh (class_id 43) binary layout (Unity 2018.2 through 6000.x).
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    MeshAsset out{};
+    auto name_r = r.read_aligned_string();
+    if (!name_r) return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh name");
+    out.name = name_r.value();
+
+    auto sm_cnt = r.read_u32();
+    if (!sm_cnt || sm_cnt.value() > 1024u) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Invalid Mesh submesh count");
+    }
+    out.sub_meshes.reserve(sm_cnt.value());
+    for (uint32_t i = 0; i < sm_cnt.value(); ++i) {
+        auto fb = r.read_u32();
+        auto ic = r.read_u32();
+        auto top = r.read_i32();
+        auto bv = r.read_u32();
+        auto fv = r.read_u32();
+        auto vc = r.read_u32();
+        if (!fb || !ic || !top || !bv || !fv || !vc || !r.skip(24u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh submesh");
+        }
+        out.sub_meshes.push_back(
+            MeshSubMeshDesc{fb.value(), ic.value(), top.value(), bv.value(), fv.value(), vc.value()});
+    }
+
+    auto bs_v = r.read_u32();
+    if (!bs_v || bs_v.value() > 10000000u || !r.skip(static_cast<size_t>(bs_v.value()) * 40u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh blendshape verts");
+    }
+    auto bs_s = r.read_u32();
+    if (!bs_s || bs_s.value() > 65536u || !r.skip(static_cast<size_t>(bs_s.value()) * 12u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh blendshapes");
+    }
+    auto bs_c = r.read_u32();
+    if (!bs_c || bs_c.value() > 65536u) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Invalid Mesh blendshape channels");
+    }
+    for (uint32_t i = 0; i < bs_c.value(); ++i) {
+        if (!r.read_aligned_string() || !r.skip(12u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh blendshape ch");
+        }
+    }
+    auto bs_w = r.read_u32();
+    if (!bs_w || bs_w.value() > 1000000u || !r.skip(static_cast<size_t>(bs_w.value()) * 4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh blendshape weights");
+    }
+
+    auto bp_cnt = r.read_u32();
+    if (!bp_cnt || bp_cnt.value() > 65536u || !r.skip(static_cast<size_t>(bp_cnt.value()) * 64u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh bind poses");
+    }
+    auto bh_cnt = r.read_u32();
+    if (!bh_cnt || bh_cnt.value() > 65536u || !r.skip(static_cast<size_t>(bh_cnt.value()) * 4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh bone hashes");
+    }
+    if (!r.skip(4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh root bone hash");
+    }
+    if (version_at_least(version, 2019u, 1u)) {
+        auto ba_cnt = r.read_u32();
+        if (!ba_cnt || ba_cnt.value() > 65536u || !r.skip(static_cast<size_t>(ba_cnt.value()) * 24u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh bones AABB");
+        }
+        auto vw_cnt = r.read_u32();
+        if (!vw_cnt || vw_cnt.value() > 10000000u || !r.skip(static_cast<size_t>(vw_cnt.value()) * 4u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh bone weights");
+        }
+    }
+
+    if (!r.skip(4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh flags");
+    }
+    auto idx_fmt_r = r.read_i32();
+    auto idx_sz_r = r.read_u32();
+    if (!idx_fmt_r || !idx_sz_r || idx_sz_r.value() > 64u * 1024u * 1024u) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Invalid Mesh index buffer");
+    }
+    out.index_format = idx_fmt_r.value();
+    auto idx_bytes_r = r.read_bytes(idx_sz_r.value());
+    if (!idx_bytes_r || !r.align(4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh index buffer");
+    }
+    out.index_buffer.assign(idx_bytes_r.value().begin(), idx_bytes_r.value().end());
+
+    if (!version_at_least(version, 2018u, 2u)) {
+        auto sk_cnt = r.read_u32();
+        if (!sk_cnt || !r.skip(static_cast<size_t>(sk_cnt.value()) * 32u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh skin weights");
+        }
+    }
+    if (!version_at_least(version, 2018u, 1u)) {
+        if (!r.skip(4u)) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh CurrentChannels");
+        }
+    }
+    auto vc_r = r.read_u32();
+    auto ch_cnt = r.read_u32();
+    if (!vc_r || !ch_cnt || ch_cnt.value() > 32u) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Invalid Mesh VertexData header");
+    }
+    out.vertex_count = vc_r.value();
+    out.channels.reserve(ch_cnt.value());
+    for (uint32_t i = 0; i < ch_cnt.value(); ++i) {
+        auto cb = r.read_bytes(4u);
+        if (!cb) {
+            return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh channel info");
+        }
+        out.channels.push_back(MeshChannelDesc{cb.value()[0], cb.value()[1], cb.value()[2], cb.value()[3]});
+    }
+    auto vd_sz = r.read_u32();
+    if (!vd_sz || vd_sz.value() > 128u * 1024u * 1024u) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Invalid Mesh vertex data size");
+    }
+    auto vd_bytes = r.read_bytes(vd_sz.value());
+    if (!vd_bytes || !r.align(4u)) {
+        return Result<MeshAsset>::fail(ErrorCode::FormatError, "Truncated Mesh vertex data");
+    }
+    out.inline_vertex_data.assign(vd_bytes.value().begin(), vd_bytes.value().end());
+
+    if (out.inline_vertex_data.empty() && out.vertex_count > 0u) {
+        bool ok_skip = skip_packed_bit_vector_float(r) &&
+                       skip_packed_bit_vector_float(r) &&
+                       skip_packed_bit_vector_float(r) &&
+                       skip_packed_bit_vector_float(r) &&
+                       skip_packed_bit_vector_int(r) &&
+                       skip_packed_bit_vector_int(r) &&
+                       skip_packed_bit_vector_int(r) &&
+                       skip_packed_bit_vector_float(r) &&
+                       skip_packed_bit_vector_int(r) &&
+                       skip_packed_bit_vector_int(r);
+        if (ok_skip && r.skip(4u + 24u + 4u)) {
+            if (version_at_least(version, 2022u, 1u)) (void)r.skip(4u);
+            auto skip_u8_vec = [&]() -> bool {
+                auto sz = r.read_u32();
+                return sz && r.skip(sz.value()) && r.align(4u);
+            };
+            if (skip_u8_vec() && skip_u8_vec() && r.skip(8u)) {
+                (void)r.align(4u);
+                if (version_at_least(version, 2020u, 1u)) {
+                    auto off = r.read_u64();
+                    auto sz = r.read_u32();
+                    auto sp = r.read_aligned_string();
+                    if (off && sz && sp) out.stream_data = StreamingInfo{off.value(), sz.value(), sp.value()};
+                } else {
+                    auto off = r.read_u32();
+                    auto sz = r.read_u32();
+                    auto sp = r.read_aligned_string();
+                    if (off && sz && sp) out.stream_data = StreamingInfo{off.value(), sz.value(), sp.value()};
+                }
+            }
+        }
+    }
+    return Result<MeshAsset>::ok(std::move(out));
+}
+
+void unpack_mesh_asset_geometry(const MeshAsset& mesh, std::span<const uint8_t> vertex_bytes,
+                                const UnityVersion& version, std::vector<Vec3>& out_positions,
+                                std::vector<Vec2>& out_uvs, std::vector<Color>& out_colors,
+                                std::vector<uint32_t>& out_indices) {
+    out_positions.clear();
+    out_uvs.clear();
+    out_colors.clear();
+    out_indices.clear();
+    if (mesh.vertex_count == 0u || vertex_bytes.empty() || mesh.channels.empty()) return;
+
+    const bool v2019_plus = version_at_least(version, 2019u, 1u);
+    uint32_t stream_stride[4]{};
+    for (const auto& ch : mesh.channels) {
+        const uint8_t dim = ch.dimension & 0x0Fu;
+        if (dim == 0u || ch.stream >= 4u) continue;
+        const uint32_t end_off =
+            static_cast<uint32_t>(ch.offset) + dim * vertex_format_comp_bytes(ch.format, v2019_plus);
+        if (end_off > stream_stride[ch.stream]) stream_stride[ch.stream] = end_off;
+    }
+    size_t stream_base[4]{};
+    size_t cursor = 0u;
+    for (int s = 0; s < 4; ++s) {
+        if (cursor != 0u) cursor = (cursor + 15u) & ~static_cast<size_t>(15u);
+        stream_base[s] = cursor;
+        cursor += static_cast<size_t>(stream_stride[s]) * static_cast<size_t>(mesh.vertex_count);
+    }
+
+    const MeshChannelDesc* ch_pos = (mesh.channels.size() > 0u) ? &mesh.channels[0] : nullptr;
+    const MeshChannelDesc* ch_col = (mesh.channels.size() > 3u) ? &mesh.channels[3] : nullptr;
+    const MeshChannelDesc* ch_uv0 = (mesh.channels.size() > 4u) ? &mesh.channels[4] : nullptr;
+    if (!ch_pos || (ch_pos->dimension & 0x0Fu) < 2u || ch_pos->stream >= 4u) return;
+
+    const uint32_t vc = mesh.vertex_count;
+    const uint32_t pos_stride = stream_stride[ch_pos->stream];
+    if (pos_stride == 0u ||
+        stream_base[ch_pos->stream] + static_cast<size_t>(pos_stride) * vc > vertex_bytes.size()) {
+        return;
+    }
+
+    out_positions.resize(vc);
+    const uint32_t pos_cb = vertex_format_comp_bytes(ch_pos->format, v2019_plus);
+    const uint8_t pos_dim = ch_pos->dimension & 0x0Fu;
+    for (uint32_t i = 0; i < vc; ++i) {
+        const uint8_t* p = vertex_bytes.data() + stream_base[ch_pos->stream] +
+                           static_cast<size_t>(i) * pos_stride + ch_pos->offset;
+        const float x = read_vertex_comp_float(p, ch_pos->format, v2019_plus);
+        const float y = read_vertex_comp_float(p + pos_cb, ch_pos->format, v2019_plus);
+        const float z = (pos_dim >= 3u)
+                            ? read_vertex_comp_float(p + 2u * pos_cb, ch_pos->format, v2019_plus)
+                            : 0.0f;
+        out_positions[i] = Vec3{x, y, z};
+    }
+
+    if (ch_uv0 && (ch_uv0->dimension & 0x0Fu) >= 2u && ch_uv0->stream < 4u) {
+        const uint32_t uv_stride = stream_stride[ch_uv0->stream];
+        const uint32_t uv_cb = vertex_format_comp_bytes(ch_uv0->format, v2019_plus);
+        if (uv_stride > 0u &&
+            stream_base[ch_uv0->stream] + static_cast<size_t>(uv_stride) * vc <=
+                vertex_bytes.size()) {
+            out_uvs.resize(vc);
+            for (uint32_t i = 0; i < vc; ++i) {
+                const uint8_t* p = vertex_bytes.data() + stream_base[ch_uv0->stream] +
+                                   static_cast<size_t>(i) * uv_stride + ch_uv0->offset;
+                out_uvs[i] = Vec2{read_vertex_comp_float(p, ch_uv0->format, v2019_plus),
+                                  read_vertex_comp_float(p + uv_cb, ch_uv0->format, v2019_plus)};
+            }
+        }
+    }
+
+    if (ch_col && (ch_col->dimension & 0x0Fu) >= 3u && ch_col->stream < 4u) {
+        const uint32_t c_stride = stream_stride[ch_col->stream];
+        const uint32_t c_cb = vertex_format_comp_bytes(ch_col->format, v2019_plus);
+        const uint8_t c_dim = ch_col->dimension & 0x0Fu;
+        if (c_stride > 0u &&
+            stream_base[ch_col->stream] + static_cast<size_t>(c_stride) * vc <=
+                vertex_bytes.size()) {
+            out_colors.resize(vc);
+            for (uint32_t i = 0; i < vc; ++i) {
+                const uint8_t* p = vertex_bytes.data() + stream_base[ch_col->stream] +
+                                   static_cast<size_t>(i) * c_stride + ch_col->offset;
+                const float cr = read_vertex_comp_float(p, ch_col->format, v2019_plus);
+                const float cg = read_vertex_comp_float(p + c_cb, ch_col->format, v2019_plus);
+                const float cb = read_vertex_comp_float(p + 2u * c_cb, ch_col->format, v2019_plus);
+                const float ca = (c_dim >= 4u)
+                                     ? read_vertex_comp_float(p + 3u * c_cb, ch_col->format,
+                                                              v2019_plus)
+                                     : 1.0f;
+                out_colors[i] = Color{cr, cg, cb, ca};
+            }
+        }
+    }
+
+    const size_t idx_elem = (mesh.index_format == 1) ? 4u : 2u;
+    auto push_indices_range = [&](size_t byte_off, uint32_t count, uint32_t base_v) {
+        if (byte_off + static_cast<size_t>(count) * idx_elem > mesh.index_buffer.size()) return;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t idx = 0u;
+            if (idx_elem == 4u) {
+                std::memcpy(&idx, mesh.index_buffer.data() + byte_off + static_cast<size_t>(k) * 4u,
+                            4u);
+            } else {
+                uint16_t idx16 = 0u;
+                std::memcpy(&idx16,
+                            mesh.index_buffer.data() + byte_off + static_cast<size_t>(k) * 2u, 2u);
+                idx = idx16;
+            }
+            idx += base_v;
+            if (idx < vc) out_indices.push_back(idx);
+        }
+    };
+    if (!mesh.sub_meshes.empty()) {
+        for (const auto& sm : mesh.sub_meshes) {
+            if (sm.topology == 0 && sm.index_count >= 3u) {
+                push_indices_range(sm.first_byte, sm.index_count, sm.base_vertex);
+            }
+        }
+    } else if (mesh.index_buffer.size() >= idx_elem * 3u) {
+        push_indices_range(0u, static_cast<uint32_t>(mesh.index_buffer.size() / idx_elem), 0u);
+    }
+}
+
 Result<SpriteMaskAsset> decode_sprite_mask(std::span<const uint8_t> payload,
                                            const UnityVersion& version, bool big_endian) {
     // Public Unity SpriteMask (class_id 331) inherits Renderer (same header prefix as

@@ -1831,4 +1831,172 @@ void register_asset_tests() {
             PROSCENIA_EXPECT(sr20.value().sorting_order == 11);
         }
     });
+
+    proscenia::test::register_test("assets.texture_max_dim_mip_and_downsample", [] {
+        proscenia::AssetDatabase db(".");
+        proscenia::LoadedSerializedFile dummy_owner{};
+        dummy_owner.key = "synthetic";
+
+        // 1. Inline BC7 (fmt=25) 16x8 with 2 mips: mip0=4x2 blocks (128B), mip1=2x1 blocks (32B).
+        std::vector<uint8_t> bc7_payload(128u + 32u, 0x11u);
+        for (size_t i = 128u; i < bc7_payload.size(); ++i) bc7_payload[i] = 0xA5u;
+        proscenia::Texture2DMeta bc7_meta{};
+        bc7_meta.name = "OversizedBc7";
+        bc7_meta.width = 16;
+        bc7_meta.height = 8;
+        bc7_meta.texture_format = 25;
+        bc7_meta.mip_count = 2;
+        bc7_meta.image_data_offset = 0u;
+        bc7_meta.image_data_size = static_cast<uint32_t>(bc7_payload.size());
+
+        // No max_dim cap -> returns full mip0 (16x8, 128 bytes of 0x11).
+        auto full_r = db.extract_texture_mip0(dummy_owner, bc7_meta, bc7_payload, 0u);
+        PROSCENIA_EXPECT(full_r.has_value());
+        if (full_r) {
+            PROSCENIA_EXPECT(full_r.value().width == 16u && full_r.value().height == 8u);
+            PROSCENIA_EXPECT(full_r.value().blocks.size() == 128u);
+            PROSCENIA_EXPECT(full_r.value().blocks[0] == 0x11u);
+        }
+
+        // max_dim=8 -> selects mip1 (8x4, 32 bytes of 0xA5).
+        auto mip1_r = db.extract_texture_mip0(dummy_owner, bc7_meta, bc7_payload, 8u);
+        PROSCENIA_EXPECT(mip1_r.has_value());
+        if (mip1_r) {
+            PROSCENIA_EXPECT(mip1_r.value().width == 8u && mip1_r.value().height == 4u);
+            PROSCENIA_EXPECT(mip1_r.value().blocks.size() == 32u);
+            PROSCENIA_EXPECT(mip1_r.value().blocks[0] == 0xA5u);
+        }
+
+        // With mip_count=1 and max_dim=8 -> cannot satisfy compressed mip, returns Unsupported so
+        // caller falls back to RGBA8 downsample.
+        bc7_meta.mip_count = 1;
+        auto no_mip_r = db.extract_texture_mip0(dummy_owner, bc7_meta, bc7_payload, 8u);
+        PROSCENIA_EXPECT(!no_mip_r.has_value());
+
+        // 2. Inline RGBA32 (fmt=4) 8x4 with mip_count=1 and max_dim=4 -> 2x box-downsampled to 4x2.
+        std::vector<uint8_t> rgba_payload(8u * 4u * 4u, 0u);
+        for (size_t i = 0; i < 8u * 4u; ++i) {
+            rgba_payload[i * 4u + 0u] = 40u;
+            rgba_payload[i * 4u + 1u] = 120u;
+            rgba_payload[i * 4u + 2u] = 200u;
+            rgba_payload[i * 4u + 3u] = 255u;
+        }
+        proscenia::Texture2DMeta rgba_meta{};
+        rgba_meta.name = "OversizedRgba";
+        rgba_meta.width = 8;
+        rgba_meta.height = 4;
+        rgba_meta.texture_format = 4;
+        rgba_meta.mip_count = 1;
+        rgba_meta.image_data_offset = 0u;
+        rgba_meta.image_data_size = static_cast<uint32_t>(rgba_payload.size());
+        auto ds_r = db.decode_texture_rgba8(dummy_owner, rgba_meta, rgba_payload, 4u);
+        PROSCENIA_EXPECT(ds_r.has_value());
+        if (ds_r) {
+            PROSCENIA_EXPECT(ds_r.value().width == 4u && ds_r.value().height == 2u);
+            PROSCENIA_EXPECT(ds_r.value().pixels.size() == 4u * 2u * 4u);
+            PROSCENIA_EXPECT(ds_r.value().pixels[0] == 40u && ds_r.value().pixels[1] == 120u &&
+                             ds_r.value().pixels[2] == 200u && ds_r.value().pixels[3] == 255u);
+        }
+    });
+
+    proscenia::test::register_test("assets.decode_mesh_renderer_and_mesh_geometry", [] {
+        auto push_f32_le = [](std::vector<uint8_t>& b, float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4u);
+            push_u32_le(b, u);
+        };
+        auto push_pptr_le = [](std::vector<uint8_t>& b, int32_t fid, int64_t pid) {
+            push_i32_le(b, fid);
+            push_u64_le(b, static_cast<uint64_t>(pid));
+        };
+        const auto v6000 = proscenia::UnityVersion::parse("6000.0.48f1").value();
+
+        // 1. MeshRenderer (class_id 23) with Unity 6000.0 Renderer header (12 u8 flags + 8B mask/prio).
+        std::vector<uint8_t> mr_buf;
+        push_pptr_le(mr_buf, 0, 501); // m_GameObject
+        mr_buf.push_back(1u);         // m_Enabled
+        push_zeros(mr_buf, 12u);      // Renderer u8 flags
+        while ((mr_buf.size() & 3u) != 0u) mr_buf.push_back(0u);
+        push_zeros(mr_buf, 8u + 36u); // renderingLayerMask/priority + lightmap
+        push_u32_le(mr_buf, 1u);      // 1 material
+        push_pptr_le(mr_buf, 0, 777);
+        push_zeros(mr_buf, 40u);      // static batch + probes
+        push_i32_le(mr_buf, 3);       // m_SortingLayerID
+        mr_buf.push_back(0u); mr_buf.push_back(0u); // m_SortingLayer
+        mr_buf.push_back(5u); mr_buf.push_back(0u); // m_SortingOrder = 5
+
+        auto mr_r = proscenia::decode_mesh_renderer(mr_buf, v6000, false);
+        PROSCENIA_EXPECT(mr_r.has_value());
+        if (mr_r) {
+            PROSCENIA_EXPECT(mr_r.value().game_object.path_id == 501);
+            PROSCENIA_EXPECT(mr_r.value().enabled);
+            PROSCENIA_EXPECT(mr_r.value().materials.size() == 1u &&
+                             mr_r.value().materials[0].path_id == 777);
+            PROSCENIA_EXPECT(mr_r.value().sorting_layer_id == 3 &&
+                             mr_r.value().sorting_order == 5);
+        }
+
+        // 2. Mesh (class_id 43) with 3 vertices (pos float3 + uv0 float2), 1 triangle (UInt16).
+        std::vector<uint8_t> m_buf;
+        push_aligned_str(m_buf, "CourtFloor");
+        push_u32_le(m_buf, 1u); // 1 submesh
+        push_u32_le(m_buf, 0u); // firstByte
+        push_u32_le(m_buf, 3u); // indexCount
+        push_i32_le(m_buf, 0);  // topology = Triangles
+        push_u32_le(m_buf, 0u); // baseVertex
+        push_u32_le(m_buf, 0u); // firstVertex
+        push_u32_le(m_buf, 3u); // vertexCount
+        push_zeros(m_buf, 24u); // localAABB
+        // m_Shapes (4 empty vectors), m_BindPose, m_BoneNameHashes, m_RootBoneNameHash,
+        // m_BonesAABB, m_VariableBoneCountWeights (all 0 for Unity 2019.1+).
+        for (int k = 0; k < 9; ++k) push_u32_le(m_buf, 0u);
+        // flags (4B), m_IndexFormat=0 (UInt16), m_IndexBuffer (6B -> align 4 = 8B).
+        push_zeros(m_buf, 4u);
+        push_i32_le(m_buf, 0);
+        push_u32_le(m_buf, 6u);
+        const uint16_t idx[3]{0u, 1u, 2u};
+        for (uint16_t iv : idx) {
+            m_buf.push_back(static_cast<uint8_t>(iv & 0xFFu));
+            m_buf.push_back(static_cast<uint8_t>(iv >> 8u));
+        }
+        while ((m_buf.size() & 3u) != 0u) m_buf.push_back(0u);
+        // m_VertexData: vertexCount=3, 5 channels (ch0=pos float3@0, ch4=uv0 float2@12).
+        push_u32_le(m_buf, 3u);
+        push_u32_le(m_buf, 5u);
+        const uint8_t chs[5][4]{
+            {0, 0, 0, 3},  // ch0: pos Float32x3 @ 0
+            {0, 0, 0, 0},  // ch1: normal unused
+            {0, 0, 0, 0},  // ch2: tangent unused
+            {0, 0, 0, 0},  // ch3: color unused
+            {0, 12, 0, 2}, // ch4: uv0 Float32x2 @ 12
+        };
+        for (const auto& ch : chs) m_buf.insert(m_buf.end(), ch, ch + 4);
+        push_u32_le(m_buf, 3u * 20u); // 3 verts * 20 bytes
+        const float vdata[3][5]{
+            {-1.0f, 0.0f, 2.0f, 0.0f, 0.0f},
+            { 1.0f, 0.0f, 2.0f, 1.0f, 0.0f},
+            { 0.0f, 2.0f, 2.0f, 0.5f, 1.0f},
+        };
+        for (const auto& v : vdata) {
+            for (float f : v) push_f32_le(m_buf, f);
+        }
+
+        auto m_r = proscenia::decode_mesh(m_buf, v6000, false);
+        PROSCENIA_EXPECT(m_r.has_value());
+        if (m_r) {
+            std::vector<proscenia::Vec3> pos;
+            std::vector<proscenia::Vec2> uvs;
+            std::vector<proscenia::Color> cols;
+            std::vector<uint32_t> indices;
+            proscenia::unpack_mesh_asset_geometry(
+                m_r.value(), m_r.value().inline_vertex_data, v6000, pos, uvs, cols, indices);
+            PROSCENIA_EXPECT(pos.size() == 3u && uvs.size() == 3u && indices.size() == 3u);
+            if (pos.size() == 3u && uvs.size() == 3u) {
+                PROSCENIA_EXPECT_NEAR(pos[2].y, 2.0f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(pos[2].z, 2.0f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(uvs[2].x, 0.5f, 1e-5f);
+                PROSCENIA_EXPECT_NEAR(uvs[2].y, 1.0f, 1e-5f);
+            }
+        }
+    });
 }

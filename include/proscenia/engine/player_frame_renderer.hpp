@@ -97,7 +97,7 @@ struct TextRasterizerOps {
 };
 
 struct PlayerRendererConfig {
-    uint32_t max_texture_dim = 8192u;
+    uint32_t max_texture_dim = 16384u;
     uint32_t max_rt_dim = 4096u;
     bool flip_rt_v = false;             // true for GLES bottom-up FBOs, false for Metal
     bool bg_cover_close_aspect = false; // cover scaling when BG aspect is close to target aspect

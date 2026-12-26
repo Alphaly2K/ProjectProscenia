@@ -93,16 +93,16 @@ public:
                                                                  uint64_t offset,
                                                                  uint64_t size) const;
 
-    // Extracts raw GPU-ready compressed mip-0 blocks (BC1=10, BC3=12, BC7=25, including Crunch
+    // Extracts raw GPU-ready compressed blocks (BC1=10, BC3=12, BC7=25, including Crunch
     // 28/29 transcoded directly to BC1/BC3) in Unity bottom-up row order without RGBA8 decode.
-    // Clamps non-Crunch stream reads to mip-0 size so unused mip levels are not read.
+    // When max_dim > 0 and mip-0 exceeds max_dim, selects the first fitting mip level if present.
     [[nodiscard]] Result<TranscodedCompressedMip0> extract_texture_mip0(
         const LoadedSerializedFile& owner, const Texture2DMeta& meta,
-        std::span<const uint8_t> object_payload = {}) const;
+        std::span<const uint8_t> object_payload = {}, uint32_t max_dim = 0u) const;
 
     [[nodiscard]] Result<DecodedImageRgba8> decode_texture_rgba8(
         const LoadedSerializedFile& owner, const Texture2DMeta& meta,
-        std::span<const uint8_t> object_payload = {}) const;
+        std::span<const uint8_t> object_payload = {}, uint32_t max_dim = 0u) const;
 
 private:
     struct MountedUnityFs;

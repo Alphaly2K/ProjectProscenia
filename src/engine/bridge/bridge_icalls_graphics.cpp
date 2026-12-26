@@ -5564,6 +5564,557 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::get_currentInternal_Injected", canvas_null_ptr},
         {"UnityEngine.Camera::SetupCurrent", tr_noop},
         {"UnityEngine.Camera::SetupCurrent_Injected", tr_noop},
+        // UnityEngine.Light (class_id 108) property icalls (plain + _Injected).
+        {"UnityEngine.Light::get_color",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Color c = n ? n->light_color : Color{1.0f, 1.0f, 1.0f, 1.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &c, sizeof(Color));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC4;
+                 out_res->as.v4 = {c.r, c.g, c.b, c.a};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_color_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Color c = n ? n->light_color : Color{1.0f, 1.0f, 1.0f, 1.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &c, sizeof(Color));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC4;
+                 out_res->as.v4 = {c.r, c.g, c.b, c.a};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_color",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&n->light_color, argv[1].as.ptr, sizeof(Color));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC4) {
+                     n->light_color = Color{argv[1].as.v4.x, argv[1].as.v4.y, argv[1].as.v4.z, argv[1].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_color_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&n->light_color, argv[1].as.ptr, sizeof(Color));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC4) {
+                     n->light_color = Color{argv[1].as.v4.x, argv[1].as.v4.y, argv[1].as.v4.z, argv[1].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_intensity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_intensity : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_intensity_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_intensity : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_intensity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_intensity = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_intensity_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_intensity = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_range",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_range : 10.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_range_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_range : 10.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_range",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_range = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_range_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_range = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_type",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_type : 2; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_type_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_type : 2; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_type",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_type = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_type_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_type = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_spotAngle",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_spot_angle : 30.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_spotAngle_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_spot_angle : 30.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_spotAngle",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_spot_angle = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_spotAngle_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_spot_angle = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_innerSpotAngle",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_inner_spot_angle : 21.8f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_innerSpotAngle_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_inner_spot_angle : 21.8f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_innerSpotAngle",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_inner_spot_angle = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_innerSpotAngle_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_inner_spot_angle = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_colorTemperature",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_color_temp : 6570.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_colorTemperature_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_color_temp : 6570.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_colorTemperature",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_color_temp = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_colorTemperature_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_color_temp = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_useColorTemperature",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (n && n->light_use_color_temp) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_useColorTemperature_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (n && n->light_use_color_temp) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_useColorTemperature",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_use_color_temp = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_useColorTemperature_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_use_color_temp = (argv[1].as.b != 0);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_shadows",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_shadows : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_shadows_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_shadows : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_shadows",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_shadows = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_shadows_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_shadows = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_shadowStrength",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_shadow_strength : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_shadowStrength_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_shadow_strength : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_shadowStrength",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_shadow_strength = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_shadowStrength_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_shadow_strength = argv[1].as.f32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cullingMask",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_culling_mask : -1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cullingMask_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = n ? n->light_culling_mask : -1; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_cullingMask",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_culling_mask = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_cullingMask_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_culling_mask = argv[1].as.i32;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_renderingLayerMask",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = static_cast<int32_t>(n ? n->light_rendering_layer_mask : 1u); }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_renderingLayerMask_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_I32; out_res->as.i32 = static_cast<int32_t>(n ? n->light_rendering_layer_mask : 1u); }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_renderingLayerMask",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_rendering_layer_mask = static_cast<uint32_t>(argv[1].as.i32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_renderingLayerMask_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_rendering_layer_mask = static_cast<uint32_t>(argv[1].as.i32);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cookie",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_OBJECT; out_res->as.obj = PROSCENIA_VM_HANDLE_NULL; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (n && n->light_cookie && n->light_cookie->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res && h->vtable->resolve_handle) {
+                 proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->resolve_handle(h, n->light_cookie->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                     out_res->as.obj = obj;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cookie_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = nullptr; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (n && n->light_cookie && n->light_cookie->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res && h->vtable->get_gc_handle_intptr) {
+                 void* gc_ptr = nullptr;
+                 if (h->vtable->get_gc_handle_intptr(h, n->light_cookie->gc_handle, &gc_ptr) == PROSCENIA_SCRIPT_OK) {
+                     out_res->as.ptr = gc_ptr;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_cookie",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_cookie = self->find_native_mut(extract_native_ptr(h, argv[1]));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_cookie_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 n->light_cookie = self->find_native_mut(extract_native_ptr(h, argv[1]));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cookieSize",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_cookie_size : 10.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_cookieSize_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_cookie_size : 10.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_cookieSize", cam_set_f32},
+        {"UnityEngine.Light::set_cookieSize_Injected", cam_set_f32},
+        {"UnityEngine.Light::get_bounceIntensity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_bounce_intensity : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_bounceIntensity_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = n ? n->light_bounce_intensity : 1.0f; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_bounceIntensity", cam_set_f32},
+        {"UnityEngine.Light::set_bounceIntensity_Injected", cam_set_f32},
+        {"UnityEngine.Light::get_lightmapBakeType", cam_zero_i32},
+        {"UnityEngine.Light::get_lightmapBakeType_Injected", cam_zero_i32},
+        {"UnityEngine.Light::get_bakingOutput_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memset(argv[1].as.ptr, 0, 20u);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_useBoundingSphereOverride",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (n && n->light_use_bounding_sphere_override) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::get_useBoundingSphereOverride_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = (n && n->light_use_bounding_sphere_override) ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_useBoundingSphereOverride", tr_noop},
+        {"UnityEngine.Light::set_useBoundingSphereOverride_Injected", tr_noop},
+        {"UnityEngine.Light::get_boundingSphereOverride_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec4 v = n ? n->light_bounding_sphere_override : Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec4));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Light::set_boundingSphereOverride_Injected", tr_noop},
         {"UnityEngine.Rendering.SortingGroup::get_invalidSortingGroupID", cam_zero_i32},
         {"UnityEngine.Rendering.SortingGroup::GetSortingGroupByIndex", canvas_null_ptr},
         {"UnityEngine.Rendering.SortingGroup::GetSortingGroupByIndex_Injected", canvas_null_ptr},

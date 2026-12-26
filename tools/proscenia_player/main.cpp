@@ -682,7 +682,7 @@ int main(int argc, char** argv) {
 #endif
 
     proscenia::PlayerRendererConfig render_cfg{};
-    render_cfg.max_texture_dim = 8192u;
+    render_cfg.max_texture_dim = 16384u;
     render_cfg.max_rt_dim = 4096u;
     render_cfg.flip_rt_v = false;
     render_cfg.bg_cover_close_aspect = false;
