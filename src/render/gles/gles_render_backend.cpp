@@ -979,7 +979,12 @@ void EglGlesRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
                 opts.screen_color.a);
     glUniform1i(impl_->u_ex_flags, flags);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(texture));
+    const GLuint main_tex_id = impl_->resolve_texture_id(texture);
+    glBindTexture(GL_TEXTURE_2D, main_tex_id);
+    if (opts.repeat_texture) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
     glUniform1i(impl_->u_ex_tex, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, impl_->resolve_texture_id(opts.mask_texture));
@@ -989,6 +994,11 @@ void EglGlesRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     // fs_quad_ex always outputs premultiplied alpha.
     apply_blend_mode(opts.blend, true);
     impl_->upload_and_draw(verts, indices);
+    if (opts.repeat_texture) {
+        glBindTexture(GL_TEXTURE_2D, main_tex_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
 }
 
 void EglGlesRenderBackend::set_scissor_rect(const Rect* rect) {

@@ -16,6 +16,64 @@ std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
+namespace {
+
+// Extracts short printable glyph fallback from TMP <sprite name="X"> / <sprite="atlas" name="X">
+// tags (e.g. countdown timer digits "0".."9", ":", ".").
+std::string_view extract_sprite_tag_glyph(std::string_view raw_tag) noexcept {
+    auto ltrim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1u);
+        return s;
+    };
+    const std::string_view t = ltrim(raw_tag);
+    if (t.size() < 7u) return {};
+    const auto eq_ci = [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) ==
+               std::tolower(static_cast<unsigned char>(b));
+    };
+    static constexpr std::string_view kSprite = "sprite";
+    for (size_t i = 0; i < kSprite.size(); ++i) {
+        if (!eq_ci(t[i], kSprite[i])) return {};
+    }
+    if (t[6] != ' ' && t[6] != '\t' && t[6] != '=') return {};
+    // Find case-insensitive "name=" attribute.
+    size_t pos = 6u;
+    while (pos + 5u <= t.size()) {
+        if (eq_ci(t[pos], 'n') && eq_ci(t[pos + 1], 'a') && eq_ci(t[pos + 2], 'm') &&
+            eq_ci(t[pos + 3], 'e') && t[pos + 4] == '=' &&
+            (pos == 0u || t[pos - 1] == ' ' || t[pos - 1] == '\t')) {
+            std::string_view v = ltrim(t.substr(pos + 5u));
+            if (v.empty()) return {};
+            if (v.front() == '"' || v.front() == '\'') {
+                const char q = v.front();
+                v.remove_prefix(1u);
+                const size_t endq = v.find(q);
+                if (endq == std::string_view::npos) return {};
+                v = v.substr(0u, endq);
+            } else {
+                const size_t sp = v.find_first_of(" \t/");
+                if (sp != std::string_view::npos) v = v.substr(0u, sp);
+            }
+            if (!v.empty() && v.size() <= 2u) {
+                bool printable = true;
+                for (char c : v) {
+                    const unsigned char uc = static_cast<unsigned char>(c);
+                    if (uc < 0x21u || uc > 0x7Eu) {
+                        printable = false;
+                        break;
+                    }
+                }
+                if (printable) return v;
+            }
+            return {};
+        }
+        ++pos;
+    }
+    return {};
+}
+
+} // namespace
+
 std::string strip_rich_text_tags(std::string_view in) {
     std::string out;
     out.reserve(in.size());
@@ -30,6 +88,8 @@ std::string strip_rich_text_tags(std::string_view in) {
             const std::string low = to_lower_ascii(tag);
             if (low == "br" || low == "br/" || low == "br /") {
                 out.push_back('\n');
+            } else if (const std::string_view sg = extract_sprite_tag_glyph(tag); !sg.empty()) {
+                out.append(sg);
             }
         } else if (in_tag) {
             tag.push_back(ch);
@@ -222,6 +282,13 @@ RichTextAlpha parse_rich_text_alpha(std::string_view in) {
                 res.char_alpha.push_back(cur_alpha);
                 res.char_color.push_back(current_color());
                 res.char_size.push_back(current_size());
+            } else if (const std::string_view sg = extract_sprite_tag_glyph(tag); !sg.empty()) {
+                for (char sc : sg) {
+                    res.clean.push_back(sc);
+                    res.char_alpha.push_back(cur_alpha);
+                    res.char_color.push_back(current_color());
+                    res.char_size.push_back(current_size());
+                }
             } else if (tv == "/size") {
                 if (!size_stack.empty()) size_stack.pop_back();
             } else if (tv.starts_with("size=")) {

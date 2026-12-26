@@ -156,6 +156,12 @@ void PlayerFrameRenderer::destroy_gpu_resources(RenderBackend& backend) {
         sprite_mask_rt_w_ = 0u;
         sprite_mask_rt_h_ = 0u;
     }
+    if (ui_mask_rt_ != kNullTextureHandle) {
+        backend.destroy_texture(ui_mask_rt_);
+        ui_mask_rt_ = kNullTextureHandle;
+        ui_mask_rt_w_ = 0u;
+        ui_mask_rt_h_ = 0u;
+    }
     for (auto& [k, e] : text_textures_) {
         (void)k;
         if (e.handle != kNullTextureHandle) backend.destroy_texture(e.handle);
@@ -991,6 +997,12 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         std::vector<const NativeAssetObject*> mask_gos;
         TextureHandle mask_rt = kNullTextureHandle;
         int32_t stencil_comp = 8; // UnityEngine.Rendering.CompareFunction (8=Always, 3=Equal, 6=NotEqual)
+        size_t index_start = 0;
+        size_t index_count = 0;
+        int32_t cull_mode = 0; // Unity _Cull: 0=Off, 1=Front, 2=Back
+        Vec2 uv_scale{1.0f, 1.0f};
+        Vec2 uv_offset{0.0f, 0.0f};
+        bool repeat_texture = false;
     };
 
     auto query_cubism_drawable = [&](const NativeAssetObject* go,
@@ -1175,7 +1187,6 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         if (!md || md->positions.empty() || md->indices.size() < 3u) continue;
         const float opacity = opt_op.value_or(1.0f);
         if (opacity <= 0.005f) continue;
-        const bool has_valid_tex = (tex && (tex->class_id == 28 || tex->class_id == 84));
         const std::string mlow = mat ? to_lower_ascii(mat->name_utf8) : "";
         if (mlow == "mask" || mlow.find("maskbuffer") != std::string::npos ||
             mlow.find("depthmask") != std::string::npos) {
@@ -1194,35 +1205,99 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             blend = BlendMode::Screen;
         }
         const uint32_t layer_bit = 1u << (mr->owner_go->layer & 31u);
-        CamInfo chosen{};
-        bool found = false;
+        std::vector<CamInfo> matched_cams;
         for (const auto& ci : active_cams) {
-            if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) == 0u) continue;
-            if (!found || ci.depth < chosen.depth) {
-                chosen = ci;
-                found = true;
+            if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) != 0u) {
+                matched_cams.push_back(ci);
             }
         }
-        if (!found) {
+        if (matched_cams.empty()) {
+            CamInfo fallback{};
+            bool found_fb = false;
             for (const auto& ci : active_cams) {
-                if (ci.ortho && (!found || ci.depth > chosen.depth)) {
-                    chosen = ci;
-                    found = true;
+                if (ci.ortho && (!found_fb || ci.depth > fallback.depth)) {
+                    fallback = ci;
+                    found_fb = true;
                 }
             }
+            if (found_fb) matched_cams.push_back(fallback);
         }
-        if (!found) continue;
-        if (!has_valid_tex && (chosen.ortho || !mat)) continue;
-        const Color col = opt_col.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-        if (col.a * opacity <= 0.005f) continue;
+        if (matched_cams.empty()) continue;
+
         std::sort(mask_gos.begin(), mask_gos.end());
         mask_gos.erase(std::unique(mask_gos.begin(), mask_gos.end()), mask_gos.end());
-        world_meshes.push_back(WorldMeshItem{
-            mr, &md->positions, &md->uvs, &md->colors, &md->indices, mat,
-            has_valid_tex ? tex : nullptr, chosen, compute_world_mat4d(mr->owner_go), opacity,
-            mr->sorting_layer_id, opt_sort.value_or(mr->sorting_order), mr->instance_id, col,
-            mult_col, scr_col, blend, invert_mask, std::move(mask_gos), kNullTextureHandle,
-            bridge_.get_material_int(mat, "_StencilComp").value_or(8)});
+
+        const size_t sub_count = md->sub_meshes.empty() ? 1u : md->sub_meshes.size();
+        for (size_t si = 0; si < sub_count; ++si) {
+            const size_t idx_start = md->sub_meshes.empty() ? 0u : md->sub_meshes[si].first;
+            const size_t idx_count =
+                md->sub_meshes.empty() ? md->indices.size() : md->sub_meshes[si].second;
+            if (idx_count < 3u || idx_start >= md->indices.size()) continue;
+            const NativeAssetObject* sub_mat =
+                (si < mr->renderer_materials.size() && mr->renderer_materials[si])
+                    ? mr->renderer_materials[si]
+                    : mat;
+            const NativeAssetObject* sub_tex = tex;
+            float sub_op = opacity;
+            Color sub_col = opt_col.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+            BlendMode sub_blend = blend;
+            if (si > 0u && sub_mat != mat) {
+                const std::string smlow = sub_mat ? to_lower_ascii(sub_mat->name_utf8) : "";
+                if (smlow == "mask" || smlow.find("maskbuffer") != std::string::npos ||
+                    smlow.find("depthmask") != std::string::npos) {
+                    continue;
+                }
+                sub_tex = sub_mat ? bridge_.get_material_texture(sub_mat, "_MainTex") : nullptr;
+                if (!sub_tex && sub_mat) {
+                    sub_tex = bridge_.get_material_texture(sub_mat, "_BaseMap");
+                }
+                std::optional<Color> sc =
+                    sub_mat ? bridge_.get_material_color(sub_mat, "_Color") : std::nullopt;
+                if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_TintColor");
+                if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_BaseColor");
+                sub_col = sc.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
+                sub_op =
+                    sub_mat ? bridge_.get_material_float(sub_mat, "_Opacity").value_or(1.0f) : 1.0f;
+                sub_blend = BlendMode::Alpha;
+                if (smlow.find("additive") != std::string::npos) sub_blend = BlendMode::Additive;
+                else if (smlow.find("multiply") != std::string::npos) sub_blend = BlendMode::Multiply;
+                else if (smlow.find("screen") != std::string::npos) sub_blend = BlendMode::Screen;
+            }
+            if (sub_col.a * sub_op <= 0.005f) continue;
+            const bool sub_has_valid_tex =
+                (sub_tex && (sub_tex->class_id == 28 || sub_tex->class_id == 84));
+            const int32_t sub_cull =
+                sub_mat ? bridge_.get_material_int(sub_mat, "_Cull").value_or(0) : 0;
+            const int32_t sub_stencil =
+                sub_mat ? bridge_.get_material_int(sub_mat, "_StencilComp").value_or(8) : 8;
+            Vec2 uv_scale{1.0f, 1.0f};
+            Vec2 uv_offset{0.0f, 0.0f};
+            if (sub_mat) {
+                if (!bridge_.get_material_tex_st(sub_mat, "_BaseMap", uv_scale, uv_offset)) {
+                    (void)bridge_.get_material_tex_st(sub_mat, "_MainTex", uv_scale, uv_offset);
+                }
+            }
+            const bool uv_tiled = (std::fabs(uv_scale.x - 1.0f) > 1e-3f ||
+                                   std::fabs(uv_scale.y - 1.0f) > 1e-3f ||
+                                   std::fabs(uv_offset.x) > 1e-3f ||
+                                   std::fabs(uv_offset.y) > 1e-3f);
+            const Mat4d world_m = compute_world_mat4d(mr->owner_go);
+            for (const auto& ci : matched_cams) {
+                if (!sub_has_valid_tex && (ci.ortho || !sub_mat)) continue;
+                if (ci.cam && ci.cam->cam_target_texture &&
+                    sub_tex == ci.cam->cam_target_texture) {
+                    continue;
+                }
+                const bool want_repeat = uv_tiled || !ci.ortho;
+                world_meshes.push_back(WorldMeshItem{
+                    mr, &md->positions, &md->uvs, &md->colors, &md->indices, sub_mat,
+                    sub_has_valid_tex ? sub_tex : nullptr, ci, world_m, sub_op,
+                    mr->sorting_layer_id, opt_sort.value_or(mr->sorting_order),
+                    mr->instance_id * 16 + static_cast<int32_t>(si), sub_col, mult_col, scr_col,
+                    sub_blend, invert_mask, mask_gos, kNullTextureHandle, sub_stencil, idx_start,
+                    idx_count, sub_cull, uv_scale, uv_offset, want_repeat});
+            }
+        }
     }
 
     // 2b. Collect immediate-mode Graphics.DrawMesh calls (e.g. Naninovel TransitionalSpriteRenderer,
@@ -1240,63 +1315,64 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         else if (mlow.find("multiply") != std::string::npos) blend = BlendMode::Multiply;
         else if (mlow.find("screen") != std::string::npos) blend = BlendMode::Screen;
 
-        CamInfo chosen{};
-        bool found = false;
+        std::vector<CamInfo> matched_cams;
         if (im.camera) {
             for (const auto& ci : active_cams) {
                 if (ci.cam == im.camera) {
-                    chosen = ci;
-                    found = true;
+                    matched_cams.push_back(ci);
                     break;
                 }
             }
-        }
-        if (!found) {
+        } else {
             const uint32_t layer_bit = 1u << (static_cast<uint32_t>(im.layer) & 31u);
             for (const auto& ci : active_cams) {
-                if (ci.cam && ci.cam->cam_target_texture) continue;
-                if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) == 0u) continue;
-                if (!found || ci.depth < chosen.depth) {
-                    chosen = ci;
-                    found = true;
+                if ((static_cast<uint32_t>(ci.culling_mask) & layer_bit) != 0u) {
+                    matched_cams.push_back(ci);
                 }
             }
-        }
-        if (!found) {
-            for (const auto& ci : active_cams) {
-                if (ci.cam && ci.cam->cam_target_texture) continue;
-                if (ci.ortho && (!found || ci.depth < chosen.depth)) {
-                    chosen = ci;
-                    found = true;
+            if (matched_cams.empty()) {
+                CamInfo fallback{};
+                bool found_fb = false;
+                for (const auto& ci : active_cams) {
+                    if (ci.cam && ci.cam->cam_target_texture) continue;
+                    if (ci.ortho && (!found_fb || ci.depth < fallback.depth)) {
+                        fallback = ci;
+                        found_fb = true;
+                    }
                 }
+                if (found_fb) matched_cams.push_back(fallback);
+            }
+            if (matched_cams.empty() && !active_cams.empty()) {
+                matched_cams.push_back(active_cams.front());
             }
         }
-        if (!found && !active_cams.empty()) {
-            chosen = active_cams.front();
-            found = true;
-        }
-        if (!found) continue;
+        if (matched_cams.empty()) continue;
 
         Mat4d world{};
         for (int k = 0; k < 16; ++k) world.m[k] = static_cast<double>(im.matrix[k]);
-        auto push_imm = [&](const NativeAssetObject* tex_ptr, float extra_a) {
+        auto push_imm = [&](const CamInfo& ci, const NativeAssetObject* tex_ptr, float extra_a) {
             if (!tex_ptr || (tex_ptr->class_id != 28 && tex_ptr->class_id != 84)) return;
+            if (ci.cam && ci.cam->cam_target_texture && tex_ptr == ci.cam->cam_target_texture) {
+                return;
+            }
             const float eff_op = im.opacity * extra_a;
             if (im.tint.a * eff_op <= 0.005f) return;
             world_meshes.push_back(WorldMeshItem{
                 nullptr, &im.positions, &im.uvs, &im.colors, &im.indices, im.material, tex_ptr,
-                chosen, world, eff_op, 0, 0, 1000000 + static_cast<int32_t>(ii), im.tint,
+                ci, world, eff_op, 0, 0, 1000000 + static_cast<int32_t>(ii), im.tint,
                 Color{1.0f, 1.0f, 1.0f, 1.0f}, Color{0.0f, 0.0f, 0.0f, 0.0f}, blend, false, {},
-                kNullTextureHandle, im.stencil_comp});
+                kNullTextureHandle, im.stencil_comp, 0u, im.indices.size(), 0});
         };
         const float prog = std::clamp(im.trans_progress, 0.0f, 1.0f);
-        if (im.trans_tex && prog >= 0.999f) {
-            push_imm(im.trans_tex, 1.0f);
-        } else if (im.trans_tex && prog > 0.001f) {
-            push_imm(im.main_tex, 1.0f - prog);
-            push_imm(im.trans_tex, prog);
-        } else {
-            push_imm(im.main_tex, 1.0f);
+        for (const auto& ci : matched_cams) {
+            if (im.trans_tex && prog >= 0.999f) {
+                push_imm(ci, im.trans_tex, 1.0f);
+            } else if (im.trans_tex && prog > 0.001f) {
+                push_imm(ci, im.main_tex, 1.0f - prog);
+                push_imm(ci, im.trans_tex, prog);
+            } else {
+                push_imm(ci, im.main_tex, 1.0f);
+            }
         }
     }
 
@@ -1624,7 +1700,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         opts.premultiplied_texture = (wm.tex && wm.tex->class_id == 84);
         opts.mask_texture = wm.mask_rt;
         opts.invert_mask = wm.invert_mask;
+        opts.repeat_texture = wm.repeat_texture;
         const TextureHandle th = te ? te->handle : kNullTextureHandle;
+
+        const size_t idx_start = std::min(wm.index_start, wm.indices->size());
+        const size_t idx_count =
+            (wm.index_count > 0u) ? std::min(wm.index_count, wm.indices->size() - idx_start)
+                                  : (wm.indices->size() - idx_start);
+        if (idx_count < 3u) return;
 
         if (wm.cam.ortho) {
             const double ppu =
@@ -1638,15 +1721,17 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 wm.cam.world_to_view(wx, wy, wz, vx, vy, vz);
                 const float sx = static_cast<float>(target_w * 0.5 + vx * ppu);
                 const float sy = static_cast<float>(target_h * 0.5 - vy * ppu);
-                const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
-                const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
+                const float u = has_uv ? ((*wm.uvs)[vi].x * wm.uv_scale.x + wm.uv_offset.x) : 0.0f;
+                const float v =
+                    has_uv ? (1.0f - ((*wm.uvs)[vi].y * wm.uv_scale.y + wm.uv_offset.y)) : 0.0f;
                 const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
                 mesh_verts_[vi] =
                     Vertex2D{sx, sy, u, v,
                              Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g,
                                    wm.color.b * vc_col.b, wm.color.a * vc_col.a * wm.opacity}};
             }
-            backend.draw_indexed_triangles_ex(th, mesh_verts_, *wm.indices, opts);
+            const std::span<const uint32_t> idx_span(wm.indices->data() + idx_start, idx_count);
+            backend.draw_indexed_triangles_ex(th, mesh_verts_, idx_span, opts);
             ++stats.mesh_draws;
             return;
         }
@@ -1664,8 +1749,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
             double vx = 0.0, vy = 0.0, vz = 0.0;
             wm.cam.world_to_view(wx, wy, wz, vx, vy, vz);
-            const float u = has_uv ? (*wm.uvs)[vi].x : 0.0f;
-            const float v = has_uv ? (1.0f - (*wm.uvs)[vi].y) : 0.0f;
+            const float u = has_uv ? ((*wm.uvs)[vi].x * wm.uv_scale.x + wm.uv_offset.x) : 0.0f;
+            const float v =
+                has_uv ? (1.0f - ((*wm.uvs)[vi].y * wm.uv_scale.y + wm.uv_offset.y)) : 0.0f;
             const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
             vbuf[vi] = ViewVert{
                 vx, vy, vz, u, v,
@@ -1705,9 +1791,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             Vertex2D v[3];
         };
         std::vector<ProjTri> tris;
-        const size_t ic = wm.indices->size();
-        tris.reserve(ic / 3u);
-        for (size_t ti = 0; ti + 2u < ic; ti += 3u) {
+        const size_t ic_end = idx_start + idx_count;
+        tris.reserve(idx_count / 3u);
+        for (size_t ti = idx_start; ti + 2u < ic_end; ti += 3u) {
             const uint32_t i0 = (*wm.indices)[ti];
             const uint32_t i1 = (*wm.indices)[ti + 1u];
             const uint32_t i2 = (*wm.indices)[ti + 2u];
@@ -1753,6 +1839,188 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
         backend.draw_indexed_triangles_ex(th, mesh_verts_, tri_indices, opts);
         ++stats.mesh_draws;
+    };
+
+    auto draw_perspective_mesh_list = [&](const std::vector<const WorldMeshItem*>& items,
+                                          float target_w, float target_h) {
+        if (items.empty()) return;
+        const CamInfo& cam = items.front()->cam;
+        struct UnifiedPerspTri {
+            double depth;
+            TextureHandle tex;
+            BlendMode blend;
+            bool premult;
+            bool repeat_tex;
+            Color mult_col;
+            Color scr_col;
+            Vertex2D v[3];
+        };
+        struct ViewVert {
+            double x, y, z;
+            float u, v;
+            Color c;
+        };
+        std::vector<UnifiedPerspTri> utris;
+        const double near_z = static_cast<double>(cam.near_clip);
+        const double far_z = static_cast<double>(cam.far_clip);
+        const double fov_rad = static_cast<double>(cam.fov_deg) * (3.14159265358979323846 / 180.0);
+        const double fy = 1.0 / std::tan(fov_rad * 0.5);
+        const double aspect =
+            static_cast<double>(target_w) / std::max(1.0, static_cast<double>(target_h));
+        const double fx = fy / aspect;
+        const double half_w = static_cast<double>(target_w) * 0.5;
+        const double half_h = static_cast<double>(target_h) * 0.5;
+        auto interp_vv = [](const ViewVert& a, const ViewVert& b, double t) noexcept -> ViewVert {
+            const float ft = static_cast<float>(t);
+            const float om = 1.0f - ft;
+            return ViewVert{a.x + (b.x - a.x) * t,
+                            a.y + (b.y - a.y) * t,
+                            a.z + (b.z - a.z) * t,
+                            a.u * om + b.u * ft,
+                            a.v * om + b.v * ft,
+                            Color{a.c.r * om + b.c.r * ft, a.c.g * om + b.c.g * ft,
+                                  a.c.b * om + b.c.b * ft, a.c.a * om + b.c.a * ft}};
+        };
+        auto project_vv = [&](const ViewVert& vv) noexcept -> Vertex2D {
+            const double inv_z = 1.0 / std::max(near_z, vv.z);
+            const float sx = static_cast<float>(half_w * (1.0 + vv.x * fx * inv_z));
+            const float sy = static_cast<float>(half_h * (1.0 - vv.y * fy * inv_z));
+            return Vertex2D{sx, sy, vv.u, vv.v, vv.c};
+        };
+        std::vector<ViewVert> vbuf;
+        for (const WorldMeshItem* wm_ptr : items) {
+            if (!wm_ptr) continue;
+            const auto& wm = *wm_ptr;
+            if (!wm.positions || !wm.indices || wm.positions->empty() || wm.indices->size() < 3u) {
+                continue;
+            }
+            const size_t idx_start = std::min(wm.index_start, wm.indices->size());
+            const size_t idx_count =
+                (wm.index_count > 0u) ? std::min(wm.index_count, wm.indices->size() - idx_start)
+                                      : (wm.indices->size() - idx_start);
+            if (idx_count < 3u) continue;
+            const GpuTextureEntry* te = nullptr;
+            if (wm.tex) {
+                te = ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
+                if (!te) continue;
+            }
+            const TextureHandle th = te ? te->handle : kNullTextureHandle;
+            const bool premult = (wm.tex && wm.tex->class_id == 84);
+            const size_t vc = wm.positions->size();
+            const bool has_uv = (wm.uvs && wm.uvs->size() >= vc);
+            const bool has_col = (wm.colors && wm.colors->size() >= vc);
+            vbuf.resize(vc);
+            for (size_t vi = 0; vi < vc; ++vi) {
+                const auto& p = (*wm.positions)[vi];
+                double wx = 0.0, wy = 0.0, wz = 0.0;
+                wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+                double vx = 0.0, vy = 0.0, vz = 0.0;
+                cam.world_to_view(wx, wy, wz, vx, vy, vz);
+                const float u = has_uv ? ((*wm.uvs)[vi].x * wm.uv_scale.x + wm.uv_offset.x) : 0.0f;
+                const float v =
+                    has_uv ? (1.0f - ((*wm.uvs)[vi].y * wm.uv_scale.y + wm.uv_offset.y)) : 0.0f;
+                const Color vc_col = has_col ? (*wm.colors)[vi] : Color{1.0f, 1.0f, 1.0f, 1.0f};
+                vbuf[vi] = ViewVert{
+                    vx, vy, vz, u, v,
+                    Color{wm.color.r * vc_col.r, wm.color.g * vc_col.g, wm.color.b * vc_col.b,
+                          wm.color.a * vc_col.a * wm.opacity}};
+            }
+            const bool do_cull = (wm.mr != nullptr && (wm.cull_mode == 1 || wm.cull_mode == 2));
+            double det_sign = 1.0;
+            if (do_cull) {
+                const auto& m = wm.world.m;
+                const double det = m[0] * (m[5] * m[10] - m[9] * m[6]) -
+                                   m[4] * (m[1] * m[10] - m[9] * m[2]) +
+                                   m[8] * (m[1] * m[6] - m[5] * m[2]);
+                if (det < 0.0) det_sign = -1.0;
+            }
+            const size_t ic_end = idx_start + idx_count;
+            for (size_t ti = idx_start; ti + 2u < ic_end; ti += 3u) {
+                const uint32_t i0 = (*wm.indices)[ti];
+                const uint32_t i1 = (*wm.indices)[ti + 1u];
+                const uint32_t i2 = (*wm.indices)[ti + 2u];
+                if (i0 >= vc || i1 >= vc || i2 >= vc) continue;
+                const ViewVert in_v[3]{vbuf[i0], vbuf[i1], vbuf[i2]};
+                if (in_v[0].z > far_z && in_v[1].z > far_z && in_v[2].z > far_z) continue;
+                ViewVert poly[4];
+                size_t poly_n = 0u;
+                for (size_t e = 0; e < 3u; ++e) {
+                    const ViewVert& cur = in_v[e];
+                    const ViewVert& nxt = in_v[(e + 1u) % 3u];
+                    const bool cur_in = (cur.z >= near_z);
+                    const bool nxt_in = (nxt.z >= near_z);
+                    if (cur_in) poly[poly_n++] = cur;
+                    if (cur_in != nxt_in) {
+                        const double denom = nxt.z - cur.z;
+                        const double t =
+                            (std::fabs(denom) > 1e-9) ? ((near_z - cur.z) / denom) : 0.0;
+                        poly[poly_n++] = interp_vv(cur, nxt, std::clamp(t, 0.0, 1.0));
+                    }
+                }
+                if (poly_n < 3u) continue;
+                for (size_t k = 1u; k + 1u < poly_n; ++k) {
+                    const Vertex2D p0 = project_vv(poly[0]);
+                    const Vertex2D p1 = project_vv(poly[k]);
+                    const Vertex2D p2 = project_vv(poly[k + 1u]);
+                    if (do_cull) {
+                        const double cross2d =
+                            static_cast<double>(p1.x - p0.x) * static_cast<double>(p2.y - p0.y) -
+                            static_cast<double>(p1.y - p0.y) * static_cast<double>(p2.x - p0.x);
+                        if (wm.cull_mode == 2 && cross2d * det_sign < 0.0) continue;
+                        if (wm.cull_mode == 1 && cross2d * det_sign > 0.0) continue;
+                    }
+                    const double cz = (poly[0].z + poly[k].z + poly[k + 1u].z) / 3.0;
+                    utris.push_back(UnifiedPerspTri{cz, th, wm.blend, premult, wm.repeat_texture,
+                                                    wm.multiply_color, wm.screen_color,
+                                                    {p0, p1, p2}});
+                }
+            }
+        }
+        if (utris.empty()) return;
+        std::stable_sort(utris.begin(), utris.end(),
+                         [](const UnifiedPerspTri& a, const UnifiedPerspTri& b) {
+                             return a.depth > b.depth;
+                         });
+        auto same_run = [](const UnifiedPerspTri& a, const UnifiedPerspTri& b) noexcept -> bool {
+            return a.tex == b.tex && a.blend == b.blend && a.premult == b.premult &&
+                   a.repeat_tex == b.repeat_tex &&
+                   std::fabs(a.mult_col.r - b.mult_col.r) < 1e-4f &&
+                   std::fabs(a.mult_col.g - b.mult_col.g) < 1e-4f &&
+                   std::fabs(a.mult_col.b - b.mult_col.b) < 1e-4f &&
+                   std::fabs(a.mult_col.a - b.mult_col.a) < 1e-4f &&
+                   std::fabs(a.scr_col.r - b.scr_col.r) < 1e-4f &&
+                   std::fabs(a.scr_col.g - b.scr_col.g) < 1e-4f &&
+                   std::fabs(a.scr_col.b - b.scr_col.b) < 1e-4f &&
+                   std::fabs(a.scr_col.a - b.scr_col.a) < 1e-4f;
+        };
+        std::vector<uint32_t> batch_idx;
+        size_t r0 = 0u;
+        while (r0 < utris.size()) {
+            size_t r1 = r0 + 1u;
+            while (r1 < utris.size() && same_run(utris[r0], utris[r1])) ++r1;
+            mesh_verts_.clear();
+            batch_idx.clear();
+            mesh_verts_.reserve((r1 - r0) * 3u);
+            batch_idx.reserve((r1 - r0) * 3u);
+            for (size_t k = r0; k < r1; ++k) {
+                const uint32_t base = static_cast<uint32_t>(mesh_verts_.size());
+                mesh_verts_.push_back(utris[k].v[0]);
+                mesh_verts_.push_back(utris[k].v[1]);
+                mesh_verts_.push_back(utris[k].v[2]);
+                batch_idx.push_back(base);
+                batch_idx.push_back(base + 1u);
+                batch_idx.push_back(base + 2u);
+            }
+            Draw2DOptions opts{};
+            opts.blend = utris[r0].blend;
+            opts.multiply_color = utris[r0].mult_col;
+            opts.screen_color = utris[r0].scr_col;
+            opts.premultiplied_texture = utris[r0].premult;
+            opts.repeat_texture = utris[r0].repeat_tex;
+            backend.draw_indexed_triangles_ex(utris[r0].tex, mesh_verts_, batch_idx, opts);
+            ++stats.mesh_draws;
+            r0 = r1;
+        }
     };
 
     // 3b. Replay dirty immediate-mode GL/Graphics.DrawMeshNow batches into RenderTextures
@@ -1939,9 +2207,30 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             if (!backend.begin_render_target(slot.handle, do_clear, ci.cam->cam_bg_color)) {
                 continue;
             }
-            for (const auto& wm : world_meshes) {
-                if (wm.cam.cam == ci.cam) {
-                    draw_world_mesh_to(wm, static_cast<float>(rw), static_cast<float>(rh));
+            if (!ci.ortho) {
+                std::vector<const WorldMeshItem*> rt_persp;
+                for (const auto& wm : world_meshes) {
+                    if (wm.cam.cam != ci.cam) continue;
+                    if (wm.mask_rt == kNullTextureHandle) {
+                        rt_persp.push_back(&wm);
+                    } else {
+                        if (!rt_persp.empty()) {
+                            draw_perspective_mesh_list(rt_persp, static_cast<float>(rw),
+                                                       static_cast<float>(rh));
+                            rt_persp.clear();
+                        }
+                        draw_world_mesh_to(wm, static_cast<float>(rw), static_cast<float>(rh));
+                    }
+                }
+                if (!rt_persp.empty()) {
+                    draw_perspective_mesh_list(rt_persp, static_cast<float>(rw),
+                                               static_cast<float>(rh));
+                }
+            } else {
+                for (const auto& wm : world_meshes) {
+                    if (wm.cam.cam == ci.cam) {
+                        draw_world_mesh_to(wm, static_cast<float>(rw), static_cast<float>(rh));
+                    }
                 }
             }
             if (!rt_sprites.empty()) {
@@ -1966,6 +2255,53 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu
                                                                    : 1.0f);
                     const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+                    if (!ci.ortho) {
+                        const double lx0 = -static_cast<double>(unit_w * pivot.x);
+                        const double lx1 = static_cast<double>(unit_w * (1.0f - pivot.x));
+                        const double ly0 = -static_cast<double>(unit_h * pivot.y);
+                        const double ly1 = static_cast<double>(unit_h * (1.0f - pivot.y));
+                        Rect uv = (ws.te && sp)
+                                      ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width,
+                                                                   ws.te->height)
+                                      : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+                        if (ws.sr->sr_flip_x) { uv.x += uv.width; uv.width = -uv.width; }
+                        if (ws.sr->sr_flip_y) { uv.y += uv.height; uv.height = -uv.height; }
+                        const float u0 = uv.x, u1 = uv.x + uv.width;
+                        const float v0 = uv.y, v1 = uv.y + uv.height;
+                        const double corners[4][2]{{lx0, ly1}, {lx1, ly1}, {lx1, ly0}, {lx0, ly0}};
+                        const float uvs[4][2]{{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+                        const Mat4d sworld = compute_world_mat4d(ws.sr->owner_go);
+                        const double near_z = static_cast<double>(ci.near_clip);
+                        const double fov_rad =
+                            static_cast<double>(ci.fov_deg) * (3.14159265358979323846 / 180.0);
+                        const double fy = 1.0 / std::tan(fov_rad * 0.5);
+                        const double fx =
+                            fy / (static_cast<double>(rvw) / std::max(1.0, static_cast<double>(rvh)));
+                        std::array<Vertex2D, 4> qv{};
+                        bool visible = true;
+                        for (size_t k = 0; k < 4u; ++k) {
+                            double wx = 0.0, wy = 0.0, wz = 0.0;
+                            sworld.transform_point(corners[k][0], corners[k][1], 0.0, wx, wy, wz);
+                            double vx = 0.0, vy = 0.0, vz = 0.0;
+                            ci.world_to_view(wx, wy, wz, vx, vy, vz);
+                            if (vz < near_z) {
+                                visible = false;
+                                break;
+                            }
+                            const float sx = static_cast<float>(rvw * 0.5 * (1.0 + (vx * fx) / vz));
+                            const float sy = static_cast<float>(rvh * 0.5 * (1.0 - (vy * fy) / vz));
+                            qv[k] = Vertex2D{sx, sy, uvs[k][0], uvs[k][1], ws.sr->sr_color};
+                        }
+                        if (visible) {
+                            static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u,
+                                                                              0u, 2u, 3u};
+                            Draw2DOptions sopts{};
+                            backend.draw_indexed_triangles_ex(
+                                ws.te ? ws.te->handle : kNullTextureHandle, qv, kQuadIdx, sopts);
+                            ++stats.sprite_draws;
+                        }
+                        continue;
+                    }
                     const float sw_px = unit_w * std::fabs(ws.sx) * rppu;
                     const float sh_px = unit_h * std::fabs(ws.sy) * rppu;
                     const float cx = rvw * 0.5f + (ws.wx - ci.cx) * rppu;
@@ -2303,6 +2639,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
 
     std::vector<UiQuadItem> ui_quads;
     std::vector<Rect> scissor_stack;
+    std::vector<TextureHandle> ui_mask_stack;
     const Rect root_rect{0.0f, 0.0f, vw, vh};
     float ui_scale = vh / 1080.0f;
     float canvas_ref_ppu = 100.0f;
@@ -2871,6 +3208,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
 
         const bool push_scissor = (has_mask || has_rect_mask_2d) && !dump_tree;
+        bool push_poly_mask = false;
         if (push_scissor) {
             Rect mask_rect = rect;
             if (has_rect_mask_2d && rect_mask_2d_comp && host && host->vtable &&
@@ -2896,6 +3234,62 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const Rect clipped = intersect_rect(current_scissor(), mask_rect);
             if (clipped.width < 1.0f || clipped.height < 1.0f) return;
             flush_ui_quads();
+            if (has_mask && ui_mask_stack.empty()) {
+                const NativeAssetObject* mask_cr = nullptr;
+                for (const auto* mc : go->components) {
+                    if (mc && mc->class_id == 222) {
+                        mask_cr = mc;
+                        break;
+                    }
+                }
+                if (mask_cr && mask_cr->cr_mesh_positions.size() >= 3u &&
+                    mask_cr->cr_mesh_indices.size() >= 3u) {
+                    const uint32_t mw = std::min(rt_w, config_.max_rt_dim);
+                    const uint32_t mh = std::min(rt_h, config_.max_rt_dim);
+                    if (ui_mask_rt_ == kNullTextureHandle || ui_mask_rt_w_ != mw ||
+                        ui_mask_rt_h_ != mh) {
+                        if (ui_mask_rt_ != kNullTextureHandle) {
+                            backend.destroy_texture(ui_mask_rt_);
+                            ui_mask_rt_ = kNullTextureHandle;
+                        }
+                        if (auto rtr = backend.create_render_target(mw, mh, true); rtr) {
+                            ui_mask_rt_ = rtr.value();
+                            ui_mask_rt_w_ = mw;
+                            ui_mask_rt_h_ = mh;
+                        }
+                    }
+                    if (ui_mask_rt_ != kNullTextureHandle &&
+                        backend.begin_render_target(ui_mask_rt_, true,
+                                                    Color{0.0f, 0.0f, 0.0f, 0.0f})) {
+                        const float piv_x =
+                            rect.x + rect.width * (eff_flip_x ? (1.0f - tr->pivot.x) : tr->pivot.x);
+                        const float piv_y =
+                            rect.y + rect.height * (eff_flip_y ? tr->pivot.y : (1.0f - tr->pivot.y));
+                        const float sx_to_rt = static_cast<float>(mw) / std::max(1.0f, vw);
+                        const float sy_to_rt = static_cast<float>(mh) / std::max(1.0f, vh);
+                        const float cs = std::cos(eff_rot);
+                        const float sn = std::sin(eff_rot);
+                        std::vector<Vertex2D> mv;
+                        mv.reserve(mask_cr->cr_mesh_positions.size());
+                        for (const auto& p : mask_cr->cr_mesh_positions) {
+                            const float lx = p.x * eff_sx * (eff_flip_x ? -1.0f : 1.0f);
+                            const float ly = -p.y * eff_sy * (eff_flip_y ? -1.0f : 1.0f);
+                            const float rx =
+                                (std::fabs(eff_rot) > 1e-4f) ? (lx * cs - ly * sn) : lx;
+                            const float ry =
+                                (std::fabs(eff_rot) > 1e-4f) ? (lx * sn + ly * cs) : ly;
+                            mv.push_back(Vertex2D{(piv_x + rx) * sx_to_rt, (piv_y + ry) * sy_to_rt,
+                                                  0.0f, 0.0f, Color{1.0f, 1.0f, 1.0f, 1.0f}});
+                        }
+                        Draw2DOptions mopts{};
+                        backend.draw_indexed_triangles_ex(kNullTextureHandle, mv,
+                                                          mask_cr->cr_mesh_indices, mopts);
+                        backend.end_render_target();
+                        ui_mask_stack.push_back(ui_mask_rt_);
+                        push_poly_mask = true;
+                    }
+                }
+            }
             scissor_stack.push_back(clipped);
             backend.set_scissor_rect(&clipped);
         }
@@ -3147,12 +3541,16 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                         draw_col.r, draw_col.g, draw_col.b,
                                         eff_alpha * draw_col.a, cr_alpha, cr_color.a);
                         }
-                        const bool unmasked_graphic =
-                            !scissor_stack.empty() && !is_graphic_maskable(*comp);
+                        const bool graphic_maskable = is_graphic_maskable(*comp);
+                        const bool unmasked_graphic = !scissor_stack.empty() && !graphic_maskable;
+                        const TextureHandle active_mask_tex =
+                            (graphic_maskable && !ui_mask_stack.empty()) ? ui_mask_stack.back()
+                                                                         : kNullTextureHandle;
                         if (unmasked_graphic) {
                             flush_ui_quads();
                             backend.set_scissor_rect(nullptr);
                         }
+                        const size_t q_start = ui_quads.size();
                         if (th != kNullTextureHandle && !comp->ui_is_raw_image &&
                             comp->ui_image_type == 1 && sp) {
                             const size_t before = ui_quads.size();
@@ -3232,6 +3630,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                 uv = apply_ui_uv_flip(uv, eff_flip_x, eff_flip_y);
                                 ui_quads.push_back(
                                     UiQuadItem{th, draw_rect, uv, draw_col, eff_alpha, eff_rot});
+                            }
+                        }
+                        if (active_mask_tex != kNullTextureHandle) {
+                            for (size_t qi = q_start; qi < ui_quads.size(); ++qi) {
+                                ui_quads[qi].mask_texture = active_mask_tex;
                             }
                         }
                         if (unmasked_graphic) {
@@ -3477,17 +3880,32 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                     }
                                     if (mat_nat && !mat_nat->name_utf8.empty()) {
                                         const std::string mlow = to_lower_ascii(mat_nat->name_utf8);
+                                        const float mat_ow =
+                                            bridge_.get_material_float(mat_nat, "_OutlineWidth")
+                                                .value_or(0.0f);
                                         const bool has_outline =
-                                            mlow.find("outline") != std::string::npos;
+                                            (mat_ow > 0.01f) ||
+                                            (mlow.find("outline") != std::string::npos);
                                         const bool has_shadow =
                                             mlow.find("shadow") != std::string::npos;
                                         if (has_outline) {
-                                            const float d = std::max(1.0f, 1.25f * ui_scale);
-                                            const Color ocol{0.0f, 0.0f, 0.0f,
-                                                             0.55f * draw_txt_col.a};
-                                            const float ox[4]{d, d, -d, -d};
-                                            const float oy[4]{d, -d, d, -d};
-                                            for (int oi = 0; oi < 4; ++oi) {
+                                            const float eff_ow =
+                                                (mat_ow > 0.01f) ? mat_ow : 0.22f;
+                                            const float d = std::clamp(
+                                                px * eff_ow * 0.16f, 1.5f * ui_scale,
+                                                6.5f * ui_scale);
+                                            const Color raw_oc =
+                                                bridge_.get_material_color(mat_nat, "_OutlineColor")
+                                                    .value_or(Color{0.0f, 0.0f, 0.0f, 0.90f});
+                                            const Color ocol{
+                                                raw_oc.r, raw_oc.g, raw_oc.b,
+                                                std::max(0.75f, raw_oc.a) * draw_txt_col.a};
+                                            const float diag = d * 0.7071f;
+                                            const float ox[8]{d, -d, 0.0f, 0.0f, diag, diag, -diag,
+                                                              -diag};
+                                            const float oy[8]{0.0f, 0.0f, d, -d, diag, -diag, diag,
+                                                              -diag};
+                                            for (int oi = 0; oi < 8; ++oi) {
                                                 ui_quads.push_back(UiQuadItem{
                                                     te->handle,
                                                     Rect{tx + ox[oi], ty + oy[oi], tw, th},
@@ -3495,10 +3913,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                             }
                                         }
                                         if (has_shadow) {
-                                            const float sdx = std::max(1.5f, 2.0f * ui_scale);
-                                            const float sdy = std::max(2.0f, 2.5f * ui_scale);
+                                            const float sdx =
+                                                std::clamp(px * 0.05f, 1.5f * ui_scale,
+                                                           5.0f * ui_scale);
+                                            const float sdy =
+                                                std::clamp(px * 0.06f, 2.0f * ui_scale,
+                                                           6.0f * ui_scale);
                                             const Color scol{0.0f, 0.0f, 0.0f,
-                                                             0.60f * draw_txt_col.a};
+                                                             0.65f * draw_txt_col.a};
                                             ui_quads.push_back(UiQuadItem{
                                                 te->handle, Rect{tx + sdx, ty + sdy, tw, th},
                                                 text_uv, scol, eff_alpha, eff_rot});
@@ -3582,6 +4004,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
 
         if (push_scissor) {
             flush_ui_quads();
+            if (push_poly_mask && !ui_mask_stack.empty()) {
+                ui_mask_stack.pop_back();
+            }
             scissor_stack.pop_back();
             backend.set_scissor_rect(scissor_stack.empty() ? nullptr : &scissor_stack.back());
         }
@@ -3635,7 +4060,23 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                     world_meshes[next_world_mesh]))) {
                 draw_world_sprite(world_sprites[next_world_sprite++]);
             } else {
-                draw_world_mesh_to(world_meshes[next_world_mesh++], vw, vh);
+                const auto& first_wm = world_meshes[next_world_mesh];
+                if (!first_wm.cam.ortho && first_wm.mask_rt == kNullTextureHandle) {
+                    const NativeAssetObject* batch_cam = first_wm.cam.cam;
+                    const int32_t batch_layer = first_wm.sorting_layer_id;
+                    std::vector<const WorldMeshItem*> batch_items;
+                    while (next_world_mesh < world_meshes.size() &&
+                           mesh_before(world_meshes[next_world_mesh]) &&
+                           !world_meshes[next_world_mesh].cam.ortho &&
+                           world_meshes[next_world_mesh].cam.cam == batch_cam &&
+                           world_meshes[next_world_mesh].sorting_layer_id == batch_layer &&
+                           world_meshes[next_world_mesh].mask_rt == kNullTextureHandle) {
+                        batch_items.push_back(&world_meshes[next_world_mesh++]);
+                    }
+                    draw_perspective_mesh_list(batch_items, vw, vh);
+                } else {
+                    draw_world_mesh_to(world_meshes[next_world_mesh++], vw, vh);
+                }
             }
         }
     };
@@ -3804,11 +4245,60 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         false, false);
             }
         } else if (const auto* target = bridge_.find_go_by_name(std::string(diag.diag_go_name))) {
-            ui_scale = compute_canvas_scale_factor(target, vw, vh);
-            canvas_ref_ppu = compute_canvas_ref_ppu(target);
-            pref_memo.clear();
-            walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f, 0,
-                    /*dump_tree=*/true, false, true, ui_scale, ui_scale, false, false);
+            if (target->transform && target->transform->class_id == 4) {
+                auto dump_3d = [&](auto&& self, const NativeAssetObject* g, int d) -> void {
+                    if (!g || d > 16) return;
+                    const Mat4d wm = compute_world_mat4d(g);
+                    std::printf("[GO3D]%*s \"%s\" act=%d layer=%d pos=(%.2f,%.2f,%.2f) "
+                                "lpos=(%.2f,%.2f,%.2f) lsc=(%.2f,%.2f,%.2f) comps=[",
+                                d * 2, "", g->name_utf8.c_str(), g->active_self ? 1 : 0, g->layer,
+                                wm.m[12], wm.m[13], wm.m[14],
+                                g->transform ? g->transform->local_position.x : 0.0f,
+                                g->transform ? g->transform->local_position.y : 0.0f,
+                                g->transform ? g->transform->local_position.z : 0.0f,
+                                g->transform ? g->transform->local_scale.x : 1.0f,
+                                g->transform ? g->transform->local_scale.y : 1.0f,
+                                g->transform ? g->transform->local_scale.z : 1.0f);
+                    for (const auto* c : g->components) {
+                        if (!c) continue;
+                        std::printf("cid=%d(en=%d", c->class_id, c->enabled ? 1 : 0);
+                        if (!c->script_full_name.empty()) {
+                            std::printf(",scr=\"%s\"", c->script_full_name.c_str());
+                        }
+                        if (c->class_id == 33) {
+                            const auto* mn = bridge_.find_mesh_filter_mesh(g);
+                            const auto* md = mn ? bridge_.get_mesh_data(mn) : nullptr;
+                            std::printf(",mesh=\"%s\"(v=%zu,i=%zu,sub=%zu)",
+                                        mn ? mn->name_utf8.c_str() : "",
+                                        md ? md->positions.size() : 0u,
+                                        md ? md->indices.size() : 0u,
+                                        md ? md->sub_meshes.size() : 0u);
+                        } else if (c->class_id == 23) {
+                            std::printf(",ren=%d,mats=%zu", c->renderer_enabled ? 1 : 0,
+                                        c->renderer_materials.size());
+                            for (const auto* m : c->renderer_materials) {
+                                if (m) std::printf("[\"%s\"]", m->name_utf8.c_str());
+                            }
+                        } else if (c->class_id == 137) {
+                            std::printf(",skinned,mats=%zu", c->renderer_materials.size());
+                        }
+                        std::printf(") ");
+                    }
+                    std::printf("]\n");
+                    if (g->transform) {
+                        for (const auto* ch : g->transform->children) {
+                            if (ch && ch->owner_go) self(self, ch->owner_go, d + 1);
+                        }
+                    }
+                };
+                dump_3d(dump_3d, target, 0);
+            } else {
+                ui_scale = compute_canvas_scale_factor(target, vw, vh);
+                canvas_ref_ppu = compute_canvas_ref_ppu(target);
+                pref_memo.clear();
+                walk_ui(walk_ui, target, root_rect, 1.0f, true, true, &root_rect, 0.0f, 0,
+                        /*dump_tree=*/true, false, true, ui_scale, ui_scale, false, false);
+            }
         }
     }
 

@@ -1329,7 +1329,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     comp_nat->ui_has_text = true;
                     comp_nat->ui_is_tmp = has_m("get_fontSizeMax", 0u);
                 } else if (has_m("get_raycastTarget", 0u) && has_m("get_canvasRenderer", 0u) &&
-                           has_m("get_mainTexture", 0u)) {
+                           has_m("get_mainTexture", 0u) && !has_m("get_textComponent", 0u) &&
+                           comp_nat->script_full_name.find("ShadowRenderer") == std::string::npos &&
+                           comp_nat->script_full_name.find("TMP_SubMeshUI") == std::string::npos) {
                     comp_nat->ui_has_graphic = true;
                     comp_nat->ui_is_raw_image = false;
                 }

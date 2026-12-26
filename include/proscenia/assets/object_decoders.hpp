@@ -302,10 +302,11 @@ struct TagManagerAsset {
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<MeshAsset> decode_mesh(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
-void unpack_mesh_asset_geometry(const MeshAsset& mesh, std::span<const uint8_t> vertex_bytes,
-                                const UnityVersion& version, std::vector<Vec3>& out_positions,
-                                std::vector<Vec2>& out_uvs, std::vector<Color>& out_colors,
-                                std::vector<uint32_t>& out_indices);
+void unpack_mesh_asset_geometry(
+    const MeshAsset& mesh, std::span<const uint8_t> vertex_bytes, const UnityVersion& version,
+    std::vector<Vec3>& out_positions, std::vector<Vec2>& out_uvs, std::vector<Color>& out_colors,
+    std::vector<uint32_t>& out_indices,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_submesh_ranges = nullptr);
 [[nodiscard]] Result<SpriteMaskAsset> decode_sprite_mask(
     std::span<const uint8_t> payload, const UnityVersion& version, bool big_endian = false);
 [[nodiscard]] Result<MaterialAsset> decode_material(std::span<const uint8_t> payload,

@@ -946,11 +946,13 @@ Result<MeshAsset> decode_mesh(std::span<const uint8_t> payload, const UnityVersi
 void unpack_mesh_asset_geometry(const MeshAsset& mesh, std::span<const uint8_t> vertex_bytes,
                                 const UnityVersion& version, std::vector<Vec3>& out_positions,
                                 std::vector<Vec2>& out_uvs, std::vector<Color>& out_colors,
-                                std::vector<uint32_t>& out_indices) {
+                                std::vector<uint32_t>& out_indices,
+                                std::vector<std::pair<uint32_t, uint32_t>>* out_submesh_ranges) {
     out_positions.clear();
     out_uvs.clear();
     out_colors.clear();
     out_indices.clear();
+    if (out_submesh_ranges) out_submesh_ranges->clear();
     if (mesh.vertex_count == 0u || vertex_bytes.empty() || mesh.channels.empty()) return;
 
     const bool v2019_plus = version_at_least(version, 2019u, 1u);
@@ -1055,12 +1057,22 @@ void unpack_mesh_asset_geometry(const MeshAsset& mesh, std::span<const uint8_t> 
     };
     if (!mesh.sub_meshes.empty()) {
         for (const auto& sm : mesh.sub_meshes) {
+            const uint32_t start = static_cast<uint32_t>(out_indices.size());
             if (sm.topology == 0 && sm.index_count >= 3u) {
                 push_indices_range(sm.first_byte, sm.index_count, sm.base_vertex);
             }
+            if (out_submesh_ranges) {
+                out_submesh_ranges->emplace_back(
+                    start, static_cast<uint32_t>(out_indices.size()) - start);
+            }
         }
     } else if (mesh.index_buffer.size() >= idx_elem * 3u) {
+        const uint32_t start = static_cast<uint32_t>(out_indices.size());
         push_indices_range(0u, static_cast<uint32_t>(mesh.index_buffer.size() / idx_elem), 0u);
+        if (out_submesh_ranges) {
+            out_submesh_ranges->emplace_back(start,
+                                             static_cast<uint32_t>(out_indices.size()) - start);
+        }
     }
 }
 

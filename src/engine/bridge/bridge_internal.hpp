@@ -324,12 +324,41 @@ struct UnityObjectBridge::RectTransformHelper {
         };
     }
 
-    // Effective localScale of a Transform/RectTransform: Unity's native Canvas driver overrides a
-    // root screen-space Canvas's serialized (0,0,0) localScale with (scaleFactor, scaleFactor, scaleFactor).
+    // Effective localScale of a Transform/RectTransform:
+    // - ScreenSpaceOverlay (renderMode == 0): root Canvas localScale = scaleFactor (canvas -> px).
+    // - ScreenSpaceCamera (renderMode == 1) with assigned worldCamera: root Canvas lives in camera
+    //   world units, so localScale = worldHeight / logicalHeight (matching Unity's Canvas driver,
+    //   e.g. 2 * orthoSize / 1440 = 0.01 for Naninovel DebatePrinter world-space positioning).
     static Vec3 effective_local_scale(const UnityObjectBridge* self,
                                       const NativeAssetObject* tr) noexcept {
         if (!tr) return Vec3::one();
         if (self && tr->class_id == 224 && is_root_screen_canvas(tr)) {
+            if (tr->owner_go) {
+                for (const auto* c : tr->owner_go->components) {
+                    if (c && c->class_id == 223 && c->enabled) {
+                        if (c->canvas_render_mode == 1 && c->canvas_world_camera) {
+                            const auto* cam = c->canvas_world_camera;
+                            const Vec2 lsz = calc_size(self, tr, 0);
+                            const float lh = std::max(1.0f, lsz.y);
+                            float world_h = 10.0f;
+                            if (cam->cam_ortho) {
+                                world_h =
+                                    2.0f * (cam->cam_ortho_size > 0.01f ? cam->cam_ortho_size : 5.0f);
+                            } else {
+                                const float fov =
+                                    std::clamp(cam->cam_fov > 1.0f ? cam->cam_fov : 60.0f, 1.0f,
+                                               175.0f);
+                                const float dist = std::max(0.01f, c->canvas_plane_distance);
+                                world_h = 2.0f * dist *
+                                          std::tan(fov * (3.14159265358979323846f / 360.0f));
+                            }
+                            const float wsc = world_h / lh;
+                            return Vec3{wsc, wsc, wsc};
+                        }
+                        break;
+                    }
+                }
+            }
             const float sc = compute_canvas_scale_factor(
                 tr->owner_go, static_cast<float>(self->screen_width_),
                 static_cast<float>(self->screen_height_));

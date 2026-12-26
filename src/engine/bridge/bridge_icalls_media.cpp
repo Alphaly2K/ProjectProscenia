@@ -2246,7 +2246,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
-                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2259,7 +2259,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
-                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2272,7 +2272,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
-                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2420,16 +2420,16 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
          [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
-             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = (n && n->pd_duration > 0.0) ? n->pd_duration : 0.25; }
+             auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? self->resolve_playable_director_duration(h, n) : 0.25; }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableDirector::get_duration_Injected",
          [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
-             const auto* n = (self && h && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = (n && n->pd_duration > 0.0) ? n->pd_duration : 0.25; }
+             auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) { out_res->kind = PROSCENIA_VAL_F64; out_res->as.f64 = n ? self->resolve_playable_director_duration(h, n) : 0.25; }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableDirector::GetWrapMode",

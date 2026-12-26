@@ -222,13 +222,16 @@ void UnityObjectBridge::awaken_hierarchy_immediate(proscenia_script_host_t* host
     NativeAssetObject* root_go = (root->class_id == 1) ? root : root->owner_go;
     if (!root_go) return;
     std::vector<NativeAssetObject*> behaviours;
+    std::vector<NativeAssetObject*> directors;
     std::unordered_set<NativeAssetObject*> visited;
     auto collect = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
         if (!go || depth > 32 || !visited.insert(go).second) return;
         for (auto* c : go->components) {
-            if (c && c->class_id == 114 && !c->is_prefab_template &&
-                c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            if (!c || c->is_prefab_template) continue;
+            if (c->class_id == 114 && c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
                 behaviours.push_back(c);
+            } else if (c->class_id == 320) {
+                directors.push_back(c);
             }
         }
         if (go->transform) {
@@ -238,6 +241,17 @@ void UnityObjectBridge::awaken_hierarchy_immediate(proscenia_script_host_t* host
         }
     };
     collect(collect, root_go, 0);
+    for (auto* pd : directors) {
+        if (!pd->owner_go || !is_go_hierarchy_active(pd->owner_go)) continue;
+        if (pd->enabled && pd->pd_play_on_awake && pd->pd_state == 0 && !pd->pd_done) {
+            pd->pd_state = 1;
+            pd->pd_time = pd->pd_initial_time;
+            pd->pd_prev_time = pd->pd_initial_time;
+            if (pd->pd_duration <= 0.0) {
+                pd->pd_duration = resolve_playable_director_duration(host, pd);
+            }
+        }
+    }
 
     auto invoke_phase = [&](const char* method_name, int phase) {
         for (auto* nat : behaviours) {
@@ -2061,7 +2075,9 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
         if (pd->owner_go && !is_go_hierarchy_active(pd->owner_go)) continue;
         pd->pd_prev_time = pd->pd_time;
         pd->pd_time += static_cast<double>(dt) * pd->pd_speed;
-        const double dur = (pd->pd_duration > 0.0) ? pd->pd_duration : 0.25;
+        const double dur = (pd->pd_duration > 0.0) ? pd->pd_duration
+                                                   : resolve_playable_director_duration(host, pd);
+        if (pd->pd_duration <= 0.0 && dur > 0.0) pd->pd_duration = dur;
         if (pd->pd_time >= dur) {
             if (pd->pd_wrap_mode == 1) { // DirectorWrapMode.Loop
                 pd->pd_time = std::fmod(pd->pd_time, dur);
@@ -2069,6 +2085,8 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
                 pd->pd_time = (pd->pd_wrap_mode == 0) ? dur : 0.0;
                 pd->pd_state = 0;
                 pd->pd_done = true;
+                log_message(LogLevel::Info, "[PD] stopped " +
+                                                (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8));
                 if (host && host->vtable && host->vtable->resolve_handle &&
                     host->vtable->get_object_class && host->vtable->find_method &&
                     host->vtable->invoke_method && pd->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
@@ -2932,6 +2950,72 @@ std::optional<int32_t> UnityObjectBridge::get_material_int(const NativeAssetObje
         }
     }
     return std::nullopt;
+}
+
+bool UnityObjectBridge::get_material_tex_st(const NativeAssetObject* mat, std::string_view name,
+                                            Vec2& out_scale, Vec2& out_offset) const noexcept {
+    out_scale = Vec2{1.0f, 1.0f};
+    out_offset = Vec2{0.0f, 0.0f};
+    if (!mat) return false;
+    const auto pit = shader_prop_ids_.find(std::string(name));
+    if (pit == shader_prop_ids_.end()) return false;
+    bool found = false;
+    if (auto sit = material_tex_scales_.find(mat); sit != material_tex_scales_.end()) {
+        for (const auto& kv : sit->second) {
+            if (kv.first == pit->second) {
+                out_scale = kv.second;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (auto oit = material_tex_offsets_.find(mat); oit != material_tex_offsets_.end()) {
+        for (const auto& kv : oit->second) {
+            if (kv.first == pit->second) {
+                out_offset = kv.second;
+                found = true;
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+double UnityObjectBridge::resolve_playable_director_duration(
+    proscenia_script_host_t* host, NativeAssetObject* pd) const noexcept {
+    if (!pd) return 0.25;
+    if (pd->pd_duration > 0.0) return pd->pd_duration;
+    if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method && pd->pd_playable_asset &&
+        pd->pd_playable_asset->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t pa_obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t pa_cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_dur = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, pd->pd_playable_asset->gc_handle, &pa_obj) ==
+                PROSCENIA_SCRIPT_OK &&
+            pa_obj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_object_class(host, pa_obj, &pa_cls) == PROSCENIA_SCRIPT_OK &&
+            pa_cls != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->find_method(host, pa_cls, "get_duration", 0u, &m_dur) ==
+                PROSCENIA_SCRIPT_OK &&
+            m_dur != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_value_t rv{};
+            char ebuf[128] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            if (host->vtable->invoke_method(host, m_dur, pa_obj, 0u, nullptr, &rv, &eb) ==
+                PROSCENIA_SCRIPT_OK) {
+                const double d = (rv.kind == PROSCENIA_VAL_F64)
+                                     ? rv.as.f64
+                                     : (rv.kind == PROSCENIA_VAL_F32 ? static_cast<double>(rv.as.f32)
+                                                                     : 0.0);
+                if (std::isfinite(d) && d > 0.01 && d < 3600.0) {
+                    pd->pd_duration = d;
+                    return d;
+                }
+            }
+        }
+    }
+    return 0.25;
 }
 
 std::optional<Color> UnityObjectBridge::get_material_color(const NativeAssetObject* mat,

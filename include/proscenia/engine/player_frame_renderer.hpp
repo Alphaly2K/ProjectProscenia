@@ -261,6 +261,9 @@ private:
     TextureHandle sprite_mask_rt_ = kNullTextureHandle;
     uint32_t sprite_mask_rt_w_ = 0u;
     uint32_t sprite_mask_rt_h_ = 0u;
+    TextureHandle ui_mask_rt_ = kNullTextureHandle;
+    uint32_t ui_mask_rt_w_ = 0u;
+    uint32_t ui_mask_rt_h_ = 0u;
     std::unordered_map<std::string, std::unique_ptr<TmpSdfFont>> sdf_fonts_;
     std::unordered_map<std::string, TextTextureEntry> text_textures_;
     std::unordered_map<std::string, Vec2> text_size_cache_;

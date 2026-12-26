@@ -1042,6 +1042,39 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         return PROSCENIA_SCRIPT_OK;
     };
 
+    auto cr_set_mesh = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                          const proscenia_value_t* argv, proscenia_value_t*,
+                          proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 2) {
+            if (auto* n = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                // Unity UGUI Graphics reuse a single shared Graphic.workerMesh across every
+                // CanvasRenderer.SetMesh call, so snapshot vertex/index data by value here.
+                const auto* mesh_nat = CanvasIcallHelper::extract_nat(self, h, argv[1]);
+                const auto* md = mesh_nat ? self->get_mesh_data(mesh_nat) : nullptr;
+                if (md && !md->positions.empty() && md->indices.size() >= 3u) {
+                    n->cr_mesh_positions = md->positions;
+                    n->cr_mesh_indices = md->indices;
+                } else {
+                    n->cr_mesh_positions.clear();
+                    n->cr_mesh_indices.clear();
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_clear = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                       const proscenia_value_t* argv, proscenia_value_t*,
+                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (argc >= 1) {
+            if (auto* n = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                n->cr_mesh_positions.clear();
+                n->cr_mesh_indices.clear();
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.CanvasRenderer::set_hasPopInstruction", tr_noop},
         {"UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected", tr_noop},
@@ -1059,8 +1092,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::get_cullTransparentMesh", cr_get_cull_transparent_mesh},
         {"UnityEngine.CanvasRenderer::get_cullTransparentMesh_Injected",
          cr_get_cull_transparent_mesh},
-        {"UnityEngine.CanvasRenderer::Clear", tr_noop},
-        {"UnityEngine.CanvasRenderer::Clear_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::Clear", cr_clear},
+        {"UnityEngine.CanvasRenderer::Clear_Injected", cr_clear},
         {"UnityEngine.CanvasRenderer::SetAlpha", cr_set_alpha},
         {"UnityEngine.CanvasRenderer::SetAlpha_Injected", cr_set_alpha},
         {"UnityEngine.CanvasRenderer::GetAlpha", cr_get_alpha},
@@ -1072,7 +1105,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::SetMaterial_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::SetTexture_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::SetAlphaTexture_Injected", tr_noop},
-        {"UnityEngine.CanvasRenderer::SetMesh_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetMesh", cr_set_mesh},
+        {"UnityEngine.CanvasRenderer::SetMesh_Injected", cr_set_mesh},
         {"UnityEngine.CanvasRenderer::EnableRectClipping_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::DisableRectClipping_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::set_clippingSoftness_Injected", tr_noop},

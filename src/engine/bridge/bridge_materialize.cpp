@@ -323,7 +323,9 @@ void UnityObjectBridge::deserialize_managed_fields(
                 owner_nat->ui_has_graphic = true;
                 owner_nat->ui_is_raw_image = false;
             } else if (has_m("get_raycastTarget", 0u) && has_m("get_canvasRenderer", 0u) &&
-                       has_m("get_mainTexture", 0u)) {
+                       has_m("get_mainTexture", 0u) && !has_m("get_textComponent", 0u) &&
+                       type_label.find("ShadowRenderer") == std::string::npos &&
+                       type_label.find("TMP_SubMeshUI") == std::string::npos) {
                 track_ui = true;
                 owner_nat->ui_has_graphic = true;
                 owner_nat->ui_is_raw_image = false;
@@ -1503,13 +1505,22 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->name_utf8 = mat.name;
                     nat->name_utf16 = utf8_to_utf16_basic(mat.name);
                     auto& slots = material_textures_[nat];
+                    auto& sslots = material_tex_scales_[nat];
+                    auto& oslots = material_tex_offsets_[nat];
                     for (const auto& te : mat.tex_envs) {
+                        const int32_t pid = intern_shader_prop_id(te.name);
+                        if (std::fabs(te.scale.x - 1.0f) > 1e-4f ||
+                            std::fabs(te.scale.y - 1.0f) > 1e-4f) {
+                            sslots.emplace_back(pid, te.scale);
+                        }
+                        if (std::fabs(te.offset.x) > 1e-4f || std::fabs(te.offset.y) > 1e-4f) {
+                            oslots.emplace_back(pid, te.offset);
+                        }
                         if (te.texture.path_id == 0) continue;
                         if (auto tref = assets_->resolve_pptr(*ref.file, te.texture); tref) {
                             if (auto tnat = materialize_object(host, tref.value(), out_err,
                                                                depth + 1, clone_cache);
                                 tnat && tnat.value()) {
-                                const int32_t pid = intern_shader_prop_id(te.name);
                                 slots.emplace_back(pid, tnat.value());
                             }
                         }
@@ -1714,6 +1725,157 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             m_nat && m_nat.value()) {
                             nat->mesh_filter_mesh = m_nat.value();
                         }
+                    } else if (mesh_pptr.file_id > 0) {
+                        // Synthesize standard mathematical Unity built-in primitive meshes when
+                        // MeshFilter references unity default resources (clean-room geometry).
+                        const size_t ext_idx = static_cast<size_t>(mesh_pptr.file_id - 1);
+                        std::string ext_low;
+                        if (ext_idx < ref.file->file.externals.size()) {
+                            ext_low = ref.file->file.externals[ext_idx].path_name;
+                            std::transform(ext_low.begin(), ext_low.end(), ext_low.begin(),
+                                           [](unsigned char c) {
+                                               return static_cast<char>(std::tolower(c));
+                                           });
+                        }
+                        const bool is_builtin_res =
+                            ext_low.find("unity default resources") != std::string::npos ||
+                            ext_low.find("unity_builtin_extra") != std::string::npos;
+                        const int64_t bpid = mesh_pptr.path_id;
+                        if (is_builtin_res &&
+                            (bpid == 10210 || bpid == 10209 || bpid == 10202 || bpid == 10207)) {
+                            auto bit = builtin_meshes_.find(bpid);
+                            NativeAssetObject* bmesh = nullptr;
+                            if (bit != builtin_meshes_.end()) {
+                                bmesh = bit->second;
+                            } else {
+                                std::string bname = "BuiltinMesh";
+                                NativeMeshData bmd{};
+                                if (bpid == 10210) {
+                                    // Built-in Quad: 1x1 on XY facing -Z, UVs [0,1]^2.
+                                    bname = "Quad";
+                                    bmd.positions = {
+                                        Vec3{-0.5f, -0.5f, 0.0f}, Vec3{0.5f, -0.5f, 0.0f},
+                                        Vec3{-0.5f, 0.5f, 0.0f},  Vec3{0.5f, 0.5f, 0.0f},
+                                    };
+                                    bmd.uvs = {
+                                        Vec2{0.0f, 0.0f}, Vec2{1.0f, 0.0f},
+                                        Vec2{0.0f, 1.0f}, Vec2{1.0f, 1.0f},
+                                    };
+                                    bmd.indices = {0u, 2u, 3u, 0u, 3u, 1u};
+                                } else if (bpid == 10209) {
+                                    // Built-in Plane: 10x10 on XZ facing +Y (4x4 subdivided grid).
+                                    bname = "Plane";
+                                    constexpr int kDiv = 4;
+                                    for (int iz = 0; iz <= kDiv; ++iz) {
+                                        const float tz = static_cast<float>(iz) / kDiv;
+                                        const float z = -5.0f + 10.0f * tz;
+                                        for (int ix = 0; ix <= kDiv; ++ix) {
+                                            const float tx = static_cast<float>(ix) / kDiv;
+                                            const float x = -5.0f + 10.0f * tx;
+                                            bmd.positions.push_back(Vec3{x, 0.0f, z});
+                                            bmd.uvs.push_back(Vec2{1.0f - tx, 1.0f - tz});
+                                        }
+                                    }
+                                    const uint32_t stride = kDiv + 1;
+                                    for (uint32_t iz = 0; iz < kDiv; ++iz) {
+                                        for (uint32_t ix = 0; ix < kDiv; ++ix) {
+                                            const uint32_t a = iz * stride + ix;
+                                            const uint32_t b = a + 1u;
+                                            const uint32_t c = (iz + 1u) * stride + ix;
+                                            const uint32_t d = c + 1u;
+                                            bmd.indices.push_back(a);
+                                            bmd.indices.push_back(c);
+                                            bmd.indices.push_back(d);
+                                            bmd.indices.push_back(a);
+                                            bmd.indices.push_back(d);
+                                            bmd.indices.push_back(b);
+                                        }
+                                    }
+                                } else if (bpid == 10202) {
+                                    // Built-in Cube: 1x1x1 centered at origin.
+                                    bname = "Cube";
+                                    const auto add_face = [&](Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3) {
+                                        const uint32_t base =
+                                            static_cast<uint32_t>(bmd.positions.size());
+                                        bmd.positions.push_back(p0);
+                                        bmd.positions.push_back(p1);
+                                        bmd.positions.push_back(p2);
+                                        bmd.positions.push_back(p3);
+                                        bmd.uvs.push_back(Vec2{0.0f, 0.0f});
+                                        bmd.uvs.push_back(Vec2{1.0f, 0.0f});
+                                        bmd.uvs.push_back(Vec2{0.0f, 1.0f});
+                                        bmd.uvs.push_back(Vec2{1.0f, 1.0f});
+                                        bmd.indices.push_back(base + 0u);
+                                        bmd.indices.push_back(base + 2u);
+                                        bmd.indices.push_back(base + 3u);
+                                        bmd.indices.push_back(base + 0u);
+                                        bmd.indices.push_back(base + 3u);
+                                        bmd.indices.push_back(base + 1u);
+                                    };
+                                    add_face({-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f},
+                                             {-0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, -0.5f});
+                                    add_face({0.5f, -0.5f, 0.5f}, {-0.5f, -0.5f, 0.5f},
+                                             {0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f});
+                                    add_face({-0.5f, -0.5f, 0.5f}, {-0.5f, -0.5f, -0.5f},
+                                             {-0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, -0.5f});
+                                    add_face({0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, 0.5f},
+                                             {0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, 0.5f});
+                                    add_face({-0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, -0.5f},
+                                             {-0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f});
+                                    add_face({-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, 0.5f},
+                                             {-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f});
+                                } else if (bpid == 10207) {
+                                    // Built-in Sphere: radius 0.5 UV sphere.
+                                    bname = "Sphere";
+                                    constexpr int kRings = 12;
+                                    constexpr int kSegs = 20;
+                                    constexpr float kPi = 3.14159265358979323846f;
+                                    for (int r = 0; r <= kRings; ++r) {
+                                        const float v = static_cast<float>(r) / kRings;
+                                        const float phi = v * kPi;
+                                        const float y = 0.5f * std::cos(phi);
+                                        const float rad = 0.5f * std::sin(phi);
+                                        for (int s = 0; s <= kSegs; ++s) {
+                                            const float u = static_cast<float>(s) / kSegs;
+                                            const float theta = u * 2.0f * kPi;
+                                            bmd.positions.push_back(
+                                                Vec3{rad * std::cos(theta), y,
+                                                     rad * std::sin(theta)});
+                                            bmd.uvs.push_back(Vec2{u, 1.0f - v});
+                                        }
+                                    }
+                                    const uint32_t stride = kSegs + 1;
+                                    for (uint32_t r = 0; r < kRings; ++r) {
+                                        for (uint32_t s = 0; s < kSegs; ++s) {
+                                            const uint32_t a = r * stride + s;
+                                            const uint32_t b = a + 1u;
+                                            const uint32_t c = (r + 1u) * stride + s;
+                                            const uint32_t d = c + 1u;
+                                            bmd.indices.push_back(a);
+                                            bmd.indices.push_back(b);
+                                            bmd.indices.push_back(d);
+                                            bmd.indices.push_back(a);
+                                            bmd.indices.push_back(d);
+                                            bmd.indices.push_back(c);
+                                        }
+                                    }
+                                }
+                                if (!bmd.positions.empty() && bmd.indices.size() >= 3u) {
+                                    bmd.sub_meshes.emplace_back(
+                                        0u, static_cast<uint32_t>(bmd.indices.size()));
+                                    proscenia_vm_object_t m_vm = PROSCENIA_VM_HANDLE_NULL;
+                                    if (cls_mesh_ != PROSCENIA_VM_HANDLE_NULL && host &&
+                                        host->vtable->create_object) {
+                                        (void)host->vtable->create_object(host, cls_mesh_, &m_vm,
+                                                                          out_err);
+                                    }
+                                    bmesh = attach_native(host, m_vm, 43, bname);
+                                    meshes_[bmesh] = std::move(bmd);
+                                    builtin_meshes_[bpid] = bmesh;
+                                }
+                            }
+                            if (bmesh) nat->mesh_filter_mesh = bmesh;
+                        }
                     }
                 }
             } else if (cid == 43) {
@@ -1737,7 +1899,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     if (!vb.empty()) {
                         NativeMeshData md{};
                         unpack_mesh_asset_geometry(ma, vb, ref.file->file.unity_version,
-                                                   md.positions, md.uvs, md.colors, md.indices);
+                                                   md.positions, md.uvs, md.colors, md.indices,
+                                                   &md.sub_meshes);
                         if (!md.positions.empty() && md.indices.size() >= 3u) {
                             meshes_[nat] = std::move(md);
                         }
@@ -1847,6 +2010,55 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             // Built-in Unity white sprite PPtr (e.g. unity_builtin_extra Square)
                             // intentionally unbundled per clean-room policy; render solid tinted quad.
                             nat->sr_builtin_white_sprite = true;
+                        }
+                    }
+                }
+            } else if (cid == 320) {
+                // Public Unity PlayableDirector (class_id 320):
+                // m_GameObject(PPtr), m_Enabled(u8, align4), m_PlayableAsset(PPtr),
+                // m_InitialState(i32: 0=Paused, 1=Playing), m_WrapMode(i32),
+                // m_DirectorUpdateMode(i32), m_InitialTime(f64).
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                auto fid_r = r.read_i32();
+                auto pid_r = r.read_i64();
+                auto en_r = r.read_u8();
+                if (fid_r && pid_r && pid_r.value() != 0) {
+                    const PPtr go_pptr{fid_r.value(), pid_r.value()};
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pptr); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                               depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                        }
+                    }
+                }
+                if (en_r) nat->enabled = (en_r.value() != 0);
+                if (r.align(4u) && r.remaining() >= 24u) {
+                    auto pa_fid = r.read_i32();
+                    auto pa_pid = r.read_i64();
+                    auto init_st = r.read_i32();
+                    auto wrap_m = r.read_i32();
+                    auto upd_m = r.read_i32();
+                    if (pa_fid && pa_pid && pa_pid.value() != 0) {
+                        if (auto pa_ref = assets_->resolve_pptr(*ref.file,
+                                                                PPtr{pa_fid.value(), pa_pid.value()});
+                            pa_ref) {
+                            if (auto pa_nat = materialize_object(host, pa_ref.value(), out_err,
+                                                                   depth + 1);
+                                pa_nat && pa_nat.value()) {
+                                nat->pd_playable_asset = pa_nat.value();
+                            }
+                        }
+                    }
+                    if (init_st) nat->pd_play_on_awake = (init_st.value() != 0);
+                    if (wrap_m) nat->pd_wrap_mode = wrap_m.value();
+                    if (upd_m) nat->pd_time_update_mode = upd_m.value();
+                    if (r.remaining() >= 8u) {
+                        if (auto it_bits = r.read_u64()) {
+                            double itime = 0.0;
+                            const uint64_t b = it_bits.value();
+                            std::memcpy(&itime, &b, sizeof(double));
+                            if (std::isfinite(itime)) nat->pd_initial_time = itime;
                         }
                     }
                 }

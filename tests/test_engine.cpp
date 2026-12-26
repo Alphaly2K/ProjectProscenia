@@ -2392,4 +2392,64 @@ void register_engine_tests() {
             PROSCENIA_EXPECT(std::fabs(ns[2].screen_rect.width - 20.0f) < 1e-3f);
         }
     });
+
+    proscenia::test::register_test("engine.tmp_sprite_tag_rich_text_and_masked_ui_quads", [] {
+        // TMP <sprite name="X"> short printable glyph fallback (e.g. countdown timers).
+        const std::string raw =
+            "<sprite name=\"1\"><sprite name=\"1\"><sprite name=\":\">"
+            "<sprite=\"Numbers\" name=\"5\"><sprite name=\"9\"><sprite name=\"long_icon\">";
+        PROSCENIA_EXPECT(proscenia::strip_rich_text_tags(raw) == "11:59");
+        const auto rta = proscenia::parse_rich_text_alpha(raw);
+        PROSCENIA_EXPECT(rta.clean == "11:59");
+        PROSCENIA_EXPECT(rta.char_alpha.size() == 5u);
+        PROSCENIA_EXPECT(rta.char_color.size() == 5u);
+        PROSCENIA_EXPECT(rta.char_size.size() == 5u);
+
+        // Masked UiQuadItem routes through draw_indexed_triangles_ex preserving mask_texture.
+        class MaskCaptureBackend final : public proscenia::RenderBackend {
+        public:
+            int quad_calls = 0;
+            int ex_calls = 0;
+            proscenia::TextureHandle last_mask = proscenia::kNullTextureHandle;
+            proscenia::TextureHandle last_tex = proscenia::kNullTextureHandle;
+
+            std::string_view name() const noexcept override { return "MaskCapture"; }
+            proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(1u);
+            }
+            void destroy_texture(proscenia::TextureHandle) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd&) override { ++quad_calls; }
+            void draw_indexed_triangles_ex(proscenia::TextureHandle tex,
+                                           std::span<const proscenia::Vertex2D> verts,
+                                           std::span<const uint32_t> indices,
+                                           const proscenia::Draw2DOptions& opts) override {
+                if (verts.size() == 4u && indices.size() == 6u) {
+                    ++ex_calls;
+                    last_tex = tex;
+                    last_mask = opts.mask_texture;
+                }
+            }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+        MaskCaptureBackend mb;
+        std::vector<proscenia::UiQuadItem> items;
+        items.push_back(proscenia::UiQuadItem{10u, {0.0f, 0.0f, 100.0f, 50.0f},
+                                              {0.0f, 0.0f, 1.0f, 1.0f}, {1, 1, 1, 1}, 1.0f, 0.0f,
+                                              proscenia::kNullTextureHandle});
+        items.push_back(proscenia::UiQuadItem{20u, {0.0f, 0.0f, 200.0f, 100.0f},
+                                              {0.0f, 0.0f, 1.0f, 1.0f}, {1, 1, 1, 1}, 1.0f, 0.0f,
+                                              77u});
+        proscenia::submit_ui_quads(mb, items);
+        PROSCENIA_EXPECT(mb.quad_calls == 1);
+        PROSCENIA_EXPECT(mb.ex_calls == 1);
+        PROSCENIA_EXPECT(mb.last_tex == 20u);
+        PROSCENIA_EXPECT(mb.last_mask == 77u);
+    });
 }

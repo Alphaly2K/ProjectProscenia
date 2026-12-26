@@ -47,6 +47,7 @@ struct Draw2DOptions {
     bool premultiplied_texture = false;
     TextureHandle mask_texture = kNullTextureHandle;
     bool invert_mask = false;
+    bool repeat_texture = false; // Uses REPEAT sampler wrap mode for tiled 3D/UI textures
     float blur_radius_px = 0.0f; // > 0 enables GPU Gaussian blur (pixels in source texture space)
     uint8_t blur_axis = 0u;      // 0 = horizontal 1D, 1 = vertical 1D, 2 = isotropic 2D
 };

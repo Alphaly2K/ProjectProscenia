@@ -23,6 +23,7 @@ struct UiQuadItem {
     Color tint{1.0f, 1.0f, 1.0f, 1.0f};
     float group_alpha = 1.0f;
     float rotation_rad = 0.0f;
+    TextureHandle mask_texture = kNullTextureHandle;
 };
 
 enum class LayoutGroupKind : uint8_t {

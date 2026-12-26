@@ -136,6 +136,8 @@ struct NativeAssetObject {
     Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
     bool cr_cull = false;
     bool cr_cull_transparent_mesh = true;
+    std::vector<Vec3> cr_mesh_positions;
+    std::vector<uint32_t> cr_mesh_indices;
     bool canvas_interactable = true;
     bool canvas_blocks_raycasts = true;
     bool canvas_ignore_parent_groups = false;
@@ -428,6 +430,10 @@ public:
                                                           std::string_view name) const noexcept;
     [[nodiscard]] const NativeAssetObject* get_material_texture(
         const NativeAssetObject* mat, std::string_view name) const noexcept;
+    [[nodiscard]] bool get_material_tex_st(const NativeAssetObject* mat, std::string_view name,
+                                           Vec2& out_scale, Vec2& out_offset) const noexcept;
+    [[nodiscard]] double resolve_playable_director_duration(proscenia_script_host_t* host,
+                                                            NativeAssetObject* pd) const noexcept;
     [[nodiscard]] std::string format_material_props(const NativeAssetObject* mat) const;
 
     struct NativeMeshData {
@@ -435,6 +441,7 @@ public:
         std::vector<Vec2> uvs;
         std::vector<Color> colors;
         std::vector<uint32_t> indices;
+        std::vector<std::pair<uint32_t, uint32_t>> sub_meshes;
         int32_t submesh_count = 1;
     };
     struct NativePropBlock {
@@ -725,6 +732,7 @@ private:
         material_colors_;
     std::unordered_map<const NativeAssetObject*, std::vector<std::pair<int32_t, int32_t>>>
         material_ints_;
+    std::unordered_map<int64_t, NativeAssetObject*> builtin_meshes_;
     std::unordered_map<std::string, proscenia_vm_assembly_t> assemblies_;
     std::unordered_map<std::string, proscenia_vm_class_t> classes_;
     std::string app_company_utf8_;

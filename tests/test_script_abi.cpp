@@ -4089,6 +4089,65 @@ void register_script_abi_tests() {
                              &g_arg, &res, nullptr) == PROSCENIA_SCRIPT_OK);
         PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_BOOL && res.as.b == 1);
 
+        // 4. ScreenSpaceCamera Canvas world-unit scale (2 * ortho / logical_h) for Transform.position.
+        bridge.set_screen_size(1280, 720);
+        auto* cam_go = make_nat("MainCamera", 1);
+        auto* cam_nat = make_nat("MainCamera", 20);
+        cam_nat->owner_go = cam_go;
+        cam_nat->cam_ortho = true;
+        cam_nat->cam_ortho_size = 7.2f;
+        cam_go->components.push_back(cam_nat);
+
+        auto* cv_go = make_nat("DebatePrinter", 1);
+        auto* cv_rt = make_nat("DebatePrinter", 224);
+        auto* cv_nat = make_nat("DebatePrinter", 223);
+        auto* cv_sc = make_nat("DebatePrinterScaler", 114);
+        cv_rt->owner_go = cv_go;
+        cv_go->transform = cv_rt;
+        cv_nat->owner_go = cv_go;
+        cv_nat->canvas_render_mode = 1; // ScreenSpaceCamera
+        cv_nat->canvas_world_camera = cam_nat;
+        cv_sc->owner_go = cv_go;
+        cv_sc->canvas_scale_mode = 1;  // ScaleWithScreenSize
+        cv_sc->canvas_ref_resolution = proscenia::Vec2{2560.0f, 1440.0f};
+        cv_sc->canvas_match_wh = 0.5f;
+        cv_go->components.push_back(cv_rt);
+        cv_go->components.push_back(cv_nat);
+        cv_go->components.push_back(cv_sc);
+
+        auto* content_go = make_nat("Content", 1);
+        auto* content_rt = make_nat("Content", 224);
+        content_rt->owner_go = content_go;
+        content_rt->parent = cv_rt;
+        content_rt->anchor_min = proscenia::Vec2{0.5f, 0.5f};
+        content_rt->anchor_max = proscenia::Vec2{0.5f, 0.5f};
+        content_rt->pivot = proscenia::Vec2{0.5f, 0.5f};
+        content_go->transform = content_rt;
+        cv_rt->children.push_back(content_rt);
+
+        proscenia::Vec3 wpos{5.0f, 0.0f, 0.0f};
+        proscenia_value_t sp_args[2]{};
+        sp_args[0].kind = PROSCENIA_VAL_PTR; sp_args[0].as.ptr = content_rt;
+        sp_args[1].kind = PROSCENIA_VAL_PTR; sp_args[1].as.ptr = &wpos;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::set_position_Injected", 2, sp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(content_rt->anchored_position.x, 500.0f, 0.5f);
+        PROSCENIA_EXPECT_NEAR(content_rt->anchored_position.y, 0.0f, 0.5f);
+
+        // 5. CanvasRenderer::SetMesh_Injected + Clear_Injected round-trip.
+        auto* cr_nat = make_nat("MaskCR", 222);
+        auto* mesh_nat = make_nat("WorkerMesh", 43);
+        proscenia_value_t sm_args[2]{};
+        sm_args[0].kind = PROSCENIA_VAL_PTR; sm_args[0].as.ptr = cr_nat;
+        sm_args[1].kind = PROSCENIA_VAL_PTR; sm_args[1].as.ptr = mesh_nat;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.CanvasRenderer::SetMesh_Injected", 2, sm_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.CanvasRenderer::Clear_Injected", 1, &sm_args[0],
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
         bridge.release_all(host);
         runtime.shutdown();
         host->vtable = orig_vt;

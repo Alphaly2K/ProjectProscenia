@@ -264,6 +264,7 @@ struct SdlGpuRenderBackend::Impl {
         DrawUniformsCpu uniforms{};
         bool has_scissor = false;
         SDL_Rect scissor{};
+        bool repeat_texture = false;
     };
 
     struct RecordedPass {
@@ -293,6 +294,7 @@ struct SdlGpuRenderBackend::Impl {
     SDL_GPUGraphicsPipeline* pso_ex_bgra[4]{};
     SDL_GPUGraphicsPipeline* pso_mask_r8 = nullptr;
     SDL_GPUSampler* sampler = nullptr;
+    SDL_GPUSampler* sampler_repeat = nullptr;
     SDL_GPUTexture* white_fallback = nullptr;
     SDL_GPUTexture* color_target = nullptr;
     uint32_t color_target_w = 0;
@@ -698,6 +700,15 @@ Result<void> SdlGpuRenderBackend::initialize(uint32_t width, uint32_t height) {
     impl_->sampler = SDL_CreateGPUSampler(impl_->device, &sci);
     if (!impl_->sampler) {
         const std::string msg = std::string("SDL_CreateGPUSampler failed: ") + SDL_GetError();
+        shutdown();
+        return Result<void>::fail(ErrorCode::InternalError, msg);
+    }
+    sci.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sci.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sci.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    impl_->sampler_repeat = SDL_CreateGPUSampler(impl_->device, &sci);
+    if (!impl_->sampler_repeat) {
+        const std::string msg = std::string("SDL_CreateGPUSampler(repeat) failed: ") + SDL_GetError();
         shutdown();
         return Result<void>::fail(ErrorCode::InternalError, msg);
     }
@@ -1242,6 +1253,7 @@ void SdlGpuRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
     }
     d.has_scissor = impl_->cur_pass_has_scissor;
     d.scissor = impl_->cur_pass_scissor;
+    d.repeat_texture = opts.repeat_texture;
     impl_->frame_passes[impl_->active_pass_index].draws.push_back(d);
 }
 
@@ -1419,9 +1431,12 @@ void SdlGpuRenderBackend::end_frame() {
                     last_had_custom_scissor = false;
                 }
 
+                SDL_GPUSampler* main_samp =
+                    (d.repeat_texture && impl_->sampler_repeat) ? impl_->sampler_repeat
+                                                                : impl_->sampler;
                 if (d.kind == Impl::DrawKind::Ex || d.kind == Impl::DrawKind::MaskR8 || pass_is_r8) {
                     SDL_GPUTextureSamplerBinding bindings[2]{
-                        {d.tex ? d.tex : impl_->white_fallback, impl_->sampler},
+                        {d.tex ? d.tex : impl_->white_fallback, main_samp},
                         {d.mask_tex ? d.mask_tex : impl_->white_fallback, impl_->sampler},
                     };
                     SDL_BindGPUFragmentSamplers(rp, 0u, bindings, 2u);
@@ -1431,7 +1446,7 @@ void SdlGpuRenderBackend::end_frame() {
                     SDL_PushGPUFragmentUniformData(cmd, 0u, &u, sizeof(u));
                 } else {
                     SDL_GPUTextureSamplerBinding binding{
-                        d.tex ? d.tex : impl_->white_fallback, impl_->sampler};
+                        d.tex ? d.tex : impl_->white_fallback, main_samp};
                     SDL_BindGPUFragmentSamplers(rp, 0u, &binding, 1u);
                 }
                 SDL_DrawGPUIndexedPrimitives(rp, d.index_count, 1u, d.first_index, d.vertex_offset,
@@ -1598,6 +1613,10 @@ void SdlGpuRenderBackend::shutdown() {
         if (impl_->sampler) {
             SDL_ReleaseGPUSampler(impl_->device, impl_->sampler);
             impl_->sampler = nullptr;
+        }
+        if (impl_->sampler_repeat) {
+            SDL_ReleaseGPUSampler(impl_->device, impl_->sampler_repeat);
+            impl_->sampler_repeat = nullptr;
         }
         if (impl_->vtx_buf) {
             SDL_ReleaseGPUBuffer(impl_->device, impl_->vtx_buf);

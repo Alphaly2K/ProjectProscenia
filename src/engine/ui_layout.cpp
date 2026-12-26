@@ -53,17 +53,51 @@ float combine_canvas_group_alpha(float parent_alpha, float self_alpha,
 }
 
 void submit_ui_quads(RenderBackend& backend, const std::vector<UiQuadItem>& items) {
+    static constexpr std::array<uint32_t, 6> kQuadIndices{0u, 1u, 2u, 0u, 2u, 3u};
     for (const auto& item : items) {
         const float effective_alpha = std::clamp(item.tint.a * item.group_alpha, 0.0f, 1.0f);
         if (effective_alpha <= 0.0f || item.screen_rect.width <= 0.0f ||
             item.screen_rect.height <= 0.0f) {
             continue;
         }
+        const Color col{item.tint.r, item.tint.g, item.tint.b, effective_alpha};
+        if (item.mask_texture != kNullTextureHandle) {
+            const float x0 = item.screen_rect.x;
+            const float y0 = item.screen_rect.y;
+            const float x1 = x0 + item.screen_rect.width;
+            const float y1 = y0 + item.screen_rect.height;
+            const float u0 = item.uv.x;
+            const float v0 = item.uv.y;
+            const float u1 = u0 + item.uv.width;
+            const float v1 = v0 + item.uv.height;
+            std::array<Vertex2D, 4> qv{{
+                Vertex2D{x0, y0, u0, v0, col},
+                Vertex2D{x1, y0, u1, v0, col},
+                Vertex2D{x1, y1, u1, v1, col},
+                Vertex2D{x0, y1, u0, v1, col},
+            }};
+            if (std::fabs(item.rotation_rad) > 1e-4f) {
+                const float cx = (x0 + x1) * 0.5f;
+                const float cy = (y0 + y1) * 0.5f;
+                const float cs = std::cos(item.rotation_rad);
+                const float sn = std::sin(item.rotation_rad);
+                for (auto& v : qv) {
+                    const float dx = v.x - cx;
+                    const float dy = v.y - cy;
+                    v.x = cx + dx * cs - dy * sn;
+                    v.y = cy + dx * sn + dy * cs;
+                }
+            }
+            Draw2DOptions opts{};
+            opts.mask_texture = item.mask_texture;
+            backend.draw_indexed_triangles_ex(item.texture, qv, kQuadIndices, opts);
+            continue;
+        }
         backend.draw_quad(QuadDrawCmd{
             item.texture,
             item.screen_rect,
             item.uv,
-            Color{item.tint.r, item.tint.g, item.tint.b, effective_alpha},
+            col,
             item.rotation_rad,
         });
     }

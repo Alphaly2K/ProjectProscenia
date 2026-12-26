@@ -143,6 +143,7 @@ struct MetalRenderBackend::Impl {
     bool has_custom_scissor = false;
     Rect custom_scissor{};
     id<MTLSamplerState> sampler = nil;
+    id<MTLSamplerState> sampler_repeat = nil;
     id<MTLTexture> color_target = nil;
     CAMetalLayer* metal_layer = nil;
     id<CAMetalDrawable> active_drawable = nil;
@@ -402,6 +403,9 @@ Result<void> MetalRenderBackend::initialize(uint32_t width, uint32_t height) {
         sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
         sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         impl_->sampler = [impl_->device newSamplerStateWithDescriptor:sd];
+        sd.sAddressMode = MTLSamplerAddressModeRepeat;
+        sd.tAddressMode = MTLSamplerAddressModeRepeat;
+        impl_->sampler_repeat = [impl_->device newSamplerStateWithDescriptor:sd];
 
         // 1x1 white fallback texture.
         const uint8_t white[4]{255, 255, 255, 255};
@@ -812,6 +816,9 @@ void MetalRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
                                                         length:ibytes
                                                        options:MTLResourceStorageModeShared];
         if (!ibuf) return;
+        if (opts.repeat_texture && impl_->sampler_repeat) {
+            [impl_->active_enc setFragmentSamplerState:impl_->sampler_repeat atIndex:0];
+        }
         [impl_->active_enc setFragmentTexture:tex atIndex:0];
         DrawUniformsCpu u{};
         u.mc[0] = opts.multiply_color.r;
@@ -833,6 +840,9 @@ void MetalRenderBackend::draw_indexed_triangles_ex(TextureHandle texture,
                                        indexType:MTLIndexTypeUInt32
                                      indexBuffer:ibuf
                                indexBufferOffset:0];
+        if (opts.repeat_texture && impl_->sampler_repeat) {
+            [impl_->active_enc setFragmentSamplerState:impl_->sampler atIndex:0];
+        }
     }
 }
 
@@ -911,6 +921,7 @@ void MetalRenderBackend::shutdown() {
     impl_->white_fallback = nil;
     impl_->color_target = nil;
     impl_->sampler = nil;
+    impl_->sampler_repeat = nil;
     impl_->copy_bgra = nil;
     impl_->pipeline_mask_r8 = nil;
     for (int i = 0; i < 4; ++i) {
