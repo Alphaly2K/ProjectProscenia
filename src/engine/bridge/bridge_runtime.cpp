@@ -121,10 +121,15 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     anim_controllers_.clear();
     animators_.clear();
     pd_scene_bindings_.clear();
+    pd_exposed_references_.clear();
     timeline_assets_.clear();
     timeline_tracks_.clear();
     anim_playable_assets_.clear();
+    control_playable_assets_.clear();
+    audio_playable_assets_.clear();
     pd_runtime_.clear();
+    cls_property_name_ = PROSCENIA_VM_HANDLE_NULL;
+    property_name_lookup_attempted_ = false;
     anim_field_cache_.clear();
     clip_pcm_samples_.clear();
     coroutines_.clear();
@@ -1282,9 +1287,12 @@ void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
         anim_controllers_.erase(target);
         animators_.erase(target);
         pd_scene_bindings_.erase(target);
+        pd_exposed_references_.erase(target);
         timeline_assets_.erase(target);
         timeline_tracks_.erase(target);
         anim_playable_assets_.erase(target);
+        control_playable_assets_.erase(target);
+        audio_playable_assets_.erase(target);
         pd_runtime_.erase(target);
         clip_pcm_samples_.erase(target);
         asset_bundle_manifests_.erase(target);
@@ -1610,12 +1618,72 @@ void build_anim_path_cache(NativeAssetObject* root_go,
     walk_paths(walk_paths, root_go, "", 0);
 }
 
+Quat euler_deg_to_quat_zxy(const Vec3& e) noexcept {
+    constexpr float kHalfDegToRad = 3.14159265358979323846f / 360.0f;
+    const float cx = std::cos(e.x * kHalfDegToRad);
+    const float sx = std::sin(e.x * kHalfDegToRad);
+    const float cy = std::cos(e.y * kHalfDegToRad);
+    const float sy = std::sin(e.y * kHalfDegToRad);
+    const float cz = std::cos(e.z * kHalfDegToRad);
+    const float sz = std::sin(e.z * kHalfDegToRad);
+    return Quat{
+        cy * sx * cz + sy * cx * sz,
+        sy * cx * cz - cy * sx * sz,
+        cy * cx * sz - sy * sx * cz,
+        cy * cx * cz + sy * sx * sz,
+    };
+}
+
+Quat quat_mul_local(const Quat& a, const Quat& b) noexcept {
+    Quat q{
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    };
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len > 1e-6f) {
+        q.x /= len;
+        q.y /= len;
+        q.z /= len;
+        q.w /= len;
+    } else {
+        q = Quat::identity();
+    }
+    return q;
+}
+
+Vec3 quat_rotate_vec3_local(const Quat& q, const Vec3& v) noexcept {
+    const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+    const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+    const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+    return Vec3{
+        v.x + q.w * tx + (q.y * tz - q.z * ty),
+        v.y + q.w * ty + (q.z * tx - q.x * tz),
+        v.z + q.w * tz + (q.x * ty - q.y * tx),
+    };
+}
+
+bool is_non_zero_vec3(const Vec3& v) noexcept {
+    return std::fabs(v.x) > 1e-6f || std::fabs(v.y) > 1e-6f || std::fabs(v.z) > 1e-6f;
+}
+
+bool is_non_identity_quat(const Quat& q) noexcept {
+    return std::fabs(q.x) > 1e-6f || std::fabs(q.y) > 1e-6f || std::fabs(q.z) > 1e-6f ||
+           std::fabs(q.w - 1.0f) > 1e-5f;
+}
+
 } // namespace
 
 void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
     proscenia_script_host_t* host, const NativeAnimClipData& clip_data, float sample_t,
-    NativeAssetObject* root_go, std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache) {
+    NativeAssetObject* root_go, std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache,
+    const Vec3* root_offset_pos, const Quat* root_offset_rot) {
     if (!root_go || clip_data.bindings.empty()) return;
+    const Vec3 off_pos = root_offset_pos ? *root_offset_pos : Vec3::zero();
+    const Quat off_rot = root_offset_rot ? *root_offset_rot : Quat::identity();
+    const bool has_root_pos_offset = is_non_zero_vec3(off_pos);
+    const bool has_root_rot_offset = is_non_identity_quat(off_rot);
     if (path_go_cache.empty()) {
         build_anim_path_cache(root_go, path_go_cache);
     }
@@ -1747,9 +1815,13 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
             return;
         }
         if (gb.type_id == 4 && target_go->transform) {
-            if (gb.attr_hash == kAttrPosX) target_go->transform->local_position.x = val;
-            else if (gb.attr_hash == kAttrPosY) target_go->transform->local_position.y = val;
-            else if (gb.attr_hash == kAttrPosZ) target_go->transform->local_position.z = val;
+            const bool apply_pos_off = (gb.path_hash == 0u && has_root_pos_offset);
+            if (gb.attr_hash == kAttrPosX)
+                target_go->transform->local_position.x = apply_pos_off ? (off_pos.x + val) : val;
+            else if (gb.attr_hash == kAttrPosY)
+                target_go->transform->local_position.y = apply_pos_off ? (off_pos.y + val) : val;
+            else if (gb.attr_hash == kAttrPosZ)
+                target_go->transform->local_position.z = apply_pos_off ? (off_pos.z + val) : val;
             else if (gb.attr_hash == kAttrScaleX) target_go->transform->local_scale.x = val;
             else if (gb.attr_hash == kAttrScaleY) target_go->transform->local_scale.y = val;
             else if (gb.attr_hash == kAttrScaleZ) target_go->transform->local_scale.z = val;
@@ -1791,6 +1863,74 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
                     comp->canvas_blocks_raycasts = (val != 0.0f);
                 }
                 return;
+            }
+            return;
+        }
+        if ((gb.type_id == 212 || gb.type_id == 23) && gb.is_pptr == 0 && gb.custom_type == 22u) {
+            // Unity MaterialProperty curve (customType == 22): low 28 bits match
+            // (unity_crc32(shaderPropName) & 0x0FFFFFFF); top 4 bits select float (8) or
+            // color/vector channel (0..3). Store per-renderer in renderer_mpbs_.
+            const uint32_t prop_kind = (gb.attr_hash >> 28u) & 0xFu;
+            const uint32_t prop_crc28 = gb.attr_hash & 0x0FFFFFFFu;
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != gb.type_id || comp->destroyed) continue;
+                const NativeAssetObject* mat = get_renderer_material(comp);
+                if (!mat) continue;
+                if (prop_kind == 8u) {
+                    if (auto mfit = material_floats_.find(mat); mfit != material_floats_.end()) {
+                        for (const auto& kv : mfit->second) {
+                            const int32_t pid = kv.first;
+                            if (pid <= 0 || static_cast<size_t>(pid) > shader_prop_names_.size()) {
+                                continue;
+                            }
+                            const auto& pname =
+                                shader_prop_names_[static_cast<size_t>(pid - 1)];
+                            if ((unity_crc32(pname) & 0x0FFFFFFFu) == prop_crc28) {
+                                auto& mpb = renderer_mpbs_[comp];
+                                bool updated = false;
+                                for (auto& mkv : mpb.floats) {
+                                    if (mkv.first == pid) {
+                                        mkv.second = val;
+                                        updated = true;
+                                        break;
+                                    }
+                                }
+                                if (!updated) mpb.floats.emplace_back(pid, val);
+                                return;
+                            }
+                        }
+                    }
+                } else if (prop_kind <= 3u) {
+                    if (auto mcit = material_colors_.find(mat); mcit != material_colors_.end()) {
+                        for (const auto& kv : mcit->second) {
+                            const int32_t pid = kv.first;
+                            if (pid <= 0 || static_cast<size_t>(pid) > shader_prop_names_.size()) {
+                                continue;
+                            }
+                            const auto& pname =
+                                shader_prop_names_[static_cast<size_t>(pid - 1)];
+                            if ((unity_crc32(pname) & 0x0FFFFFFFu) == prop_crc28) {
+                                auto& mpb = renderer_mpbs_[comp];
+                                Color* target_col = nullptr;
+                                for (auto& mkv : mpb.colors) {
+                                    if (mkv.first == pid) {
+                                        target_col = &mkv.second;
+                                        break;
+                                    }
+                                }
+                                if (!target_col) {
+                                    mpb.colors.emplace_back(pid, kv.second);
+                                    target_col = &mpb.colors.back().second;
+                                }
+                                if (prop_kind == 0u) target_col->r = val;
+                                else if (prop_kind == 1u) target_col->g = val;
+                                else if (prop_kind == 2u) target_col->b = val;
+                                else if (prop_kind == 3u) target_col->a = val;
+                                return;
+                            }
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1946,18 +2086,28 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
         if (gb.type_id == 4 && gb.is_pptr == 0 && gb.attr_hash >= 1u && gb.attr_hash <= 4u) {
             const uint32_t width = (gb.attr_hash == 2u) ? 4u : 3u;
             if (target_go && !target_go->destroyed && target_go->transform) {
+                const bool apply_root_off =
+                    (gb.path_hash == 0u && (has_root_pos_offset || has_root_rot_offset));
                 if (gb.attr_hash == 1u) {
+                    Vec3 p = apply_root_off ? Vec3::zero() : target_go->transform->local_position;
                     if (auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
                         vx && std::isfinite(vx.value())) {
-                        target_go->transform->local_position.x = vx.value();
+                        p.x = vx.value();
                     }
                     if (auto vy = eval_muscle_clip_curve(clip_data, curve_idx + 1u, sample_t);
                         vy && std::isfinite(vy.value())) {
-                        target_go->transform->local_position.y = vy.value();
+                        p.y = vy.value();
                     }
                     if (auto vz = eval_muscle_clip_curve(clip_data, curve_idx + 2u, sample_t);
                         vz && std::isfinite(vz.value())) {
-                        target_go->transform->local_position.z = vz.value();
+                        p.z = vz.value();
+                    }
+                    if (apply_root_off) {
+                        const Vec3 rp = has_root_rot_offset ? quat_rotate_vec3_local(off_rot, p) : p;
+                        target_go->transform->local_position =
+                            Vec3{off_pos.x + rp.x, off_pos.y + rp.y, off_pos.z + rp.z};
+                    } else {
+                        target_go->transform->local_position = p;
                     }
                 } else if (gb.attr_hash == 2u) {
                     Quat q = target_go->transform->local_rotation;
@@ -1981,7 +2131,9 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
                     if (len > 1e-6f) {
                         q.x /= len; q.y /= len; q.z /= len; q.w /= len;
                     }
-                    target_go->transform->local_rotation = q;
+                    target_go->transform->local_rotation =
+                        (gb.path_hash == 0u && has_root_rot_offset) ? quat_mul_local(off_rot, q)
+                                                                    : q;
                 } else if (gb.attr_hash == 3u) {
                     if (auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
                         vx && std::isfinite(vx.value())) {
@@ -2003,19 +2155,10 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
                     const float ex = (vx && std::isfinite(vx.value())) ? vx.value() : 0.0f;
                     const float ey = (vy && std::isfinite(vy.value())) ? vy.value() : 0.0f;
                     const float ez = (vz && std::isfinite(vz.value())) ? vz.value() : 0.0f;
-                    constexpr float kHalfDegToRad = 3.14159265358979323846f / 360.0f;
-                    const float cx = std::cos(ex * kHalfDegToRad);
-                    const float sx = std::sin(ex * kHalfDegToRad);
-                    const float cy = std::cos(ey * kHalfDegToRad);
-                    const float sy = std::sin(ey * kHalfDegToRad);
-                    const float cz = std::cos(ez * kHalfDegToRad);
-                    const float sz = std::sin(ez * kHalfDegToRad);
-                    target_go->transform->local_rotation = Quat{
-                        cy * sx * cz + sy * cx * sz,
-                        sy * cx * cz - cy * sx * sz,
-                        cy * cx * sz - sy * sx * cz,
-                        cy * cx * cz + sy * sx * sz,
-                    };
+                    Quat q = euler_deg_to_quat_zxy(Vec3{ex, ey, ez});
+                    target_go->transform->local_rotation =
+                        (gb.path_hash == 0u && has_root_rot_offset) ? quat_mul_local(off_rot, q)
+                                                                    : q;
                 }
             }
             curve_idx += width;
@@ -2410,26 +2553,76 @@ void UnityObjectBridge::tick_behaviour_update(proscenia_script_host_t* host,
     invoke_canvas_will_render(host);
 }
 
+bool UnityObjectBridge::is_timeline_track_muted(
+    proscenia_script_host_t* host, const NativeAssetObject* track_nat,
+    const NativeTimelineTrack& tr) const noexcept {
+    if (host && host->vtable && track_nat && track_nat->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+        host->vtable->resolve_handle && host->vtable->get_field_bytes) {
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, track_nat->gc_handle, &obj) ==
+                PROSCENIA_SCRIPT_OK &&
+            obj != PROSCENIA_VM_HANDLE_NULL) {
+            uint8_t muted_flag = 0u;
+            size_t got = 0u;
+            if (host->vtable->get_field_bytes(host, obj, "m_Muted", &muted_flag,
+                                              sizeof(muted_flag), &got) == PROSCENIA_SCRIPT_OK &&
+                got == sizeof(muted_flag)) {
+                return muted_flag != 0u;
+            }
+        }
+    }
+    return tr.muted;
+}
+
 void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host,
-                                                   NativeAssetObject* pd, double time_sec) {
-    if (!pd || pd->destroyed || !pd->pd_playable_asset) return;
+                                                   NativeAssetObject* pd, double time_sec,
+                                                   int depth) {
+    if (!pd || pd->destroyed || !pd->pd_playable_asset || depth > 8) return;
     auto tait = timeline_assets_.find(pd->pd_playable_asset);
     if (tait == timeline_assets_.end()) return;
     const auto& ta = tait->second;
     auto b_it = pd_scene_bindings_.find(pd);
     const std::vector<DirectorSceneBinding>* bindings =
         (b_it != pd_scene_bindings_.end()) ? &b_it->second : nullptr;
+    auto e_it = pd_exposed_references_.find(pd);
+    const std::vector<DirectorExposedReference>* exposed_refs =
+        (e_it != pd_exposed_references_.end()) ? &e_it->second : nullptr;
 
-    auto find_bound_go = [&](const NativeAssetObject* track_nat,
-                             NativeAssetObject* inherited_go) -> NativeAssetObject* {
+    auto find_bound_obj = [&](const NativeAssetObject* track_nat) -> NativeAssetObject* {
         if (bindings) {
             for (const auto& b : *bindings) {
                 if (b.key == track_nat && b.value && !b.value->destroyed) {
-                    return (b.value->class_id == 1) ? b.value : b.value->owner_go;
+                    return b.value;
                 }
             }
         }
+        return nullptr;
+    };
+    auto find_bound_go = [&](const NativeAssetObject* track_nat,
+                             NativeAssetObject* inherited_go) -> NativeAssetObject* {
+        if (auto* v = find_bound_obj(track_nat)) {
+            return (v->class_id == 1) ? v : v->owner_go;
+        }
         return inherited_go;
+    };
+    auto resolve_control_target_go =
+        [&](const NativeControlPlayableAsset& cpa) -> NativeAssetObject* {
+        NativeAssetObject* ref = nullptr;
+        if (cpa.source_go_exposed_id != 0 && exposed_refs) {
+            for (const auto& er : *exposed_refs) {
+                if (er.id == cpa.source_go_exposed_id && er.value && !er.value->destroyed) {
+                    ref = er.value;
+                    break;
+                }
+            }
+        }
+        if (!ref && cpa.source_go_default && !cpa.source_go_default->destroyed) {
+            ref = cpa.source_go_default;
+        }
+        if (!ref) return nullptr;
+        NativeAssetObject* go = (ref->class_id == 1) ? ref : ref->owner_go;
+        if (!go || go->destroyed || go->is_prefab_template) return nullptr;
+        return go;
     };
 
     auto& rt = pd_runtime_[pd];
@@ -2460,12 +2653,12 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
 
     std::unordered_set<const NativeAssetObject*> visited;
     auto eval_track = [&](auto&& fn, NativeAssetObject* track_nat, NativeAssetObject* inherited_go,
-                          int depth) -> void {
-        if (!track_nat || depth > 16 || !visited.insert(track_nat).second) return;
+                          int tdepth) -> void {
+        if (!track_nat || tdepth > 16 || !visited.insert(track_nat).second) return;
         auto trit = timeline_tracks_.find(track_nat);
         if (trit == timeline_tracks_.end()) return;
         const auto& tr = trit->second;
-        if (tr.muted) return;
+        if (is_timeline_track_muted(host, track_nat, tr)) return;
 
         NativeAssetObject* target_go = find_bound_go(track_nat, inherited_go);
         if (target_go && !target_go->destroyed) {
@@ -2473,6 +2666,22 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
         }
         if (tr.kind == TimelineTrackKind::Animation && target_go && !target_go->destroyed) {
             auto& path_cache = rt.path_cache_by_root[target_go];
+            // Compose AnimationTrack root offset (TrackOffset.ApplySceneOffsets / ApplyTransformOffsets).
+            Vec3 base_off_pos = tr.track_offset_pos;
+            Quat base_off_rot = is_non_zero_vec3(tr.track_offset_euler)
+                                    ? euler_deg_to_quat_zxy(tr.track_offset_euler)
+                                    : Quat::identity();
+            if (tr.track_offset_mode == 1 && target_go->transform) {
+                auto [sit, inserted] = rt.scene_offset_initial_trs.emplace(
+                    target_go,
+                    std::make_pair(target_go->transform->local_position,
+                                   target_go->transform->local_rotation));
+                (void)inserted;
+                const Vec3 rp = quat_rotate_vec3_local(sit->second.second, base_off_pos);
+                base_off_pos = Vec3{sit->second.first.x + rp.x, sit->second.first.y + rp.y,
+                                    sit->second.first.z + rp.z};
+                base_off_rot = quat_mul_local(sit->second.second, base_off_rot);
+            }
             if (!tr.clips.empty()) {
                 const NativeTimelineClip* chosen = nullptr;
                 for (const auto& c : tr.clips) {
@@ -2504,10 +2713,24 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
                 if (chosen && chosen->asset) {
                     NativeAssetObject* clip_nat = chosen->asset;
                     int32_t loop_mode = 0;
+                    Vec3 clip_off_pos = base_off_pos;
+                    Quat clip_off_rot = base_off_rot;
                     if (auto apit = anim_playable_assets_.find(chosen->asset);
                         apit != anim_playable_assets_.end()) {
                         clip_nat = apit->second.clip;
                         loop_mode = apit->second.loop_mode;
+                        if (is_non_zero_vec3(apit->second.offset_pos)) {
+                            const Vec3 rp = is_non_identity_quat(clip_off_rot)
+                                                ? quat_rotate_vec3_local(clip_off_rot,
+                                                                         apit->second.offset_pos)
+                                                : apit->second.offset_pos;
+                            clip_off_pos = Vec3{clip_off_pos.x + rp.x, clip_off_pos.y + rp.y,
+                                                clip_off_pos.z + rp.z};
+                        }
+                        if (is_non_zero_vec3(apit->second.offset_euler)) {
+                            clip_off_rot = quat_mul_local(
+                                clip_off_rot, euler_deg_to_quat_zxy(apit->second.offset_euler));
+                        }
                     }
                     if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
                         const auto& clip_data = clit->second;
@@ -2553,7 +2776,7 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
                         const float sample_t =
                             clip_data.start_time + static_cast<float>(local_t);
                         evaluate_anim_clip_on_hierarchy(host, clip_data, sample_t, target_go,
-                                                        path_cache);
+                                                        path_cache, &clip_off_pos, &clip_off_rot);
                     }
                 }
             } else if (tr.infinite_clip) {
@@ -2566,8 +2789,22 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
                     const double local_t =
                         std::clamp(time_sec - tr.infinite_clip_time_offset, 0.0, clip_len);
                     const float sample_t = clip_data.start_time + static_cast<float>(local_t);
+                    Vec3 inf_off_pos = base_off_pos;
+                    Quat inf_off_rot = base_off_rot;
+                    if (is_non_zero_vec3(tr.infinite_clip_offset_pos)) {
+                        const Vec3 rp = is_non_identity_quat(inf_off_rot)
+                                            ? quat_rotate_vec3_local(inf_off_rot,
+                                                                     tr.infinite_clip_offset_pos)
+                                            : tr.infinite_clip_offset_pos;
+                        inf_off_pos = Vec3{inf_off_pos.x + rp.x, inf_off_pos.y + rp.y,
+                                           inf_off_pos.z + rp.z};
+                    }
+                    if (is_non_zero_vec3(tr.infinite_clip_offset_euler)) {
+                        inf_off_rot = quat_mul_local(
+                            inf_off_rot, euler_deg_to_quat_zxy(tr.infinite_clip_offset_euler));
+                    }
                     evaluate_anim_clip_on_hierarchy(host, clip_data, sample_t, target_go,
-                                                    path_cache);
+                                                    path_cache, &inf_off_pos, &inf_off_rot);
                 }
             }
         } else if (tr.kind == TimelineTrackKind::Activation && target_go && !target_go->destroyed) {
@@ -2587,12 +2824,126 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
                     disable_go_subtree_on_deactivate(host, target_go, 0);
                 }
             }
+        } else if (tr.kind == TimelineTrackKind::Control) {
+            // Aggregate desired active state per controlled target GameObject across clips on this
+            // ControlTrack so overlapping/sequential clips targeting the same object compose cleanly.
+            std::unordered_map<NativeAssetObject*, bool> active_targets;
+            for (const auto& c : tr.clips) {
+                if (!c.asset) continue;
+                auto cpait = control_playable_assets_.find(c.asset);
+                if (cpait == control_playable_assets_.end()) continue;
+                const auto& cpa = cpait->second;
+                NativeAssetObject* ctrl_go = resolve_control_target_go(cpa);
+                if (!ctrl_go) continue;
+                const bool in_clip =
+                    (time_sec >= c.start - 1e-6 && time_sec < c.start + c.duration);
+                if (cpa.active) {
+                    rt.control_initial_active.emplace(ctrl_go, ctrl_go->active_self);
+                    auto [ait, ins] = active_targets.emplace(ctrl_go, false);
+                    if (in_clip) ait->second = true;
+                }
+            }
+            for (const auto& [ctrl_go, want_active] : active_targets) {
+                if (ctrl_go->active_self != want_active) {
+                    ctrl_go->active_self = want_active;
+                    if (want_active && is_go_hierarchy_active(ctrl_go)) {
+                        wake_go_subtree_on_activate(host, ctrl_go, 0);
+                    } else if (!want_active) {
+                        disable_go_subtree_on_deactivate(host, ctrl_go, 0);
+                    }
+                }
+            }
+            // Drive sub-PlayableDirectors controlled by active ControlPlayableAsset clips.
+            for (const auto& c : tr.clips) {
+                if (!c.asset) continue;
+                auto cpait = control_playable_assets_.find(c.asset);
+                if (cpait == control_playable_assets_.end()) continue;
+                const auto& cpa = cpait->second;
+                if (!cpa.update_director) continue;
+                NativeAssetObject* ctrl_go = resolve_control_target_go(cpa);
+                if (!ctrl_go) continue;
+                const bool in_clip =
+                    (time_sec >= c.start - 1e-6 && time_sec < c.start + c.duration);
+                std::vector<NativeAssetObject*> sub_pds;
+                std::unordered_set<const NativeAssetObject*> seen_sub;
+                auto collect_sub_pds = [&](auto&& sfn, NativeAssetObject* go, int sdepth) -> void {
+                    if (!go || go->destroyed || sdepth > 16 || !seen_sub.insert(go).second) return;
+                    for (auto* comp : go->components) {
+                        if (comp && comp->class_id == 320 && !comp->destroyed && comp != pd) {
+                            sub_pds.push_back(comp);
+                        }
+                    }
+                    if (cpa.search_hierarchy && go->transform) {
+                        for (auto* ch : go->transform->children) {
+                            if (ch && ch->owner_go) sfn(sfn, ch->owner_go, sdepth + 1);
+                        }
+                    }
+                };
+                collect_sub_pds(collect_sub_pds, ctrl_go, 0);
+                const double scale =
+                    (std::isfinite(c.time_scale) && c.time_scale > 1e-6) ? c.time_scale : 1.0;
+                for (auto* sub_pd : sub_pds) {
+                    if (in_clip) {
+                        if (sub_pd->pd_duration <= 0.0) {
+                            sub_pd->pd_duration = resolve_playable_director_duration(host, sub_pd);
+                        }
+                        const double sub_t =
+                            std::max(0.0, (time_sec - c.start) * scale + c.clip_in);
+                        sub_pd->pd_prev_time = sub_pd->pd_time;
+                        sub_pd->pd_time = sub_t;
+                        evaluate_playable_director(host, sub_pd, sub_t, depth + 1);
+                    } else if (time_sec >= c.start + c.duration && cpa.director_on_clip_end != 2) {
+                        sub_pd->pd_state = 0;
+                        if (cpa.director_on_clip_end == 1) {
+                            sub_pd->pd_time = 0.0;
+                            apply_playable_director_post_playback(host, sub_pd, depth + 1);
+                        }
+                    }
+                }
+            }
+        } else if (tr.kind == TimelineTrackKind::Audio) {
+            NativeAssetObject* bound_src = find_bound_obj(track_nat);
+            if (bound_src && bound_src->class_id != 82 && bound_src->class_id == 1) {
+                NativeAssetObject* found_as = nullptr;
+                for (auto* comp : bound_src->components) {
+                    if (comp && comp->class_id == 82 && !comp->destroyed) {
+                        found_as = comp;
+                        break;
+                    }
+                }
+                bound_src = found_as;
+            }
+            if (bound_src && bound_src->class_id == 82 && !bound_src->destroyed && audio_play_cb_) {
+                for (size_t ci = 0; ci < tr.clips.size(); ++ci) {
+                    const auto& c = tr.clips[ci];
+                    if (!c.asset) continue;
+                    if (time_sec >= c.start - 1e-6 && time_sec < c.start + c.duration) {
+                        const uint64_t clip_key =
+                            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(track_nat)) *
+                             1315423911ull) ^
+                            static_cast<uint64_t>(ci);
+                        if (rt.audio_clips_triggered.insert(clip_key).second) {
+                            if (auto apit = audio_playable_assets_.find(c.asset);
+                                apit != audio_playable_assets_.end() && apit->second.clip &&
+                                !apit->second.clip->destroyed) {
+                                const float vol =
+                                    bound_src->audio_mute
+                                        ? 0.0f
+                                        : (bound_src->audio_volume * tr.audio_volume *
+                                           apit->second.volume);
+                                audio_play_cb_(*bound_src, *apit->second.clip, apit->second.loop,
+                                               vol, true);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         NativeAssetObject* child_inherit =
             (tr.kind == TimelineTrackKind::Animation) ? target_go : nullptr;
         for (auto* child_tr : tr.children) {
-            fn(fn, child_tr, child_inherit, depth + 1);
+            fn(fn, child_tr, child_inherit, tdepth + 1);
         }
     };
 
@@ -2602,25 +2953,41 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
 }
 
 void UnityObjectBridge::apply_playable_director_post_playback(proscenia_script_host_t* host,
-                                                              NativeAssetObject* pd) {
-    if (!pd || pd->destroyed || !pd->pd_playable_asset) return;
+                                                              NativeAssetObject* pd, int depth) {
+    if (!pd || pd->destroyed || !pd->pd_playable_asset || depth > 8) return;
     auto tait = timeline_assets_.find(pd->pd_playable_asset);
     if (tait == timeline_assets_.end()) return;
     auto b_it = pd_scene_bindings_.find(pd);
-    if (b_it == pd_scene_bindings_.end()) return;
-    const auto& bindings = b_it->second;
+    const std::vector<DirectorSceneBinding>* bindings =
+        (b_it != pd_scene_bindings_.end()) ? &b_it->second : nullptr;
+    auto e_it = pd_exposed_references_.find(pd);
+    const std::vector<DirectorExposedReference>* exposed_refs =
+        (e_it != pd_exposed_references_.end()) ? &e_it->second : nullptr;
     auto rtit = pd_runtime_.find(pd);
 
+    auto apply_active_state = [&](NativeAssetObject* target_go, bool want_active) {
+        if (!target_go || target_go->destroyed || target_go->is_prefab_template) return;
+        if (target_go->active_self != want_active) {
+            target_go->active_self = want_active;
+            if (want_active && is_go_hierarchy_active(target_go)) {
+                wake_go_subtree_on_activate(host, target_go, 0);
+            } else if (!want_active) {
+                disable_go_subtree_on_deactivate(host, target_go, 0);
+            }
+        }
+    };
+
     std::unordered_set<const NativeAssetObject*> visited;
-    auto walk_post = [&](auto&& fn, NativeAssetObject* track_nat, int depth) -> void {
-        if (!track_nat || depth > 16 || !visited.insert(track_nat).second) return;
+    auto walk_post = [&](auto&& fn, NativeAssetObject* track_nat, int tdepth) -> void {
+        if (!track_nat || tdepth > 16 || !visited.insert(track_nat).second) return;
         auto trit = timeline_tracks_.find(track_nat);
         if (trit == timeline_tracks_.end()) return;
         const auto& tr = trit->second;
-        if (tr.muted) return;
-        if (tr.kind == TimelineTrackKind::Activation && tr.activation_post_playback != 3) {
+        if (is_timeline_track_muted(host, track_nat, tr)) return;
+        if (tr.kind == TimelineTrackKind::Activation && tr.activation_post_playback != 3 &&
+            bindings) {
             NativeAssetObject* target_go = nullptr;
-            for (const auto& b : bindings) {
+            for (const auto& b : *bindings) {
                 if (b.key == track_nat && b.value && !b.value->destroyed) {
                     target_go = (b.value->class_id == 1) ? b.value : b.value->owner_go;
                     break;
@@ -2636,18 +3003,44 @@ void UnityObjectBridge::apply_playable_director_post_playback(proscenia_script_h
                         want_active = init_it->second;
                     }
                 }
-                if (target_go->active_self != want_active) {
-                    target_go->active_self = want_active;
-                    if (want_active && is_go_hierarchy_active(target_go)) {
-                        wake_go_subtree_on_activate(host, target_go, 0);
-                    } else if (!want_active) {
-                        disable_go_subtree_on_deactivate(host, target_go, 0);
+                apply_active_state(target_go, want_active);
+            }
+        } else if (tr.kind == TimelineTrackKind::Control) {
+            for (const auto& c : tr.clips) {
+                if (!c.asset) continue;
+                auto cpait = control_playable_assets_.find(c.asset);
+                if (cpait == control_playable_assets_.end()) continue;
+                const auto& cpa = cpait->second;
+                if (!cpa.active || cpa.post_playback == 3) continue;
+                NativeAssetObject* ref = nullptr;
+                if (cpa.source_go_exposed_id != 0 && exposed_refs) {
+                    for (const auto& er : *exposed_refs) {
+                        if (er.id == cpa.source_go_exposed_id && er.value && !er.value->destroyed) {
+                            ref = er.value;
+                            break;
+                        }
                     }
                 }
+                if (!ref && cpa.source_go_default && !cpa.source_go_default->destroyed) {
+                    ref = cpa.source_go_default;
+                }
+                if (!ref) continue;
+                NativeAssetObject* target_go = (ref->class_id == 1) ? ref : ref->owner_go;
+                if (!target_go || target_go->destroyed || target_go->is_prefab_template) continue;
+                bool want_active = target_go->active_self;
+                if (cpa.post_playback == 0) want_active = true;
+                else if (cpa.post_playback == 1) want_active = false;
+                else if (cpa.post_playback == 2 && rtit != pd_runtime_.end()) {
+                    if (auto init_it = rtit->second.control_initial_active.find(target_go);
+                        init_it != rtit->second.control_initial_active.end()) {
+                        want_active = init_it->second;
+                    }
+                }
+                apply_active_state(target_go, want_active);
             }
         }
         for (auto* child_tr : tr.children) {
-            fn(fn, child_tr, depth + 1);
+            fn(fn, child_tr, tdepth + 1);
         }
     };
     for (auto* root_tr : tait->second.tracks) {
@@ -2661,6 +3054,7 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
     for (size_t i = 0; i < n; ++i) {
         auto* pd = objects_[i].get();
         if (!pd || pd->destroyed || pd->is_prefab_template || pd->pd_state != 1) continue;
+        if (pd->pd_time_update_mode == 3) continue; // DirectorUpdateMode.Manual
         if (pd->owner_go && !is_go_hierarchy_active(pd->owner_go)) continue;
         const double dur = (pd->pd_duration > 0.0) ? pd->pd_duration
                                                    : resolve_playable_director_duration(host, pd);
@@ -2675,16 +3069,25 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
         if (pd->pd_time >= dur) {
             if (pd->pd_wrap_mode == 1) { // DirectorWrapMode.Loop
                 pd->pd_time = (dur > 1e-6) ? std::fmod(pd->pd_time, dur) : 0.0;
+                if (auto rtit = pd_runtime_.find(pd); rtit != pd_runtime_.end()) {
+                    rtit->second.audio_clips_triggered.clear();
+                }
                 evaluate_playable_director(host, pd, pd->pd_time);
             } else {
                 evaluate_playable_director(host, pd, dur);
+                const double stopped_at = pd->pd_time;
                 pd->pd_time = (pd->pd_wrap_mode == 0) ? dur : 0.0;
                 pd->pd_state = 0;
                 pd->pd_done = true;
                 pd->pd_evaluated_initial = false;
+                if (auto rtit = pd_runtime_.find(pd); rtit != pd_runtime_.end()) {
+                    rtit->second.audio_clips_triggered.clear();
+                }
                 apply_playable_director_post_playback(host, pd);
-                log_message(LogLevel::Info, "[PD] stopped " +
-                                                (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8));
+                log_message(LogLevel::Info,
+                            "[PD] stopped " +
+                                (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8) +
+                                " t=" + std::to_string(stopped_at) + "/" + std::to_string(dur));
                 if (host && host->vtable && host->vtable->resolve_handle &&
                     host->vtable->get_object_class && host->vtable->find_method &&
                     host->vtable->invoke_method && pd->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
@@ -3900,7 +4303,7 @@ double UnityObjectBridge::resolve_playable_director_duration(
                 auto trit = timeline_tracks_.find(track_nat);
                 if (trit == timeline_tracks_.end()) return;
                 const auto& tr = trit->second;
-                if (tr.muted) return;
+                if (is_timeline_track_muted(host, track_nat, tr)) return;
                 for (const auto& c : tr.clips) {
                     const double e = c.start + c.duration;
                     if (std::isfinite(e) && e > max_end) max_end = e;

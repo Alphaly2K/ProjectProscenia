@@ -4814,6 +4814,708 @@ void register_script_abi_tests() {
             std::filesystem::remove_all(tmp_dir, ec);
         });
 
+    proscenia::test::register_test(
+        "script_abi.playable_director_control_track_exposed_refs_and_offsets", [] {
+            proscenia_script_host_t* host = nullptr;
+            PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            proscenia::Runtime runtime(host);
+            PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+            proscenia_vm_assembly_t asm_core = 0, asm_tl = 0;
+            PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule",
+                                                               nullptr, 0, &asm_core, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "Unity.Timeline", nullptr, 0,
+                                                               &asm_tl, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            runtime.register_loaded_assembly("UnityEngine.CoreModule", asm_core);
+            runtime.register_loaded_assembly("Unity.Timeline", asm_tl);
+
+            auto reg_cls = [&](proscenia_vm_assembly_t a, const char* ns, const char* name) {
+                proscenia_vm_class_t c = 0;
+                PROSCENIA_EXPECT(proscenia_mock_register_class(host, a, ns, name, &c) ==
+                                 PROSCENIA_SCRIPT_OK);
+                return c;
+            };
+            (void)reg_cls(asm_core, "UnityEngine", "GameObject");
+            (void)reg_cls(asm_core, "UnityEngine", "Transform");
+            (void)reg_cls(asm_core, "UnityEngine", "Component");
+            (void)reg_cls(asm_core, "UnityEngine", "Animator");
+            (void)reg_cls(asm_core, "UnityEngine", "AnimationClip");
+            (void)reg_cls(asm_core, "UnityEngine", "SpriteRenderer");
+            (void)reg_cls(asm_core, "UnityEngine", "Material");
+            (void)reg_cls(asm_core, "UnityEngine", "AudioSource");
+            (void)reg_cls(asm_core, "UnityEngine", "AudioClip");
+            (void)reg_cls(asm_core, "UnityEngine.Playables", "PlayableDirector");
+
+            const auto cls_vec3 = reg_cls(asm_core, "UnityEngine", "Vector3");
+            const auto cls_prop_name = reg_cls(asm_core, "UnityEngine", "PropertyName");
+            const auto cls_exp_ref = reg_cls(asm_core, "UnityEngine", "ExposedReference`1");
+            const auto cls_tl_asset = reg_cls(asm_tl, "UnityEngine.Timeline", "TimelineAsset");
+            const auto cls_anim_tr = reg_cls(asm_tl, "UnityEngine.Timeline", "AnimationTrack");
+            const auto cls_ctrl_tr = reg_cls(asm_tl, "UnityEngine.Timeline", "ControlTrack");
+            const auto cls_aud_tr = reg_cls(asm_tl, "UnityEngine.Timeline", "AudioTrack");
+            const auto cls_tl_clip = reg_cls(asm_tl, "UnityEngine.Timeline", "TimelineClip");
+            const auto cls_cpa = reg_cls(asm_tl, "UnityEngine.Timeline", "ControlPlayableAsset");
+            const auto cls_aud_pa = reg_cls(asm_tl, "UnityEngine.Timeline", "AudioPlayableAsset");
+
+            auto reg_fld = [&](proscenia_vm_class_t c, const char* nm, proscenia_field_kind_t k,
+                               proscenia_field_kind_t ek = PROSCENIA_FIELD_UNSUPPORTED,
+                               uint32_t sz = 4) {
+                uint32_t fid = 0;
+                PROSCENIA_EXPECT(proscenia_mock_register_field(host, c, nm, k, ek, sz, &fid) ==
+                                 PROSCENIA_SCRIPT_OK);
+                return fid;
+            };
+            reg_fld(cls_vec3, "x", PROSCENIA_FIELD_F32);
+            reg_fld(cls_vec3, "y", PROSCENIA_FIELD_F32);
+            reg_fld(cls_vec3, "z", PROSCENIA_FIELD_F32);
+
+            // UnityEngine.PropertyName has 0 [SerializeField] fields in real Unity (internal int id).
+            // ExposedReference<T> has exposedName (PropertyName) + defaultValue (UnityEngine.Object).
+            reg_fld(cls_exp_ref, "exposedName", PROSCENIA_FIELD_SERIALIZABLE_VALUE,
+                    PROSCENIA_FIELD_UNSUPPORTED, 4);
+            reg_fld(cls_exp_ref, "defaultValue", PROSCENIA_FIELD_UNITY_OBJECT);
+
+            reg_fld(cls_tl_asset, "m_Tracks", PROSCENIA_FIELD_LIST, PROSCENIA_FIELD_UNITY_OBJECT);
+            reg_fld(cls_tl_asset, "m_FixedDuration", PROSCENIA_FIELD_F64,
+                    PROSCENIA_FIELD_UNSUPPORTED, 8);
+            reg_fld(cls_tl_asset, "m_DurationMode", PROSCENIA_FIELD_I32);
+
+            reg_fld(cls_anim_tr, "m_Muted", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_anim_tr, "m_Clips", PROSCENIA_FIELD_LIST,
+                    PROSCENIA_FIELD_SERIALIZABLE_CLASS);
+            reg_fld(cls_anim_tr, "m_InfiniteClipOffsetPosition", PROSCENIA_FIELD_SERIALIZABLE_VALUE,
+                    PROSCENIA_FIELD_UNSUPPORTED, 12);
+            reg_fld(cls_anim_tr, "m_InfiniteClipOffsetEulerAngles",
+                    PROSCENIA_FIELD_SERIALIZABLE_VALUE, PROSCENIA_FIELD_UNSUPPORTED, 12);
+            reg_fld(cls_anim_tr, "m_InfiniteClip", PROSCENIA_FIELD_UNITY_OBJECT);
+
+            reg_fld(cls_ctrl_tr, "m_Muted", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_ctrl_tr, "m_Clips", PROSCENIA_FIELD_LIST,
+                    PROSCENIA_FIELD_SERIALIZABLE_CLASS);
+
+            reg_fld(cls_aud_tr, "m_Muted", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_aud_tr, "m_Clips", PROSCENIA_FIELD_LIST,
+                    PROSCENIA_FIELD_SERIALIZABLE_CLASS);
+
+            reg_fld(cls_tl_clip, "m_Start", PROSCENIA_FIELD_F64, PROSCENIA_FIELD_UNSUPPORTED, 8);
+            reg_fld(cls_tl_clip, "m_ClipIn", PROSCENIA_FIELD_F64, PROSCENIA_FIELD_UNSUPPORTED, 8);
+            reg_fld(cls_tl_clip, "m_Asset", PROSCENIA_FIELD_UNITY_OBJECT);
+            reg_fld(cls_tl_clip, "m_Duration", PROSCENIA_FIELD_F64, PROSCENIA_FIELD_UNSUPPORTED, 8);
+            reg_fld(cls_tl_clip, "m_TimeScale", PROSCENIA_FIELD_F64, PROSCENIA_FIELD_UNSUPPORTED,
+                    8);
+
+            reg_fld(cls_cpa, "sourceGameObject", PROSCENIA_FIELD_SERIALIZABLE_VALUE,
+                    PROSCENIA_FIELD_UNSUPPORTED, 16);
+            reg_fld(cls_cpa, "prefabGameObject", PROSCENIA_FIELD_UNITY_OBJECT);
+            reg_fld(cls_cpa, "updateParticle", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_cpa, "particleRandomSeed", PROSCENIA_FIELD_U32);
+            reg_fld(cls_cpa, "updateDirector", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_cpa, "updateITimeControl", PROSCENIA_FIELD_BOOL,
+                    PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_cpa, "searchHierarchy", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED,
+                    1);
+            reg_fld(cls_cpa, "active", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+            reg_fld(cls_cpa, "postPlayback", PROSCENIA_FIELD_I32);
+            reg_fld(cls_cpa, "directorOnClipEnd", PROSCENIA_FIELD_I32);
+
+            reg_fld(cls_aud_pa, "m_Clip", PROSCENIA_FIELD_UNITY_OBJECT);
+            reg_fld(cls_aud_pa, "m_Loop", PROSCENIA_FIELD_BOOL, PROSCENIA_FIELD_UNSUPPORTED, 1);
+
+            const auto* orig_vt = host->vtable;
+            static const proscenia_script_host_vtable_t* s_orig_vt2 = nullptr;
+            static proscenia_vm_class_t s_cls_vec3 = 0;
+            static proscenia_vm_class_t s_cls_pn = 0;
+            static proscenia_vm_class_t s_cls_exp = 0;
+            static proscenia_vm_class_t s_cls_clip2 = 0;
+            static std::unordered_map<std::string, proscenia_vm_assembly_t>* s_asm_map2 = nullptr;
+            static std::unordered_map<proscenia_vm_object_t, void*>* s_cached_ptrs2 = nullptr;
+            std::unordered_map<std::string, proscenia_vm_assembly_t> asm_map{
+                {"UnityEngine.CoreModule", asm_core},
+                {"UnityEngine.AnimationModule", asm_core},
+                {"UnityEngine.AudioModule", asm_core},
+                {"UnityEngine.DirectorModule", asm_core},
+                {"Unity.Timeline", asm_tl},
+            };
+            std::unordered_map<proscenia_vm_object_t, void*> cached_ptrs;
+            s_orig_vt2 = orig_vt;
+            s_cls_vec3 = cls_vec3;
+            s_cls_pn = cls_prop_name;
+            s_cls_exp = cls_exp_ref;
+            s_cls_clip2 = cls_tl_clip;
+            s_asm_map2 = &asm_map;
+            s_cached_ptrs2 = &cached_ptrs;
+            proscenia_script_host_vtable_t wrapped_vt = *orig_vt;
+            wrapped_vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                          const char* field_name,
+                                          void* ptr_val) -> proscenia_script_status_t {
+                if (s_cached_ptrs2 && field_name && std::strcmp(field_name, "m_CachedPtr") == 0) {
+                    (*s_cached_ptrs2)[obj] = ptr_val;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            wrapped_vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                          const char* field_name,
+                                          void** out_ptr) -> proscenia_script_status_t {
+                if (s_cached_ptrs2 && field_name && std::strcmp(field_name, "m_CachedPtr") == 0 &&
+                    out_ptr) {
+                    auto it = s_cached_ptrs2->find(obj);
+                    *out_ptr = (it != s_cached_ptrs2->end()) ? it->second : nullptr;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            wrapped_vt.load_assembly_bytes = [](proscenia_script_host_t*, const char* name,
+                                                const uint8_t*, size_t,
+                                                proscenia_vm_assembly_t* out_asm,
+                                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+                if (s_asm_map2 && name && out_asm) {
+                    if (auto it = s_asm_map2->find(name); it != s_asm_map2->end()) {
+                        *out_asm = it->second;
+                        return PROSCENIA_SCRIPT_OK;
+                    }
+                }
+                return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+            };
+            wrapped_vt.get_serializable_fields =
+                [](proscenia_script_host_t* h, proscenia_vm_class_t c, proscenia_field_desc_t* out,
+                   size_t cap, size_t* out_cnt) -> proscenia_script_status_t {
+                const auto st = s_orig_vt2->get_serializable_fields(h, c, out, cap, out_cnt);
+                if (st == PROSCENIA_SCRIPT_OK && out && out_cnt) {
+                    const size_t n = std::min(cap, *out_cnt);
+                    for (size_t i = 0; i < n; ++i) {
+                        if (!out[i].name) continue;
+                        if (std::strcmp(out[i].name, "m_InfiniteClipOffsetPosition") == 0 ||
+                            std::strcmp(out[i].name, "m_InfiniteClipOffsetEulerAngles") == 0) {
+                            out[i].value_class = s_cls_vec3;
+                        } else if (std::strcmp(out[i].name, "exposedName") == 0) {
+                            out[i].value_class = s_cls_pn;
+                        } else if (std::strcmp(out[i].name, "sourceGameObject") == 0) {
+                            out[i].value_class = s_cls_exp;
+                        } else if (std::strcmp(out[i].name, "m_Clips") == 0) {
+                            out[i].value_class = s_cls_clip2;
+                        }
+                    }
+                }
+                return st;
+            };
+            wrapped_vt.set_field_list_or_array = [](proscenia_script_host_t*, proscenia_vm_object_t,
+                                                    uint32_t, proscenia_field_kind_t,
+                                                    proscenia_vm_class_t, proscenia_field_kind_t,
+                                                    const proscenia_value_t*,
+                                                    size_t) -> proscenia_script_status_t {
+                return PROSCENIA_SCRIPT_OK;
+            };
+            host->vtable = &wrapped_vt;
+
+            auto pu8 = [](std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); };
+            auto pu16 = [](std::vector<uint8_t>& b, uint16_t v) {
+                b.push_back(static_cast<uint8_t>(v & 0xFFu));
+                b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            };
+            auto pu32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            };
+            auto pi32 = [&](std::vector<uint8_t>& b, int32_t v) {
+                pu32(b, static_cast<uint32_t>(v));
+            };
+            auto pu64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            };
+            auto pi64 = [&](std::vector<uint8_t>& b, int64_t v) {
+                pu64(b, static_cast<uint64_t>(v));
+            };
+            auto pf32 = [&](std::vector<uint8_t>& b, float v) {
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                pu32(b, u);
+            };
+            auto pf64 = [&](std::vector<uint8_t>& b, double v) {
+                uint64_t u = 0;
+                std::memcpy(&u, &v, 8);
+                pu64(b, u);
+            };
+            auto pbe32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 3; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            };
+            auto pbe64 = [](std::vector<uint8_t>& b, uint64_t v) {
+                for (int i = 7; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            };
+            auto pstr = [&](std::vector<uint8_t>& b, std::string_view s) {
+                pu32(b, static_cast<uint32_t>(s.size()));
+                for (char c : s) b.push_back(static_cast<uint8_t>(c));
+                while ((b.size() % 4u) != 0u) b.push_back(0u);
+            };
+            auto pcstr = [](std::vector<uint8_t>& b, std::string_view s) {
+                for (char c : s) b.push_back(static_cast<uint8_t>(c));
+                b.push_back(0u);
+            };
+            auto pzeros = [](std::vector<uint8_t>& b, size_t n) { b.insert(b.end(), n, 0u); };
+            auto ppptr = [&](std::vector<uint8_t>& b, int32_t fid, int64_t pid) {
+                pi32(b, fid);
+                pi64(b, pid);
+            };
+            auto crc32 = [](std::string_view s) -> uint32_t {
+                uint32_t crc = 0xFFFFFFFFu;
+                for (char ch : s) {
+                    crc ^= static_cast<unsigned char>(ch);
+                    for (int bi = 0; bi < 8; ++bi) {
+                        crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+                    }
+                }
+                return ~crc;
+            };
+
+            struct RawObj {
+                int64_t pid;
+                int32_t cid;
+                std::vector<uint8_t> payload;
+            };
+            std::vector<RawObj> objs;
+            auto make_ms = [&](int64_t pid, const char* cls_nm, const char* ns_nm,
+                               const char* asm_nm) {
+                std::vector<uint8_t> p;
+                pstr(p, cls_nm); pi32(p, 0); pzeros(p, 16u);
+                pstr(p, cls_nm); pstr(p, ns_nm); pstr(p, asm_nm);
+                objs.push_back({pid, 115, std::move(p)});
+            };
+            auto make_go = [&](int64_t pid, const char* nm, bool act,
+                               std::initializer_list<int64_t> comps) {
+                std::vector<uint8_t> p;
+                pu32(p, static_cast<uint32_t>(comps.size()));
+                for (int64_t c : comps) ppptr(p, 0, c);
+                pu32(p, 0u); pstr(p, nm); pu16(p, 0u); pu8(p, act ? 1u : 0u);
+                objs.push_back({pid, 1, std::move(p)});
+            };
+            auto make_tr = [&](int64_t pid, int64_t go_pid, int64_t parent_pid,
+                               std::initializer_list<int64_t> chs, float px, float py) {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, go_pid);
+                pf32(p, 0.f); pf32(p, 0.f); pf32(p, 0.f); pf32(p, 1.f);
+                pf32(p, px); pf32(p, py); pf32(p, 0.f);
+                pf32(p, 1.f); pf32(p, 1.f); pf32(p, 1.f);
+                pu32(p, static_cast<uint32_t>(chs.size()));
+                for (int64_t c : chs) ppptr(p, 0, c);
+                ppptr(p, 0, parent_pid);
+                objs.push_back({pid, 4, std::move(p)});
+            };
+            struct BindSpec {
+                uint32_t path_h, attr_h;
+                int32_t tid;
+                uint8_t custom_type;
+            };
+            auto make_dense_clip = [&](int64_t pid, const char* nm, float dur,
+                                       const std::vector<float>& f0, const std::vector<float>& f1,
+                                       const std::vector<BindSpec>& binds) {
+                std::vector<uint8_t> p;
+                pstr(p, nm); pu8(p, 0); pu8(p, 0); pu8(p, 1); pu8(p, 0);
+                for (int i = 0; i < 7; ++i) pu32(p, 0u);
+                pf32(p, 60.0f); pi32(p, 0); pzeros(p, 24u);
+                pu32(p, 1u); pzeros(p, 40u + 12u + 16u);
+                pu32(p, 0u);
+                for (int hi = 0; hi < 2; ++hi) { pzeros(p, 40u); pu32(p, 0u); pzeros(p, 16u); }
+                pu32(p, 0u); pu32(p, 0u); pzeros(p, 4u * 40u + 12u);
+                pu32(p, 0u); pu32(p, 0u);
+                pi32(p, 2); pu32(p, static_cast<uint32_t>(f0.size()));
+                pf32(p, 1.0f / std::max(dur, 1e-4f)); pf32(p, 0.0f);
+                pu32(p, static_cast<uint32_t>(f0.size() + f1.size()));
+                for (float v : f0) pf32(p, v);
+                for (float v : f1) pf32(p, v);
+                pu32(p, 0u);
+                pf32(p, 0.0f); pf32(p, dur);
+                pzeros(p, 16u); pu32(p, 0u); pu32(p, 0u); pu32(p, 0u);
+                pzeros(p, 12u);
+                pu32(p, static_cast<uint32_t>(binds.size()));
+                for (const auto& b : binds) {
+                    pu32(p, b.path_h); pu32(p, b.attr_h); ppptr(p, 0, 0); pi32(p, b.tid);
+                    pu8(p, b.custom_type); pu8(p, 0); pu8(p, 0); pu8(p, 0);
+                }
+                pu32(p, 0u);
+                objs.push_back({pid, 74, std::move(p)});
+            };
+
+            make_ms(11, "TimelineAsset", "UnityEngine.Timeline", "Unity.Timeline");
+            make_ms(12, "AnimationTrack", "UnityEngine.Timeline", "Unity.Timeline");
+            make_ms(13, "ControlTrack", "UnityEngine.Timeline", "Unity.Timeline");
+            make_ms(14, "ControlPlayableAsset", "UnityEngine.Timeline", "Unity.Timeline");
+            make_ms(15, "AudioTrack", "UnityEngine.Timeline", "Unity.Timeline");
+            make_ms(16, "AudioPlayableAsset", "UnityEngine.Timeline", "Unity.Timeline");
+
+            // CutInRoot (PlayableDirector, AudioSource)
+            //   -> Banner (Animator, SpriteRenderer + Material with _Tick float property)
+            //   -> GlassVfx (active=false; controlled by ControlTrack exposed ref "1122628161")
+            //        -> SubDirector (nested PlayableDirector animating SubProp)
+            make_go(100, "CutInRoot", true, {101, 102, 103});
+            make_tr(101, 100, 0, {201, 301}, 0.0f, 0.0f);
+            {
+                // PlayableDirector: PlayOnAwake=0 (manual Play via PlayableGraph), WrapMode=None(2),
+                // m_SceneBindings=[510->202, 512->103], m_ExposedReferences=["1122628161" -> 300]
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 100); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 500);
+                pi32(p, 0); pi32(p, 2); pi32(p, 2); // PlayOnAwake=false, Wrap=None, Unscaled
+                pf64(p, 0.0);
+                pu32(p, 2u);
+                ppptr(p, 0, 510); ppptr(p, 0, 202); // AnimTrack -> Banner Animator
+                ppptr(p, 0, 512); ppptr(p, 0, 103); // AudioTrack -> CutInRoot AudioSource
+                pu32(p, 1u);
+                pstr(p, "1122628161"); ppptr(p, 0, 300); // ExposedRef -> GlassVfx GO
+                objs.push_back({102, 320, std::move(p)});
+            }
+            {
+                // AudioSource (class_id 82)
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 100); pu8(p, 1); pzeros(p, 3);
+                objs.push_back({103, 82, std::move(p)});
+            }
+
+            // Material #205 ("Glasses_Fix_Ema") with float property "_Tick" = 0.0
+            {
+                std::vector<uint8_t> p;
+                pstr(p, "Glasses_Fix_Ema");
+                ppptr(p, 0, 0); // m_Shader
+                pu32(p, 0u); // m_ValidKeywords
+                pu32(p, 0u); // m_InvalidKeywords
+                pu32(p, 0u); // m_LightmapFlags
+                pu8(p, 0); pu8(p, 0); pu8(p, 0); pu8(p, 0); // instancing + doubleSidedGI + align
+                pi32(p, -1); // m_CustomRenderQueue
+                pu32(p, 0u); // stringTagMap
+                pu32(p, 0u); // disabledShaderPasses
+                // UnityPropertySheet: m_TexEnvs(0), m_Ints(0), m_Floats(1: _Tick=0), m_Colors(0)
+                pu32(p, 0u);
+                pu32(p, 0u);
+                pu32(p, 1u); pstr(p, "_Tick"); pf32(p, 0.0f);
+                pu32(p, 0u);
+                objs.push_back({205, 21, std::move(p)});
+            }
+            // Banner GO #200 (Transform, Animator, SpriteRenderer referencing Material #205)
+            make_go(200, "Banner", true, {201, 202, 203});
+            make_tr(201, 200, 101, {}, 0.0f, 0.0f);
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 200); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 0); ppptr(p, 0, 0);
+                objs.push_back({202, 95, std::move(p)});
+            }
+            {
+                // SpriteRenderer (class_id 212) in Unity 6000.x layout
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 200);
+                pu8(p, 1); // m_Enabled
+                pzeros(p, 12); // 12 Renderer u8 flags (Unity 6000.x)
+                pzeros(p, 3);  // align4
+                pu32(p, 1u);   // m_RenderingLayerMask
+                pi32(p, 0);    // m_RendererPriority
+                pu32(p, 0u);   // m_LightmapIndex(u16) + m_LightmapIndexDynamic(u16)
+                pf32(p, 1.f); pf32(p, 1.f); pf32(p, 0.f); pf32(p, 0.f); // m_LightmapTilingOffset
+                pf32(p, 1.f); pf32(p, 1.f); pf32(p, 0.f); pf32(p, 0.f); // m_LightmapTilingOffsetDynamic
+                pu32(p, 1u); ppptr(p, 0, 205); // m_Materials = [Material #205]
+                pu32(p, 0u); // m_StaticBatchInfo(4)
+                ppptr(p, 0, 0); ppptr(p, 0, 0); ppptr(p, 0, 0); // staticBatchRoot, probeAnchor, lightProbeVol
+                pi32(p, 0); pi32(p, 0); // sortingLayerID, sortingLayer(i16)+sortingOrder(i16)
+                ppptr(p, 0, 0); // m_Sprite
+                pf32(p, 1.f); pf32(p, 1.f); pf32(p, 1.f); pf32(p, 1.f); // m_Color
+                pu8(p, 0); pu8(p, 0); pu16(p, 0); // flipX, flipY + pad
+                pi32(p, 0); pf32(p, 1.f); pf32(p, 1.f); // drawMode, size
+                objs.push_back({203, 212, std::move(p)});
+            }
+
+            // GlassVfx GO #300 (initially inactive; activated by ControlTrack [0.5, 1.5))
+            make_go(300, "GlassVfx", false, {301});
+            make_tr(301, 300, 101, {311}, 0.0f, 0.0f);
+            // Nested SubTarget GO #310 with PlayableDirector #312 (controlled via searchHierarchy=1)
+            make_go(310, "SubTarget", true, {311, 312, 313});
+            make_tr(311, 310, 301, {}, 0.0f, 0.0f);
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 310); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 600);
+                pi32(p, 0); pi32(p, 2); pi32(p, 1);
+                pf64(p, 0.0);
+                pu32(p, 1u);
+                ppptr(p, 0, 610); ppptr(p, 0, 313);
+                pu32(p, 0u);
+                objs.push_back({312, 320, std::move(p)});
+            }
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 310); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 0); ppptr(p, 0, 0);
+                objs.push_back({313, 95, std::move(p)});
+            }
+            // AudioClip #350 ("Crack_01")
+            {
+                std::vector<uint8_t> p;
+                pstr(p, "Crack_01");
+                pi32(p, 0); pi32(p, 2); pi32(p, 48000); pi32(p, 16); pf32(p, 0.5f);
+                pu8(p, 0); pzeros(p, 3); pi32(p, 0); pu8(p, 1); pu8(p, 0); pu8(p, 0); pu8(p, 0);
+                pstr(p, ""); pu64(p, 0); pu64(p, 0); pi32(p, 0);
+                objs.push_back({350, 83, std::move(p)});
+            }
+
+            // AnimationClip #400 ("Recorded_1", 1.0s): root Transform.Position (4,0,0)->(0,0,0)
+            // + MaterialProperty _Tick (customType=22, attr=(8<<28)|(crc32("_Tick")&0x0FFFFFFF)) 0->1.
+            const uint32_t kTickAttr = (8u << 28u) | (crc32("_Tick") & 0x0FFFFFFFu);
+            make_dense_clip(400, "Recorded_1", 1.0f, {4.0f, 0.0f, 0.0f, 0.0f},
+                            {0.0f, 0.0f, 0.0f, 1.0f},
+                            {{0u, 1u, 4, 0u}, {0u, kTickAttr, 212, 22u}});
+            // Sub-timeline AnimationClip #620: scales SubTarget 1->3 over 1.0s
+            make_dense_clip(620, "SubClip", 1.0f, {1.0f, 1.0f, 1.0f}, {3.0f, 3.0f, 3.0f},
+                            {{0u, 3u, 4, 0u}});
+            // Sub-timeline AnimationTrack #610 -> m_InfiniteClip=#620
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 12); pstr(p, "SubAnimTrack");
+                pu8(p, 0); pzeros(p, 3);
+                pu32(p, 0u);
+                pf32(p, 0.f); pf32(p, 0.f); pf32(p, 0.f);
+                pf32(p, 0.f); pf32(p, 0.f); pf32(p, 0.f);
+                ppptr(p, 0, 620);
+                objs.push_back({610, 114, std::move(p)});
+            }
+            // Sub-timeline TimelineAsset #600
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 11); pstr(p, "SubTimeline");
+                pu32(p, 1u); ppptr(p, 0, 610);
+                pf64(p, 0.0); pi32(p, 0);
+                objs.push_back({600, 114, std::move(p)});
+            }
+
+            // Main AnimationTrack #510 with m_InfiniteClipOffsetPosition = (-48.0, -14.5, 0.0)
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 12); pstr(p, "CutInAnimTrack");
+                pu8(p, 0); pzeros(p, 3);
+                pu32(p, 0u); // m_Clips empty
+                pf32(p, -48.0f); pf32(p, -14.5f); pf32(p, 0.0f); // m_InfiniteClipOffsetPosition
+                pf32(p, 0.0f); pf32(p, 0.0f); pf32(p, 0.0f);     // m_InfiniteClipOffsetEulerAngles
+                ppptr(p, 0, 400);                                // m_InfiniteClip
+                objs.push_back({510, 114, std::move(p)});
+            }
+            // ControlPlayableAsset #520 (exact 72-byte Unity layout with PropertyName string!)
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 14); pstr(p, "ControlPlayableAsset");
+                pstr(p, "1122628161"); // sourceGameObject.exposedName (PropertyName aligned string)
+                ppptr(p, 0, 0);        // sourceGameObject.defaultValue
+                ppptr(p, 0, 0);        // prefabGameObject
+                pu8(p, 1); pzeros(p, 3); // updateParticle = true
+                pu32(p, 6639u);          // particleRandomSeed
+                pu8(p, 1); pzeros(p, 3); // updateDirector = true
+                pu8(p, 1); pzeros(p, 3); // updateITimeControl = true
+                pu8(p, 1); pzeros(p, 3); // searchHierarchy = true
+                pu8(p, 1); pzeros(p, 3); // active = true
+                pi32(p, 2);              // postPlayback = Revert
+                pi32(p, 0);              // directorOnClipEnd = Pause
+                objs.push_back({520, 114, std::move(p)});
+            }
+            // ControlTrack #511 -> clip [0.5, 1.5) referencing ControlPlayableAsset #520
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 13); pstr(p, "Control Track");
+                pu8(p, 0); pzeros(p, 3);
+                pu32(p, 1u);
+                pf64(p, 0.5); pf64(p, 0.0); ppptr(p, 0, 520); pf64(p, 1.0); pf64(p, 1.0);
+                objs.push_back({511, 114, std::move(p)});
+            }
+            // AudioPlayableAsset #530 -> AudioClip #350
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 16); pstr(p, "AudioPlayableAsset");
+                ppptr(p, 0, 350);
+                pu8(p, 0); pzeros(p, 3);
+                objs.push_back({530, 114, std::move(p)});
+            }
+            // AudioTrack #512 -> clip [0.5, 1.0) referencing AudioPlayableAsset #530
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 15); pstr(p, "Audio Track");
+                pu8(p, 0); pzeros(p, 3);
+                pu32(p, 1u);
+                pf64(p, 0.5); pf64(p, 0.0); ppptr(p, 0, 530); pf64(p, 0.5); pf64(p, 1.0);
+                objs.push_back({512, 114, std::move(p)});
+            }
+            // Main TimelineAsset #500 -> [510, 511, 512] (max end = 1.5s from ControlTrack!)
+            {
+                std::vector<uint8_t> p;
+                ppptr(p, 0, 0); pu8(p, 1); pzeros(p, 3);
+                ppptr(p, 0, 11); pstr(p, "CutInTimeline");
+                pu32(p, 3u);
+                ppptr(p, 0, 510); ppptr(p, 0, 511); ppptr(p, 0, 512);
+                pf64(p, 0.0); pi32(p, 0);
+                objs.push_back({500, 114, std::move(p)});
+            }
+
+            std::vector<int32_t> type_cids;
+            std::unordered_map<int32_t, int32_t> cid_to_tidx;
+            for (const auto& o : objs) {
+                if (!cid_to_tidx.count(o.cid)) {
+                    cid_to_tidx[o.cid] = static_cast<int32_t>(type_cids.size());
+                    type_cids.push_back(o.cid);
+                }
+            }
+            std::vector<uint8_t> data_blob;
+            std::vector<uint64_t> offsets;
+            for (const auto& o : objs) {
+                while ((data_blob.size() % 8u) != 0u) data_blob.push_back(0u);
+                offsets.push_back(data_blob.size());
+                data_blob.insert(data_blob.end(), o.payload.begin(), o.payload.end());
+            }
+            std::vector<uint8_t> meta;
+            pcstr(meta, "6000.0.48f1");
+            pi32(meta, 19); pu8(meta, 0);
+            pu32(meta, static_cast<uint32_t>(type_cids.size()));
+            for (int32_t cid : type_cids) {
+                pi32(meta, cid); pu8(meta, 0); pu16(meta, 0xFFFFu);
+                if (cid == 114) pzeros(meta, 16u);
+                pzeros(meta, 16u);
+            }
+            pu32(meta, static_cast<uint32_t>(objs.size()));
+            while ((meta.size() % 4u) != 0u) pu8(meta, 0);
+            for (size_t i = 0; i < objs.size(); ++i) {
+                pi64(meta, objs[i].pid); pu64(meta, offsets[i]);
+                pu32(meta, static_cast<uint32_t>(objs[i].payload.size()));
+                pi32(meta, cid_to_tidx[objs[i].cid]);
+            }
+            pu32(meta, 0u); pu32(meta, 0u);
+            const uint64_t data_off = 48u + meta.size();
+            const uint64_t total_sz = data_off + data_blob.size();
+            std::vector<uint8_t> sf_bytes;
+            pbe32(sf_bytes, 0u); pbe32(sf_bytes, 0u); pbe32(sf_bytes, 22u); pbe32(sf_bytes, 0u);
+            pu8(sf_bytes, 0u); pzeros(sf_bytes, 3u);
+            pbe32(sf_bytes, static_cast<uint32_t>(meta.size()));
+            pbe64(sf_bytes, total_sz); pbe64(sf_bytes, data_off); pbe64(sf_bytes, 0u);
+            sf_bytes.insert(sf_bytes.end(), meta.begin(), meta.end());
+            sf_bytes.insert(sf_bytes.end(), data_blob.begin(), data_blob.end());
+
+            const auto tmp_dir =
+                std::filesystem::temp_directory_path() / "proscenia_test_timeline_control";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            std::filesystem::create_directories(tmp_dir, ec);
+            {
+                std::ofstream ofs(tmp_dir / "level0", std::ios::binary);
+                ofs.write(reinterpret_cast<const char*>(sf_bytes.data()),
+                          static_cast<std::streamsize>(sf_bytes.size()));
+            }
+
+            proscenia::AssetDatabase assets(tmp_dir.string());
+            proscenia::UnityObjectBridge bridge;
+            int audio_play_count = 0;
+            std::string last_audio_clip;
+            bridge.set_audio_play_callback(
+                [&](const proscenia::NativeAssetObject&, const proscenia::NativeAssetObject& clip,
+                    bool, float, bool) {
+                    ++audio_play_count;
+                    last_audio_clip = clip.name_utf8;
+                });
+            PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+            PROSCENIA_EXPECT(bridge.materialize_scene(host, "level0") >= 1u);
+
+            const auto* root_go = bridge.find_go_by_name("CutInRoot");
+            const auto* banner_go = bridge.find_go_by_name("Banner");
+            const auto* glass_go = bridge.find_go_by_name("GlassVfx");
+            const auto* sub_go = bridge.find_go_by_name("SubTarget");
+            PROSCENIA_EXPECT(root_go && banner_go && glass_go && sub_go);
+            PROSCENIA_EXPECT(banner_go->transform && sub_go->transform);
+
+            const proscenia::NativeAssetObject* pd_nat = nullptr;
+            const proscenia::NativeAssetObject* sr_nat = nullptr;
+            for (const auto* c : root_go->components) {
+                if (c && c->class_id == 320) pd_nat = c;
+            }
+            for (const auto* c : banner_go->components) {
+                if (c && c->class_id == 212) sr_nat = c;
+            }
+            PROSCENIA_EXPECT(pd_nat && sr_nat);
+
+            // 1. PropertyNameUtils + PlayableDirector.GetReferenceValue resolve exposed ref "1122628161" -> GlassVfx.
+            const std::u16string exp_u16 = u"1122628161";
+            struct SpanW { const void* begin; int32_t len; } sw{exp_u16.data(), static_cast<int32_t>(exp_u16.size())};
+            int32_t prop_id = 0;
+            proscenia_value_t pn_args[2]{};
+            pn_args[0].kind = PROSCENIA_VAL_PTR; pn_args[0].as.ptr = &sw;
+            pn_args[1].kind = PROSCENIA_VAL_PTR; pn_args[1].as.ptr = &prop_id;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.PropertyNameUtils::PropertyNameFromString_Injected",
+                                 2, pn_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(prop_id == static_cast<int32_t>(crc32("1122628161")));
+
+            uint8_t id_valid = 0;
+            proscenia_value_t ref_args[3]{};
+            ref_args[0].kind = PROSCENIA_VAL_PTR;
+            ref_args[0].as.ptr = const_cast<proscenia::NativeAssetObject*>(pd_nat);
+            ref_args[1].kind = PROSCENIA_VAL_PTR; ref_args[1].as.ptr = &prop_id;
+            ref_args[2].kind = PROSCENIA_VAL_PTR; ref_args[2].as.ptr = &id_valid;
+            proscenia_value_t ref_res{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Playables.PlayableDirector::GetReferenceValue",
+                                 3, ref_args, &ref_res, nullptr) == PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(id_valid == 1u);
+            PROSCENIA_EXPECT(ref_res.kind == PROSCENIA_VAL_OBJECT &&
+                             ref_res.as.obj != PROSCENIA_VM_HANDLE_NULL);
+
+            // 2. PlayableGraph::Play resolves full 1.5s duration from ControlTrack (not hardcoded 0.25s!).
+            struct GraphHandle { void* handle; uint32_t ver; uint32_t pad; } gh{
+                const_cast<proscenia::NativeAssetObject*>(pd_nat), 1u, 0u};
+            proscenia_value_t gh_arg{};
+            gh_arg.kind = PROSCENIA_VAL_PTR; gh_arg.as.ptr = &gh;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Playables.PlayableGraph::Play_Injected", 1,
+                                 &gh_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(pd_nat->pd_state == 1);
+            PROSCENIA_EXPECT_NEAR(static_cast<float>(pd_nat->pd_duration), 1.5f, 1e-4f);
+            // Frame 0: m_InfiniteClipOffsetPosition (-48,-14.5,0) + curve(4,0,0) = (-44,-14.5,0)!
+            PROSCENIA_EXPECT_NEAR(banner_go->transform->local_position.x, -44.0f, 1e-3f);
+            PROSCENIA_EXPECT_NEAR(banner_go->transform->local_position.y, -14.5f, 1e-3f);
+            PROSCENIA_EXPECT(!glass_go->active_self); // Before ControlTrack clip [0.5, 1.5)
+            PROSCENIA_EXPECT(audio_play_count == 0);
+
+            // 3. Advance to t = 1.0s (61 ticks at 1/60s):
+            //    - Banner reaches offset (-48,-14.5,0) and MaterialProperty _Tick reaches 1.0!
+            //    - ControlTrack activates GlassVfx AND drives nested SubTarget (sub_t=0.5 -> scale=2.0)!
+            //    - AudioTrack fires Crack_01 once!
+            for (int f = 0; f < 61; ++f) {
+                bridge.tick_behaviour_update(host);
+            }
+            PROSCENIA_EXPECT(pd_nat->pd_state == 1); // Still playing at t=1.0s < 1.5s!
+            PROSCENIA_EXPECT_NEAR(banner_go->transform->local_position.x, -48.0f, 0.1f);
+            PROSCENIA_EXPECT_NEAR(banner_go->transform->local_position.y, -14.5f, 0.1f);
+            auto tick_val = bridge.get_renderer_float(sr_nat, "_Tick");
+            PROSCENIA_EXPECT(tick_val.has_value());
+            PROSCENIA_EXPECT_NEAR(tick_val.value(), 1.0f, 0.05f);
+            PROSCENIA_EXPECT(glass_go->active_self);
+            PROSCENIA_EXPECT_NEAR(sub_go->transform->local_scale.x, 2.0f, 0.1f);
+            PROSCENIA_EXPECT(audio_play_count == 1 && last_audio_clip == "Crack_01");
+
+            // 4. Advance past t = 1.5s (35 more ticks): stops, ControlTrack reverts GlassVfx to inactive.
+            for (int f = 0; f < 35; ++f) {
+                bridge.tick_behaviour_update(host);
+            }
+            PROSCENIA_EXPECT(pd_nat->pd_state == 0 && pd_nat->pd_done);
+            PROSCENIA_EXPECT(!glass_go->active_self);
+            PROSCENIA_EXPECT(audio_play_count == 1);
+
+            s_cached_ptrs2 = nullptr;
+            s_asm_map2 = nullptr;
+            bridge.release_all(host);
+            runtime.shutdown();
+            host->vtable = orig_vt;
+            host->vtable->destroy(host);
+            std::filesystem::remove_all(tmp_dir, ec);
+        });
+
     proscenia::test::register_test("script_abi.camera_screen_point_to_ray_and_rotated_transform_trs", [] {
         proscenia_script_host_t* host = nullptr;
         PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==

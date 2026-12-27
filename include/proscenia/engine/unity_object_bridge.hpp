@@ -598,6 +598,8 @@ private:
     proscenia_vm_class_t cls_font_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_animation_curve_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_gradient_ = PROSCENIA_VM_HANDLE_NULL;
+    proscenia_vm_class_t cls_property_name_ = PROSCENIA_VM_HANDLE_NULL;
+    bool property_name_lookup_attempted_ = false;
     proscenia_vm_class_t cls_animator_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_runtime_anim_ctrl_ = PROSCENIA_VM_HANDLE_NULL;
     proscenia_vm_class_t cls_animation_clip_ = PROSCENIA_VM_HANDLE_NULL;
@@ -646,6 +648,7 @@ private:
             uint32_t path_hash = 0;
             uint32_t attr_hash = 0;
             int32_t type_id = 0;
+            uint8_t custom_type = 0;
             uint8_t is_pptr = 0;
             uint8_t is_int = 0;
         };
@@ -708,6 +711,10 @@ private:
         NativeAssetObject* key = nullptr;
         NativeAssetObject* value = nullptr;
     };
+    struct DirectorExposedReference {
+        int32_t id = 0; // Deterministic hash of exposedName string (matches UnityEngine.PropertyName).
+        NativeAssetObject* value = nullptr;
+    };
     struct NativeTimelineClip {
         double start = 0.0;
         double duration = 0.0;
@@ -717,7 +724,14 @@ private:
         int32_t post_extrap = 0;
         NativeAssetObject* asset = nullptr;
     };
-    enum class TimelineTrackKind : uint8_t { Other = 0, Group = 1, Animation = 2, Activation = 3 };
+    enum class TimelineTrackKind : uint8_t {
+        Other = 0,
+        Group = 1,
+        Animation = 2,
+        Activation = 3,
+        Control = 4,
+        Audio = 5,
+    };
     struct NativeTimelineTrack {
         TimelineTrackKind kind = TimelineTrackKind::Other;
         bool muted = false;
@@ -727,7 +741,13 @@ private:
         double infinite_clip_time_offset = 0.0;
         int32_t infinite_pre_extrap = 0;
         int32_t infinite_post_extrap = 0;
+        Vec3 infinite_clip_offset_pos{0.0f, 0.0f, 0.0f};
+        Vec3 infinite_clip_offset_euler{0.0f, 0.0f, 0.0f};
+        Vec3 track_offset_pos{0.0f, 0.0f, 0.0f};
+        Vec3 track_offset_euler{0.0f, 0.0f, 0.0f};
+        int32_t track_offset_mode = 0; // TrackOffset: 0=ApplyTransformOffsets, 1=ApplySceneOffsets, 2=Auto
         int32_t activation_post_playback = 3; // 0=Active, 1=Inactive, 2=Revert, 3=LeaveAsIs
+        float audio_volume = 1.0f;
     };
     struct NativeTimelineAsset {
         std::vector<NativeAssetObject*> tracks;
@@ -737,9 +757,31 @@ private:
     struct NativeAnimPlayableAsset {
         NativeAssetObject* clip = nullptr;
         int32_t loop_mode = 0; // 0=UseSourceAsset, 1=On, 2=Off
+        Vec3 offset_pos{0.0f, 0.0f, 0.0f};
+        Vec3 offset_euler{0.0f, 0.0f, 0.0f};
+    };
+    struct NativeControlPlayableAsset {
+        int32_t source_go_exposed_id = 0;
+        NativeAssetObject* source_go_default = nullptr;
+        NativeAssetObject* prefab_go = nullptr;
+        bool update_particle = true;
+        bool update_director = true;
+        bool update_itime_control = true;
+        bool search_hierarchy = false;
+        bool active = true;
+        int32_t post_playback = 2;      // Activation: 0=Active, 1=Inactive, 2=Revert, 3=LeaveAsIs
+        int32_t director_on_clip_end = 0; // DirectorControl: 0=Pause, 1=Stop, 2=Continue
+    };
+    struct NativeAudioPlayableAsset {
+        NativeAssetObject* clip = nullptr;
+        bool loop = false;
+        float volume = 1.0f;
     };
     struct NativeDirectorRuntime {
         std::unordered_map<const NativeAssetObject*, bool> activation_initial_active;
+        std::unordered_map<const NativeAssetObject*, bool> control_initial_active;
+        std::unordered_map<const NativeAssetObject*, std::pair<Vec3, Quat>> scene_offset_initial_trs;
+        std::unordered_set<uint64_t> audio_clips_triggered;
         std::unordered_map<const NativeAssetObject*,
                            std::unordered_map<uint32_t, NativeAssetObject*>>
             path_cache_by_root;
@@ -753,9 +795,13 @@ private:
     std::unordered_map<const NativeAssetObject*, NativeAnimatorState> animators_;
     std::unordered_map<const NativeAssetObject*, std::vector<DirectorSceneBinding>>
         pd_scene_bindings_;
+    std::unordered_map<const NativeAssetObject*, std::vector<DirectorExposedReference>>
+        pd_exposed_references_;
     std::unordered_map<const NativeAssetObject*, NativeTimelineAsset> timeline_assets_;
     std::unordered_map<const NativeAssetObject*, NativeTimelineTrack> timeline_tracks_;
     std::unordered_map<const NativeAssetObject*, NativeAnimPlayableAsset> anim_playable_assets_;
+    std::unordered_map<const NativeAssetObject*, NativeControlPlayableAsset> control_playable_assets_;
+    std::unordered_map<const NativeAssetObject*, NativeAudioPlayableAsset> audio_playable_assets_;
     std::unordered_map<const NativeAssetObject*, NativeDirectorRuntime> pd_runtime_;
     std::unordered_map<uint64_t, CachedAnimField> anim_field_cache_;
     std::unordered_map<const NativeAssetObject*, std::vector<float>> clip_pcm_samples_;
@@ -767,11 +813,14 @@ private:
     void evaluate_anim_clip_on_hierarchy(
         proscenia_script_host_t* host, const NativeAnimClipData& clip_data, float sample_t,
         NativeAssetObject* root_go,
-        std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache);
+        std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache,
+        const Vec3* root_offset_pos = nullptr, const Quat* root_offset_rot = nullptr);
     void evaluate_playable_director(proscenia_script_host_t* host, NativeAssetObject* pd,
-                                    double time_sec);
+                                    double time_sec, int depth = 0);
     void apply_playable_director_post_playback(proscenia_script_host_t* host,
-                                               NativeAssetObject* pd);
+                                               NativeAssetObject* pd, int depth = 0);
+    bool is_timeline_track_muted(proscenia_script_host_t* host, const NativeAssetObject* track_nat,
+                                 const NativeTimelineTrack& tr) const noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);
     void step_playable_directors(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);

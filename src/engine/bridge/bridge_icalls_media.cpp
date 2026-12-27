@@ -2247,7 +2247,19 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
                  n->pd_evaluated_initial = true;
+                 if (auto rtit = self->pd_runtime_.find(n); rtit != self->pd_runtime_.end()) {
+                     rtit->second.audio_clips_triggered.clear();
+                 }
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 const auto b_it = self->pd_scene_bindings_.find(n);
+                 const size_t b_cnt = (b_it != self->pd_scene_bindings_.end()) ? b_it->second.size() : 0u;
+                 const auto e_it = self->pd_exposed_references_.find(n);
+                 const size_t e_cnt = (e_it != self->pd_exposed_references_.end()) ? e_it->second.size() : 0u;
+                 log_message(LogLevel::Info,
+                             "[PD] play " + (n->owner_go ? n->owner_go->name_utf8 : n->name_utf8) +
+                                 " dur=" + std::to_string(n->pd_duration) +
+                                 " bindings=" + std::to_string(b_cnt) +
+                                 " exposed=" + std::to_string(e_cnt));
                  self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
@@ -2262,7 +2274,19 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
                  n->pd_evaluated_initial = true;
+                 if (auto rtit = self->pd_runtime_.find(n); rtit != self->pd_runtime_.end()) {
+                     rtit->second.audio_clips_triggered.clear();
+                 }
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 const auto b_it = self->pd_scene_bindings_.find(n);
+                 const size_t b_cnt = (b_it != self->pd_scene_bindings_.end()) ? b_it->second.size() : 0u;
+                 const auto e_it = self->pd_exposed_references_.find(n);
+                 const size_t e_cnt = (e_it != self->pd_exposed_references_.end()) ? e_it->second.size() : 0u;
+                 log_message(LogLevel::Info,
+                             "[PD] play " + (n->owner_go ? n->owner_go->name_utf8 : n->name_utf8) +
+                                 " dur=" + std::to_string(n->pd_duration) +
+                                 " bindings=" + std::to_string(b_cnt) +
+                                 " exposed=" + std::to_string(e_cnt));
                  self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
@@ -2277,6 +2301,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
                  n->pd_evaluated_initial = true;
+                 if (auto rtit = self->pd_runtime_.find(n); rtit != self->pd_runtime_.end()) {
+                     rtit->second.audio_clips_triggered.clear();
+                 }
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
                  self->evaluate_playable_director(h, n, n->pd_time);
              }
@@ -2291,6 +2318,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = true;
                  n->pd_time = 0.0;
                  n->pd_evaluated_initial = false;
+                 if (auto rtit = self->pd_runtime_.find(n); rtit != self->pd_runtime_.end()) {
+                     rtit->second.audio_clips_triggered.clear();
+                 }
                  self->apply_playable_director_post_playback(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
@@ -2304,6 +2334,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = true;
                  n->pd_time = 0.0;
                  n->pd_evaluated_initial = false;
+                 if (auto rtit = self->pd_runtime_.find(n); rtit != self->pd_runtime_.end()) {
+                     rtit->second.audio_clips_triggered.clear();
+                 }
                  self->apply_playable_director_post_playback(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
@@ -2780,12 +2813,222 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = has ? 1 : 0; }
              return PROSCENIA_SCRIPT_OK;
          }},
-        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue", null_obj},
-        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected", canvas_null_ptr},
-        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue_Injected", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_OBJECT; out_res->as.obj = PROSCENIA_VM_HANDLE_NULL; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool found = false;
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 2) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 } else if (argv[1].kind == PROSCENIA_VAL_I32) {
+                     id = argv[1].as.i32;
+                 } else if (argv[1].kind == PROSCENIA_VAL_U64) {
+                     id = static_cast<int32_t>(argv[1].as.u64);
+                 } else if (argv[1].kind == PROSCENIA_VAL_OBJECT &&
+                            argv[1].as.obj != PROSCENIA_VM_HANDLE_NULL && h && h->vtable &&
+                            h->vtable->get_field_bytes) {
+                     size_t got = 0u;
+                     (void)h->vtable->get_field_bytes(h, argv[1].as.obj, "id", &id, sizeof(id), &got);
+                 }
+             }
+             if (pd && id != 0) {
+                 if (auto it = self->pd_exposed_references_.find(pd);
+                     it != self->pd_exposed_references_.end()) {
+                     for (const auto& er : it->second) {
+                         if (er.id == id) {
+                             found = true;
+                             if (er.value && !er.value->destroyed &&
+                                 er.value->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res &&
+                                 h->vtable->resolve_handle) {
+                                 proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                                 if (h->vtable->resolve_handle(h, er.value->gc_handle, &obj) ==
+                                     PROSCENIA_SCRIPT_OK) {
+                                     out_res->as.obj = obj;
+                                 }
+                             }
+                             break;
+                         }
+                     }
+                 }
+             }
+             if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 const uint8_t b = found ? 1u : 0u;
+                 std::memcpy(argv[2].as.ptr, &b, sizeof(b));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = nullptr; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             bool found = false;
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 2) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 } else if (argv[1].kind == PROSCENIA_VAL_I32) {
+                     id = argv[1].as.i32;
+                 } else if (argv[1].kind == PROSCENIA_VAL_U64) {
+                     id = static_cast<int32_t>(argv[1].as.u64);
+                 }
+             }
+             if (pd && id != 0) {
+                 if (auto it = self->pd_exposed_references_.find(pd);
+                     it != self->pd_exposed_references_.end()) {
+                     for (const auto& er : it->second) {
+                         if (er.id == id) {
+                             found = true;
+                             if (er.value && !er.value->destroyed &&
+                                 er.value->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res &&
+                                 h->vtable->get_gc_handle_intptr) {
+                                 void* gc_ptr = nullptr;
+                                 if (h->vtable->get_gc_handle_intptr(h, er.value->gc_handle,
+                                                                     &gc_ptr) ==
+                                     PROSCENIA_SCRIPT_OK) {
+                                     out_res->as.ptr = gc_ptr;
+                                 }
+                             }
+                             break;
+                         }
+                     }
+                 }
+             }
+             if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 const uint8_t b = found ? 1u : 0u;
+                 std::memcpy(argv[2].as.ptr, &b, sizeof(b));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* pd = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 3) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 else if (argv[1].kind == PROSCENIA_VAL_I32) id = argv[1].as.i32;
+             }
+             auto* val = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[2])) : nullptr;
+             if (pd && id != 0) {
+                 auto& vec = self->pd_exposed_references_[pd];
+                 bool updated = false;
+                 for (auto& er : vec) {
+                     if (er.id == id) { er.value = val; updated = true; break; }
+                 }
+                 if (!updated) vec.push_back(UnityObjectBridge::DirectorExposedReference{id, val});
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetReferenceValue_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* pd = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 3) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 else if (argv[1].kind == PROSCENIA_VAL_I32) id = argv[1].as.i32;
+             }
+             auto* val = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[2])) : nullptr;
+             if (pd && id != 0) {
+                 auto& vec = self->pd_exposed_references_[pd];
+                 bool updated = false;
+                 for (auto& er : vec) {
+                     if (er.id == id) { er.value = val; updated = true; break; }
+                 }
+                 if (!updated) vec.push_back(UnityObjectBridge::DirectorExposedReference{id, val});
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 2) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 else if (argv[1].kind == PROSCENIA_VAL_I32) id = argv[1].as.i32;
+             }
+             if (pd && id != 0) {
+                 if (auto it = self->pd_exposed_references_.find(pd);
+                     it != self->pd_exposed_references_.end()) {
+                     auto& vec = it->second;
+                     vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                              [id](const auto& er) { return er.id == id; }),
+                               vec.end());
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             int32_t id = 0;
+             if (argc >= 2) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) std::memcpy(&id, argv[1].as.ptr, sizeof(id));
+                 else if (argv[1].kind == PROSCENIA_VAL_I32) id = argv[1].as.i32;
+             }
+             if (pd && id != 0) {
+                 if (auto it = self->pd_exposed_references_.find(pd);
+                     it != self->pd_exposed_references_.end()) {
+                     auto& vec = it->second;
+                     vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                              [id](const auto& er) { return er.id == id; }),
+                               vec.end());
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.PropertyNameUtils::PropertyNameFromString",
+         [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             std::string s;
+             if (argc >= 1) {
+                 s = uwr_read_span_or_str(argv[0]);
+                 if (s.empty() && argv[0].kind == PROSCENIA_VAL_OBJECT &&
+                     argv[0].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                     s = read_managed_string_utf8(h, argv[0].as.obj);
+                 }
+             }
+             const int32_t id = s.empty() ? 0 : static_cast<int32_t>(unity_crc32(s));
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &id, sizeof(id));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = id;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.PropertyNameUtils::PropertyNameFromString_Injected",
+         [](void*, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             std::string s;
+             if (argc >= 1) {
+                 s = uwr_read_span_or_str(argv[0]);
+                 if (s.empty() && argv[0].kind == PROSCENIA_VAL_OBJECT &&
+                     argv[0].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                     s = read_managed_string_utf8(h, argv[0].as.obj);
+                 }
+             }
+             const int32_t id = s.empty() ? 0 : static_cast<int32_t>(unity_crc32(s));
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &id, sizeof(id));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = id;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         // UnityEngine.Playables.PlayableGraph icalls (both plain and _Injected).
         {"UnityEngine.Playables.PlayableGraph::IsValid",
          [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
@@ -2870,7 +3113,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableGraph::Play",
-         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
@@ -2879,13 +3122,14 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  if (auto* n = self->find_native_mut(handle)) {
                      n->pd_state = 1;
                      n->pd_done = false;
-                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                     if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                     self->evaluate_playable_director(h, n, n->pd_time);
                  }
              }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableGraph::Play_Injected",
-         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
@@ -2894,7 +3138,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  if (auto* n = self->find_native_mut(handle)) {
                      n->pd_state = 1;
                      n->pd_done = false;
-                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                     if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                     self->evaluate_playable_director(h, n, n->pd_time);
                  }
              }
              return PROSCENIA_SCRIPT_OK;
@@ -2927,8 +3172,46 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              }
              return PROSCENIA_SCRIPT_OK;
          }},
-        {"UnityEngine.Playables.PlayableGraph::Evaluate", tr_noop},
-        {"UnityEngine.Playables.PlayableGraph::Evaluate_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableGraph::Evaluate",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     if (argc >= 2 && (argv[1].kind == PROSCENIA_VAL_F32 || argv[1].kind == PROSCENIA_VAL_F64)) {
+                         const double dt = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                         if (std::isfinite(dt) && dt > 0.0) {
+                             n->pd_prev_time = n->pd_time;
+                             n->pd_time += dt * n->pd_speed;
+                         }
+                     }
+                     self->evaluate_playable_director(h, n, n->pd_time);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableGraph::Evaluate_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                 void* handle = nullptr;
+                 std::memcpy(&handle, argv[0].as.ptr, sizeof(handle));
+                 if (auto* n = self->find_native_mut(handle)) {
+                     if (argc >= 2 && (argv[1].kind == PROSCENIA_VAL_F32 || argv[1].kind == PROSCENIA_VAL_F64)) {
+                         const double dt = (argv[1].kind == PROSCENIA_VAL_F64) ? argv[1].as.f64 : static_cast<double>(argv[1].as.f32);
+                         if (std::isfinite(dt) && dt > 0.0) {
+                             n->pd_prev_time = n->pd_time;
+                             n->pd_time += dt * n->pd_speed;
+                         }
+                     }
+                     self->evaluate_playable_director(h, n, n->pd_time);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Playables.PlayableGraph::Destroy", tr_noop},
         {"UnityEngine.Playables.PlayableGraph::Destroy_Injected", tr_noop},
         {"UnityEngine.Playables.PlayableGraph::GetPlayableCount",
@@ -3087,7 +3370,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableHandle::Play",
-         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
@@ -3096,13 +3379,14 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  if (auto* n = self->find_native_mut(handle)) {
                      n->pd_state = 1;
                      n->pd_done = false;
-                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                     if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                     self->evaluate_playable_director(h, n, n->pd_time);
                  }
              }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Playables.PlayableHandle::Play_Injected",
-         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
@@ -3111,7 +3395,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  if (auto* n = self->find_native_mut(handle)) {
                      n->pd_state = 1;
                      n->pd_done = false;
-                     if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                     if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                     self->evaluate_playable_director(h, n, n->pd_time);
                  }
              }
              return PROSCENIA_SCRIPT_OK;
