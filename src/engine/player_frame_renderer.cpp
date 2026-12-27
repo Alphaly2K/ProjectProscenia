@@ -1925,6 +1925,33 @@ void draw_perspective_mesh_items(RenderBackend& backend, std::vector<Vertex2D>& 
     }
 }
 
+// Built-in Unity shaders that control alpha via _Color.a (or texture alpha only) never read
+// an _Opacity float; materials switched to these shaders in the Unity Editor can retain stale
+// serialized _Opacity values (e.g. 0.47) that real Unity ignores.
+bool material_ignores_opacity_prop(const NativeAssetObject* mat) noexcept {
+    if (!mat || mat->mat_shader_name.empty()) return false;
+    const std::string slow = to_lower_ascii(mat->mat_shader_name);
+    return slow == "unlit/transparent" || slow == "unlit/texture" || slow == "unlit/color" ||
+           slow == "sprites/default" || slow == "standard";
+}
+
+// Apply material _MainTex_ST (mainTextureScale/mainTextureOffset, in Unity bottom-up UV space)
+// to a top-down Sprite UV rectangle (matching the RawImage UV ST path).
+void apply_sprite_material_tex_st(const UnityObjectBridge& bridge, const NativeAssetObject* sr,
+                                  Rect& uv) {
+    const NativeAssetObject* mat = sr ? bridge.get_renderer_material(sr) : nullptr;
+    if (!mat) return;
+    Vec2 st_scale{1.0f, 1.0f};
+    Vec2 st_offset{0.0f, 0.0f};
+    if (!bridge.get_material_tex_st(mat, "_MainTex", st_scale, st_offset)) return;
+    const float v_bu_min = 1.0f - (uv.y + uv.height) + uv.height * st_offset.y;
+    const float new_h = uv.height * st_scale.y;
+    uv.x = uv.x + uv.width * st_offset.x;
+    uv.width = uv.width * st_scale.x;
+    uv.y = 1.0f - (v_bu_min + new_h);
+    uv.height = new_h;
+}
+
 void resolve_sprite_renderer_draw_options(const UnityObjectBridge& bridge,
                                           const NativeAssetObject* sr, const NativeAssetObject* sp,
                                           const GpuTextureEntry* te, TextureHandle sprite_mask_rt,
@@ -2222,7 +2249,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         const auto* mat = bridge_.get_renderer_material(mr);
         const auto* tex = bridge_.get_renderer_texture(mr, "_MainTex");
         if (!tex) tex = bridge_.get_renderer_texture(mr, "_BaseMap");
-        std::optional<float> opt_op = bridge_.get_renderer_float(mr, "_Opacity");
+        std::optional<float> opt_op =
+            material_ignores_opacity_prop(mat) ? std::nullopt
+                                               : bridge_.get_renderer_float(mr, "_Opacity");
         std::optional<Color> opt_col = bridge_.get_renderer_color(mr, "_Color");
         if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_TintColor");
         if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_BaseColor");
@@ -2319,8 +2348,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_TintColor");
                 if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_BaseColor");
                 sub_col = sc.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-                sub_op =
-                    sub_mat ? bridge_.get_material_float(sub_mat, "_Opacity").value_or(1.0f) : 1.0f;
+                sub_op = (sub_mat && !material_ignores_opacity_prop(sub_mat))
+                             ? bridge_.get_material_float(sub_mat, "_Opacity").value_or(1.0f)
+                             : 1.0f;
                 sub_blend = BlendMode::Alpha;
                 if (smlow.find("additive") != std::string::npos) sub_blend = BlendMode::Additive;
                 else if (smlow.find("multiply") != std::string::npos) sub_blend = BlendMode::Multiply;
@@ -3166,6 +3196,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                       ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width,
                                                                    ws.te->height)
                                       : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+                        apply_sprite_material_tex_st(bridge_, ws.sr, uv);
                         if (ws.sr->sr_flip_x) { uv.x += uv.width; uv.width = -uv.width; }
                         if (ws.sr->sr_flip_y) { uv.y += uv.height; uv.height = -uv.height; }
                         const float u0 = uv.x, u1 = uv.x + uv.width;
@@ -3213,6 +3244,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                                   ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width,
                                                                ws.te->height)
                                   : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+                    apply_sprite_material_tex_st(bridge_, ws.sr, uv);
                     if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
                         uv.x += uv.width;
                         uv.width = -uv.width;
@@ -3460,6 +3492,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             Rect uv = (te && sp)
                           ? sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height)
                           : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+            apply_sprite_material_tex_st(bridge_, ws.sr, uv);
             if (ws.sr->sr_flip_x) { uv.x += uv.width; uv.width = -uv.width; }
             if (ws.sr->sr_flip_y) { uv.y += uv.height; uv.height = -uv.height; }
             const float u0 = uv.x, u1 = uv.x + uv.width;
@@ -3520,6 +3553,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         Rect uv = (te && sp)
                       ? sprite_rect_to_top_down_uv(sp->sprite_rect, te->width, te->height)
                       : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        apply_sprite_material_tex_st(bridge_, ws.sr, uv);
         if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
             uv.x += uv.width;
             uv.width = -uv.width;
@@ -4090,9 +4124,50 @@ void PlayerFrameRenderer::render_ui_canvases(
                        float parent_sy, bool parent_flip_x, bool parent_flip_y) -> void {
         if (!go || !go->active_self || depth > 24) return;
         const NativeAssetObject* tr = go->transform;
-        if (!tr || tr->class_id != 224) return;
+        if (!tr || (tr->class_id != 224 && tr->class_id != 4)) return;
         if (depth > 0 && (std::fabs(tr->local_scale.x) < 1e-4f ||
                           std::fabs(tr->local_scale.y) < 1e-4f)) {
+            return;
+        }
+        // In Unity UGUI, a plain Transform (class_id=4) placed inside a Canvas hierarchy acts as
+        // a pass-through grouping node: descendant RectTransforms anchor against the nearest
+        // ancestor RectTransform while still honoring activeSelf, localScale, and CanvasGroup.
+        if (tr->class_id == 4) {
+            if (depth == 0) return;
+            float eff_alpha = parent_alpha;
+            bool eff_interact = parent_interactable;
+            bool eff_blocks = parent_blocks;
+            for (const auto* comp : go->components) {
+                if (!comp) continue;
+                if (comp->class_id == 223 && !comp->enabled && !dump_tree) return;
+                if (comp->enabled && comp->class_id == 225) {
+                    eff_alpha = combine_canvas_group_alpha(eff_alpha, comp->canvas_alpha,
+                                                           comp->canvas_ignore_parent_groups);
+                    eff_interact = comp->canvas_ignore_parent_groups
+                                       ? comp->canvas_interactable
+                                       : (eff_interact && comp->canvas_interactable);
+                    eff_blocks = comp->canvas_ignore_parent_groups
+                                     ? comp->canvas_blocks_raycasts
+                                     : (eff_blocks && comp->canvas_blocks_raycasts);
+                }
+            }
+            if (eff_alpha <= 0.01f && (!eff_blocks || !out_ui_hits || masks_only) && !dump_tree) {
+                return;
+            }
+            if (dump_tree && depth <= 9) {
+                std::string indent(static_cast<size_t>(depth * 2), ' ');
+                std::printf("[GO-DUMP] %s\"%s\" [Transform pass-through] ls=(%.2f,%.2f) ea=%.2f\n",
+                            indent.c_str(), go->name_utf8.c_str(), tr->local_scale.x,
+                            tr->local_scale.y, eff_alpha);
+            }
+            const auto children_snapshot = tr->children;
+            for (const auto* ch_tr : children_snapshot) {
+                if (ch_tr && ch_tr->owner_go) {
+                    fn(fn, ch_tr->owner_go, parent_rect, eff_alpha, eff_interact, eff_blocks,
+                       nullptr, accum_rot, depth + 1, dump_tree, inside_interactive, false,
+                       parent_sx, parent_sy, parent_flip_x, parent_flip_y);
+                }
+            }
             return;
         }
 
@@ -5449,11 +5524,13 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
     const bool is_layer_rt_pass = (!includes_default_layer && ci.ortho && rt_canvases.empty());
     if (is_layer_rt_pass) {
         bool referenced_visible = false;
+        bool referenced_anywhere = false;
         if (!bg_materials_.empty()) {
             for (const auto* mat : bg_materials_) {
                 if (bridge_.get_material_texture(mat, "_MainTex") == &target_rt ||
                     bridge_.get_material_texture(mat, "_TransitionTex") == &target_rt) {
                     referenced_visible = true;
+                    referenced_anywhere = true;
                     break;
                 }
             }
@@ -5495,6 +5572,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                 const bool match_trans = (im.trans_tex && im.trans_progress > 0.005f &&
                                           rt_closure.contains(im.trans_tex));
                 if (!match_main && !match_trans) continue;
+                referenced_anywhere = true;
                 Mat4d world_m{};
                 for (int k = 0; k < 16; ++k) world_m.m[k] = static_cast<double>(im.matrix[k]);
                 const uint32_t imm_lb = 1u << (static_cast<uint32_t>(im.layer) & 31u);
@@ -5567,6 +5645,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                         }
                     }
                     if (!uses_rt) continue;
+                    referenced_anywhere = true;
                     const auto* mesh_nat = bridge_.find_mesh_filter_mesh(obj->owner_go);
                     const auto* md = mesh_nat ? bridge_.get_mesh_data(mesh_nat) : nullptr;
                     if (!md || md->positions.empty()) {
@@ -5597,8 +5676,39 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                 }
             }
         }
-        if (!referenced_visible) {
+        // Skip when target_rt is either:
+        // (a) bound to scene renderers/meshes that are all off-frustum (e.g. off-camera 8K
+        //     character layer RTs), or
+        // (b) completely unreferenced AND the camera's culling mask has no active drawable
+        //     SpriteRenderers / MeshRenderers / ImmediateMeshDraws to render.
+        // Imperative scratch composites (e.g. active layer sprites rendered into a fresh RT
+        // before immediate assignment/readback) still execute cleanly.
+        if (referenced_anywhere && !referenced_visible) {
             return true;
+        }
+        if (!referenced_visible) {
+            bool has_matching_content = false;
+            for (const auto& up : bridge_.objects()) {
+                const auto* o = up.get();
+                if (!o || !o->owner_go || !is_hierarchy_active(o->owner_go)) continue;
+                const uint32_t lb = 1u << (static_cast<uint32_t>(o->owner_go->layer) & 31u);
+                if ((mask & lb) == 0u) continue;
+                if (o->class_id == 212 && o->renderer_enabled && o->sr_color.a > 0.01f &&
+                    ((o->sr_sprite && o->sr_sprite->class_id == 213) ||
+                     o->sr_builtin_white_sprite ||
+                     (o->sr_has_size && o->sr_size.x > 0.0f && o->sr_size.y > 0.0f))) {
+                    has_matching_content = true;
+                    break;
+                }
+                if (o->class_id == 23 && o->renderer_enabled &&
+                    bridge_.find_mesh_filter_mesh(o->owner_go) != nullptr) {
+                    has_matching_content = true;
+                    break;
+                }
+            }
+            if (!has_matching_content) {
+                return true;
+            }
         }
     }
 
@@ -5670,7 +5780,9 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             mlow.find("depthmask") != std::string::npos) {
             continue;
         }
-        const float opacity = bridge_.get_renderer_float(mr, "_Opacity").value_or(1.0f);
+        const float opacity = material_ignores_opacity_prop(mat)
+                                  ? 1.0f
+                                  : bridge_.get_renderer_float(mr, "_Opacity").value_or(1.0f);
         if (opacity <= 0.005f) continue;
         std::optional<Color> opt_col = bridge_.get_renderer_color(mr, "_Color");
         if (!opt_col) opt_col = bridge_.get_renderer_color(mr, "_TintColor");
@@ -5714,8 +5826,9 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                 if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_TintColor");
                 if (!sc && sub_mat) sc = bridge_.get_material_color(sub_mat, "_BaseColor");
                 sub_col = sc.value_or(Color{1.0f, 1.0f, 1.0f, 1.0f});
-                sub_op =
-                    sub_mat ? bridge_.get_material_float(sub_mat, "_Opacity").value_or(1.0f) : 1.0f;
+                sub_op = (sub_mat && !material_ignores_opacity_prop(sub_mat))
+                             ? bridge_.get_material_float(sub_mat, "_Opacity").value_or(1.0f)
+                             : 1.0f;
                 sub_blend = BlendMode::Alpha;
                 if (smlow.find("additive") != std::string::npos) sub_blend = BlendMode::Additive;
                 else if (smlow.find("multiply") != std::string::npos) sub_blend = BlendMode::Multiply;
@@ -6102,6 +6215,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             Rect uv = (ws.te && sp)
                           ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width, ws.te->height)
                           : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+            apply_sprite_material_tex_st(bridge_, ws.sr, uv);
             if (ws.sr->sr_flip_x) { uv.x += uv.width; uv.width = -uv.width; }
             if (ws.sr->sr_flip_y) { uv.y += uv.height; uv.height = -uv.height; }
             const float u0 = uv.x, u1 = uv.x + uv.width;
@@ -6160,6 +6274,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
         Rect uv = (ws.te && sp)
                       ? sprite_rect_to_top_down_uv(sp->sprite_rect, ws.te->width, ws.te->height)
                       : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        apply_sprite_material_tex_st(bridge_, ws.sr, uv);
         if (ws.sr->sr_flip_x || ws.sx < 0.0f) {
             uv.x += uv.width;
             uv.width = -uv.width;
