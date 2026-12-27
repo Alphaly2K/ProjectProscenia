@@ -196,6 +196,37 @@ void UnityObjectBridge::deserialize_managed_fields(
         owner_nat->ui_has_shadow = true;
         owner_nat->ui_is_outline = (type_label == "UnityEngine.UI.Outline");
     }
+    const bool track_timeline_asset =
+        owner_nat && (type_label == "UnityEngine.Timeline.TimelineAsset");
+    const bool track_anim_playable_asset =
+        owner_nat && (type_label == "UnityEngine.Timeline.AnimationPlayableAsset");
+    TimelineTrackKind tl_track_kind = TimelineTrackKind::Other;
+    if (owner_nat) {
+        if (type_label == "UnityEngine.Timeline.AnimationTrack") {
+            tl_track_kind = TimelineTrackKind::Animation;
+        } else if (type_label == "UnityEngine.Timeline.ActivationTrack") {
+            tl_track_kind = TimelineTrackKind::Activation;
+        } else if (type_label == "UnityEngine.Timeline.GroupTrack") {
+            tl_track_kind = TimelineTrackKind::Group;
+        }
+    }
+    NativeTimelineAsset* tl_asset_out = nullptr;
+    if (track_timeline_asset) {
+        tl_asset_out = &timeline_assets_[owner_nat];
+        *tl_asset_out = NativeTimelineAsset{};
+    }
+    NativeTimelineTrack* tl_track_out = nullptr;
+    if (tl_track_kind != TimelineTrackKind::Other) {
+        tl_track_out = &timeline_tracks_[owner_nat];
+        *tl_track_out = NativeTimelineTrack{};
+        tl_track_out->kind = tl_track_kind;
+    }
+    NativeAnimPlayableAsset* tl_apa_out = nullptr;
+    if (track_anim_playable_asset) {
+        tl_apa_out = &anim_playable_assets_[owner_nat];
+        *tl_apa_out = NativeAnimPlayableAsset{};
+    }
+    NativeTimelineClip* active_tl_clip = nullptr;
     if (track_layout_elem) {
         owner_nat->layout_elem.has_element = true;
     }
@@ -369,17 +400,6 @@ void UnityObjectBridge::deserialize_managed_fields(
         if (!target_ref) return nullptr;
         auto mat = materialize_object(host, target_ref.value(), out_err, 1, clone_cache);
         return (mat && mat.value()) ? mat.value() : nullptr;
-    };
-    auto resolve_pptr_obj = [&](const PPtr& pp) -> proscenia_vm_object_t {
-        NativeAssetObject* mat = resolve_pptr_nat(pp);
-        if (!mat || mat->gc_handle == PROSCENIA_VM_HANDLE_NULL || !host->vtable->resolve_handle) {
-            return PROSCENIA_VM_HANDLE_NULL;
-        }
-        proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
-        if (host->vtable->resolve_handle(host, mat->gc_handle, &resolved) != PROSCENIA_SCRIPT_OK) {
-            return PROSCENIA_VM_HANDLE_NULL;
-        }
-        return resolved;
     };
 
     auto invoke_ctor_if_present = [&](proscenia_vm_class_t cls, proscenia_vm_object_t obj) {
@@ -590,6 +610,16 @@ void UnityObjectBridge::deserialize_managed_fields(
                     return false;
                 }
                 NativeAssetObject* ptr_nat = resolve_pptr_nat(pp);
+                if (tl_apa_out && depth == 0 && f.name && std::strcmp(f.name, "m_Clip") == 0) {
+                    tl_apa_out->clip = ptr_nat;
+                }
+                if (tl_track_out && depth == 0 && f.name &&
+                    std::strcmp(f.name, "m_InfiniteClip") == 0) {
+                    tl_track_out->infinite_clip = ptr_nat;
+                }
+                if (active_tl_clip && depth == 1 && f.name && std::strcmp(f.name, "m_Asset") == 0) {
+                    active_tl_clip->asset = ptr_nat;
+                }
                 if (track_ui && depth == 0 && f.name) {
                     if (std::strcmp(f.name, "m_Sprite") == 0) owner_nat->ui_sprite = ptr_nat;
                     else if (std::strcmp(f.name, "m_Texture") == 0) owner_nat->ui_texture = ptr_nat;
@@ -856,8 +886,23 @@ void UnityObjectBridge::deserialize_managed_fields(
                             stop_reason = std::string("eof_arr_pptr:") + (f.name ? f.name : "?");
                             return false;
                         }
+                        NativeAssetObject* elem_nat = resolve_pptr_nat(pp);
+                        if (tl_asset_out && depth == 0 && f.name &&
+                            std::strcmp(f.name, "m_Tracks") == 0 && elem_nat) {
+                            tl_asset_out->tracks.push_back(elem_nat);
+                        }
+                        if (tl_track_out && depth == 0 && f.name &&
+                            std::strcmp(f.name, "m_Children") == 0 && elem_nat) {
+                            tl_track_out->children.push_back(elem_nat);
+                        }
+                        proscenia_vm_object_t elem_obj = PROSCENIA_VM_HANDLE_NULL;
+                        if (elem_nat && elem_nat->gc_handle != PROSCENIA_VM_HANDLE_NULL &&
+                            host->vtable->resolve_handle) {
+                            (void)host->vtable->resolve_handle(host, elem_nat->gc_handle,
+                                                               &elem_obj);
+                        }
                         vals[i].kind = PROSCENIA_VAL_OBJECT;
-                        vals[i].as.obj = resolve_pptr_obj(pp);
+                        vals[i].as.obj = elem_obj;
                     } else if (f.elem_kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE ||
                                f.elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
                         proscenia_vm_object_t elem_obj = PROSCENIA_VM_HANDLE_NULL;
@@ -897,7 +942,19 @@ void UnityObjectBridge::deserialize_managed_fields(
                                 return false;
                             }
                         } else {
-                            if (!read_object_fields(f.value_class, elem_obj, depth + 1)) {
+                            const bool capture_clip =
+                                (tl_track_out != nullptr && depth == 0 && f.name &&
+                                 std::strcmp(f.name, "m_Clips") == 0);
+                            if (capture_clip) {
+                                tl_track_out->clips.emplace_back();
+                                active_tl_clip = &tl_track_out->clips.back();
+                            }
+                            const bool elem_ok =
+                                read_object_fields(f.value_class, elem_obj, depth + 1);
+                            if (capture_clip) {
+                                active_tl_clip = nullptr;
+                            }
+                            if (!elem_ok) {
                                 return false;
                             }
                             if (f.elem_kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS) {
@@ -942,6 +999,55 @@ void UnityObjectBridge::deserialize_managed_fields(
                         std::memcpy(&fv, &bits, sizeof(fv));
                         return fv;
                     };
+                    auto read_f64 = [&]() -> double {
+                        double dv = 0.0;
+                        std::memcpy(&dv, &raw, sizeof(dv));
+                        return dv;
+                    };
+                    if (tl_asset_out && depth == 0) {
+                        if (std::strcmp(f.name, "m_FixedDuration") == 0) {
+                            const double fd = read_f64();
+                            if (std::isfinite(fd)) tl_asset_out->fixed_duration = fd;
+                        } else if (std::strcmp(f.name, "m_DurationMode") == 0) {
+                            tl_asset_out->duration_mode = static_cast<int32_t>(raw);
+                        }
+                    }
+                    if (tl_apa_out && depth == 0 && std::strcmp(f.name, "m_Loop") == 0) {
+                        tl_apa_out->loop_mode = static_cast<int32_t>(raw);
+                    }
+                    if (tl_track_out && depth == 0) {
+                        if (std::strcmp(f.name, "m_Muted") == 0) {
+                            tl_track_out->muted = (raw != 0);
+                        } else if (std::strcmp(f.name, "m_InfiniteClipTimeOffset") == 0) {
+                            const double off = read_f64();
+                            if (std::isfinite(off)) tl_track_out->infinite_clip_time_offset = off;
+                        } else if (std::strcmp(f.name, "m_InfiniteClipPreExtrapolation") == 0) {
+                            tl_track_out->infinite_pre_extrap = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_InfiniteClipPostExtrapolation") == 0) {
+                            tl_track_out->infinite_post_extrap = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_PostPlaybackState") == 0) {
+                            tl_track_out->activation_post_playback = static_cast<int32_t>(raw);
+                        }
+                    }
+                    if (active_tl_clip && depth == 1) {
+                        if (std::strcmp(f.name, "m_Start") == 0) {
+                            const double v = read_f64();
+                            if (std::isfinite(v)) active_tl_clip->start = v;
+                        } else if (std::strcmp(f.name, "m_Duration") == 0) {
+                            const double v = read_f64();
+                            if (std::isfinite(v)) active_tl_clip->duration = v;
+                        } else if (std::strcmp(f.name, "m_ClipIn") == 0) {
+                            const double v = read_f64();
+                            if (std::isfinite(v)) active_tl_clip->clip_in = v;
+                        } else if (std::strcmp(f.name, "m_TimeScale") == 0) {
+                            const double v = read_f64();
+                            if (std::isfinite(v) && v > 0.0) active_tl_clip->time_scale = v;
+                        } else if (std::strcmp(f.name, "m_PreExtrapolationMode") == 0) {
+                            active_tl_clip->pre_extrap = static_cast<int32_t>(raw);
+                        } else if (std::strcmp(f.name, "m_PostExtrapolationMode") == 0) {
+                            active_tl_clip->post_extrap = static_cast<int32_t>(raw);
+                        }
+                    }
                     if (track_layout && depth == 0) {
                         if (std::strcmp(f.name, "m_ChildAlignment") == 0) {
                             owner_nat->layout_group.child_alignment = static_cast<int32_t>(raw);
@@ -1231,8 +1337,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     bool use_clone_cache = false;
     if (clone_cache) {
         if (cid == 1 || cid == 4 || cid == 20 || cid == 23 || cid == 33 || cid == 81 ||
-            cid == 82 || cid == 95 || cid == 212 || cid == 222 || cid == 223 || cid == 224 ||
-            cid == 225 || cid == 328 || cid == 331) {
+            cid == 82 || cid == 95 || cid == 108 || cid == 212 || cid == 222 || cid == 223 ||
+            cid == 224 || cid == 225 || cid == 320 || cid == 328 || cid == 331) {
             use_clone_cache = true;
         } else if (cid == 114) {
             if (auto mb_hdr = decode_mono_behaviour_header(ref.payload, be);
@@ -2059,6 +2165,50 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             const uint64_t b = it_bits.value();
                             std::memcpy(&itime, &b, sizeof(double));
                             if (std::isfinite(itime)) nat->pd_initial_time = itime;
+                        }
+                    }
+                    // Public Unity PlayableDirector m_SceneBindings: vector<{PPtr key, PPtr value}>.
+                    // Key is the shared TrackAsset inside m_PlayableAsset (no clone_cache);
+                    // Value is the bound scene/prefab Animator or GameObject (uses clone_cache).
+                    if (r.remaining() >= 4u) {
+                        auto sb_cnt = r.read_u32();
+                        if (sb_cnt && sb_cnt.value() <= 512u &&
+                            r.remaining() >= static_cast<size_t>(sb_cnt.value()) * 24u) {
+                            auto& bindings = pd_scene_bindings_[nat];
+                            bindings.clear();
+                            bindings.reserve(sb_cnt.value());
+                            for (uint32_t bi = 0; bi < sb_cnt.value(); ++bi) {
+                                PPtr key_pp{}, val_pp{};
+                                if (!read_pptr_raw(r, key_pp) || !read_pptr_raw(r, val_pp)) {
+                                    break;
+                                }
+                                NativeAssetObject* key_nat = nullptr;
+                                NativeAssetObject* val_nat = nullptr;
+                                if (key_pp.path_id != 0) {
+                                    if (auto kref = assets_->resolve_pptr(*ref.file, key_pp);
+                                        kref) {
+                                        if (auto kn = materialize_object(host, kref.value(),
+                                                                         out_err, depth + 1);
+                                            kn && kn.value()) {
+                                            key_nat = kn.value();
+                                        }
+                                    }
+                                }
+                                if (val_pp.path_id != 0) {
+                                    if (auto vref = assets_->resolve_pptr(*ref.file, val_pp);
+                                        vref) {
+                                        if (auto vn = materialize_object(host, vref.value(),
+                                                                         out_err, depth + 1,
+                                                                         clone_cache);
+                                            vn && vn.value()) {
+                                            val_nat = vn.value();
+                                        }
+                                    }
+                                }
+                                if (key_nat || val_nat) {
+                                    bindings.push_back(DirectorSceneBinding{key_nat, val_nat});
+                                }
+                            }
                         }
                     }
                 }

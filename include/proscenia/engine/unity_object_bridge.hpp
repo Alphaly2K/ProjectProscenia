@@ -130,6 +130,7 @@ struct NativeAssetObject {
     double pd_speed = 1.0;
     double pd_lead_time = 0.0;
     bool pd_propagate_set_time = false;
+    bool pd_evaluated_initial = false;
     NativeAssetObject* pd_playable_asset = nullptr;
     float canvas_alpha = 1.0f;
     float cr_alpha = 1.0f;
@@ -698,9 +699,50 @@ private:
     };
     struct CachedAnimField {
         proscenia_vm_method_t setter = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t value_class = PROSCENIA_VM_HANDLE_NULL;
         uint32_t field_id = 0;
         proscenia_field_kind_t kind = PROSCENIA_FIELD_F32;
-        uint8_t mode = 0; // 0=miss, 1=field, 2=setter_method
+        uint8_t mode = 0; // 0=miss, 1=field, 2=setter_method, 3=color_struct
+    };
+    struct DirectorSceneBinding {
+        NativeAssetObject* key = nullptr;
+        NativeAssetObject* value = nullptr;
+    };
+    struct NativeTimelineClip {
+        double start = 0.0;
+        double duration = 0.0;
+        double clip_in = 0.0;
+        double time_scale = 1.0;
+        int32_t pre_extrap = 0;  // TimelineClip.ClipExtrapolation: 0=None, 1=Hold, 2=Loop, 3=PingPong, 4=Continue
+        int32_t post_extrap = 0;
+        NativeAssetObject* asset = nullptr;
+    };
+    enum class TimelineTrackKind : uint8_t { Other = 0, Group = 1, Animation = 2, Activation = 3 };
+    struct NativeTimelineTrack {
+        TimelineTrackKind kind = TimelineTrackKind::Other;
+        bool muted = false;
+        std::vector<NativeAssetObject*> children;
+        std::vector<NativeTimelineClip> clips;
+        NativeAssetObject* infinite_clip = nullptr;
+        double infinite_clip_time_offset = 0.0;
+        int32_t infinite_pre_extrap = 0;
+        int32_t infinite_post_extrap = 0;
+        int32_t activation_post_playback = 3; // 0=Active, 1=Inactive, 2=Revert, 3=LeaveAsIs
+    };
+    struct NativeTimelineAsset {
+        std::vector<NativeAssetObject*> tracks;
+        double fixed_duration = 0.0;
+        int32_t duration_mode = 0; // 0=BasedOnClips, 1=FixedLength
+    };
+    struct NativeAnimPlayableAsset {
+        NativeAssetObject* clip = nullptr;
+        int32_t loop_mode = 0; // 0=UseSourceAsset, 1=On, 2=Off
+    };
+    struct NativeDirectorRuntime {
+        std::unordered_map<const NativeAssetObject*, bool> activation_initial_active;
+        std::unordered_map<const NativeAssetObject*,
+                           std::unordered_map<uint32_t, NativeAssetObject*>>
+            path_cache_by_root;
     };
     struct PlayerLoopCallback {
         proscenia_vm_gc_handle_t delegate_gc = PROSCENIA_VM_HANDLE_NULL;
@@ -709,6 +751,12 @@ private:
     std::unordered_map<const NativeAssetObject*, NativeAnimClipData> anim_clips_;
     std::unordered_map<const NativeAssetObject*, NativeAnimControllerData> anim_controllers_;
     std::unordered_map<const NativeAssetObject*, NativeAnimatorState> animators_;
+    std::unordered_map<const NativeAssetObject*, std::vector<DirectorSceneBinding>>
+        pd_scene_bindings_;
+    std::unordered_map<const NativeAssetObject*, NativeTimelineAsset> timeline_assets_;
+    std::unordered_map<const NativeAssetObject*, NativeTimelineTrack> timeline_tracks_;
+    std::unordered_map<const NativeAssetObject*, NativeAnimPlayableAsset> anim_playable_assets_;
+    std::unordered_map<const NativeAssetObject*, NativeDirectorRuntime> pd_runtime_;
     std::unordered_map<uint64_t, CachedAnimField> anim_field_cache_;
     std::unordered_map<const NativeAssetObject*, std::vector<float>> clip_pcm_samples_;
     std::vector<PlayerLoopCallback> player_loop_callbacks_;
@@ -716,6 +764,14 @@ private:
     float last_delta_time_ = 1.0f / 60.0f;
     bool in_canvas_will_render_ = false;
     void step_audio_sources(float dt) noexcept;
+    void evaluate_anim_clip_on_hierarchy(
+        proscenia_script_host_t* host, const NativeAnimClipData& clip_data, float sample_t,
+        NativeAssetObject* root_go,
+        std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache);
+    void evaluate_playable_director(proscenia_script_host_t* host, NativeAssetObject* pd,
+                                    double time_sec);
+    void apply_playable_director_post_playback(proscenia_script_host_t* host,
+                                               NativeAssetObject* pd);
     void step_animators(proscenia_script_host_t* host, float dt);
     void step_playable_directors(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);

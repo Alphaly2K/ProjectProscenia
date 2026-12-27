@@ -120,6 +120,11 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     anim_clips_.clear();
     anim_controllers_.clear();
     animators_.clear();
+    pd_scene_bindings_.clear();
+    timeline_assets_.clear();
+    timeline_tracks_.clear();
+    anim_playable_assets_.clear();
+    pd_runtime_.clear();
     anim_field_cache_.clear();
     clip_pcm_samples_.clear();
     coroutines_.clear();
@@ -247,9 +252,17 @@ void UnityObjectBridge::awaken_hierarchy_immediate(proscenia_script_host_t* host
             pd->pd_state = 1;
             pd->pd_time = pd->pd_initial_time;
             pd->pd_prev_time = pd->pd_initial_time;
+            pd->pd_evaluated_initial = true;
             if (pd->pd_duration <= 0.0) {
                 pd->pd_duration = resolve_playable_director_duration(host, pd);
             }
+            const auto b_it = pd_scene_bindings_.find(pd);
+            const size_t b_cnt = (b_it != pd_scene_bindings_.end()) ? b_it->second.size() : 0u;
+            log_message(LogLevel::Info,
+                        "[PD] start " + (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8) +
+                            " dur=" + std::to_string(pd->pd_duration) +
+                            " bindings=" + std::to_string(b_cnt));
+            evaluate_playable_director(host, pd, pd->pd_time);
         }
     }
 
@@ -619,6 +632,31 @@ void UnityObjectBridge::awaken_instantiated_behaviours(proscenia_script_host_t* 
         }
     };
     run_phase("Awake", 0);
+    // Auto-start PlayOnAwake PlayableDirectors materialized in scenes (not only cloned prefabs)
+    // and immediately evaluate frame 0 so initial defaults never flash before the first step.
+    {
+        const size_t pd_n = objects_.size();
+        for (size_t i = 0; i < pd_n; ++i) {
+            auto* pd = objects_[i].get();
+            if (!pd || pd->class_id != 320 || pd->destroyed || pd->is_prefab_template) continue;
+            if (!pd->enabled || !pd->pd_play_on_awake || pd->pd_state != 0 || pd->pd_done) continue;
+            if (pd->owner_go && !is_go_hierarchy_active(pd->owner_go)) continue;
+            pd->pd_state = 1;
+            pd->pd_time = pd->pd_initial_time;
+            pd->pd_prev_time = pd->pd_initial_time;
+            pd->pd_evaluated_initial = true;
+            if (pd->pd_duration <= 0.0) {
+                pd->pd_duration = resolve_playable_director_duration(host, pd);
+            }
+            const auto b_it = pd_scene_bindings_.find(pd);
+            const size_t b_cnt = (b_it != pd_scene_bindings_.end()) ? b_it->second.size() : 0u;
+            log_message(LogLevel::Info,
+                        "[PD] start " + (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8) +
+                            " dur=" + std::to_string(pd->pd_duration) +
+                            " bindings=" + std::to_string(b_cnt));
+            evaluate_playable_director(host, pd, pd->pd_time);
+        }
+    }
     run_phase("Start", 2);
 }
 
@@ -1243,35 +1281,82 @@ void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
         anim_clips_.erase(target);
         anim_controllers_.erase(target);
         animators_.erase(target);
+        pd_scene_bindings_.erase(target);
+        timeline_assets_.erase(target);
+        timeline_tracks_.erase(target);
+        anim_playable_assets_.erase(target);
+        pd_runtime_.erase(target);
         clip_pcm_samples_.erase(target);
         asset_bundle_manifests_.erase(target);
         erase_rt_descriptor(this, target);
     };
     if (nat->class_id == 1) {
-        nat->active_self = false;
+        // Per Unity Object.Destroy / MonoBehaviour lifecycle documentation, OnDisable and
+        // OnDestroy execute across the hierarchy BEFORE sibling components or GameObjects lose
+        // their native backing (m_CachedPtr) or component lists.
+        // Note: nat->destroyed was already set at entry to prevent re-entrant destruction,
+        // so allow go == nat during subtree collection and final cleanup.
+        std::vector<NativeAssetObject*> gos;
+        std::vector<NativeAssetObject*> comps;
+        std::unordered_set<NativeAssetObject*> seen_gos;
+        auto collect_subtree = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+            if (!go || (go != nat && go->destroyed) || depth > 32 || !seen_gos.insert(go).second) {
+                return;
+            }
+            gos.push_back(go);
+            for (auto* comp : go->components) {
+                if (comp && !comp->destroyed) comps.push_back(comp);
+            }
+            if (go->transform) {
+                for (auto* ch_tr : go->transform->children) {
+                    if (ch_tr && ch_tr->owner_go) fn(fn, ch_tr->owner_go, depth + 1);
+                }
+            }
+        };
+        collect_subtree(collect_subtree, nat, 0);
+
+        for (auto* comp : comps) {
+            if (!comp || comp->destroyed || comp->class_id != 114) continue;
+            if (comp->on_enable_called) {
+                comp->on_enable_called = false;
+                invoke_behaviour_sync_phase(host, comp, "OnDisable");
+            }
+        }
+        for (auto* comp : comps) {
+            if (!comp || comp->destroyed || comp->class_id != 114) continue;
+            invoke_behaviour_sync_phase(host, comp, "OnDestroy");
+            for (auto& co : coroutines_) {
+                if (co.owner == comp) co.cancelled = true;
+            }
+        }
+
         if (nat->transform && nat->transform->parent) {
             auto& siblings = nat->transform->parent->children;
             siblings.erase(std::remove(siblings.begin(), siblings.end(), nat->transform),
                            siblings.end());
             nat->transform->parent = nullptr;
         }
-        if (nat->transform) {
-            const auto children = nat->transform->children;
-            nat->transform->children.clear();
-            for (auto* ch_tr : children) {
-                if (ch_tr && ch_tr->owner_go) {
-                    destroy_native_object(host, ch_tr->owner_go);
-                }
+        for (auto* go : gos) {
+            if (!go) continue;
+            go->active_self = false;
+            if (go->transform) {
+                go->transform->children.clear();
+                go->transform->parent = nullptr;
             }
+            go->components.clear();
         }
-        const auto comps = nat->components;
-        nat->components.clear();
         for (auto* comp : comps) {
-            if (comp && !comp->destroyed) {
-                destroy_native_object(host, comp);
-            }
+            if (!comp || comp->destroyed) continue;
+            comp->destroyed = true;
+            comp->enabled = false;
+            comp->owner_go = nullptr;
+            finalize_cleanup(comp);
         }
-        finalize_cleanup(nat);
+        for (auto* go : gos) {
+            if (!go || (go != nat && go->destroyed)) continue;
+            go->destroyed = true;
+            finalize_cleanup(go);
+        }
         return;
     }
     if (nat->class_id == 114) {
@@ -1503,6 +1588,513 @@ void UnityObjectBridge::step_audio_sources(float dt) noexcept {
     }
 }
 
+namespace {
+
+void build_anim_path_cache(NativeAssetObject* root_go,
+                           std::unordered_map<uint32_t, NativeAssetObject*>& out_cache) {
+    out_cache.clear();
+    if (!root_go) return;
+    out_cache.emplace(unity_crc32(""), root_go);
+    auto walk_paths = [&](auto&& fn, NativeAssetObject* go, const std::string& prefix,
+                          int depth) -> void {
+        if (!go || !go->transform || depth > 24) return;
+        for (auto* ch_tr : go->transform->children) {
+            if (!ch_tr || !ch_tr->owner_go) continue;
+            const std::string rel =
+                prefix.empty() ? ch_tr->owner_go->name_utf8
+                               : (prefix + "/" + ch_tr->owner_go->name_utf8);
+            out_cache.emplace(unity_crc32(rel), ch_tr->owner_go);
+            fn(fn, ch_tr->owner_go, rel, depth + 1);
+        }
+    };
+    walk_paths(walk_paths, root_go, "", 0);
+}
+
+} // namespace
+
+void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
+    proscenia_script_host_t* host, const NativeAnimClipData& clip_data, float sample_t,
+    NativeAssetObject* root_go, std::unordered_map<uint32_t, NativeAssetObject*>& path_go_cache) {
+    if (!root_go || clip_data.bindings.empty()) return;
+    if (path_go_cache.empty()) {
+        build_anim_path_cache(root_go, path_go_cache);
+    }
+
+    auto eval_muscle_clip_curve = [](const NativeAnimClipData& clip, uint32_t curve_idx,
+                                     float t) -> std::optional<float> {
+        if (curve_idx < clip.streamed_curve_count) {
+            bool found = false;
+            float best_val = 0.0f;
+            for (const auto& fr : clip.streamed_frames) {
+                if (fr.time > t + 1e-5f) break;
+                for (const auto& sk : fr.keys) {
+                    if (sk.curve_idx == curve_idx) {
+                        const float dt_k = (fr.time > -1e30f) ? (t - fr.time) : 0.0f;
+                        const float v = ((sk.coeff[0] * dt_k + sk.coeff[1]) * dt_k +
+                                         sk.coeff[2]) *
+                                            dt_k +
+                                        sk.coeff[3];
+                        if (std::isfinite(v)) {
+                            best_val = v;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            return found ? std::optional<float>(best_val) : std::nullopt;
+        }
+        const uint32_t dense_rel = curve_idx - clip.streamed_curve_count;
+        if (dense_rel < clip.dense_curve_count && clip.dense_frame_count > 0 &&
+            !clip.dense_samples.empty()) {
+            const float fpos =
+                std::max(0.0f, (t - clip.dense_begin_time) * clip.dense_sample_rate);
+            const int32_t f0 = std::min<int32_t>(static_cast<int32_t>(std::floor(fpos)),
+                                                 clip.dense_frame_count - 1);
+            const int32_t f1 = std::min<int32_t>(f0 + 1, clip.dense_frame_count - 1);
+            const float alpha = std::clamp(fpos - static_cast<float>(f0), 0.0f, 1.0f);
+            const size_t i0 = static_cast<size_t>(f0) * clip.dense_curve_count + dense_rel;
+            const size_t i1 = static_cast<size_t>(f1) * clip.dense_curve_count + dense_rel;
+            if (i0 < clip.dense_samples.size() && i1 < clip.dense_samples.size()) {
+                return clip.dense_samples[i0] * (1.0f - alpha) + clip.dense_samples[i1] * alpha;
+            }
+            return std::nullopt;
+        }
+        const uint32_t const_rel = dense_rel - clip.dense_curve_count;
+        if (const_rel < clip.const_curves.size()) {
+            return clip.const_curves[const_rel];
+        }
+        return std::nullopt;
+    };
+
+    const uint32_t kAttrValue = unity_crc32("Value");
+    const uint32_t kAttrIsActive = unity_crc32("m_IsActive");
+    const uint32_t kAttrEnabled = unity_crc32("m_Enabled");
+    const uint32_t kAttrPosX = unity_crc32("m_LocalPosition.x");
+    const uint32_t kAttrPosY = unity_crc32("m_LocalPosition.y");
+    const uint32_t kAttrPosZ = unity_crc32("m_LocalPosition.z");
+    const uint32_t kAttrRotX = unity_crc32("m_LocalRotation.x");
+    const uint32_t kAttrRotY = unity_crc32("m_LocalRotation.y");
+    const uint32_t kAttrRotZ = unity_crc32("m_LocalRotation.z");
+    const uint32_t kAttrRotW = unity_crc32("m_LocalRotation.w");
+    const uint32_t kAttrScaleX = unity_crc32("m_LocalScale.x");
+    const uint32_t kAttrScaleY = unity_crc32("m_LocalScale.y");
+    const uint32_t kAttrScaleZ = unity_crc32("m_LocalScale.z");
+    const uint32_t kAttrAnchPosX = unity_crc32("m_AnchoredPosition.x");
+    const uint32_t kAttrAnchPosY = unity_crc32("m_AnchoredPosition.y");
+    const uint32_t kAttrSizeDeltaX = unity_crc32("m_SizeDelta.x");
+    const uint32_t kAttrSizeDeltaY = unity_crc32("m_SizeDelta.y");
+    const uint32_t kAttrAnchorMinX = unity_crc32("m_AnchorMin.x");
+    const uint32_t kAttrAnchorMinY = unity_crc32("m_AnchorMin.y");
+    const uint32_t kAttrAnchorMaxX = unity_crc32("m_AnchorMax.x");
+    const uint32_t kAttrAnchorMaxY = unity_crc32("m_AnchorMax.y");
+    const uint32_t kAttrPivotX = unity_crc32("m_Pivot.x");
+    const uint32_t kAttrPivotY = unity_crc32("m_Pivot.y");
+    const uint32_t kAttrAlpha = unity_crc32("m_Alpha");
+    const uint32_t kAttrInteractable = unity_crc32("m_Interactable");
+    const uint32_t kAttrBlocksRaycasts = unity_crc32("m_BlocksRaycasts");
+    const uint32_t kAttrColorR = unity_crc32("m_Color.r");
+    const uint32_t kAttrColorG = unity_crc32("m_Color.g");
+    const uint32_t kAttrColorB = unity_crc32("m_Color.b");
+    const uint32_t kAttrColorA = unity_crc32("m_Color.a");
+    const uint32_t kAttrFontColorR = unity_crc32("m_fontColor.r");
+    const uint32_t kAttrFontColorG = unity_crc32("m_fontColor.g");
+    const uint32_t kAttrFontColorB = unity_crc32("m_fontColor.b");
+    const uint32_t kAttrFontColorA = unity_crc32("m_fontColor.a");
+    const uint32_t kAttrFillAmount = unity_crc32("m_FillAmount");
+    const uint32_t kFieldColorHash = unity_crc32("m_Color");
+    const uint32_t kFieldFontColorHash = unity_crc32("m_fontColor");
+
+    struct DirtyColorEntry {
+        NativeAssetObject* comp = nullptr;
+        bool is_font_color = false;
+        Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    };
+    std::vector<DirtyColorEntry> dirty_colors;
+    auto mutate_ui_color = [&](NativeAssetObject* comp, bool is_font_color, int channel,
+                               float val) {
+        DirtyColorEntry* entry = nullptr;
+        for (auto& e : dirty_colors) {
+            if (e.comp == comp && e.is_font_color == is_font_color) {
+                entry = &e;
+                break;
+            }
+        }
+        if (!entry) {
+            const Color cur = read_live_ui_color(host, *comp, is_font_color || comp->ui_has_text,
+                                                 is_font_color);
+            dirty_colors.push_back(DirtyColorEntry{comp, is_font_color, cur});
+            entry = &dirty_colors.back();
+        }
+        if (channel == 0) entry->color.r = val;
+        else if (channel == 1) entry->color.g = val;
+        else if (channel == 2) entry->color.b = val;
+        else if (channel == 3) entry->color.a = val;
+    };
+
+    auto apply_binding_float = [&](NativeAssetObject* target_go,
+                                   const NativeAnimClipData::GenericBinding& gb, float val) {
+        if (!target_go || target_go->destroyed || !std::isfinite(val)) return;
+        if (gb.type_id == 1 && gb.attr_hash == kAttrIsActive && gb.is_pptr == 0) {
+            const bool want_active = (val != 0.0f);
+            if (target_go->active_self != want_active) {
+                target_go->active_self = want_active;
+                if (want_active && is_go_hierarchy_active(target_go)) {
+                    wake_go_subtree_on_activate(host, target_go, 0);
+                } else if (!want_active) {
+                    disable_go_subtree_on_deactivate(host, target_go, 0);
+                }
+            }
+            return;
+        }
+        if (gb.type_id == 4 && target_go->transform) {
+            if (gb.attr_hash == kAttrPosX) target_go->transform->local_position.x = val;
+            else if (gb.attr_hash == kAttrPosY) target_go->transform->local_position.y = val;
+            else if (gb.attr_hash == kAttrPosZ) target_go->transform->local_position.z = val;
+            else if (gb.attr_hash == kAttrScaleX) target_go->transform->local_scale.x = val;
+            else if (gb.attr_hash == kAttrScaleY) target_go->transform->local_scale.y = val;
+            else if (gb.attr_hash == kAttrScaleZ) target_go->transform->local_scale.z = val;
+            else if (gb.attr_hash == kAttrRotX) target_go->transform->local_rotation.x = val;
+            else if (gb.attr_hash == kAttrRotY) target_go->transform->local_rotation.y = val;
+            else if (gb.attr_hash == kAttrRotZ) target_go->transform->local_rotation.z = val;
+            else if (gb.attr_hash == kAttrRotW) target_go->transform->local_rotation.w = val;
+            return;
+        }
+        if (gb.type_id == 224 && gb.is_pptr == 0 && target_go->transform) {
+            auto* rt = target_go->transform;
+            if (gb.attr_hash == kAttrAnchPosX) rt->anchored_position.x = val;
+            else if (gb.attr_hash == kAttrAnchPosY) rt->anchored_position.y = val;
+            else if (gb.attr_hash == kAttrSizeDeltaX) rt->size_delta.x = val;
+            else if (gb.attr_hash == kAttrSizeDeltaY) rt->size_delta.y = val;
+            else if (gb.attr_hash == kAttrAnchorMinX) rt->anchor_min.x = val;
+            else if (gb.attr_hash == kAttrAnchorMinY) rt->anchor_min.y = val;
+            else if (gb.attr_hash == kAttrAnchorMaxX) rt->anchor_max.x = val;
+            else if (gb.attr_hash == kAttrAnchorMaxY) rt->anchor_max.y = val;
+            else if (gb.attr_hash == kAttrPivotX) rt->pivot.x = val;
+            else if (gb.attr_hash == kAttrPivotY) rt->pivot.y = val;
+            else if (gb.attr_hash == kAttrPosX) rt->local_position.x = val;
+            else if (gb.attr_hash == kAttrPosY) rt->local_position.y = val;
+            else if (gb.attr_hash == kAttrPosZ) rt->local_position.z = val;
+            else if (gb.attr_hash == kAttrScaleX) rt->local_scale.x = val;
+            else if (gb.attr_hash == kAttrScaleY) rt->local_scale.y = val;
+            else if (gb.attr_hash == kAttrScaleZ) rt->local_scale.z = val;
+            return;
+        }
+        if (gb.type_id == 225 && gb.is_pptr == 0) {
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 225 || comp->destroyed) continue;
+                if (gb.attr_hash == kAttrAlpha) {
+                    comp->canvas_alpha = std::clamp(val, 0.0f, 1.0f);
+                    comp->canvas_alpha_touched = true;
+                } else if (gb.attr_hash == kAttrInteractable) {
+                    comp->canvas_interactable = (val != 0.0f);
+                } else if (gb.attr_hash == kAttrBlocksRaycasts) {
+                    comp->canvas_blocks_raycasts = (val != 0.0f);
+                }
+                return;
+            }
+            return;
+        }
+        if (gb.type_id == 212 && gb.is_pptr == 0) {
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 212 || comp->destroyed) continue;
+                if (gb.attr_hash == kAttrColorR) comp->sr_color.r = val;
+                else if (gb.attr_hash == kAttrColorG) comp->sr_color.g = val;
+                else if (gb.attr_hash == kAttrColorB) comp->sr_color.b = val;
+                else if (gb.attr_hash == kAttrColorA) comp->sr_color.a = val;
+                else if (gb.attr_hash == kAttrEnabled) {
+                    comp->enabled = (val != 0.0f);
+                    comp->renderer_enabled = comp->enabled;
+                }
+                return;
+            }
+            return;
+        }
+        if (gb.type_id != 114 || gb.is_pptr != 0) return;
+
+        // UGUI Graphic.m_Color.{r,g,b,a} and TMP_Text.m_fontColor.{r,g,b,a} bindings.
+        int color_ch = -1;
+        bool is_font_col = false;
+        if (gb.attr_hash == kAttrColorR) color_ch = 0;
+        else if (gb.attr_hash == kAttrColorG) color_ch = 1;
+        else if (gb.attr_hash == kAttrColorB) color_ch = 2;
+        else if (gb.attr_hash == kAttrColorA) color_ch = 3;
+        else if (gb.attr_hash == kAttrFontColorR) { color_ch = 0; is_font_col = true; }
+        else if (gb.attr_hash == kAttrFontColorG) { color_ch = 1; is_font_col = true; }
+        else if (gb.attr_hash == kAttrFontColorB) { color_ch = 2; is_font_col = true; }
+        else if (gb.attr_hash == kAttrFontColorA) { color_ch = 3; is_font_col = true; }
+        if (color_ch >= 0) {
+            NativeAssetObject* match = nullptr;
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 114 || comp->destroyed) continue;
+                if (is_font_col) {
+                    if (comp->ui_has_text && comp->ui_is_tmp) { match = comp; break; }
+                } else {
+                    if (comp->ui_has_graphic) { match = comp; break; }
+                    if (comp->ui_has_text && !match) match = comp;
+                }
+            }
+            if (match) {
+                mutate_ui_color(match, is_font_col, color_ch, val);
+                return;
+            }
+        }
+        if (gb.attr_hash == kAttrFillAmount) {
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 114 || comp->destroyed || !comp->ui_has_graphic) {
+                    continue;
+                }
+                comp->ui_fill_amount = std::clamp(val, 0.0f, 1.0f);
+                break;
+            }
+        }
+        if (gb.attr_hash == kAttrEnabled) {
+            for (auto* comp : target_go->components) {
+                if (!comp || comp->class_id != 114 || comp->destroyed) continue;
+                comp->enabled = (val != 0.0f);
+                return;
+            }
+        }
+        if (!host || !host->vtable || !host->vtable->resolve_handle ||
+            !host->vtable->get_object_class) {
+            return;
+        }
+        for (auto* comp : target_go->components) {
+            if (!comp || comp->class_id != 114 || comp->destroyed ||
+                comp->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                !obj ||
+                host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK || !cls) {
+                continue;
+            }
+            const uint64_t key =
+                (static_cast<uint64_t>(cls) * 11400714819323198485ull) ^ gb.attr_hash;
+            auto cit = anim_field_cache_.find(key);
+            if (cit == anim_field_cache_.end()) {
+                CachedAnimField cf{};
+                if (gb.attr_hash == kAttrValue && host->vtable->find_method) {
+                    proscenia_vm_method_t m_set = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->find_method(host, cls, "set_Value", 1u, &m_set) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        m_set != PROSCENIA_VM_HANDLE_NULL) {
+                        cf.setter = m_set;
+                        cf.mode = 2;
+                    }
+                }
+                if (cf.mode == 0 && host->vtable->get_serializable_fields &&
+                    host->vtable->set_field_data) {
+                    size_t need = 0;
+                    if (host->vtable->get_serializable_fields(host, cls, nullptr, 0, &need) ==
+                            PROSCENIA_SCRIPT_OK &&
+                        need > 0) {
+                        std::vector<proscenia_field_desc_t> flds(need);
+                        if (host->vtable->get_serializable_fields(host, cls, flds.data(), need,
+                                                                  &need) == PROSCENIA_SCRIPT_OK) {
+                            for (const auto& f : flds) {
+                                if (!f.name) continue;
+                                if (unity_crc32(f.name) == gb.attr_hash &&
+                                    (f.kind == PROSCENIA_FIELD_F32 ||
+                                     f.kind == PROSCENIA_FIELD_I32 ||
+                                     f.kind == PROSCENIA_FIELD_BOOL)) {
+                                    cf.field_id = f.field_id;
+                                    cf.kind = f.kind;
+                                    cf.mode = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                cit = anim_field_cache_.emplace(key, cf).first;
+            }
+            if (cit->second.mode == 2 && cit->second.setter != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->invoke_method) {
+                proscenia_value_t av{};
+                av.kind = PROSCENIA_VAL_F32;
+                av.as.f32 = val;
+                (void)host->vtable->invoke_method(host, cit->second.setter, obj, 1u, &av, nullptr,
+                                                  nullptr);
+                return;
+            }
+            if (cit->second.mode == 1 && host->vtable->set_field_data) {
+                if (cit->second.kind == PROSCENIA_FIELD_F32) {
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &val, 4);
+                } else if (cit->second.kind == PROSCENIA_FIELD_I32) {
+                    const int32_t iv = static_cast<int32_t>(std::llround(val));
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &iv, 4);
+                } else if (cit->second.kind == PROSCENIA_FIELD_BOOL) {
+                    const uint8_t bv = (val != 0.0f) ? 1u : 0u;
+                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                       cit->second.kind, &bv, 1);
+                }
+                return;
+            }
+        }
+    };
+
+    // Track sequential curve cursor: Unity Transform vector bindings (attrs 1/2/3/4:
+    // position/rotation/scale/euler) occupy 3/4/3/3 consecutive curve indices.
+    uint32_t curve_idx = 0u;
+    for (const auto& gb : clip_data.bindings) {
+        auto pit = path_go_cache.find(gb.path_hash);
+        NativeAssetObject* target_go = (pit != path_go_cache.end()) ? pit->second : nullptr;
+        if (gb.type_id == 4 && gb.is_pptr == 0 && gb.attr_hash >= 1u && gb.attr_hash <= 4u) {
+            const uint32_t width = (gb.attr_hash == 2u) ? 4u : 3u;
+            if (target_go && !target_go->destroyed && target_go->transform) {
+                if (gb.attr_hash == 1u) {
+                    if (auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
+                        vx && std::isfinite(vx.value())) {
+                        target_go->transform->local_position.x = vx.value();
+                    }
+                    if (auto vy = eval_muscle_clip_curve(clip_data, curve_idx + 1u, sample_t);
+                        vy && std::isfinite(vy.value())) {
+                        target_go->transform->local_position.y = vy.value();
+                    }
+                    if (auto vz = eval_muscle_clip_curve(clip_data, curve_idx + 2u, sample_t);
+                        vz && std::isfinite(vz.value())) {
+                        target_go->transform->local_position.z = vz.value();
+                    }
+                } else if (gb.attr_hash == 2u) {
+                    Quat q = target_go->transform->local_rotation;
+                    if (auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
+                        vx && std::isfinite(vx.value())) {
+                        q.x = vx.value();
+                    }
+                    if (auto vy = eval_muscle_clip_curve(clip_data, curve_idx + 1u, sample_t);
+                        vy && std::isfinite(vy.value())) {
+                        q.y = vy.value();
+                    }
+                    if (auto vz = eval_muscle_clip_curve(clip_data, curve_idx + 2u, sample_t);
+                        vz && std::isfinite(vz.value())) {
+                        q.z = vz.value();
+                    }
+                    if (auto vw = eval_muscle_clip_curve(clip_data, curve_idx + 3u, sample_t);
+                        vw && std::isfinite(vw.value())) {
+                        q.w = vw.value();
+                    }
+                    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+                    if (len > 1e-6f) {
+                        q.x /= len; q.y /= len; q.z /= len; q.w /= len;
+                    }
+                    target_go->transform->local_rotation = q;
+                } else if (gb.attr_hash == 3u) {
+                    if (auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
+                        vx && std::isfinite(vx.value())) {
+                        target_go->transform->local_scale.x = vx.value();
+                    }
+                    if (auto vy = eval_muscle_clip_curve(clip_data, curve_idx + 1u, sample_t);
+                        vy && std::isfinite(vy.value())) {
+                        target_go->transform->local_scale.y = vy.value();
+                    }
+                    if (auto vz = eval_muscle_clip_curve(clip_data, curve_idx + 2u, sample_t);
+                        vz && std::isfinite(vz.value())) {
+                        target_go->transform->local_scale.z = vz.value();
+                    }
+                } else if (gb.attr_hash == 4u) {
+                    // Unity localEulerAnglesRaw (degrees, intrinsic ZXY: R = Ry * Rx * Rz).
+                    const auto vx = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
+                    const auto vy = eval_muscle_clip_curve(clip_data, curve_idx + 1u, sample_t);
+                    const auto vz = eval_muscle_clip_curve(clip_data, curve_idx + 2u, sample_t);
+                    const float ex = (vx && std::isfinite(vx.value())) ? vx.value() : 0.0f;
+                    const float ey = (vy && std::isfinite(vy.value())) ? vy.value() : 0.0f;
+                    const float ez = (vz && std::isfinite(vz.value())) ? vz.value() : 0.0f;
+                    constexpr float kHalfDegToRad = 3.14159265358979323846f / 360.0f;
+                    const float cx = std::cos(ex * kHalfDegToRad);
+                    const float sx = std::sin(ex * kHalfDegToRad);
+                    const float cy = std::cos(ey * kHalfDegToRad);
+                    const float sy = std::sin(ey * kHalfDegToRad);
+                    const float cz = std::cos(ez * kHalfDegToRad);
+                    const float sz = std::sin(ez * kHalfDegToRad);
+                    target_go->transform->local_rotation = Quat{
+                        cy * sx * cz + sy * cx * sz,
+                        sy * cx * cz - cy * sx * sz,
+                        cy * cx * sz - sy * sx * cz,
+                        cy * cx * cz + sy * sx * sz,
+                    };
+                }
+            }
+            curve_idx += width;
+            continue;
+        }
+        if (target_go && !target_go->destroyed) {
+            if (auto val = eval_muscle_clip_curve(clip_data, curve_idx, sample_t); val) {
+                apply_binding_float(target_go, gb, val.value());
+            }
+        }
+        curve_idx += 1u;
+    }
+
+    // Flush coalesced Graphic.m_Color / TMP_Text.m_fontColor updates to both cached native fields
+    // and live managed structs so PlayerFrameRenderer::read_live_ui_color and C# scripts match.
+    for (const auto& dc : dirty_colors) {
+        if (!dc.comp || dc.comp->destroyed) continue;
+        if (dc.is_font_color) {
+            dc.comp->ui_text_color = dc.color;
+        } else {
+            if (dc.comp->ui_has_graphic) dc.comp->ui_color = dc.color;
+            if (dc.comp->ui_has_text) dc.comp->ui_text_color = dc.color;
+        }
+        if (!host || !host->vtable || dc.comp->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+            !host->vtable->resolve_handle || !host->vtable->get_object_class ||
+            !host->vtable->get_serializable_fields || !host->vtable->box_value_bytes ||
+            !host->vtable->set_field_data) {
+            continue;
+        }
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, dc.comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+            !obj ||
+            host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK || !cls) {
+            continue;
+        }
+        const uint32_t fhash = dc.is_font_color ? kFieldFontColorHash : kFieldColorHash;
+        const char* fname = dc.is_font_color ? "m_fontColor" : "m_Color";
+        const uint64_t key =
+            (static_cast<uint64_t>(cls) * 11400714819323198485ull) ^ fhash;
+        auto cit = anim_field_cache_.find(key);
+        if (cit == anim_field_cache_.end()) {
+            CachedAnimField cf{};
+            size_t need = 0;
+            if (host->vtable->get_serializable_fields(host, cls, nullptr, 0, &need) ==
+                    PROSCENIA_SCRIPT_OK &&
+                need > 0) {
+                std::vector<proscenia_field_desc_t> flds(need);
+                if (host->vtable->get_serializable_fields(host, cls, flds.data(), need, &need) ==
+                    PROSCENIA_SCRIPT_OK) {
+                    for (const auto& f : flds) {
+                        if (!f.name) continue;
+                        if (std::strcmp(f.name, fname) == 0 &&
+                            f.kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE &&
+                            f.value_class != PROSCENIA_VM_HANDLE_NULL) {
+                            cf.field_id = f.field_id;
+                            cf.kind = f.kind;
+                            cf.value_class = f.value_class;
+                            cf.mode = 3;
+                            break;
+                        }
+                    }
+                }
+            }
+            cit = anim_field_cache_.emplace(key, cf).first;
+        }
+        if (cit->second.mode == 3 && cit->second.value_class != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t boxed = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->box_value_bytes(host, cit->second.value_class, &dc.color,
+                                              sizeof(Color), &boxed) == PROSCENIA_SCRIPT_OK &&
+                boxed != PROSCENIA_VM_HANDLE_NULL) {
+                (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
+                                                   PROSCENIA_FIELD_SERIALIZABLE_VALUE, &boxed,
+                                                   sizeof(boxed));
+            }
+        }
+    }
+}
+
 void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) {
     if (!host || !host->vtable || animators_.empty() || !host->vtable->resolve_handle ||
         !host->vtable->get_object_class || !host->vtable->find_method ||
@@ -1578,170 +2170,6 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
         return obj;
     };
 
-    auto eval_muscle_clip_curve = [](const NativeAnimClipData& clip, uint32_t curve_idx,
-                                     float t) -> std::optional<float> {
-        if (curve_idx < clip.streamed_curve_count) {
-            bool found = false;
-            float best_time = -1e38f;
-            float best_val = 0.0f;
-            for (const auto& fr : clip.streamed_frames) {
-                if (fr.time > t) break;
-                for (const auto& sk : fr.keys) {
-                    if (sk.curve_idx == curve_idx) {
-                        const float dt_k = (fr.time > -1e30f) ? (t - fr.time) : 0.0f;
-                        const float v = ((sk.coeff[0] * dt_k + sk.coeff[1]) * dt_k +
-                                         sk.coeff[2]) *
-                                            dt_k +
-                                        sk.coeff[3];
-                        if (std::isfinite(v)) {
-                            best_time = fr.time;
-                            best_val = v;
-                            found = true;
-                        }
-                    }
-                }
-            }
-            (void)best_time;
-            return found ? std::optional<float>(best_val) : std::nullopt;
-        }
-        const uint32_t dense_rel = curve_idx - clip.streamed_curve_count;
-        if (dense_rel < clip.dense_curve_count && clip.dense_frame_count > 0 &&
-            !clip.dense_samples.empty()) {
-            const float fpos = std::max(0.0f, (t - clip.dense_begin_time) * clip.dense_sample_rate);
-            const int32_t f0 =
-                std::min<int32_t>(static_cast<int32_t>(std::floor(fpos)), clip.dense_frame_count - 1);
-            const int32_t f1 = std::min<int32_t>(f0 + 1, clip.dense_frame_count - 1);
-            const float alpha = std::clamp(fpos - static_cast<float>(f0), 0.0f, 1.0f);
-            const size_t i0 = static_cast<size_t>(f0) * clip.dense_curve_count + dense_rel;
-            const size_t i1 = static_cast<size_t>(f1) * clip.dense_curve_count + dense_rel;
-            if (i0 < clip.dense_samples.size() && i1 < clip.dense_samples.size()) {
-                return clip.dense_samples[i0] * (1.0f - alpha) + clip.dense_samples[i1] * alpha;
-            }
-            return std::nullopt;
-        }
-        const uint32_t const_rel = dense_rel - clip.dense_curve_count;
-        if (const_rel < clip.const_curves.size()) {
-            return clip.const_curves[const_rel];
-        }
-        return std::nullopt;
-    };
-
-    const uint32_t kAttrValue = unity_crc32("Value");
-    const uint32_t kAttrPosX = unity_crc32("m_LocalPosition.x");
-    const uint32_t kAttrPosY = unity_crc32("m_LocalPosition.y");
-    const uint32_t kAttrPosZ = unity_crc32("m_LocalPosition.z");
-    const uint32_t kAttrScaleX = unity_crc32("m_LocalScale.x");
-    const uint32_t kAttrScaleY = unity_crc32("m_LocalScale.y");
-    const uint32_t kAttrScaleZ = unity_crc32("m_LocalScale.z");
-    const uint32_t kAttrAlpha = unity_crc32("m_Alpha");
-    const uint32_t kAttrPivotX = unity_crc32("m_Pivot.x");
-    const uint32_t kAttrPivotY = unity_crc32("m_Pivot.y");
-
-    auto apply_binding_float = [&](NativeAssetObject* target_go,
-                                   const NativeAnimClipData::GenericBinding& gb, float val) {
-        if (!target_go || !std::isfinite(val)) return;
-        if (gb.type_id == 4 && target_go->transform) {
-            if (gb.attr_hash == kAttrPosX) target_go->transform->local_position.x = val;
-            else if (gb.attr_hash == kAttrPosY) target_go->transform->local_position.y = val;
-            else if (gb.attr_hash == kAttrPosZ) target_go->transform->local_position.z = val;
-            else if (gb.attr_hash == kAttrScaleX) target_go->transform->local_scale.x = val;
-            else if (gb.attr_hash == kAttrScaleY) target_go->transform->local_scale.y = val;
-            else if (gb.attr_hash == kAttrScaleZ) target_go->transform->local_scale.z = val;
-            return;
-        }
-        if (gb.type_id == 224 && gb.is_pptr == 0 && target_go->transform) {
-            if (gb.attr_hash == kAttrPivotX) target_go->transform->pivot.x = val;
-            else if (gb.attr_hash == kAttrPivotY) target_go->transform->pivot.y = val;
-            return;
-        }
-        if (gb.type_id == 225 && gb.attr_hash == kAttrAlpha && gb.is_pptr == 0) {
-            for (auto* comp : target_go->components) {
-                if (!comp || comp->class_id != 225 || comp->destroyed) continue;
-                comp->canvas_alpha = std::clamp(val, 0.0f, 1.0f);
-                comp->canvas_alpha_touched = true;
-                return;
-            }
-            return;
-        }
-        if (gb.type_id != 114 || gb.is_pptr != 0) return;
-        for (auto* comp : target_go->components) {
-            if (!comp || comp->class_id != 114 || comp->destroyed ||
-                comp->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
-                continue;
-            }
-            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
-            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
-            if (host->vtable->resolve_handle(host, comp->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
-                !obj ||
-                host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK || !cls) {
-                continue;
-            }
-            const uint64_t key =
-                (static_cast<uint64_t>(cls) * 11400714819323198485ull) ^ gb.attr_hash;
-            auto cit = anim_field_cache_.find(key);
-            if (cit == anim_field_cache_.end()) {
-                CachedAnimField cf{};
-                if (gb.attr_hash == kAttrValue) {
-                    proscenia_vm_method_t m_set = PROSCENIA_VM_HANDLE_NULL;
-                    if (host->vtable->find_method(host, cls, "set_Value", 1u, &m_set) ==
-                            PROSCENIA_SCRIPT_OK &&
-                        m_set != PROSCENIA_VM_HANDLE_NULL) {
-                        cf.setter = m_set;
-                        cf.mode = 2;
-                    }
-                }
-                if (cf.mode == 0 && host->vtable->get_serializable_fields &&
-                    host->vtable->set_field_data) {
-                    size_t need = 0;
-                    if (host->vtable->get_serializable_fields(host, cls, nullptr, 0, &need) ==
-                            PROSCENIA_SCRIPT_OK &&
-                        need > 0) {
-                        std::vector<proscenia_field_desc_t> flds(need);
-                        if (host->vtable->get_serializable_fields(host, cls, flds.data(), need,
-                                                                  &need) == PROSCENIA_SCRIPT_OK) {
-                            for (const auto& f : flds) {
-                                if (!f.name) continue;
-                                if (unity_crc32(f.name) == gb.attr_hash &&
-                                    (f.kind == PROSCENIA_FIELD_F32 ||
-                                     f.kind == PROSCENIA_FIELD_I32 ||
-                                     f.kind == PROSCENIA_FIELD_BOOL)) {
-                                    cf.field_id = f.field_id;
-                                    cf.kind = f.kind;
-                                    cf.mode = 1;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                cit = anim_field_cache_.emplace(key, cf).first;
-            }
-            if (cit->second.mode == 2 && cit->second.setter != PROSCENIA_VM_HANDLE_NULL) {
-                proscenia_value_t av{};
-                av.kind = PROSCENIA_VAL_F32;
-                av.as.f32 = val;
-                (void)host->vtable->invoke_method(host, cit->second.setter, obj, 1u, &av, nullptr,
-                                                  nullptr);
-                return;
-            }
-            if (cit->second.mode == 1 && host->vtable->set_field_data) {
-                if (cit->second.kind == PROSCENIA_FIELD_F32) {
-                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
-                                                       cit->second.kind, &val, 4);
-                } else if (cit->second.kind == PROSCENIA_FIELD_I32) {
-                    const int32_t iv = static_cast<int32_t>(std::llround(val));
-                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
-                                                       cit->second.kind, &iv, 4);
-                } else if (cit->second.kind == PROSCENIA_FIELD_BOOL) {
-                    const uint8_t bv = (val != 0.0f) ? 1u : 0u;
-                    (void)host->vtable->set_field_data(host, obj, cit->second.field_id,
-                                                       cit->second.kind, &bv, 1);
-                }
-                return;
-            }
-        }
-    };
-
     for (auto& [anim_nat, ast] : animators_) {
         if (!anim_nat || !anim_nat->enabled || anim_nat->destroyed || anim_nat->is_prefab_template ||
             !ast.controller) {
@@ -1755,20 +2183,7 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
 
         if (!ast.path_cache_built && anim_nat->owner_go) {
             ast.path_cache_built = true;
-            ast.path_go_cache.emplace(unity_crc32(""), anim_nat->owner_go);
-            auto walk_paths = [&](auto&& fn, NativeAssetObject* go, const std::string& prefix,
-                                  int depth) -> void {
-                if (!go || !go->transform || depth > 24) return;
-                for (auto* ch_tr : go->transform->children) {
-                    if (!ch_tr || !ch_tr->owner_go) continue;
-                    const std::string rel =
-                        prefix.empty() ? ch_tr->owner_go->name_utf8
-                                       : (prefix + "/" + ch_tr->owner_go->name_utf8);
-                    ast.path_go_cache.emplace(unity_crc32(rel), ch_tr->owner_go);
-                    fn(fn, ch_tr->owner_go, rel, depth + 1);
-                }
-            };
-            walk_paths(walk_paths, anim_nat->owner_go, "", 0);
+            build_anim_path_cache(anim_nat->owner_go, ast.path_go_cache);
         }
 
         const size_t layer_count = std::max<size_t>(1u, ast.cur_state_by_layer.size());
@@ -1851,85 +2266,14 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
                 }
             }
 
-            if (clip_data && lw > 0.001f && !clip_data->bindings.empty()) {
+            if (clip_data && lw > 0.001f && !clip_data->bindings.empty() && anim_nat->owner_go) {
                 const float raw_t = ast.state_time_by_layer[li];
                 const float sample_t =
                     clip_data->start_time +
                     (looping ? std::fmod(std::max(0.0f, raw_t), clip_len)
                              : std::clamp(raw_t, 0.0f, clip_len));
-                // Track sequential curve cursor: Unity Transform vector bindings (attrs 1/2/3/4:
-                // position/rotation/scale/euler) occupy 3/4/3/3 consecutive curve indices.
-                uint32_t curve_idx = 0u;
-                for (const auto& gb : clip_data->bindings) {
-                    auto pit = ast.path_go_cache.find(gb.path_hash);
-                    NativeAssetObject* target_go =
-                        (pit != ast.path_go_cache.end()) ? pit->second : nullptr;
-                    if (gb.type_id == 4 && gb.is_pptr == 0 && gb.attr_hash >= 1u &&
-                        gb.attr_hash <= 4u) {
-                        const uint32_t width = (gb.attr_hash == 2u) ? 4u : 3u;
-                        if (target_go && target_go->transform) {
-                            if (gb.attr_hash == 1u) {
-                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
-                                    vx && std::isfinite(vx.value())) {
-                                    target_go->transform->local_position.x = vx.value();
-                                }
-                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
-                                                                     sample_t);
-                                    vy && std::isfinite(vy.value())) {
-                                    target_go->transform->local_position.y = vy.value();
-                                }
-                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
-                                                                     sample_t);
-                                    vz && std::isfinite(vz.value())) {
-                                    target_go->transform->local_position.z = vz.value();
-                                }
-                            } else if (gb.attr_hash == 2u) {
-                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
-                                    vx && std::isfinite(vx.value())) {
-                                    target_go->transform->local_rotation.x = vx.value();
-                                }
-                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
-                                                                     sample_t);
-                                    vy && std::isfinite(vy.value())) {
-                                    target_go->transform->local_rotation.y = vy.value();
-                                }
-                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
-                                                                     sample_t);
-                                    vz && std::isfinite(vz.value())) {
-                                    target_go->transform->local_rotation.z = vz.value();
-                                }
-                                if (auto vw = eval_muscle_clip_curve(*clip_data, curve_idx + 3u,
-                                                                     sample_t);
-                                    vw && std::isfinite(vw.value())) {
-                                    target_go->transform->local_rotation.w = vw.value();
-                                }
-                            } else if (gb.attr_hash == 3u) {
-                                if (auto vx = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t);
-                                    vx && std::isfinite(vx.value())) {
-                                    target_go->transform->local_scale.x = vx.value();
-                                }
-                                if (auto vy = eval_muscle_clip_curve(*clip_data, curve_idx + 1u,
-                                                                     sample_t);
-                                    vy && std::isfinite(vy.value())) {
-                                    target_go->transform->local_scale.y = vy.value();
-                                }
-                                if (auto vz = eval_muscle_clip_curve(*clip_data, curve_idx + 2u,
-                                                                     sample_t);
-                                    vz && std::isfinite(vz.value())) {
-                                    target_go->transform->local_scale.z = vz.value();
-                                }
-                            }
-                        }
-                        curve_idx += width;
-                        continue;
-                    }
-                    if (target_go) {
-                        if (auto val = eval_muscle_clip_curve(*clip_data, curve_idx, sample_t); val) {
-                            apply_binding_float(target_go, gb, val.value());
-                        }
-                    }
-                    curve_idx += 1u;
-                }
+                evaluate_anim_clip_on_hierarchy(host, *clip_data, sample_t, anim_nat->owner_go,
+                                                ast.path_go_cache);
             }
 
             const float spd = (cur_st.speed > 0.0f ? cur_st.speed : 1.0f) *
@@ -2066,6 +2410,251 @@ void UnityObjectBridge::tick_behaviour_update(proscenia_script_host_t* host,
     invoke_canvas_will_render(host);
 }
 
+void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host,
+                                                   NativeAssetObject* pd, double time_sec) {
+    if (!pd || pd->destroyed || !pd->pd_playable_asset) return;
+    auto tait = timeline_assets_.find(pd->pd_playable_asset);
+    if (tait == timeline_assets_.end()) return;
+    const auto& ta = tait->second;
+    auto b_it = pd_scene_bindings_.find(pd);
+    const std::vector<DirectorSceneBinding>* bindings =
+        (b_it != pd_scene_bindings_.end()) ? &b_it->second : nullptr;
+
+    auto find_bound_go = [&](const NativeAssetObject* track_nat,
+                             NativeAssetObject* inherited_go) -> NativeAssetObject* {
+        if (bindings) {
+            for (const auto& b : *bindings) {
+                if (b.key == track_nat && b.value && !b.value->destroyed) {
+                    return (b.value->class_id == 1) ? b.value : b.value->owner_go;
+                }
+            }
+        }
+        return inherited_go;
+    };
+
+    auto& rt = pd_runtime_[pd];
+    auto touch_enclosing_canvas_group = [](NativeAssetObject* start_go) {
+        NativeAssetObject* cur = start_go;
+        int guard = 0;
+        while (cur && guard++ < 32) {
+            bool has_canvas = false;
+            for (auto* c : cur->components) {
+                if (c && c->class_id == 223 && c->enabled) {
+                    has_canvas = true;
+                    break;
+                }
+            }
+            if (has_canvas) {
+                for (auto* c : cur->components) {
+                    if (c && c->class_id == 225 && c->enabled && !c->canvas_alpha_touched &&
+                        c->canvas_alpha > 0.01f) {
+                        c->canvas_alpha_touched = true;
+                    }
+                }
+            }
+            cur = (cur->transform && cur->transform->parent) ? cur->transform->parent->owner_go
+                                                             : nullptr;
+        }
+    };
+    if (pd->owner_go) touch_enclosing_canvas_group(pd->owner_go);
+
+    std::unordered_set<const NativeAssetObject*> visited;
+    auto eval_track = [&](auto&& fn, NativeAssetObject* track_nat, NativeAssetObject* inherited_go,
+                          int depth) -> void {
+        if (!track_nat || depth > 16 || !visited.insert(track_nat).second) return;
+        auto trit = timeline_tracks_.find(track_nat);
+        if (trit == timeline_tracks_.end()) return;
+        const auto& tr = trit->second;
+        if (tr.muted) return;
+
+        NativeAssetObject* target_go = find_bound_go(track_nat, inherited_go);
+        if (target_go && !target_go->destroyed) {
+            touch_enclosing_canvas_group(target_go);
+        }
+        if (tr.kind == TimelineTrackKind::Animation && target_go && !target_go->destroyed) {
+            auto& path_cache = rt.path_cache_by_root[target_go];
+            if (!tr.clips.empty()) {
+                const NativeTimelineClip* chosen = nullptr;
+                for (const auto& c : tr.clips) {
+                    if (time_sec >= c.start - 1e-6 && time_sec <= c.start + c.duration + 1e-6) {
+                        chosen = &c;
+                    }
+                }
+                if (!chosen) {
+                    // Post-extrapolation from nearest preceding clip.
+                    double best_end = -1e30;
+                    for (const auto& c : tr.clips) {
+                        const double end_t = c.start + c.duration;
+                        if (end_t <= time_sec && end_t > best_end && c.post_extrap != 0) {
+                            best_end = end_t;
+                            chosen = &c;
+                        }
+                    }
+                }
+                if (!chosen) {
+                    // Pre-extrapolation from nearest following clip.
+                    double best_start = 1e30;
+                    for (const auto& c : tr.clips) {
+                        if (c.start >= time_sec && c.start < best_start && c.pre_extrap != 0) {
+                            best_start = c.start;
+                            chosen = &c;
+                        }
+                    }
+                }
+                if (chosen && chosen->asset) {
+                    NativeAssetObject* clip_nat = chosen->asset;
+                    int32_t loop_mode = 0;
+                    if (auto apit = anim_playable_assets_.find(chosen->asset);
+                        apit != anim_playable_assets_.end()) {
+                        clip_nat = apit->second.clip;
+                        loop_mode = apit->second.loop_mode;
+                    }
+                    if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
+                        const auto& clip_data = clit->second;
+                        const double clip_len =
+                            (clip_data.stop_time > clip_data.start_time)
+                                ? static_cast<double>(clip_data.stop_time - clip_data.start_time)
+                                : 0.0;
+                        const double scale =
+                            (std::isfinite(chosen->time_scale) && chosen->time_scale > 1e-6)
+                                ? chosen->time_scale
+                                : 1.0;
+                        double local_t = (time_sec - chosen->start) * scale + chosen->clip_in;
+                        bool should_loop =
+                            (loop_mode == 1) || (loop_mode == 0 && clip_data.looping);
+                        if (time_sec < chosen->start) {
+                            if (chosen->pre_extrap == 1) {
+                                local_t = chosen->clip_in;
+                            } else if (chosen->pre_extrap == 2 && clip_len > 1e-5) {
+                                local_t = std::fmod(local_t, clip_len);
+                                if (local_t < 0.0) local_t += clip_len;
+                            } else if (chosen->pre_extrap == 3 && clip_len > 1e-5) {
+                                const double span = 2.0 * clip_len;
+                                double p = std::fmod(std::fabs(local_t), span);
+                                local_t = (p <= clip_len) ? p : (span - p);
+                            }
+                        } else if (time_sec > chosen->start + chosen->duration) {
+                            if (chosen->post_extrap == 1) {
+                                local_t = chosen->duration * scale + chosen->clip_in;
+                            } else if (chosen->post_extrap == 2 && clip_len > 1e-5) {
+                                should_loop = true;
+                            } else if (chosen->post_extrap == 3 && clip_len > 1e-5) {
+                                const double span = 2.0 * clip_len;
+                                double p = std::fmod(std::max(0.0, local_t), span);
+                                local_t = (p <= clip_len) ? p : (span - p);
+                                should_loop = false;
+                            }
+                        }
+                        if (should_loop && clip_len > 1e-5) {
+                            local_t = std::fmod(std::max(0.0, local_t), clip_len);
+                        } else {
+                            local_t = std::clamp(local_t, 0.0, clip_len);
+                        }
+                        const float sample_t =
+                            clip_data.start_time + static_cast<float>(local_t);
+                        evaluate_anim_clip_on_hierarchy(host, clip_data, sample_t, target_go,
+                                                        path_cache);
+                    }
+                }
+            } else if (tr.infinite_clip) {
+                if (auto clit = anim_clips_.find(tr.infinite_clip); clit != anim_clips_.end()) {
+                    const auto& clip_data = clit->second;
+                    const double clip_len =
+                        (clip_data.stop_time > clip_data.start_time)
+                            ? static_cast<double>(clip_data.stop_time - clip_data.start_time)
+                            : 0.0;
+                    const double local_t =
+                        std::clamp(time_sec - tr.infinite_clip_time_offset, 0.0, clip_len);
+                    const float sample_t = clip_data.start_time + static_cast<float>(local_t);
+                    evaluate_anim_clip_on_hierarchy(host, clip_data, sample_t, target_go,
+                                                    path_cache);
+                }
+            }
+        } else if (tr.kind == TimelineTrackKind::Activation && target_go && !target_go->destroyed) {
+            rt.activation_initial_active.emplace(target_go, target_go->active_self);
+            bool want_active = false;
+            for (const auto& c : tr.clips) {
+                if (time_sec >= c.start - 1e-6 && time_sec < c.start + c.duration) {
+                    want_active = true;
+                    break;
+                }
+            }
+            if (target_go->active_self != want_active) {
+                target_go->active_self = want_active;
+                if (want_active && is_go_hierarchy_active(target_go)) {
+                    wake_go_subtree_on_activate(host, target_go, 0);
+                } else if (!want_active) {
+                    disable_go_subtree_on_deactivate(host, target_go, 0);
+                }
+            }
+        }
+
+        NativeAssetObject* child_inherit =
+            (tr.kind == TimelineTrackKind::Animation) ? target_go : nullptr;
+        for (auto* child_tr : tr.children) {
+            fn(fn, child_tr, child_inherit, depth + 1);
+        }
+    };
+
+    for (auto* root_tr : ta.tracks) {
+        eval_track(eval_track, root_tr, nullptr, 0);
+    }
+}
+
+void UnityObjectBridge::apply_playable_director_post_playback(proscenia_script_host_t* host,
+                                                              NativeAssetObject* pd) {
+    if (!pd || pd->destroyed || !pd->pd_playable_asset) return;
+    auto tait = timeline_assets_.find(pd->pd_playable_asset);
+    if (tait == timeline_assets_.end()) return;
+    auto b_it = pd_scene_bindings_.find(pd);
+    if (b_it == pd_scene_bindings_.end()) return;
+    const auto& bindings = b_it->second;
+    auto rtit = pd_runtime_.find(pd);
+
+    std::unordered_set<const NativeAssetObject*> visited;
+    auto walk_post = [&](auto&& fn, NativeAssetObject* track_nat, int depth) -> void {
+        if (!track_nat || depth > 16 || !visited.insert(track_nat).second) return;
+        auto trit = timeline_tracks_.find(track_nat);
+        if (trit == timeline_tracks_.end()) return;
+        const auto& tr = trit->second;
+        if (tr.muted) return;
+        if (tr.kind == TimelineTrackKind::Activation && tr.activation_post_playback != 3) {
+            NativeAssetObject* target_go = nullptr;
+            for (const auto& b : bindings) {
+                if (b.key == track_nat && b.value && !b.value->destroyed) {
+                    target_go = (b.value->class_id == 1) ? b.value : b.value->owner_go;
+                    break;
+                }
+            }
+            if (target_go && !target_go->destroyed) {
+                bool want_active = target_go->active_self;
+                if (tr.activation_post_playback == 0) want_active = true;
+                else if (tr.activation_post_playback == 1) want_active = false;
+                else if (tr.activation_post_playback == 2 && rtit != pd_runtime_.end()) {
+                    if (auto init_it = rtit->second.activation_initial_active.find(target_go);
+                        init_it != rtit->second.activation_initial_active.end()) {
+                        want_active = init_it->second;
+                    }
+                }
+                if (target_go->active_self != want_active) {
+                    target_go->active_self = want_active;
+                    if (want_active && is_go_hierarchy_active(target_go)) {
+                        wake_go_subtree_on_activate(host, target_go, 0);
+                    } else if (!want_active) {
+                        disable_go_subtree_on_deactivate(host, target_go, 0);
+                    }
+                }
+            }
+        }
+        for (auto* child_tr : tr.children) {
+            fn(fn, child_tr, depth + 1);
+        }
+    };
+    for (auto* root_tr : tait->second.tracks) {
+        walk_post(walk_post, root_tr, 0);
+    }
+}
+
 void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, float dt) {
     if (dt <= 0.0f) return;
     const size_t n = objects_.size();
@@ -2073,18 +2662,27 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
         auto* pd = objects_[i].get();
         if (!pd || pd->destroyed || pd->is_prefab_template || pd->pd_state != 1) continue;
         if (pd->owner_go && !is_go_hierarchy_active(pd->owner_go)) continue;
-        pd->pd_prev_time = pd->pd_time;
-        pd->pd_time += static_cast<double>(dt) * pd->pd_speed;
         const double dur = (pd->pd_duration > 0.0) ? pd->pd_duration
                                                    : resolve_playable_director_duration(host, pd);
         if (pd->pd_duration <= 0.0 && dur > 0.0) pd->pd_duration = dur;
+        if (!pd->pd_evaluated_initial) {
+            pd->pd_evaluated_initial = true;
+            evaluate_playable_director(host, pd, pd->pd_time);
+            continue;
+        }
+        pd->pd_prev_time = pd->pd_time;
+        pd->pd_time += static_cast<double>(dt) * pd->pd_speed;
         if (pd->pd_time >= dur) {
             if (pd->pd_wrap_mode == 1) { // DirectorWrapMode.Loop
-                pd->pd_time = std::fmod(pd->pd_time, dur);
+                pd->pd_time = (dur > 1e-6) ? std::fmod(pd->pd_time, dur) : 0.0;
+                evaluate_playable_director(host, pd, pd->pd_time);
             } else {
+                evaluate_playable_director(host, pd, dur);
                 pd->pd_time = (pd->pd_wrap_mode == 0) ? dur : 0.0;
                 pd->pd_state = 0;
                 pd->pd_done = true;
+                pd->pd_evaluated_initial = false;
+                apply_playable_director_post_playback(host, pd);
                 log_message(LogLevel::Info, "[PD] stopped " +
                                                 (pd->owner_go ? pd->owner_go->name_utf8 : pd->name_utf8));
                 if (host && host->vtable && host->vtable->resolve_handle &&
@@ -2106,6 +2704,8 @@ void UnityObjectBridge::step_playable_directors(proscenia_script_host_t* host, f
                     }
                 }
             }
+        } else {
+            evaluate_playable_director(host, pd, pd->pd_time);
         }
     }
 }
@@ -2985,6 +3585,51 @@ double UnityObjectBridge::resolve_playable_director_duration(
     proscenia_script_host_t* host, NativeAssetObject* pd) const noexcept {
     if (!pd) return 0.25;
     if (pd->pd_duration > 0.0) return pd->pd_duration;
+    // First compute duration directly from parsed TimelineAsset tracks/clips (reliable across
+    // all backends even before managed TimelineAsset caches are rebuilt).
+    if (pd->pd_playable_asset) {
+        if (auto tait = timeline_assets_.find(pd->pd_playable_asset);
+            tait != timeline_assets_.end()) {
+            const auto& ta = tait->second;
+            if (ta.duration_mode == 1 && std::isfinite(ta.fixed_duration) &&
+                ta.fixed_duration > 0.001 && ta.fixed_duration < 3600.0) {
+                pd->pd_duration = ta.fixed_duration;
+                return ta.fixed_duration;
+            }
+            double max_end = 0.0;
+            std::unordered_set<const NativeAssetObject*> visited;
+            auto walk_dur = [&](auto&& fn, const NativeAssetObject* track_nat, int depth) -> void {
+                if (!track_nat || depth > 16 || !visited.insert(track_nat).second) return;
+                auto trit = timeline_tracks_.find(track_nat);
+                if (trit == timeline_tracks_.end()) return;
+                const auto& tr = trit->second;
+                if (tr.muted) return;
+                for (const auto& c : tr.clips) {
+                    const double e = c.start + c.duration;
+                    if (std::isfinite(e) && e > max_end) max_end = e;
+                }
+                if (tr.infinite_clip) {
+                    if (auto clit = anim_clips_.find(tr.infinite_clip); clit != anim_clips_.end()) {
+                        const double len =
+                            std::max(0.0, static_cast<double>(clit->second.stop_time -
+                                                              clit->second.start_time));
+                        const double e = tr.infinite_clip_time_offset + len;
+                        if (std::isfinite(e) && e > max_end) max_end = e;
+                    }
+                }
+                for (const auto* child_tr : tr.children) {
+                    fn(fn, child_tr, depth + 1);
+                }
+            };
+            for (const auto* root_tr : ta.tracks) {
+                walk_dur(walk_dur, root_tr, 0);
+            }
+            if (std::isfinite(max_end) && max_end > 0.001 && max_end < 3600.0) {
+                pd->pd_duration = max_end;
+                return max_end;
+            }
+        }
+    }
     if (host && host->vtable && host->vtable->resolve_handle && host->vtable->get_object_class &&
         host->vtable->find_method && host->vtable->invoke_method && pd->pd_playable_asset &&
         pd->pd_playable_asset->gc_handle != PROSCENIA_VM_HANDLE_NULL) {

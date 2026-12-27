@@ -2246,7 +2246,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
+                 n->pd_evaluated_initial = true;
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2259,7 +2261,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
+                 n->pd_evaluated_initial = true;
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2272,7 +2276,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_done = false;
                  n->pd_time = n->pd_initial_time;
                  n->pd_prev_time = n->pd_initial_time;
+                 n->pd_evaluated_initial = true;
                  if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2284,6 +2290,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_state = 0;
                  n->pd_done = true;
                  n->pd_time = 0.0;
+                 n->pd_evaluated_initial = false;
+                 self->apply_playable_director_post_playback(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2295,6 +2303,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                  n->pd_state = 0;
                  n->pd_done = true;
                  n->pd_time = 0.0;
+                 n->pd_evaluated_initial = false;
+                 self->apply_playable_director_post_playback(h, n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2323,7 +2333,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
                  n->pd_state = 1;
                  n->pd_done = false;
-                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2334,14 +2345,47 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
                  n->pd_state = 1;
                  n->pd_done = false;
-                 if (n->pd_duration <= 0.0) n->pd_duration = 0.25;
+                 if (n->pd_duration <= 0.0) n->pd_duration = self->resolve_playable_director_duration(h, n);
+                 self->evaluate_playable_director(h, n, n->pd_time);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
-        {"UnityEngine.Playables.PlayableDirector::Evaluate", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::Evaluate_Injected", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate_Injected", tr_noop},
+        {"UnityEngine.Playables.PlayableDirector::Evaluate",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 self->evaluate_playable_director(h, n, n->pd_time);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::Evaluate_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 self->evaluate_playable_director(h, n, n->pd_time);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 self->evaluate_playable_director(h, n, n->pd_time);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::DeferredEvaluate_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (auto* n = (self && h && argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
+                 self->evaluate_playable_director(h, n, n->pd_time);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Playables.PlayableDirector::RebuildGraph", tr_noop},
         {"UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected", tr_noop},
         {"UnityEngine.Playables.PlayableDirector::RebindPlayableGraphOutputs", tr_noop},
@@ -2568,6 +2612,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
                  n->pd_playable_asset = self->find_native_mut(extract_native_ptr(h, argv[1]));
+                 n->pd_duration = 0.0;
+                 n->pd_evaluated_initial = false;
+                 self->pd_runtime_.erase(n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
@@ -2577,17 +2624,162 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
              auto* self = static_cast<UnityObjectBridge*>(ud);
              if (auto* n = (self && h && argc >= 2) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr) {
                  n->pd_playable_asset = self->find_native_mut(extract_native_ptr(h, argv[1]));
+                 n->pd_duration = 0.0;
+                 n->pd_evaluated_initial = false;
+                 self->pd_runtime_.erase(n);
              }
              return PROSCENIA_SCRIPT_OK;
          }},
-        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding", null_obj},
-        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected", canvas_null_ptr},
-        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding_Injected", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injected", tr_noop},
-        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding", rt_false},
-        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injected", rt_false},
+        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_OBJECT; out_res->as.obj = PROSCENIA_VM_HANDLE_NULL; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             if (pd && key && out_res && h->vtable->resolve_handle) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     for (const auto& b : it->second) {
+                         if (b.key == key && b.value && !b.value->destroyed &&
+                             b.value->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                             proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                             if (h->vtable->resolve_handle(h, b.value->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                                 out_res->as.obj = obj;
+                             }
+                             break;
+                         }
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) { out_res->kind = PROSCENIA_VAL_PTR; out_res->as.ptr = nullptr; }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             if (pd && key && out_res && h->vtable->get_gc_handle_intptr) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     for (const auto& b : it->second) {
+                         if (b.key == key && b.value && !b.value->destroyed &&
+                             b.value->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                             void* gc_ptr = nullptr;
+                             if (h->vtable->get_gc_handle_intptr(h, b.value->gc_handle, &gc_ptr) == PROSCENIA_SCRIPT_OK) {
+                                 out_res->as.ptr = gc_ptr;
+                             }
+                             break;
+                         }
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* pd = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             auto* key = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[1])) : nullptr;
+             auto* val = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[2])) : nullptr;
+             if (pd && key) {
+                 auto& vec = self->pd_scene_bindings_[pd];
+                 bool updated = false;
+                 for (auto& b : vec) {
+                     if (b.key == key) { b.value = val; updated = true; break; }
+                 }
+                 if (!updated) vec.push_back(UnityObjectBridge::DirectorSceneBinding{key, val});
+                 self->pd_runtime_.erase(pd);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::SetGenericBinding_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             auto* pd = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+             auto* key = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[1])) : nullptr;
+             auto* val = (self && h && argc >= 3) ? self->find_native_mut(extract_native_ptr(h, argv[2])) : nullptr;
+             if (pd && key) {
+                 auto& vec = self->pd_scene_bindings_[pd];
+                 bool updated = false;
+                 for (auto& b : vec) {
+                     if (b.key == key) { b.value = val; updated = true; break; }
+                 }
+                 if (!updated) vec.push_back(UnityObjectBridge::DirectorSceneBinding{key, val});
+                 self->pd_runtime_.erase(pd);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             if (pd && key) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     auto& vec = it->second;
+                     vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                              [key](const auto& b) { return b.key == key; }),
+                               vec.end());
+                 }
+                 self->pd_runtime_.erase(pd);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             if (pd && key) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     auto& vec = it->second;
+                     vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                              [key](const auto& b) { return b.key == key; }),
+                               vec.end());
+                 }
+                 self->pd_runtime_.erase(pd);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             bool has = false;
+             if (pd && key) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     for (const auto& b : it->second) {
+                         if (b.key == key && b.value && !b.value->destroyed) { has = true; break; }
+                     }
+                 }
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = has ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* pd = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const auto* key = (self && h && argc >= 2) ? self->find_native(extract_native_ptr(h, argv[1])) : nullptr;
+             bool has = false;
+             if (pd && key) {
+                 if (auto it = self->pd_scene_bindings_.find(pd); it != self->pd_scene_bindings_.end()) {
+                     for (const auto& b : it->second) {
+                         if (b.key == key && b.value && !b.value->destroyed) { has = true; break; }
+                     }
+                 }
+             }
+             if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = has ? 1 : 0; }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Playables.PlayableDirector::GetReferenceValue", null_obj},
         {"UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected", canvas_null_ptr},
         {"UnityEngine.Playables.PlayableDirector::SetReferenceValue", tr_noop},
