@@ -287,11 +287,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### `python-fsb5` Vorbis setup header lookup (optional offline extraction input)
+### `python-fsb5` Vorbis setup header table (`src/assets/fsb5_vorbis_headers.cpp`)
 
 - **Commit**: `5acfaed9b44167eeebbd5f0414745cc23a2104a7`
 - **Upstream URL**: `https://github.com/HearthSim/python-fsb5`
 - **SPDX License**: `MIT`
+- **Purpose**: Built-in lookup table of 161 standard FSB5 Vorbis setup header packets (LZMA1-compressed from 619,163 bytes to 39,557 bytes and decompressed lazily via `proscenia::decompress_lzma_block`) so FSB5 Vorbis audio plays out of the box without external `--vorbis-headers` files.
 
 ```text
 The MIT License (MIT)

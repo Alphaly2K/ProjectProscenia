@@ -819,10 +819,18 @@ void NativePlatformHost::run_loop() {
 #if defined(PROSCENIA_HAS_STB_VORBIS)
             if (sample.has_vorbis_meta) {
                 load_vorbis_headers();
+                std::span<const uint8_t> setup_header;
                 if (auto hit = vorbis_setup_cache.find(sample.vorbis_crc32);
                     hit != vorbis_setup_cache.end()) {
+                    setup_header = hit->second;
+                } else if (auto builtin = proscenia::lookup_builtin_fsb5_vorbis_setup_header(
+                               sample.vorbis_crc32);
+                           builtin.has_value()) {
+                    setup_header = builtin.value();
+                }
+                if (!setup_header.empty()) {
                     if (auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload,
-                                                                           hit->second);
+                                                                           setup_header);
                         ogg_r) {
                         constexpr uint64_t kStreamThresholdBytes = 256u * 1024u;
                         if (payload.size() > kStreamThresholdBytes) {

@@ -538,6 +538,53 @@ void register_asset_tests() {
         PROSCENIA_EXPECT(!proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, bad_setup).has_value());
     });
 
+    proscenia::test::register_test("assets.fsb5_builtin_vorbis_headers", [] {
+        PROSCENIA_EXPECT(proscenia::builtin_fsb5_vorbis_setup_header_count() == 161u);
+
+        // Unknown CRC must return std::nullopt.
+        PROSCENIA_EXPECT(!proscenia::lookup_builtin_fsb5_vorbis_setup_header(0x00000000u).has_value());
+
+        // Common Unity/FMOD setup header CRCs (including manosaba's 0x6d39bf3e).
+        const struct {
+            uint32_t crc;
+            size_t expected_len;
+        } kCases[] = {
+            {0x6d39bf3eu, 3908u},
+            {0x20591e7au, 4225u},
+            {0x69ef6302u, 3861u},
+            {0xbe82e3b1u, 3683u},
+        };
+        for (const auto& tc : kCases) {
+            auto hdr = proscenia::lookup_builtin_fsb5_vorbis_setup_header(tc.crc);
+            PROSCENIA_EXPECT(hdr.has_value());
+            if (!hdr) continue;
+            PROSCENIA_EXPECT(hdr->size() == tc.expected_len);
+            PROSCENIA_EXPECT(hdr->size() >= 7u && (*hdr)[0] == 0x05u &&
+                             std::memcmp(hdr->data() + 1u, "vorbis", 6u) == 0);
+        }
+
+        // Rebuild a valid Ogg Vorbis container using the built-in 0x6d39bf3e setup header.
+        auto hdr_manosaba = proscenia::lookup_builtin_fsb5_vorbis_setup_header(0x6d39bf3eu);
+        PROSCENIA_EXPECT(hdr_manosaba.has_value());
+        if (hdr_manosaba) {
+            proscenia::Fsb5Sample sample{};
+            sample.channels = 2u;
+            sample.frequency = 48000u;
+            sample.samples = 1024u;
+            sample.vorbis_crc32 = 0x6d39bf3eu;
+            sample.has_vorbis_meta = true;
+            std::vector<uint8_t> payload{0x04, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x00};
+            auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, *hdr_manosaba);
+            PROSCENIA_EXPECT(ogg_r.has_value());
+            if (ogg_r) {
+                const auto& o = ogg_r.value();
+                PROSCENIA_EXPECT(o.size() > hdr_manosaba->size() + 64u);
+                PROSCENIA_EXPECT(o[0] == 'O' && o[1] == 'g' && o[2] == 'g' && o[3] == 'S');
+                PROSCENIA_EXPECT(o[5] == 0x02u);
+            }
+        }
+    });
+
     proscenia::test::register_test("assets.ugui_and_manager_decoders_synthetic", [] {
         // CanvasGroup
         std::vector<uint8_t> cg_buf;

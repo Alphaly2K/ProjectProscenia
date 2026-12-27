@@ -68,6 +68,7 @@ add_library(proscenia_assets STATIC
     src/assets/object_decoders.cpp
     src/assets/texture_decoder.cpp
     src/assets/fsb5.cpp
+    src/assets/fsb5_vorbis_headers.cpp
     src/assets/fsb5_vorbis_ogg.cpp
     src/assets/lz4_block.cpp
     src/assets/lzma_block.cpp

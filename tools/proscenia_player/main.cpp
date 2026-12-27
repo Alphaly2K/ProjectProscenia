@@ -667,7 +667,8 @@ int main(int argc, char** argv) {
     }
 #if defined(PROSCENIA_HAS_STB_VORBIS)
     const auto setup_headers = load_vorbis_headers(vorbis_dir);
-    std::printf("[AUDIO] loaded vorbis setup headers=%zu\n", setup_headers.size());
+    std::printf("[AUDIO] vorbis setup headers: builtin=%zu override=%zu\n",
+                proscenia::builtin_fsb5_vorbis_setup_header_count(), setup_headers.size());
 #endif
 
     // 5. Wire platform image/font/texture/audio callbacks into PlayerFrameRenderer.
@@ -913,10 +914,23 @@ int main(int argc, char** argv) {
                                     ? static_cast<size_t>(meta.subsound_index)
                                     : 0u;
             const auto& sample = bank.samples[sidx];
-            auto hit = setup_headers.find(sample.vorbis_crc32);
-            if (!sample.has_vorbis_meta || hit == setup_headers.end() ||
-                bank.data_section_offset + sample.data_offset + sample.data_size >
-                    slice_r.value().size()) {
+            if (!sample.has_vorbis_meta) {
+                std::printf("[AUDIO] missing vorbis metadata for \"%s\"\n", meta.name.c_str());
+                return;
+            }
+            if (bank.data_section_offset + sample.data_offset + sample.data_size >
+                slice_r.value().size()) {
+                std::printf("[AUDIO] truncated FSB5 sample data for \"%s\"\n", meta.name.c_str());
+                return;
+            }
+            std::span<const uint8_t> setup_header;
+            if (auto hit = setup_headers.find(sample.vorbis_crc32); hit != setup_headers.end()) {
+                setup_header = hit->second;
+            } else if (auto builtin =
+                           proscenia::lookup_builtin_fsb5_vorbis_setup_header(sample.vorbis_crc32);
+                       builtin.has_value()) {
+                setup_header = builtin.value();
+            } else {
                 std::printf("[AUDIO] missing vorbis header crc=0x%08x for \"%s\"\n",
                             sample.vorbis_crc32, meta.name.c_str());
                 return;
@@ -924,7 +938,7 @@ int main(int argc, char** argv) {
             const std::span<const uint8_t> payload(
                 slice_r.value().data() + bank.data_section_offset + sample.data_offset,
                 sample.data_size);
-            auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, hit->second);
+            auto ogg_r = proscenia::rebuild_fsb5_vorbis_to_ogg(sample, payload, setup_header);
             if (!ogg_r) {
                 std::printf("[AUDIO] ogg rebuild failed: %s\n", ogg_r.error().message.c_str());
                 return;
