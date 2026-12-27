@@ -212,8 +212,10 @@ public:
                                   const PlayerFrameDiag& diag = {},
                                   const std::function<void()>& on_begin_scene_pass = {});
 
-    // Renders what `cam` sees (culled by `cam.cam_culling_mask`) into `target_rt.runtime_rgba`
-    // via RenderBackend's isolated offscreen pass. Never draws overlay/other-camera UI canvases.
+    // Renders what `cam` sees (culled by `cam.cam_culling_mask`, including 3D perspective
+    // geometry and ScreenSpaceCamera/WorldSpace UI canvases bound to `cam`) into `target_rt`
+    // via RenderBackend's isolated offscreen pass. Never draws ScreenSpaceOverlay or
+    // other-camera UI canvases.
     [[nodiscard]] bool render_camera_to_rt(RenderBackend& backend, proscenia_script_host_t* host,
                                            const NativeAssetObject& cam,
                                            NativeAssetObject& target_rt, int frame_idx);
@@ -277,6 +279,29 @@ private:
         std::vector<const NativeAssetObject*> masks;
     };
 
+    struct PreUiMaskRequest {
+        const NativeAssetObject* go = nullptr;
+        std::vector<Vertex2D> verts;
+        std::vector<uint32_t> indices;
+    };
+
+    void render_ui_canvases(
+        RenderBackend& backend, proscenia_script_host_t* host, float vw, float vh, uint32_t rt_w,
+        uint32_t rt_h, int frame_idx, const std::vector<RootCanvasItem>& root_canvases,
+        const std::function<void(const RootCanvasItem*)>& draw_world_before_canvas,
+        std::vector<UiHitEntry>* out_ui_hits, PlayerFrameStats& stats, const PlayerFrameDiag& diag,
+        uint32_t cull_mask = ~0u,
+        const std::unordered_map<const NativeAssetObject*, TextureHandle>* pre_ui_masks = nullptr,
+        bool allow_inline_mask_rt = true, bool use_hw_scissor = true,
+        std::vector<PreUiMaskRequest>* collect_masks_only = nullptr,
+        const NativeAssetObject* dump_only_go = nullptr);
+
+    [[nodiscard]] bool render_camera_to_rt_impl(RenderBackend& backend,
+                                                proscenia_script_host_t* host,
+                                                const NativeAssetObject& cam,
+                                                NativeAssetObject& target_rt, int frame_idx,
+                                                int recursion_depth, bool prefer_gpu_rt);
+
     const SpriteTrimPadding* lookup_sprite_trim_padding(const NativeAssetObject* sp);
     Color resolve_tone_lut_tint(const NativeAssetObject* tone_tex);
     const TmpSdfFont* get_tmp_sdf_font(const NativeAssetObject* font_nat);
@@ -299,6 +324,8 @@ private:
     std::unordered_map<const NativeAssetObject*, GpuTextureEntry> cam_rt_views_;
     std::vector<TextureHandle> mask_rt_pool_;
     std::vector<std::pair<uint32_t, uint32_t>> mask_rt_sizes_;
+    std::vector<TextureHandle> thumb_mask_rt_pool_;
+    std::vector<std::pair<uint32_t, uint32_t>> thumb_mask_rt_sizes_;
     TextureHandle sprite_mask_rt_ = kNullTextureHandle;
     uint32_t sprite_mask_rt_w_ = 0u;
     uint32_t sprite_mask_rt_h_ = 0u;

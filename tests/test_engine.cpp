@@ -2540,4 +2540,449 @@ void register_engine_tests() {
         proscenia::compute_supersampled_rt_size(1280, 720, 2560u, 1440u, 1920u, rw, rh);
         PROSCENIA_EXPECT(rw == 1920u && rh == 1440u);
     });
+
+    proscenia::test::register_test("engine.camera_to_rt_thumbnail_perspective_and_rt_canvas", [] {
+        // Verifies Camera.Render() -> RenderTexture compositing for 3D perspective stage cameras
+        // displayed via ScreenSpaceCamera RawImage + custom polygon Mask (Witch Trial thumbnail
+        // path), while excluding ScreenSpaceOverlay and disabled canvases.
+        // Basis: public Unity Camera.Render(), Canvas.renderMode, Canvas.worldCamera, Mask docs.
+        class SoftwareOffscreenBackend final : public proscenia::RenderBackend {
+        public:
+            struct Surface {
+                uint32_t w = 0u;
+                uint32_t h = 0u;
+                bool single_channel = false;
+                std::vector<uint8_t> rgba;
+            };
+            std::unordered_map<proscenia::TextureHandle, Surface> surfaces;
+            proscenia::TextureHandle next_handle = 1u;
+            bool in_offscreen = false;
+            proscenia::TextureHandle active_target = proscenia::kNullTextureHandle;
+            Surface scratch_offscreen{};
+            int nested_rt_inside_offscreen = 0;
+            int non_null_scissor_inside_offscreen = 0;
+
+            std::string_view name() const noexcept override { return "SoftwareOffscreen"; }
+            proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t w, uint32_t h, std::span<const uint8_t> pixels) override {
+                const proscenia::TextureHandle hnd = next_handle++;
+                surfaces[hnd] =
+                    Surface{w, h, false, std::vector<uint8_t>(pixels.begin(), pixels.end())};
+                return proscenia::Result<proscenia::TextureHandle>::ok(hnd);
+            }
+            proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t w, uint32_t h, bool single_channel) override {
+                const proscenia::TextureHandle hnd = next_handle++;
+                surfaces[hnd] = Surface{w, h, single_channel,
+                                        std::vector<uint8_t>(static_cast<size_t>(w) * h * 4u, 0u)};
+                return proscenia::Result<proscenia::TextureHandle>::ok(hnd);
+            }
+            void destroy_texture(proscenia::TextureHandle hnd) override { surfaces.erase(hnd); }
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void end_frame() override {}
+            void shutdown() override {}
+
+            bool begin_render_target(proscenia::TextureHandle, bool,
+                                     const proscenia::Color&) override {
+                if (in_offscreen) ++nested_rt_inside_offscreen;
+                return false;
+            }
+            void set_scissor_rect(const proscenia::Rect* r) override {
+                if (in_offscreen && r != nullptr) ++non_null_scissor_inside_offscreen;
+            }
+            bool begin_offscreen_frame(uint32_t w, uint32_t h,
+                                       const proscenia::Color& clear) override {
+                in_offscreen = true;
+                active_target = proscenia::kNullTextureHandle;
+                scratch_offscreen = Surface{w, h, false, {}};
+                fill_surface(scratch_offscreen, clear);
+                return true;
+            }
+            bool end_offscreen_frame_readback(std::vector<uint8_t>& out_rgba) override {
+                if (!in_offscreen) return false;
+                out_rgba = scratch_offscreen.rgba;
+                in_offscreen = false;
+                return true;
+            }
+            bool begin_offscreen_render_target(proscenia::TextureHandle target,
+                                               const proscenia::Color& clear) override {
+                auto it = surfaces.find(target);
+                if (it == surfaces.end()) return false;
+                in_offscreen = true;
+                active_target = target;
+                fill_surface(it->second, clear);
+                return true;
+            }
+            bool end_offscreen_render_target() override {
+                if (!in_offscreen || active_target == proscenia::kNullTextureHandle) return false;
+                in_offscreen = false;
+                active_target = proscenia::kNullTextureHandle;
+                return true;
+            }
+
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override {
+                const float x0 = cmd.rect.x, y0 = cmd.rect.y;
+                const float x1 = x0 + cmd.rect.width, y1 = y0 + cmd.rect.height;
+                const float u0 = cmd.uv.x, v0 = cmd.uv.y;
+                const float u1 = u0 + cmd.uv.width, v1 = v0 + cmd.uv.height;
+                const std::array<proscenia::Vertex2D, 4> verts{{
+                    {x0, y0, u0, v0, cmd.tint},
+                    {x1, y0, u1, v0, cmd.tint},
+                    {x1, y1, u1, v1, cmd.tint},
+                    {x0, y1, u0, v1, cmd.tint},
+                }};
+                static constexpr std::array<uint32_t, 6> idx{0u, 1u, 2u, 0u, 2u, 3u};
+                proscenia::Draw2DOptions opts{};
+                draw_indexed_triangles_ex(cmd.texture, verts, idx, opts);
+            }
+
+            void draw_indexed_triangles_ex(proscenia::TextureHandle tex,
+                                           std::span<const proscenia::Vertex2D> verts,
+                                           std::span<const uint32_t> indices,
+                                           const proscenia::Draw2DOptions& opts) override {
+                if (!in_offscreen) return;
+                Surface* dst = (active_target != proscenia::kNullTextureHandle)
+                                   ? &surfaces[active_target]
+                                   : &scratch_offscreen;
+                const Surface* src =
+                    (tex != proscenia::kNullTextureHandle && surfaces.contains(tex))
+                        ? &surfaces[tex]
+                        : nullptr;
+                const Surface* mask = (opts.mask_texture != proscenia::kNullTextureHandle &&
+                                       surfaces.contains(opts.mask_texture))
+                                          ? &surfaces[opts.mask_texture]
+                                          : nullptr;
+                auto edge = [](float ax, float ay, float bx, float by, float px, float py) {
+                    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+                };
+                for (size_t i = 0; i + 2u < indices.size(); i += 3u) {
+                    const auto& a = verts[indices[i]];
+                    const auto& b = verts[indices[i + 1u]];
+                    const auto& c = verts[indices[i + 2u]];
+                    const float area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
+                    if (std::fabs(area) < 1e-4f) continue;
+                    const int min_x = std::clamp(
+                        static_cast<int>(std::floor(std::min({a.x, b.x, c.x}))), 0,
+                        static_cast<int>(dst->w) - 1);
+                    const int max_x = std::clamp(
+                        static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))), 0,
+                        static_cast<int>(dst->w) - 1);
+                    const int min_y = std::clamp(
+                        static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))), 0,
+                        static_cast<int>(dst->h) - 1);
+                    const int max_y = std::clamp(
+                        static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))), 0,
+                        static_cast<int>(dst->h) - 1);
+                    for (int py = min_y; py <= max_y; ++py) {
+                        for (int px = min_x; px <= max_x; ++px) {
+                            const float fx = static_cast<float>(px) + 0.5f;
+                            const float fy = static_cast<float>(py) + 0.5f;
+                            const float w0 = edge(b.x, b.y, c.x, c.y, fx, fy) / area;
+                            const float w1 = edge(c.x, c.y, a.x, a.y, fx, fy) / area;
+                            const float w2 = edge(a.x, a.y, b.x, b.y, fx, fy) / area;
+                            if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                            float r = a.color.r * w0 + b.color.r * w1 + c.color.r * w2;
+                            float g = a.color.g * w0 + b.color.g * w1 + c.color.g * w2;
+                            float bl = a.color.b * w0 + b.color.b * w1 + c.color.b * w2;
+                            float al = a.color.a * w0 + b.color.a * w1 + c.color.a * w2;
+                            if (src && src->w > 0u && src->h > 0u) {
+                                const float u = std::clamp(a.u * w0 + b.u * w1 + c.u * w2, 0.0f, 1.0f);
+                                const float v = std::clamp(a.v * w0 + b.v * w1 + c.v * w2, 0.0f, 1.0f);
+                                const uint32_t sx = std::min(
+                                    src->w - 1u, static_cast<uint32_t>(u * static_cast<float>(src->w)));
+                                const uint32_t sy = std::min(
+                                    src->h - 1u, static_cast<uint32_t>(v * static_cast<float>(src->h)));
+                                const size_t so = (static_cast<size_t>(sy) * src->w + sx) * 4u;
+                                r *= static_cast<float>(src->rgba[so + 0u]) / 255.0f;
+                                g *= static_cast<float>(src->rgba[so + 1u]) / 255.0f;
+                                bl *= static_cast<float>(src->rgba[so + 2u]) / 255.0f;
+                                al *= static_cast<float>(src->rgba[so + 3u]) / 255.0f;
+                            }
+                            if (mask && mask->w > 0u && mask->h > 0u) {
+                                const uint32_t mx = std::min(
+                                    mask->w - 1u,
+                                    static_cast<uint32_t>(fx / static_cast<float>(dst->w) *
+                                                          static_cast<float>(mask->w)));
+                                const uint32_t my = std::min(
+                                    mask->h - 1u,
+                                    static_cast<uint32_t>(fy / static_cast<float>(dst->h) *
+                                                          static_cast<float>(mask->h)));
+                                const size_t mo = (static_cast<size_t>(my) * mask->w + mx) * 4u;
+                                const float mv = static_cast<float>(mask->rgba[mo]) / 255.0f;
+                                al *= opts.invert_mask ? (1.0f - mv) : mv;
+                            }
+                            const size_t doff =
+                                (static_cast<size_t>(py) * dst->w + static_cast<size_t>(px)) * 4u;
+                            if (dst->single_channel) {
+                                const uint8_t v8 = static_cast<uint8_t>(
+                                    std::clamp(al * 255.0f, 0.0f, 255.0f));
+                                dst->rgba[doff + 0u] = v8;
+                                dst->rgba[doff + 1u] = v8;
+                                dst->rgba[doff + 2u] = v8;
+                                dst->rgba[doff + 3u] = v8;
+                            } else {
+                                const float dr = static_cast<float>(dst->rgba[doff + 0u]) / 255.0f;
+                                const float dg = static_cast<float>(dst->rgba[doff + 1u]) / 255.0f;
+                                const float db = static_cast<float>(dst->rgba[doff + 2u]) / 255.0f;
+                                const float oa = std::clamp(al, 0.0f, 1.0f);
+                                const float or_ = r * oa + dr * (1.0f - oa);
+                                const float og = g * oa + dg * (1.0f - oa);
+                                const float ob = bl * oa + db * (1.0f - oa);
+                                dst->rgba[doff + 0u] = static_cast<uint8_t>(std::clamp(or_ * 255.0f, 0.0f, 255.0f));
+                                dst->rgba[doff + 1u] = static_cast<uint8_t>(std::clamp(og * 255.0f, 0.0f, 255.0f));
+                                dst->rgba[doff + 2u] = static_cast<uint8_t>(std::clamp(ob * 255.0f, 0.0f, 255.0f));
+                                dst->rgba[doff + 3u] = 255u;
+                            }
+                        }
+                    }
+                }
+            }
+
+        private:
+            static void fill_surface(Surface& s, const proscenia::Color& c) {
+                s.rgba.resize(static_cast<size_t>(s.w) * s.h * 4u);
+                const uint8_t r = static_cast<uint8_t>(std::clamp(c.r * 255.0f, 0.0f, 255.0f));
+                const uint8_t g = static_cast<uint8_t>(std::clamp(c.g * 255.0f, 0.0f, 255.0f));
+                const uint8_t b = static_cast<uint8_t>(std::clamp(c.b * 255.0f, 0.0f, 255.0f));
+                const uint8_t a = static_cast<uint8_t>(std::clamp(c.a * 255.0f, 0.0f, 255.0f));
+                for (size_t i = 0; i < s.rgba.size(); i += 4u) {
+                    s.rgba[i + 0u] = r;
+                    s.rgba[i + 1u] = g;
+                    s.rgba[i + 2u] = b;
+                    s.rgba[i + 3u] = a;
+                }
+            }
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 9700u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_obj = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            n->owner_go = nullptr;
+            g->active_self = false;
+            return n;
+        };
+        auto mk_ui_go = [&](const char* name, proscenia::NativeAssetObject* parent_tr,
+                            uint32_t layer) {
+            auto* go = spawn_go(name);
+            go->active_self = true;
+            go->layer = layer;
+            auto* rt = bridge.find_native_mut(go->transform);
+            rt->class_id = 224;
+            rt->owner_go = go;
+            rt->anchor_min = {0.0f, 0.0f};
+            rt->anchor_max = {1.0f, 1.0f};
+            rt->pivot = {0.5f, 0.5f};
+            rt->anchored_position = {0.0f, 0.0f};
+            rt->size_delta = {0.0f, 0.0f};
+            rt->local_scale = {1.0f, 1.0f, 1.0f};
+            rt->parent = parent_tr;
+            if (parent_tr) parent_tr->children.push_back(rt);
+            return std::pair{go, rt};
+        };
+
+        // RenderTextures: stage_rt (3D courtroom target) + thumb_rt (save slot thumbnail).
+        auto* stage_rt = alloc_obj("RenderTexture_1", 84);
+        stage_rt->rt_width = 64;
+        stage_rt->rt_height = 36;
+        auto* thumb_rt = alloc_obj("SaveThumbRT", 84);
+        thumb_rt->rt_width = 64;
+        thumb_rt->rt_height = 36;
+
+        // 3D perspective stage camera at z = -5 looking down +Z into stage_rt.
+        auto* stage_cam_go = spawn_go("StageCamera");
+        stage_cam_go->active_self = true;
+        stage_cam_go->layer = 0;
+        auto* stage_cam_tr = bridge.find_native_mut(stage_cam_go->transform);
+        stage_cam_tr->local_position = {0.0f, 0.0f, -5.0f};
+        auto* stage_cam = alloc_obj("StageCameraComp", 20);
+        stage_cam->owner_go = stage_cam_go;
+        stage_cam->enabled = true;
+        stage_cam->cam_ortho = false;
+        stage_cam->cam_fov = 60.0f;
+        stage_cam->cam_near = 0.1f;
+        stage_cam->cam_far = 100.0f;
+        stage_cam->cam_culling_mask = 1;
+        stage_cam->cam_clear_flags = 2;
+        stage_cam->cam_bg_color = {0.0f, 0.0f, 0.0f, 1.0f};
+        stage_cam->cam_target_texture = stage_rt;
+        stage_cam_go->components.push_back(stage_cam);
+
+        // 3D coral wall quad at z = 0 seen only by the perspective stage camera.
+        auto* court_go = spawn_go("CourtWall");
+        court_go->active_self = true;
+        court_go->layer = 0;
+        auto* court_tr = bridge.find_native_mut(court_go->transform);
+        court_tr->local_position = {0.0f, 0.0f, 0.0f};
+        auto* court_sr = alloc_obj("CourtSR", 212);
+        court_sr->owner_go = court_go;
+        court_sr->enabled = true;
+        court_sr->renderer_enabled = true;
+        court_sr->sr_builtin_white_sprite = true;
+        court_sr->sr_has_size = true;
+        court_sr->sr_size = {12.0f, 8.0f};
+        court_sr->sr_color = {0.9f, 0.25f, 0.4f, 1.0f};
+        court_go->components.push_back(court_sr);
+
+        // Main orthographic camera (Default + UI layers = 0x21) placed away from the 3D court.
+        auto* main_cam_go = spawn_go("MainCamera");
+        main_cam_go->active_self = true;
+        auto* main_cam_tr = bridge.find_native_mut(main_cam_go->transform);
+        main_cam_tr->local_position = {100.0f, 100.0f, -10.0f};
+        auto* main_cam = alloc_obj("MainCameraComp", 20);
+        main_cam->owner_go = main_cam_go;
+        main_cam->enabled = true;
+        main_cam->cam_ortho = true;
+        main_cam->cam_ortho_size = 5.0f;
+        main_cam->cam_culling_mask = 0x21; // Default (bit 0) + UI (bit 5)
+        main_cam->cam_clear_flags = 2;
+        main_cam->cam_bg_color = {0.0f, 0.0f, 0.0f, 1.0f};
+        main_cam_go->components.push_back(main_cam);
+
+        // ScreenCanvas (ScreenSpaceCamera bound to MainCamera) with left-half polygon Mask + RawImage(stage_rt).
+        auto [screen_cv_go, screen_cv_tr] = mk_ui_go("ScreenCanvas", nullptr, 5u);
+        auto* screen_cv = alloc_obj("ScreenCanvasComp", 223);
+        screen_cv->owner_go = screen_cv_go;
+        screen_cv->enabled = true;
+        screen_cv->canvas_render_mode = 1; // ScreenSpaceCamera
+        screen_cv->canvas_world_camera = main_cam;
+        screen_cv->canvas_sorting_order = -1;
+        auto* screen_scaler = alloc_obj("ScreenCanvasScaler", 114);
+        screen_scaler->owner_go = screen_cv_go;
+        screen_scaler->enabled = true;
+        screen_scaler->canvas_scale_mode = 1; // ScaleWithScreenSize
+        screen_scaler->canvas_ref_resolution = {64.0f, 36.0f};
+        screen_cv_go->components.push_back(screen_cv);
+        screen_cv_go->components.push_back(screen_scaler);
+
+        auto [mask_go, mask_tr] = mk_ui_go("Mask", screen_cv_tr, 5u);
+        auto* mask_cr = alloc_obj("MaskCR", 222);
+        mask_cr->owner_go = mask_go;
+        // Left-half custom polygon in pivot-centered canvas coords ([-32..0] x [-18..18]).
+        mask_cr->cr_mesh_positions = {
+            {-32.0f, -18.0f, 0.0f}, {0.0f, -18.0f, 0.0f}, {0.0f, 18.0f, 0.0f}, {-32.0f, 18.0f, 0.0f}};
+        mask_cr->cr_mesh_indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        auto* mask_comp = alloc_obj("MaskComp", 114);
+        mask_comp->owner_go = mask_go;
+        mask_comp->enabled = true;
+        mask_comp->ui_has_mask = true;
+        mask_comp->ui_show_mask_graphic = false;
+        mask_go->components.push_back(mask_cr);
+        mask_go->components.push_back(mask_comp);
+
+        auto [raw_go, raw_tr] = mk_ui_go("RenderTexture", mask_tr, 5u);
+        (void)raw_tr;
+        auto* raw_img = alloc_obj("RawImgComp", 114);
+        raw_img->owner_go = raw_go;
+        raw_img->enabled = true;
+        raw_img->ui_has_graphic = true;
+        raw_img->ui_is_raw_image = true;
+        raw_img->ui_texture = stage_rt;
+        raw_img->ui_color = {1.0f, 1.0f, 1.0f, 1.0f};
+        raw_go->components.push_back(raw_img);
+
+        // ScreenSpaceOverlay canvas (bright green): MUST NOT leak into Camera.Render().
+        auto [ov_go, ov_tr] = mk_ui_go("OverlayCanvas", nullptr, 5u);
+        (void)ov_tr;
+        auto* ov_cv = alloc_obj("OverlayCanvasComp", 223);
+        ov_cv->owner_go = ov_go;
+        ov_cv->enabled = true;
+        ov_cv->canvas_render_mode = 0; // ScreenSpaceOverlay
+        ov_cv->canvas_sorting_order = 50;
+        auto* ov_img = alloc_obj("OverlayImg", 114);
+        ov_img->owner_go = ov_go;
+        ov_img->enabled = true;
+        ov_img->ui_has_graphic = true;
+        ov_img->ui_color = {0.0f, 1.0f, 0.0f, 1.0f};
+        ov_go->components.push_back(ov_cv);
+        ov_go->components.push_back(ov_img);
+
+        // Disabled ScreenSpaceCamera canvas (bright yellow): MUST NOT leak into Camera.Render().
+        auto [dis_go, dis_tr] = mk_ui_go("HiddenSaveUI", nullptr, 5u);
+        (void)dis_tr;
+        auto* dis_cv = alloc_obj("HiddenSaveUIComp", 223);
+        dis_cv->owner_go = dis_go;
+        dis_cv->enabled = false;
+        dis_cv->canvas_render_mode = 1;
+        dis_cv->canvas_world_camera = main_cam;
+        dis_cv->canvas_sorting_order = 60;
+        auto* dis_img = alloc_obj("HiddenSaveImg", 114);
+        dis_img->owner_go = dis_go;
+        dis_img->enabled = true;
+        dis_img->ui_has_graphic = true;
+        dis_img->ui_color = {1.0f, 1.0f, 0.0f, 1.0f};
+        dis_go->components.push_back(dis_cv);
+        dis_go->components.push_back(dis_img);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        SoftwareOffscreenBackend backend;
+
+        PROSCENIA_EXPECT(renderer.render_camera_to_rt(backend, nullptr, *main_cam, *thumb_rt, 1));
+        PROSCENIA_EXPECT(thumb_rt->runtime_rgba.size() == 64u * 36u * 4u);
+        PROSCENIA_EXPECT(backend.nested_rt_inside_offscreen == 0);
+        PROSCENIA_EXPECT(backend.non_null_scissor_inside_offscreen == 0);
+
+        auto px_at = [&](uint32_t x, uint32_t y) -> std::array<uint8_t, 4> {
+            const size_t o = (static_cast<size_t>(y) * 64u + x) * 4u;
+            return {thumb_rt->runtime_rgba[o + 0u], thumb_rt->runtime_rgba[o + 1u],
+                    thumb_rt->runtime_rgba[o + 2u], thumb_rt->runtime_rgba[o + 3u]};
+        };
+        // Left-half pixel (inside polygon mask): shows coral 3D perspective stage RT.
+        const auto left_px = px_at(16u, 18u);
+        PROSCENIA_EXPECT(left_px[0] > 180u && left_px[1] < 100u && left_px[2] > 70u);
+        // Right-half pixel (outside polygon mask): stays cleared black (no overlay/disabled leak).
+        const auto right_px = px_at(48u, 18u);
+        PROSCENIA_EXPECT(right_px[0] < 10u && right_px[1] < 10u && right_px[2] < 10u);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

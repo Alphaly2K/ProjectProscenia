@@ -1615,7 +1615,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                 const proscenia_value_t* argv, proscenia_value_t*,
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || !self->screen_readback_cb_ || argc < 4) {
+        if (!self || !h || argc < 4) {
             return PROSCENIA_SCRIPT_OK;
         }
         auto read_i32 = [](const proscenia_value_t& v) -> int32_t {
@@ -1658,7 +1658,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             fh = static_cast<uint32_t>(active_rt->rt_height);
             src_rgba = active_rt->runtime_rgba.data();
         } else {
-            if (!self->screen_readback_cb_(fw, fh, frame_rgba) || fw == 0u || fh == 0u ||
+            if (!self->screen_readback_cb_ || !self->screen_readback_cb_(fw, fh, frame_rgba) ||
+                fw == 0u || fh == 0u ||
                 frame_rgba.size() < static_cast<size_t>(fw) * static_cast<size_t>(fh) * 4u) {
                 return PROSCENIA_SCRIPT_OK;
             }
