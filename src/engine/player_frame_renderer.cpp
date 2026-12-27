@@ -4124,9 +4124,50 @@ void PlayerFrameRenderer::render_ui_canvases(
                        float parent_sy, bool parent_flip_x, bool parent_flip_y) -> void {
         if (!go || !go->active_self || depth > 24) return;
         const NativeAssetObject* tr = go->transform;
-        if (!tr || tr->class_id != 224) return;
+        if (!tr || (tr->class_id != 224 && tr->class_id != 4)) return;
         if (depth > 0 && (std::fabs(tr->local_scale.x) < 1e-4f ||
                           std::fabs(tr->local_scale.y) < 1e-4f)) {
+            return;
+        }
+        // In Unity UGUI, a plain Transform (class_id=4) placed inside a Canvas hierarchy acts as
+        // a pass-through grouping node: descendant RectTransforms anchor against the nearest
+        // ancestor RectTransform while still honoring activeSelf, localScale, and CanvasGroup.
+        if (tr->class_id == 4) {
+            if (depth == 0) return;
+            float eff_alpha = parent_alpha;
+            bool eff_interact = parent_interactable;
+            bool eff_blocks = parent_blocks;
+            for (const auto* comp : go->components) {
+                if (!comp) continue;
+                if (comp->class_id == 223 && !comp->enabled && !dump_tree) return;
+                if (comp->enabled && comp->class_id == 225) {
+                    eff_alpha = combine_canvas_group_alpha(eff_alpha, comp->canvas_alpha,
+                                                           comp->canvas_ignore_parent_groups);
+                    eff_interact = comp->canvas_ignore_parent_groups
+                                       ? comp->canvas_interactable
+                                       : (eff_interact && comp->canvas_interactable);
+                    eff_blocks = comp->canvas_ignore_parent_groups
+                                     ? comp->canvas_blocks_raycasts
+                                     : (eff_blocks && comp->canvas_blocks_raycasts);
+                }
+            }
+            if (eff_alpha <= 0.01f && (!eff_blocks || !out_ui_hits || masks_only) && !dump_tree) {
+                return;
+            }
+            if (dump_tree && depth <= 9) {
+                std::string indent(static_cast<size_t>(depth * 2), ' ');
+                std::printf("[GO-DUMP] %s\"%s\" [Transform pass-through] ls=(%.2f,%.2f) ea=%.2f\n",
+                            indent.c_str(), go->name_utf8.c_str(), tr->local_scale.x,
+                            tr->local_scale.y, eff_alpha);
+            }
+            const auto children_snapshot = tr->children;
+            for (const auto* ch_tr : children_snapshot) {
+                if (ch_tr && ch_tr->owner_go) {
+                    fn(fn, ch_tr->owner_go, parent_rect, eff_alpha, eff_interact, eff_blocks,
+                       nullptr, accum_rot, depth + 1, dump_tree, inside_interactive, false,
+                       parent_sx, parent_sy, parent_flip_x, parent_flip_y);
+                }
+            }
             return;
         }
 
