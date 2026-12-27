@@ -5,6 +5,7 @@
 #include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/binary_reader.hpp"
 #include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/assets/shader_probe.hpp"
 #include "proscenia/core/log.hpp"
 
 #include <algorithm>
@@ -1809,6 +1810,17 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     const auto& mat = mat_r.value();
                     nat->name_utf8 = mat.name;
                     nat->name_utf16 = utf8_to_utf16_basic(mat.name);
+                    if (mat.shader.path_id != 0) {
+                        if (auto sref = assets_->resolve_pptr(*ref.file, mat.shader); sref) {
+                            const bool sbe = sref.value().file
+                                                 ? sref.value().file->file.header.big_endian
+                                                 : be;
+                            const auto smeta = probe_shader_metadata(sref.value().payload, sbe);
+                            nat->mat_shader_name = smeta.name;
+                            nat->mat_blend_mode = static_cast<int32_t>(smeta.blend);
+                            nat->mat_has_explicit_blend = smeta.has_explicit_blend;
+                        }
+                    }
                     auto& slots = material_textures_[nat];
                     auto& sslots = material_tex_scales_[nat];
                     auto& oslots = material_tex_offsets_[nat];
@@ -1884,6 +1896,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->name_utf16 = utf8_to_utf16_basic(tm.name);
                     nat->rt_width = tm.width;
                     nat->rt_height = tm.height;
+                    nat->tex_unity_format = tm.texture_format;
                 }
             } else if (cid == 213) {
                 if (auto sp_r = decode_sprite(ref.payload, be); sp_r) {
@@ -2280,6 +2293,7 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->sr_flip_x = sr.flip_x;
                     nat->sr_flip_y = sr.flip_y;
                     nat->sr_draw_mode = sr.draw_mode;
+                    nat->sr_mask_interaction = sr.mask_interaction;
                     if (sr.draw_mode != 0 && sr.size.x > 0.0f && sr.size.y > 0.0f) {
                         nat->sr_size = sr.size;
                         nat->sr_has_size = true;
@@ -3307,6 +3321,7 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                         cc->sr_size = sc->sr_size;
                         cc->sr_has_size = sc->sr_has_size;
                         cc->sr_draw_mode = sc->sr_draw_mode;
+                        cc->sr_mask_interaction = sc->sr_mask_interaction;
                         cc->sr_builtin_white_sprite = sc->sr_builtin_white_sprite;
                         cc->sm_alpha_cutoff = sc->sm_alpha_cutoff;
                         cc->sm_custom_range = sc->sm_custom_range;

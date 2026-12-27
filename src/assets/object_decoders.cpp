@@ -619,6 +619,7 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
                                           : static_cast<uint16_t>(sob[0] | (sob[1] << 8u));
     int32_t draw_mode = 0;
     Vec2 size{0.0f, 0.0f};
+    int32_t mask_interaction = 0;
     if (r.align(4u) && r.remaining() >= 12u) {
         auto dm_r = r.read_i32();
         auto sz_r = read_vec2(r);
@@ -626,6 +627,18 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
             std::isfinite(sz_r.value().x) && std::isfinite(sz_r.value().y)) {
             draw_mode = dm_r.value();
             size = sz_r.value();
+            // Trailing public SpriteRenderer fields:
+            //   m_AdaptiveModeThreshold(f32), m_SpriteTileMode(i32),
+            //   m_WasSpriteAssigned(u8, align4), m_MaskInteraction(i32), m_SpriteSortPoint(i32).
+            if (r.remaining() >= 16u && r.skip(8u)) {
+                auto was_assigned_r = r.read_u8();
+                if (was_assigned_r && r.align(4u) && r.remaining() >= 4u) {
+                    auto mi_r = r.read_i32();
+                    if (mi_r && mi_r.value() >= 0 && mi_r.value() <= 2) {
+                        mask_interaction = mi_r.value();
+                    }
+                }
+            }
         }
     }
     return Result<SpriteRendererAsset>::ok(SpriteRendererAsset{
@@ -640,6 +653,7 @@ Result<SpriteRendererAsset> decode_sprite_renderer(std::span<const uint8_t> payl
         draw_mode,
         size,
         std::move(materials),
+        mask_interaction,
     });
 }
 

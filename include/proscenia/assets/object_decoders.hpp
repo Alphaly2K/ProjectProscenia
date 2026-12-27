@@ -184,6 +184,7 @@ struct SpriteRendererAsset {
     int32_t draw_mode = 0; // UnityEngine.SpriteDrawMode: 0=Simple, 1=Sliced, 2=Tiled
     Vec2 size{0.0f, 0.0f};
     std::vector<PPtr> materials;
+    int32_t mask_interaction = 0; // UnityEngine.SpriteMaskInteraction: 0=None, 1=Inside, 2=Outside
 };
 
 struct MeshRendererAsset {

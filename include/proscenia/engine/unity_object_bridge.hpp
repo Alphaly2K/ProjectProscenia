@@ -187,7 +187,14 @@ struct NativeAssetObject {
     Vec2 sr_size{0.0f, 0.0f};
     bool sr_has_size = false;
     int32_t sr_draw_mode = 0; // UnityEngine.SpriteDrawMode: 0=Simple, 1=Sliced, 2=Tiled
+    int32_t sr_mask_interaction = 0; // UnityEngine.SpriteMaskInteraction: 0=None, 1=Inside, 2=Outside
     bool sr_builtin_white_sprite = false; // Built-in white sprite fallback (e.g. unity_builtin_extra Square)
+    // Texture2D format metadata (class_id == 28; Unity TextureFormat enum, e.g. 3=RGB24).
+    int32_t tex_unity_format = 0;
+    // Material shader metadata (class_id == 21; mat_blend_mode mirrors ShaderBlendKind/BlendMode).
+    std::string mat_shader_name;
+    int32_t mat_blend_mode = 0;
+    bool mat_has_explicit_blend = false;
     // SpriteMask state (class_id == 331; shares sr_sprite / sr_builtin_white_sprite).
     float sm_alpha_cutoff = 0.2f;
     bool sm_custom_range = false;

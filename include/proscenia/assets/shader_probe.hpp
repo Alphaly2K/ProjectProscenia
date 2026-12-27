@@ -77,6 +77,25 @@ extract_shader_dxbc_blobs(std::span<const uint8_t> payload, uint32_t target_plat
 // or if the buffer is not a valid DXBC container.
 [[nodiscard]] std::vector<uint8_t> synthesize_dxbc_rdef(std::span<const uint8_t> dxbc_bytes);
 
+// High-level ShaderLab blend mode classification matching RenderBackend BlendMode order.
+enum class ShaderBlendKind : uint8_t {
+    Alpha = 0,
+    Additive = 1,
+    Multiply = 2,
+    Screen = 3,
+};
+
+struct ShaderMetadata {
+    std::string name;
+    ShaderBlendKind blend = ShaderBlendKind::Alpha;
+    bool has_explicit_blend = false;
+};
+
+// Inspects a Unity Shader (class_id 48) serialized payload for its public shader name and
+// primary forward/2D pass SerializedShaderState rtBlend0 blend factors.
+[[nodiscard]] ShaderMetadata probe_shader_metadata(std::span<const uint8_t> payload,
+                                                   bool big_endian = false);
+
 [[nodiscard]] const char* dxbc_stage_name(DxbcStage stage) noexcept;
 
 } // namespace proscenia

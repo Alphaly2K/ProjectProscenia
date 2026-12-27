@@ -52,6 +52,7 @@ struct GpuTextureEntry {
     int64_t last_frame = 0;
     size_t gpu_bytes = 0;
     bool evictable = false;
+    int32_t unity_format = 0; // Unity TextureFormat enum (e.g. 3 = RGB24 opaque without alpha)
 };
 
 struct TextTextureEntry {

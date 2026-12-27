@@ -936,6 +936,29 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto sr_set_mask_interaction = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t*,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                n->sr_mask_interaction = argv[1].as.i32;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sr_get_mask_interaction = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            const auto* n =
+                (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+            out_res->as.i32 = n ? n->sr_mask_interaction : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto quality_active_color_space = [](void*, proscenia_script_host_t*, uint32_t,
                                          const proscenia_value_t*, proscenia_value_t* out_res,
                                          proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -2704,6 +2727,9 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             }
             NativeAssetObject* dst_mat = self->attach_native(h, argv[0].as.obj, 21, mname);
             if (src_mat && src_mat->class_id == 21 && dst_mat) {
+                dst_mat->mat_shader_name = src_mat->mat_shader_name;
+                dst_mat->mat_blend_mode = src_mat->mat_blend_mode;
+                dst_mat->mat_has_explicit_blend = src_mat->mat_has_explicit_blend;
                 if (auto it = self->material_textures_.find(src_mat);
                     it != self->material_textures_.end()) {
                     self->material_textures_[dst_mat] = it->second;
@@ -7330,6 +7356,10 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.SpriteRenderer::set_drawMode_Injected", sr_set_draw_mode},
         {"UnityEngine.SpriteRenderer::get_drawMode", sr_get_draw_mode},
         {"UnityEngine.SpriteRenderer::get_drawMode_Injected", sr_get_draw_mode},
+        {"UnityEngine.SpriteRenderer::set_maskInteraction", sr_set_mask_interaction},
+        {"UnityEngine.SpriteRenderer::set_maskInteraction_Injected", sr_set_mask_interaction},
+        {"UnityEngine.SpriteRenderer::get_maskInteraction", sr_get_mask_interaction},
+        {"UnityEngine.SpriteRenderer::get_maskInteraction_Injected", sr_get_mask_interaction},
         {"UnityEngine.SpriteMask::set_sprite", sr_set_sprite},
         {"UnityEngine.SpriteMask::set_sprite_Injected", sr_set_sprite},
         {"UnityEngine.SpriteMask::get_sprite", sr_get_sprite_obj},

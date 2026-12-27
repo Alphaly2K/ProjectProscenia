@@ -763,7 +763,7 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
     // downsampled copy was uploaded to fit config_.max_texture_dim.
     auto [it, _] = gpu_textures_.emplace(
         key, GpuTextureEntry{uploaded_handle, mw, mh, meta.name, frame_idx,
-                             gpu_bytes, /*evictable=*/true});
+                             gpu_bytes, /*evictable=*/true, meta.texture_format});
     if (config_.log_texture_uploads) {
         std::printf("[TEX] uploaded \"%s\" (%s) %ux%u", meta.name.c_str(), key.c_str(), mw, mh);
         if (uploaded_w != mw || uploaded_h != mh) {
@@ -787,7 +787,7 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
             it->second.last_frame = frame_idx;
             auto& slot = cam_rt_views_[tex_nat];
             slot = GpuTextureEntry{it->second.handle, it->second.width, it->second.height,
-                                   tex_nat->name_utf8, frame_idx, it->second.gpu_bytes, false};
+                                   tex_nat->name_utf8, frame_idx, it->second.gpu_bytes, false, 0};
             return &slot;
         }
         // Fall through to runtime_rgba when this RenderTexture was populated via Camera.Render().
@@ -833,7 +833,7 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
         runtime_tex_gens_[key] = tex_nat->runtime_tex_gen;
         auto [it, _] = gpu_textures_.emplace(
             key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx, gpu_bytes,
-                                 /*evictable=*/false});
+                                 /*evictable=*/false, tex_nat->tex_unity_format});
         return &it->second;
     }
     if (tex_nat->class_id == 84) return nullptr;
@@ -1752,6 +1752,119 @@ void draw_perspective_mesh_items(RenderBackend& backend, std::vector<Vertex2D>& 
     }
 }
 
+void resolve_sprite_renderer_draw_options(const UnityObjectBridge& bridge,
+                                          const NativeAssetObject* sr, const NativeAssetObject* sp,
+                                          const GpuTextureEntry* te, TextureHandle sprite_mask_rt,
+                                          bool allow_sprite_mask, Draw2DOptions& out_opts,
+                                          Color& out_tint) {
+    out_opts = Draw2DOptions{};
+    out_tint = sr ? sr->sr_color : Color{1.0f, 1.0f, 1.0f, 1.0f};
+    const NativeAssetObject* mat = sr ? bridge.get_renderer_material(sr) : nullptr;
+    if (mat) {
+        if (mat->mat_has_explicit_blend && mat->mat_blend_mode != 0) {
+            if (mat->mat_blend_mode == 1) out_opts.blend = BlendMode::Additive;
+            else if (mat->mat_blend_mode == 2) out_opts.blend = BlendMode::Multiply;
+            else if (mat->mat_blend_mode == 3) out_opts.blend = BlendMode::Screen;
+        }
+        if (out_opts.blend == BlendMode::Alpha) {
+            const std::string mlow = to_lower_ascii(mat->name_utf8);
+            const std::string slow = to_lower_ascii(mat->mat_shader_name);
+            if (mlow.find("additive") != std::string::npos ||
+                slow.find("additive") != std::string::npos) {
+                out_opts.blend = BlendMode::Additive;
+            } else if (mlow.find("multiply") != std::string::npos ||
+                       slow.find("multiply") != std::string::npos) {
+                out_opts.blend = BlendMode::Multiply;
+            } else if (mlow.find("screen") != std::string::npos ||
+                       slow.find("screen") != std::string::npos) {
+                out_opts.blend = BlendMode::Screen;
+            }
+        }
+        // RGB24 (TextureFormat == 3) textures carry no alpha channel (decoded A == 255).
+        // Custom luminescence / glow / dissolve shaders (e.g. Shader Graphs
+        // Iuminescence_dezolve / Iuminescence_Silhouette) derive transparency from RGB
+        // luminance over black (0,0,0) surroundings; blending additively keeps black regions
+        // transparent instead of overwriting the scene with opaque black.
+        const int32_t tex_fmt =
+            (te && te->unity_format != 0)
+                ? te->unity_format
+                : ((sp && sp->sprite_texture) ? sp->sprite_texture->tex_unity_format : 0);
+        if (out_opts.blend == BlendMode::Alpha && tex_fmt == 3) {
+            const std::string mlow = to_lower_ascii(mat->name_utf8);
+            const std::string slow = to_lower_ascii(mat->mat_shader_name);
+            const auto has_glow_kw = [](const std::string& s) noexcept {
+                return s.find("luminescence") != std::string::npos ||
+                       s.find("iuminescence") != std::string::npos ||
+                       s.find("glow") != std::string::npos ||
+                       s.find("bloom") != std::string::npos ||
+                       s.find("flare") != std::string::npos ||
+                       s.find("dissolve") != std::string::npos ||
+                       s.find("dezolve") != std::string::npos ||
+                       s.find("emission") != std::string::npos ||
+                       s.find("aura") != std::string::npos;
+            };
+            const bool is_custom_tick_shader =
+                slow.starts_with("shader graphs/") &&
+                bridge.get_material_float(mat, "_Tick").has_value();
+            if (has_glow_kw(mlow) || has_glow_kw(slow) || is_custom_tick_shader) {
+                out_opts.blend = BlendMode::Additive;
+            }
+        }
+        if (out_opts.blend == BlendMode::Multiply) {
+            if (auto mc = bridge.get_renderer_color(sr, "_Color"); mc && mc->a > 0.01f) {
+                out_tint.r *= mc->r;
+                out_tint.g *= mc->g;
+                out_tint.b *= mc->b;
+                out_tint.a *= mc->a;
+            }
+        }
+    }
+    if (allow_sprite_mask && sprite_mask_rt != kNullTextureHandle && sr &&
+        (sr->sr_mask_interaction == 1 || sr->sr_mask_interaction == 2)) {
+        out_opts.mask_texture = sprite_mask_rt;
+        out_opts.invert_mask = (sr->sr_mask_interaction == 2);
+    }
+}
+
+void submit_ortho_sprite_quad(RenderBackend& backend, TextureHandle tex_handle, const Rect& rect,
+                              const Rect& uv, const Color& tint, float rotation_rad,
+                              const Draw2DOptions& sopts) {
+    if (sopts.blend == BlendMode::Alpha && sopts.mask_texture == kNullTextureHandle) {
+        backend.draw_quad(QuadDrawCmd{tex_handle, rect, uv, tint, rotation_rad});
+        return;
+    }
+    const float x0 = rect.x;
+    const float y0 = rect.y;
+    const float x1 = rect.x + rect.width;
+    const float y1 = rect.y + rect.height;
+    const float u0 = uv.x;
+    const float v0 = uv.y;
+    const float u1 = uv.x + uv.width;
+    const float v1 = uv.y + uv.height;
+    float px[4]{x0, x1, x1, x0};
+    float py[4]{y0, y0, y1, y1};
+    if (std::fabs(rotation_rad) > 1e-6f) {
+        const float cx = (x0 + x1) * 0.5f;
+        const float cy = (y0 + y1) * 0.5f;
+        const float cs = std::cos(rotation_rad);
+        const float sn = std::sin(rotation_rad);
+        for (int i = 0; i < 4; ++i) {
+            const float dx = px[i] - cx;
+            const float dy = py[i] - cy;
+            px[i] = cx + dx * cs - dy * sn;
+            py[i] = cy + dx * sn + dy * cs;
+        }
+    }
+    const std::array<Vertex2D, 4> qv{
+        Vertex2D{px[0], py[0], u0, v0, tint},
+        Vertex2D{px[1], py[1], u1, v0, tint},
+        Vertex2D{px[2], py[2], u1, v1, tint},
+        Vertex2D{px[3], py[3], u0, v1, tint},
+    };
+    static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u, 0u, 2u, 3u};
+    backend.draw_indexed_triangles_ex(tex_handle, qv, kQuadIdx, sopts);
+}
+
 } // namespace
 
 PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
@@ -2382,7 +2495,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     }
 
     // 3a. Pre-render active Unity SpriteMask (class_id == 331) shapes into an offscreen R8 mask RT
-    // for world meshes using stencil compare Equal (3 = VisibleInsideMask) or NotEqual (6 = Outside).
+    // for world meshes using stencil compare Equal (3 = VisibleInsideMask) or NotEqual (6 = Outside)
+    // and world SpriteRenderers with m_MaskInteraction == 1 (VisibleInsideMask) or 2 (OutsideMask).
+    bool has_sprite_mask_rt = false;
     {
         bool need_sprite_mask = false;
         CamInfo mask_cam{};
@@ -2392,6 +2507,30 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 need_sprite_mask = true;
                 mask_cam = wm.cam;
                 break;
+            }
+        }
+        if (!need_sprite_mask) {
+            for (const auto& up : bridge_.objects()) {
+                const auto* sr = up.get();
+                if (!sr || sr->class_id != 212 || !sr->renderer_enabled || !sr->owner_go ||
+                    !is_hierarchy_active(sr->owner_go) || sr->sr_color.a <= 0.01f) {
+                    continue;
+                }
+                if (sr->sr_mask_interaction != 1 && sr->sr_mask_interaction != 2) continue;
+                const uint32_t lb = 1u << (static_cast<uint32_t>(sr->owner_go->layer) & 31u);
+                bool found_cam = false;
+                for (const auto& ci : active_cams) {
+                    if (ci.cam && ci.cam->cam_target_texture) continue;
+                    if ((static_cast<uint32_t>(ci.culling_mask) & lb) == 0u) continue;
+                    if (!found_cam || ci.depth > mask_cam.depth) {
+                        mask_cam = ci;
+                        found_cam = true;
+                    }
+                }
+                if (found_cam || active_cams.empty()) {
+                    need_sprite_mask = true;
+                    break;
+                }
             }
         }
         if (need_sprite_mask) {
@@ -2491,6 +2630,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             mopts);
                     }
                     backend.end_render_target();
+                    has_sprite_mask_rt = true;
                     for (auto& wm : world_meshes) {
                         if (wm.mask_rt == kNullTextureHandle &&
                             (wm.stencil_comp == 3 || wm.stencil_comp == 6)) {
@@ -2747,6 +2887,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu
                                                                    : 1.0f);
                     const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+                    Draw2DOptions sopts{};
+                    Color sr_tint = ws.sr->sr_color;
+                    resolve_sprite_renderer_draw_options(
+                        bridge_, ws.sr, sp, ws.te, kNullTextureHandle,
+                        /*allow_sprite_mask=*/false, sopts, sr_tint);
                     if (!ci.ortho) {
                         const double lx0 = -static_cast<double>(unit_w * pivot.x);
                         const double lx1 = static_cast<double>(unit_w * (1.0f - pivot.x));
@@ -2782,12 +2927,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                             }
                             const float sx = static_cast<float>(rvw * 0.5 * (1.0 + (vx * fx) / vz));
                             const float sy = static_cast<float>(rvh * 0.5 * (1.0 - (vy * fy) / vz));
-                            qv[k] = Vertex2D{sx, sy, uvs[k][0], uvs[k][1], ws.sr->sr_color};
+                            qv[k] = Vertex2D{sx, sy, uvs[k][0], uvs[k][1], sr_tint};
                         }
                         if (visible) {
                             static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u,
                                                                               0u, 2u, 3u};
-                            Draw2DOptions sopts{};
                             backend.draw_indexed_triangles_ex(
                                 ws.te ? ws.te->handle : kNullTextureHandle, qv, kQuadIdx, sopts);
                             ++stats.sprite_draws;
@@ -2812,9 +2956,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                         uv.y += uv.height;
                         uv.height = -uv.height;
                     }
-                    backend.draw_quad(QuadDrawCmd{ws.te ? ws.te->handle : kNullTextureHandle,
-                                                  Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color,
-                                                  ws.rot});
+                    submit_ortho_sprite_quad(backend, ws.te ? ws.te->handle : kNullTextureHandle,
+                                             Rect{qx, qy, sw_px, sh_px}, uv, sr_tint, ws.rot,
+                                             sopts);
                     ++stats.sprite_draws;
                 }
             }
@@ -3037,6 +3181,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 ? ws.sr->sr_size.y
                 : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu : 1.0f);
         const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+        Draw2DOptions sopts{};
+        Color sr_tint = ws.sr->sr_color;
+        resolve_sprite_renderer_draw_options(
+            bridge_, ws.sr, sp, te, has_sprite_mask_rt ? sprite_mask_rt_ : kNullTextureHandle,
+            /*allow_sprite_mask=*/true, sopts, sr_tint);
 
         if (!ws.cam.ortho) {
             const double lx0 = -static_cast<double>(unit_w * pivot.x);
@@ -3066,10 +3215,9 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 if (vz < near_z) return;
                 const float sx = static_cast<float>(vw * 0.5 * (1.0 + (vx * fx) / vz));
                 const float sy = static_cast<float>(vh * 0.5 * (1.0 - (vy * fy) / vz));
-                qv[ci] = Vertex2D{sx, sy, uvs[ci][0], uvs[ci][1], ws.sr->sr_color};
+                qv[ci] = Vertex2D{sx, sy, uvs[ci][0], uvs[ci][1], sr_tint};
             }
             static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u, 0u, 2u, 3u};
-            Draw2DOptions sopts{};
             backend.draw_indexed_triangles_ex(te ? te->handle : kNullTextureHandle, qv, kQuadIdx,
                                               sopts);
             ++stats.sprite_draws;
@@ -3092,8 +3240,15 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const float slice_scale = (ppu > 1e-3f) ? (px_per_unit / ppu) : 1.0f;
             append_nine_slice_quads(sliced_quads, te->handle, Rect{qx, qy, sw_px, sh_px},
                                     sp->sprite_rect, sp->sprite_border, te->width, te->height,
-                                    slice_scale, ws.sr->sr_color, 1.0f, ws.rot);
-            submit_ui_quads(backend, sliced_quads);
+                                    slice_scale, sr_tint, 1.0f, ws.rot);
+            if (sopts.blend == BlendMode::Alpha && sopts.mask_texture == kNullTextureHandle) {
+                submit_ui_quads(backend, sliced_quads);
+            } else {
+                for (const auto& sq : sliced_quads) {
+                    submit_ortho_sprite_quad(backend, sq.texture, sq.screen_rect, sq.uv, sq.tint,
+                                             sq.rotation_rad, sopts);
+                }
+            }
             ++stats.sprite_draws;
             return;
         }
@@ -3108,8 +3263,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             uv.y += uv.height;
             uv.height = -uv.height;
         }
-        backend.draw_quad(QuadDrawCmd{te ? te->handle : kNullTextureHandle,
-                                      Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+        submit_ortho_sprite_quad(backend, te ? te->handle : kNullTextureHandle,
+                                 Rect{qx, qy, sw_px, sh_px}, uv, sr_tint, ws.rot, sopts);
         ++stats.sprite_draws;
     };
 
@@ -3327,13 +3482,24 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             }
             float wx = 0, wy = 0, wz = 0, sx = 1, sy = 1, rot = 0;
             compute_world_trs_2d(sr->owner_go, wx, wy, wz, sx, sy, rot);
+            const auto* srmat = bridge_.get_renderer_material(sr);
+            const auto* srsp = (sr->sr_sprite && sr->sr_sprite->class_id == 213)
+                                   ? sr->sr_sprite
+                                   : nullptr;
+            const int32_t srfmt =
+                (srsp && srsp->sprite_texture) ? srsp->sprite_texture->tex_unity_format : 0;
             std::printf("  [SR] go=\"%s\" layer=%d sort=(%d,%d) pos=(%.2f,%.2f,%.2f) sc=(%.2f,%.2f) "
-                        "sz=(%.2f,%.2f) has_sz=%d builtin=%d sp=\"%s\" col=(%.2f,%.2f,%.2f,%.2f)\n",
+                        "sz=(%.2f,%.2f) has_sz=%d builtin=%d mask=%d sp=\"%s\" fmt=%d "
+                        "mat=\"%s\" sh=\"%s\" sh_blend=%d col=(%.2f,%.2f,%.2f,%.2f)\n",
                         sr->owner_go->name_utf8.c_str(), sr->owner_go->layer, sr->sorting_layer_id,
                         sr->sorting_order, wx, wy, wz, sx, sy, sr->sr_size.x, sr->sr_size.y,
                         sr->sr_has_size ? 1 : 0, sr->sr_builtin_white_sprite ? 1 : 0,
-                        sr->sr_sprite ? sr->sr_sprite->name_utf8.c_str() : "", sr->sr_color.r,
-                        sr->sr_color.g, sr->sr_color.b, sr->sr_color.a);
+                        sr->sr_mask_interaction,
+                        sr->sr_sprite ? sr->sr_sprite->name_utf8.c_str() : "", srfmt,
+                        srmat ? srmat->name_utf8.c_str() : "",
+                        srmat ? srmat->mat_shader_name.c_str() : "",
+                        srmat ? srmat->mat_blend_mode : 0, sr->sr_color.r, sr->sr_color.g,
+                        sr->sr_color.b, sr->sr_color.a);
         }
         if (diag.diag_go_name == "*") {
             render_ui_canvases(backend, host, vw, vh, rt_w, rt_h, frame_idx, root_canvases, {},
@@ -5488,6 +5654,10 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                 ? ws.sr->sr_size.y
                 : (sp && sp->sprite_rect.height > 0.0f ? sp->sprite_rect.height / ppu : 1.0f);
         const Vec2 pivot = sp ? sp->sprite_pivot : Vec2{0.5f, 0.5f};
+        Draw2DOptions sopts{};
+        Color sr_tint = ws.sr->sr_color;
+        resolve_sprite_renderer_draw_options(bridge_, ws.sr, sp, ws.te, kNullTextureHandle,
+                                             /*allow_sprite_mask=*/false, sopts, sr_tint);
         if (!ci.ortho) {
             const double lx0 = -static_cast<double>(unit_w * pivot.x);
             const double lx1 = static_cast<double>(unit_w * (1.0f - pivot.x));
@@ -5517,10 +5687,9 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
                 if (vz < near_z) return;
                 const float sx = static_cast<float>(vw * 0.5 * (1.0 + (vx * fx) / vz));
                 const float sy = static_cast<float>(vh * 0.5 * (1.0 - (vy * fy) / vz));
-                qv[k] = Vertex2D{sx, sy, uvs[k][0], uvs[k][1], ws.sr->sr_color};
+                qv[k] = Vertex2D{sx, sy, uvs[k][0], uvs[k][1], sr_tint};
             }
             static constexpr std::array<uint32_t, 6> kQuadIdx{0u, 1u, 2u, 0u, 2u, 3u};
-            Draw2DOptions sopts{};
             backend.draw_indexed_triangles_ex(ws.te ? ws.te->handle : kNullTextureHandle, qv,
                                               kQuadIdx, sopts);
             return;
@@ -5541,8 +5710,15 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             const float slice_scale = (ppu > 1e-3f) ? (px_per_unit / ppu) : 1.0f;
             append_nine_slice_quads(sliced_quads, ws.te->handle, Rect{qx, qy, sw_px, sh_px},
                                     sp->sprite_rect, sp->sprite_border, ws.te->width, ws.te->height,
-                                    slice_scale, ws.sr->sr_color, 1.0f, ws.rot);
-            submit_ui_quads(backend, sliced_quads);
+                                    slice_scale, sr_tint, 1.0f, ws.rot);
+            if (sopts.blend == BlendMode::Alpha && sopts.mask_texture == kNullTextureHandle) {
+                submit_ui_quads(backend, sliced_quads);
+            } else {
+                for (const auto& sq : sliced_quads) {
+                    submit_ortho_sprite_quad(backend, sq.texture, sq.screen_rect, sq.uv, sq.tint,
+                                             sq.rotation_rad, sopts);
+                }
+            }
             return;
         }
         Rect uv = (ws.te && sp)
@@ -5556,8 +5732,8 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             uv.y += uv.height;
             uv.height = -uv.height;
         }
-        backend.draw_quad(QuadDrawCmd{ws.te ? ws.te->handle : kNullTextureHandle,
-                                      Rect{qx, qy, sw_px, sh_px}, uv, ws.sr->sr_color, ws.rot});
+        submit_ortho_sprite_quad(backend, ws.te ? ws.te->handle : kNullTextureHandle,
+                                 Rect{qx, qy, sw_px, sh_px}, uv, sr_tint, ws.rot, sopts);
     };
 
     size_t next_mesh = 0u;

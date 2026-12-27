@@ -576,4 +576,187 @@ std::vector<uint8_t> synthesize_dxbc_rdef(std::span<const uint8_t> dxbc) {
     return out;
 }
 
+ShaderMetadata probe_shader_metadata(std::span<const uint8_t> payload, bool big_endian) {
+    ShaderMetadata out{};
+    if (payload.size() < 8u) {
+        return out;
+    }
+    auto read_u32 = [&](size_t off) noexcept -> uint32_t {
+        if (big_endian) {
+            return (static_cast<uint32_t>(payload[off]) << 24u) |
+                   (static_cast<uint32_t>(payload[off + 1u]) << 16u) |
+                   (static_cast<uint32_t>(payload[off + 2u]) << 8u) |
+                   static_cast<uint32_t>(payload[off + 3u]);
+        }
+        return s_u32_le(payload, off);
+    };
+    auto read_f32 = [&](size_t off) noexcept -> float {
+        const uint32_t bits = read_u32(off);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+
+    // 1. Read top-level m_Name if present; Unity 2019+/6000 SerializedShader often leaves
+    //    top-level m_Name empty and stores the shader name in m_ParsedForm.m_Name.
+    {
+        const uint32_t nlen = read_u32(0u);
+        if (nlen > 0u && nlen <= 256u && 4u + static_cast<size_t>(nlen) <= payload.size()) {
+            bool printable = true;
+            for (uint32_t i = 0u; i < nlen; ++i) {
+                const uint8_t ch = payload[4u + static_cast<size_t>(i)];
+                if (ch < 32u || ch >= 127u) {
+                    printable = false;
+                    break;
+                }
+            }
+            if (printable) {
+                out.name.assign(reinterpret_cast<const char*>(payload.data() + 4u), nlen);
+            }
+        }
+    }
+    if (out.name.empty()) {
+        static constexpr const char* kShaderPrefixes[] = {
+            "Shader Graphs/",
+            "Universal Render Pipeline/",
+            "Sprites/",
+            "UI/",
+            "Particles/",
+            "Legacy Shaders/",
+            "Custom/",
+            "Unlit/",
+            "Hidden/",
+        };
+        for (size_t i = 4u; i + 8u <= payload.size(); i += 4u) {
+            const uint32_t slen = read_u32(i - 4u);
+            if (slen < 4u || slen > 256u || i + static_cast<size_t>(slen) > payload.size()) {
+                continue;
+            }
+            bool matched = false;
+            for (const char* pfx : kShaderPrefixes) {
+                const size_t plen = std::strlen(pfx);
+                if (static_cast<size_t>(slen) >= plen &&
+                    std::memcmp(payload.data() + i, pfx, plen) == 0) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+            bool printable = true;
+            for (uint32_t k = 0u; k < slen; ++k) {
+                const uint8_t ch = payload[i + static_cast<size_t>(k)];
+                if (ch < 32u || ch >= 127u) {
+                    printable = false;
+                    break;
+                }
+            }
+            if (printable) {
+                out.name.assign(reinterpret_cast<const char*>(payload.data() + i), slen);
+                break;
+            }
+        }
+    }
+
+    // 2. Locate primary forward/2D pass SerializedShaderState.rtBlend[0..7].
+    //    Each SerializedShaderRTBlendState stores 7 SerializedShaderFloatValue entries
+    //    ({float val; aligned_string name;} — name may be "" or "<noninit>" or a property name).
+    //    In Unity SerializedShaderState, rtBlend[1] carries default state (1, 0, 1, 0, 0, 0, 15).
+    //    Public UnityEngine.Rendering.BlendMode values:
+    //      0=Zero, 1=One, 2=DstColor, 3=SrcColor, 4=OneMinusDstColor,
+    //      5=SrcAlpha, 6=OneMinusSrcColor, 7=DstAlpha, 8=OneMinusDstAlpha,
+    //      9=SrcAlphaSaturate, 10=OneMinusSrcAlpha.
+    auto read_float_val = [&](size_t& cur, float& val_out) noexcept -> bool {
+        if (cur + 8u > payload.size()) return false;
+        val_out = read_f32(cur);
+        cur += 4u;
+        const uint32_t sl = read_u32(cur);
+        cur += 4u;
+        if (sl > 64u) return false;
+        const size_t al = (static_cast<size_t>(sl) + 3u) & ~size_t{3u};
+        if (cur + al > payload.size()) return false;
+        for (uint32_t k = 0u; k < sl; ++k) {
+            const uint8_t ch = payload[cur + static_cast<size_t>(k)];
+            if (ch < 32u || ch >= 127u) return false;
+        }
+        cur += al;
+        return true;
+    };
+    auto read_rt_blend = [&](size_t& cur, float out_v[7]) noexcept -> bool {
+        for (int k = 0; k < 7; ++k) {
+            if (!read_float_val(cur, out_v[k])) return false;
+        }
+        return true;
+    };
+    for (size_t i = 0u; i + 116u <= payload.size(); i += 4u) {
+        const uint32_t slen = read_u32(i);
+        if (slen > 64u) continue;
+        const size_t aligned = (static_cast<size_t>(slen) + 3u) & ~size_t{3u};
+        size_t cur = i + 4u + aligned;
+        if (cur + 112u > payload.size()) continue;
+
+        bool printable = true;
+        for (uint32_t c = 0u; c < slen; ++c) {
+            const uint8_t ch = payload[i + 4u + static_cast<size_t>(c)];
+            if (ch < 32u || ch >= 127u) {
+                printable = false;
+                break;
+            }
+        }
+        if (!printable) continue;
+
+        float rt0[7]{};
+        float rt1[7]{};
+        if (!read_rt_blend(cur, rt0) || !read_rt_blend(cur, rt1)) continue;
+
+        // Verify rtBlend[1] carries Unity default blend state (1, 0, 1, 0, 0, 0, 15).
+        if (rt1[0] != 1.0f || rt1[1] != 0.0f || rt1[2] != 1.0f || rt1[3] != 0.0f ||
+            rt1[4] != 0.0f || rt1[5] != 0.0f || rt1[6] != 15.0f) {
+            continue;
+        }
+        const float src_f = rt0[0];
+        const float dst_f = rt0[1];
+        const float mask_f = rt0[6];
+        if (src_f < 0.0f || src_f > 10.0f || dst_f < 0.0f || dst_f > 10.0f || mask_f < 0.0f ||
+            mask_f > 15.0f) {
+            continue;
+        }
+        const std::string_view pname(reinterpret_cast<const char*>(payload.data() + i + 4u), slen);
+        if (pname == "<noninit>" || pname == "MotionVectors" || pname == "DepthNormalsOnly" ||
+            pname == "DepthOnly" || pname == "ShadowCaster" || pname == "SceneSelectionPass" ||
+            pname == "ScenePickingPass" || pname == "Meta") {
+            continue;
+        }
+        if (mask_f < 1.0f) {
+            continue;
+        }
+        const int src = static_cast<int>(src_f + 0.5f);
+        const int dst = static_cast<int>(dst_f + 0.5f);
+        if ((src == 5 && dst == 1) || (src == 1 && dst == 1)) {
+            // Blend SrcAlpha One / Blend One One -> Additive
+            out.blend = ShaderBlendKind::Additive;
+            out.has_explicit_blend = true;
+            break;
+        }
+        if ((src == 2 && dst == 0) || (src == 2 && dst == 10)) {
+            // Blend DstColor Zero / Blend DstColor OneMinusSrcAlpha -> Multiply
+            out.blend = ShaderBlendKind::Multiply;
+            out.has_explicit_blend = true;
+            break;
+        }
+        if ((src == 4 && dst == 1) || (src == 1 && dst == 6) || (src == 5 && dst == 6)) {
+            // Blend OneMinusDstColor One / Blend One OneMinusSrcColor -> Screen
+            out.blend = ShaderBlendKind::Screen;
+            out.has_explicit_blend = true;
+            break;
+        }
+        if ((src == 5 && dst == 10) || (src == 1 && dst == 10)) {
+            // Blend SrcAlpha OneMinusSrcAlpha / Premul Alpha
+            out.blend = ShaderBlendKind::Alpha;
+            out.has_explicit_blend = true;
+            break;
+        }
+    }
+    return out;
+}
+
 } // namespace proscenia

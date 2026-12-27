@@ -2,6 +2,7 @@
 
 #include "mock_script_backend.h"
 #include "proscenia/assets/asset_database.hpp"
+#include "proscenia/assets/shader_probe.hpp"
 #include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/scene_loader.hpp"
@@ -2979,6 +2980,412 @@ void register_engine_tests() {
         // Right-half pixel (outside polygon mask): stays cleared black (no overlay/disabled leak).
         const auto right_px = px_at(48u, 18u);
         PROSCENIA_EXPECT(right_px[0] < 10u && right_px[1] < 10u && right_px[2] < 10u);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.sprite_renderer_additive_glow_and_sprite_mask", [] {
+        // 1. Verify probe_shader_metadata extracts Shader Graphs name and rtBlend0 blend mode.
+        {
+            std::vector<uint8_t> sh;
+            auto push_str = [&](std::string_view s) {
+                e_u32_le(sh, static_cast<uint32_t>(s.size()));
+                for (char c : s) sh.push_back(static_cast<uint8_t>(c));
+                while ((sh.size() & 3u) != 0u) sh.push_back(0u);
+            };
+            auto push_f32 = [&](float f) {
+                uint32_t u = 0u;
+                std::memcpy(&u, &f, 4u);
+                e_u32_le(sh, u);
+            };
+            auto push_rt_blend = [&](float src, float dst, float srcA, float dstA, float op,
+                                     float opA, float mask) {
+                const float vals[7]{src, dst, srcA, dstA, op, opA, mask};
+                for (float v : vals) {
+                    push_f32(v);
+                    push_str("<noninit>"); // Unity 6 SerializedShaderFloatValue.name
+                }
+            };
+            push_str(""); // Unity 2019+/6000 empty top-level m_Name
+            push_str("Universal Forward");
+            // rtBlend[0]: Blend DstColor Zero (Multiply)
+            push_rt_blend(2.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 15.0f);
+            // rtBlend[1]: default Unity state (1, 0, 1, 0, 0, 0, 15)
+            push_rt_blend(1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 15.0f);
+            push_str("Shader Graphs/Shadow_Fix5");
+
+            const auto sm = proscenia::probe_shader_metadata(sh, false);
+            PROSCENIA_EXPECT(sm.name == "Shader Graphs/Shadow_Fix5");
+            PROSCENIA_EXPECT(sm.has_explicit_blend);
+            PROSCENIA_EXPECT(sm.blend == proscenia::ShaderBlendKind::Multiply);
+        }
+
+        // 2. Verify RGB24 luminescence glow SpriteRenderer renders with BlendMode::Additive (so
+        //    opaque black (0,0,0) surroundings do not overwrite the background) and that
+        //    SpriteRenderer.maskInteraction + Multiply shader clips against SpriteMask R8 RT.
+        struct SoftwareSpriteBackend final : public proscenia::RenderBackend {
+            struct Tex {
+                uint32_t w = 0u;
+                uint32_t h = 0u;
+                bool is_r8 = false;
+                std::vector<uint8_t> rgba;
+            };
+            struct ExCall {
+                proscenia::TextureHandle tex = proscenia::kNullTextureHandle;
+                proscenia::BlendMode blend = proscenia::BlendMode::Alpha;
+                proscenia::TextureHandle mask = proscenia::kNullTextureHandle;
+                bool invert_mask = false;
+                proscenia::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+            };
+            const uint32_t kW = 64u;
+            const uint32_t kH = 64u;
+            proscenia::TextureHandle next_tex = 10u;
+            proscenia::TextureHandle active_rt = proscenia::kNullTextureHandle;
+            std::unordered_map<proscenia::TextureHandle, Tex> texs;
+            std::vector<uint8_t> fb = std::vector<uint8_t>(kW * kH * 4u, 0u);
+            std::vector<ExCall> ex_calls;
+            size_t quad_calls = 0u;
+
+            [[nodiscard]] std::string_view name() const noexcept override { return "sw-sprite"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t w, uint32_t h, std::span<const uint8_t> px) override {
+                const auto id = next_tex++;
+                texs[id] = Tex{w, h, false, std::vector<uint8_t>(px.begin(), px.end())};
+                return proscenia::Result<proscenia::TextureHandle>::ok(id);
+            }
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t w, uint32_t h, bool single_channel) override {
+                const auto id = next_tex++;
+                texs[id] = Tex{w, h, single_channel, std::vector<uint8_t>(w * h * 4u, 0u)};
+                return proscenia::Result<proscenia::TextureHandle>::ok(id);
+            }
+            void destroy_texture(proscenia::TextureHandle h) override { texs.erase(h); }
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            [[nodiscard]] bool begin_render_target(proscenia::TextureHandle target, bool clear,
+                                                   const proscenia::Color&) override {
+                active_rt = target;
+                if (clear) {
+                    if (auto it = texs.find(target); it != texs.end()) {
+                        std::fill(it->second.rgba.begin(), it->second.rgba.end(), uint8_t{0});
+                    }
+                }
+                return true;
+            }
+            void end_render_target() override { active_rt = proscenia::kNullTextureHandle; }
+
+            void sample_tex(proscenia::TextureHandle h, float u, float v, float out[4]) const {
+                out[0] = out[1] = out[2] = out[3] = 1.0f;
+                auto it = texs.find(h);
+                if (it == texs.end() || it->second.w == 0u || it->second.h == 0u) return;
+                const auto& t = it->second;
+                const uint32_t x = static_cast<uint32_t>(
+                    std::clamp(u, 0.0f, 0.9999f) * static_cast<float>(t.w));
+                const uint32_t y = static_cast<uint32_t>(
+                    std::clamp(v, 0.0f, 0.9999f) * static_cast<float>(t.h));
+                const size_t o = (static_cast<size_t>(y) * t.w + x) * 4u;
+                for (size_t c = 0u; c < 4u; ++c) {
+                    out[c] = static_cast<float>(t.rgba[o + c]) / 255.0f;
+                }
+            }
+
+            void raster_rect(proscenia::TextureHandle tex, float x0, float y0, float x1, float y1,
+                             float u0, float v0, float u1, float v1, const proscenia::Color& tint,
+                             const proscenia::Draw2DOptions& opts) {
+                uint8_t* dst = fb.data();
+                uint32_t dw = kW, dh = kH;
+                bool is_r8 = false;
+                if (active_rt != proscenia::kNullTextureHandle) {
+                    auto it = texs.find(active_rt);
+                    if (it == texs.end()) return;
+                    dst = it->second.rgba.data();
+                    dw = it->second.w;
+                    dh = it->second.h;
+                    is_r8 = it->second.is_r8;
+                }
+                const int ix0 = std::max(0, static_cast<int>(std::floor(std::min(x0, x1))));
+                const int ix1 = std::min(static_cast<int>(dw),
+                                         static_cast<int>(std::ceil(std::max(x0, x1))));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1))));
+                const int iy1 = std::min(static_cast<int>(dh),
+                                         static_cast<int>(std::ceil(std::max(y0, y1))));
+                const float rw = std::max(1e-4f, x1 - x0);
+                const float rh = std::max(1e-4f, y1 - y0);
+                for (int y = iy0; y < iy1; ++y) {
+                    const float fy = (static_cast<float>(y) + 0.5f - y0) / rh;
+                    const float v = v0 + (v1 - v0) * fy;
+                    for (int x = ix0; x < ix1; ++x) {
+                        const float fx = (static_cast<float>(x) + 0.5f - x0) / rw;
+                        const float u = u0 + (u1 - u0) * fx;
+                        float s[4]{1.0f, 1.0f, 1.0f, 1.0f};
+                        sample_tex(tex, u, v, s);
+                        float sr = s[0] * tint.r;
+                        float sg = s[1] * tint.g;
+                        float sb = s[2] * tint.b;
+                        float sa = s[3] * tint.a;
+                        if (opts.mask_texture != proscenia::kNullTextureHandle) {
+                            float m[4]{1.0f, 1.0f, 1.0f, 1.0f};
+                            sample_tex(opts.mask_texture,
+                                       (static_cast<float>(x) + 0.5f) / static_cast<float>(dw),
+                                       (static_cast<float>(y) + 0.5f) / static_cast<float>(dh), m);
+                            float mv = opts.invert_mask ? (1.0f - m[0]) : m[0];
+                            sa *= mv;
+                        }
+                        const size_t o = (static_cast<size_t>(y) * dw + static_cast<size_t>(x)) * 4u;
+                        if (is_r8) {
+                            const uint8_t v8 = static_cast<uint8_t>(
+                                std::clamp(sa, 0.0f, 1.0f) * 255.0f + 0.5f);
+                            dst[o] = std::max(dst[o], v8);
+                            dst[o + 1u] = dst[o + 2u] = dst[o + 3u] = dst[o];
+                            continue;
+                        }
+                        const float dr = static_cast<float>(dst[o + 0u]) / 255.0f;
+                        const float dg = static_cast<float>(dst[o + 1u]) / 255.0f;
+                        const float db = static_cast<float>(dst[o + 2u]) / 255.0f;
+                        float or_ = dr, og = dg, ob = db;
+                        if (opts.blend == proscenia::BlendMode::Additive) {
+                            or_ = dr + sr * sa;
+                            og = dg + sg * sa;
+                            ob = db + sb * sa;
+                        } else if (opts.blend == proscenia::BlendMode::Multiply) {
+                            or_ = dr * (sr * sa) + dr * (1.0f - sa);
+                            og = dg * (sg * sa) + dg * (1.0f - sa);
+                            ob = db * (sb * sa) + db * (1.0f - sa);
+                        } else {
+                            or_ = sr * sa + dr * (1.0f - sa);
+                            og = sg * sa + dg * (1.0f - sa);
+                            ob = sb * sa + db * (1.0f - sa);
+                        }
+                        dst[o + 0u] = static_cast<uint8_t>(std::clamp(or_, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        dst[o + 1u] = static_cast<uint8_t>(std::clamp(og, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        dst[o + 2u] = static_cast<uint8_t>(std::clamp(ob, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        dst[o + 3u] = 255u;
+                    }
+                }
+            }
+
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override {
+                ++quad_calls;
+                raster_rect(cmd.texture, cmd.rect.x, cmd.rect.y, cmd.rect.x + cmd.rect.width,
+                            cmd.rect.y + cmd.rect.height, cmd.uv.x, cmd.uv.y,
+                            cmd.uv.x + cmd.uv.width, cmd.uv.y + cmd.uv.height, cmd.tint,
+                            proscenia::Draw2DOptions{});
+            }
+            void draw_indexed_triangles_ex(proscenia::TextureHandle texture,
+                                           std::span<const proscenia::Vertex2D> verts,
+                                           std::span<const uint32_t>,
+                                           const proscenia::Draw2DOptions& opts) override {
+                if (active_rt == proscenia::kNullTextureHandle) {
+                    ex_calls.push_back(ExCall{texture, opts.blend, opts.mask_texture,
+                                              opts.invert_mask,
+                                              verts.empty() ? proscenia::Color{} : verts[0].color});
+                }
+                if (verts.size() < 4u) return;
+                float x0 = verts[0].x, x1 = verts[0].x;
+                float y0 = verts[0].y, y1 = verts[0].y;
+                float u0 = verts[0].u, u1 = verts[0].u;
+                float v0 = verts[0].v, v1 = verts[0].v;
+                for (size_t i = 1u; i < verts.size(); ++i) {
+                    x0 = std::min(x0, verts[i].x);
+                    x1 = std::max(x1, verts[i].x);
+                    y0 = std::min(y0, verts[i].y);
+                    y1 = std::max(y1, verts[i].y);
+                    u0 = std::min(u0, verts[i].u);
+                    u1 = std::max(u1, verts[i].u);
+                    v0 = std::min(v0, verts[i].v);
+                    v1 = std::max(v1, verts[i].v);
+                }
+                raster_rect(texture, x0, y0, x1, y1, u0, v0, u1, v1, verts[0].color, opts);
+            }
+            void end_frame() override {}
+            void shutdown() override {}
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+        proscenia_vm_assembly_t asm_core = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t cls_go = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_class_t cls_tr = PROSCENIA_VM_HANDLE_NULL;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_vm_object_t next_obj = 9900u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_obj = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            n->owner_go = nullptr;
+            g->active_self = false;
+            return n;
+        };
+        auto mk_go = [&](const char* name, float px, float py, float sx, float sy)
+            -> proscenia::NativeAssetObject* {
+            auto* go = spawn_go(name);
+            go->active_self = true;
+            auto* tr = bridge.find_native_mut(go->transform);
+            tr->owner_go = go;
+            tr->local_position = {px, py, 0.0f};
+            tr->local_scale = {sx, sy, 1.0f};
+            return go;
+        };
+
+        // Ortho camera covering [-5..5] x [-5..5] -> 64x64 viewport.
+        auto* cam_go = mk_go("MainCamera", 0.0f, 0.0f, 1.0f, 1.0f);
+        auto* cam = alloc_obj("MainCameraComp", 20);
+        cam->owner_go = cam_go;
+        cam->enabled = true;
+        cam->cam_ortho = true;
+        cam->cam_ortho_size = 5.0f;
+        cam->cam_culling_mask = -1;
+        cam_go->components.push_back(cam);
+
+        // Background sprite (sort=0): solid blue-teal (40, 120, 220) filling full viewport.
+        auto* bg_go = mk_go("CourtroomBG", 0.0f, 0.0f, 10.0f, 10.0f);
+        auto* bg_sr = alloc_obj("CourtroomBG_SR", 212);
+        bg_sr->owner_go = bg_go;
+        bg_sr->renderer_enabled = true;
+        bg_sr->sorting_order = 0;
+        bg_sr->sr_builtin_white_sprite = true;
+        bg_sr->sr_color = {40.0f / 255.0f, 120.0f / 255.0f, 220.0f / 255.0f, 1.0f};
+        bg_go->components.push_back(bg_sr);
+
+        // RGB24 glow texture (fmt=3): black (0,0,0,255) outside, white (255,255,255,255) center band.
+        auto* glow_tex = alloc_obj("RefuteCutIn_StainedGlass_luminescence001", 28);
+        glow_tex->rt_width = 16;
+        glow_tex->rt_height = 16;
+        glow_tex->tex_unity_format = 3; // TextureFormat.RGB24 (no alpha channel!)
+        glow_tex->runtime_rgba.resize(16u * 16u * 4u, 0u);
+        for (uint32_t y = 0u; y < 16u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                const bool in_band = (y >= 6u && y < 10u);
+                const size_t o = (static_cast<size_t>(y) * 16u + x) * 4u;
+                glow_tex->runtime_rgba[o + 0u] = in_band ? 255u : 0u;
+                glow_tex->runtime_rgba[o + 1u] = in_band ? 255u : 0u;
+                glow_tex->runtime_rgba[o + 2u] = in_band ? 255u : 0u;
+                glow_tex->runtime_rgba[o + 3u] = 255u; // RGB24 always decodes with A=255
+            }
+        }
+        auto* glow_sp = alloc_obj("RefuteCutIn_StainedGlass_luminescence001", 213);
+        glow_sp->sprite_texture = glow_tex;
+        glow_sp->sprite_rect = {0.0f, 0.0f, 16.0f, 16.0f};
+        glow_sp->sprite_pixels_to_units = 1.6f; // 10x10 world units (full viewport)
+        glow_sp->sprite_pivot = {0.5f, 0.5f};
+
+        auto* glow_mat = alloc_obj("Iuminescence_dezolve_Ema", 21);
+        glow_mat->mat_shader_name = "Shader Graphs/Iuminescence_dezolve_0Fix";
+        glow_mat->mat_blend_mode = 0; // ShaderLab SrcAlpha OneMinusSrcAlpha
+
+        auto* glow_go = mk_go("RefuteCutIn_StainedGlass_luminescence", 0.0f, 0.0f, 1.0f, 1.0f);
+        auto* glow_sr = alloc_obj("GlowSR", 212);
+        glow_sr->owner_go = glow_go;
+        glow_sr->renderer_enabled = true;
+        glow_sr->sorting_order = 200;
+        glow_sr->sr_sprite = glow_sp;
+        glow_sr->sr_color = {1.0f, 0.87f, 1.0f, 1.0f};
+        glow_sr->renderer_materials.push_back(glow_mat);
+        glow_go->components.push_back(glow_sr);
+
+        // SpriteMask covering the left half (x in [-5..0], full height).
+        auto* mask_go = mk_go("StainedGlassMask", -2.5f, 0.0f, 5.0f, 10.0f);
+        auto* smask = alloc_obj("SpriteMaskComp", 331);
+        smask->owner_go = mask_go;
+        smask->renderer_enabled = true;
+        smask->sr_builtin_white_sprite = true;
+        mask_go->components.push_back(smask);
+
+        // Masked Multiply shadow sprite (sort=290, sr_mask_interaction=1 VisibleInsideMask)
+        // covering top half (y in [0..5]): should darken ONLY top-left (inside SpriteMask).
+        auto* sh_mat = alloc_obj("Shadow_Fix", 21);
+        sh_mat->mat_shader_name = "Shader Graphs/Shadow_Fix5";
+        sh_mat->mat_blend_mode = 2; // BlendMode::Multiply
+        sh_mat->mat_has_explicit_blend = true;
+
+        auto* sh_go = mk_go("EmaShadow", 0.0f, 2.5f, 10.0f, 5.0f);
+        auto* sh_sr = alloc_obj("EmaShadowSR", 212);
+        sh_sr->owner_go = sh_go;
+        sh_sr->renderer_enabled = true;
+        sh_sr->sorting_order = 290;
+        sh_sr->sr_builtin_white_sprite = true;
+        sh_sr->sr_color = {0.5f, 0.5f, 0.5f, 1.0f};
+        sh_sr->sr_mask_interaction = 1; // VisibleInsideMask
+        sh_sr->renderer_materials.push_back(sh_mat);
+        sh_go->components.push_back(sh_sr);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        SoftwareSpriteBackend backend;
+        std::vector<proscenia::UiHitEntry> hits;
+
+        const auto stats =
+            renderer.render_frame(backend, host, 64.0f, 64.0f, 64u, 64u, 1, 16, hits);
+        PROSCENIA_EXPECT(stats.sprite_draws == 3u);
+        PROSCENIA_EXPECT(backend.quad_calls == 1u); // Only normal alpha background uses draw_quad
+        PROSCENIA_EXPECT(backend.ex_calls.size() == 2u);
+        // 1st ex draw: RGB24 luminescence glow -> Additive blend, no mask.
+        PROSCENIA_EXPECT(backend.ex_calls[0].blend == proscenia::BlendMode::Additive);
+        PROSCENIA_EXPECT(backend.ex_calls[0].mask == proscenia::kNullTextureHandle);
+        // 2nd ex draw: Shadow_Fix -> Multiply blend clipped to SpriteMask RT (VisibleInsideMask).
+        PROSCENIA_EXPECT(backend.ex_calls[1].blend == proscenia::BlendMode::Multiply);
+        PROSCENIA_EXPECT(backend.ex_calls[1].mask != proscenia::kNullTextureHandle);
+        PROSCENIA_EXPECT(!backend.ex_calls[1].invert_mask);
+
+        auto px = [&](uint32_t x, uint32_t y) -> std::array<uint8_t, 4> {
+            const size_t o = (static_cast<size_t>(y) * 64u + x) * 4u;
+            return {backend.fb[o + 0u], backend.fb[o + 1u], backend.fb[o + 2u], backend.fb[o + 3u]};
+        };
+        // Bottom-right (outside glow band & outside shadow): background (40,120,220) preserved!
+        const auto br = px(48u, 56u);
+        PROSCENIA_EXPECT(br[0] >= 36u && br[0] <= 44u);
+        PROSCENIA_EXPECT(br[1] >= 116u && br[1] <= 124u);
+        PROSCENIA_EXPECT(br[2] >= 216u && br[2] <= 224u);
+        // Center band (x=48, y=32): bright additive pink-white glow over background!
+        const auto mid = px(48u, 32u);
+        PROSCENIA_EXPECT(mid[0] >= 250u && mid[1] >= 250u && mid[2] >= 250u);
+        // Top-left (x=16, y=8): inside SpriteMask + Multiply shadow -> darkened ~0.5x!
+        const auto tl = px(16u, 8u);
+        PROSCENIA_EXPECT(tl[0] <= 25u && tl[1] >= 55u && tl[1] <= 66u && tl[2] >= 105u &&
+                         tl[2] <= 116u);
+        // Top-right (x=48, y=8): outside SpriteMask -> shadow clipped, background untouched!
+        const auto tr = px(48u, 8u);
+        PROSCENIA_EXPECT(tr[0] >= 36u && tr[0] <= 44u && tr[1] >= 116u && tr[1] <= 124u &&
+                         tr[2] >= 216u && tr[2] <= 224u);
 
         renderer.destroy_gpu_resources(backend);
         bridge.release_all(host);
