@@ -2452,4 +2452,92 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(mb.last_tex == 20u);
         PROSCENIA_EXPECT(mb.last_mask == 77u);
     });
+
+    proscenia::test::register_test("engine.court_polish_tone_lighting_subdiv_and_rt_supersample", [] {
+        // 1. Tone LUT curve summarization & _ToneIntensity blending.
+        std::vector<uint8_t> id_lut(64u * 4u, 255u);
+        std::vector<uint8_t> dim_lut(64u * 4u, 255u);
+        for (uint32_t x = 0; x < 64u; ++x) {
+            const float u = static_cast<float>(x) / 63.0f;
+            const uint8_t iv = static_cast<uint8_t>(std::round(u * 255.0f));
+            id_lut[x * 4u + 0u] = iv;
+            id_lut[x * 4u + 1u] = iv;
+            id_lut[x * 4u + 2u] = iv;
+            dim_lut[x * 4u + 0u] = static_cast<uint8_t>(std::round(u * 0.55f * 255.0f));
+            dim_lut[x * 4u + 1u] = static_cast<uint8_t>(std::round(u * 0.50f * 255.0f));
+            dim_lut[x * 4u + 2u] = static_cast<uint8_t>(std::round(u * 0.65f * 255.0f));
+        }
+        const auto id_rgb = proscenia::compute_tone_lut_tint_from_rgba(id_lut, 64u, 1u);
+        PROSCENIA_EXPECT(std::fabs(id_rgb.r - 1.0f) < 0.03f);
+        PROSCENIA_EXPECT(std::fabs(id_rgb.g - 1.0f) < 0.03f);
+        PROSCENIA_EXPECT(std::fabs(id_rgb.b - 1.0f) < 0.03f);
+        const auto dim_rgb = proscenia::compute_tone_lut_tint_from_rgba(dim_lut, 64u, 1u);
+        PROSCENIA_EXPECT(std::fabs(dim_rgb.r - 0.55f) < 0.04f);
+        PROSCENIA_EXPECT(std::fabs(dim_rgb.g - 0.50f) < 0.04f);
+        PROSCENIA_EXPECT(std::fabs(dim_rgb.b - 0.65f) < 0.04f);
+
+        const auto toned_0 =
+            proscenia::apply_tone_intensity({1.0f, 1.0f, 1.0f, 0.8f}, 0.0f, dim_rgb);
+        PROSCENIA_EXPECT(std::fabs(toned_0.r - 1.0f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(toned_0.a - 0.8f) < 1e-4f);
+        const auto toned_half =
+            proscenia::apply_tone_intensity({1.0f, 1.0f, 1.0f, 0.8f}, 0.5f, {0.5f, 0.4f, 0.6f, 1.0f});
+        PROSCENIA_EXPECT(std::fabs(toned_half.r - 0.75f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(toned_half.g - 0.70f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(toned_half.b - 0.80f) < 1e-4f);
+        PROSCENIA_EXPECT(std::fabs(toned_half.a - 0.8f) < 1e-4f);
+
+        // 2. 3D perspective URP Lit shading driven by active Light components.
+        std::vector<proscenia::SceneLightInfo> lights;
+        const auto unlit_default =
+            proscenia::evaluate_persp_lit_shading({0, 0, 0}, {0, 1, 0}, 1u, lights);
+        PROSCENIA_EXPECT(std::fabs(unlit_default.r - 1.0f) < 1e-4f &&
+                         std::fabs(unlit_default.g - 1.0f) < 1e-4f &&
+                         std::fabs(unlit_default.b - 1.0f) < 1e-4f);
+
+        proscenia::SceneLightInfo spot{};
+        spot.type = 0; // Spot
+        spot.position = {0.0f, 30.0f, 0.0f};
+        spot.direction = {0.0f, -1.0f, 0.0f};
+        spot.color = {1.0f, 0.92f, 0.85f, 1.0f};
+        spot.intensity = 1.2f;
+        spot.range = 40.0f;
+        spot.spot_angle_deg = 60.0f;
+        spot.inner_spot_angle_deg = 30.0f;
+        spot.culling_mask = 1;
+        lights.push_back(spot);
+
+        // Non-matching layer stays unmodified (1,1,1,1).
+        const auto other_layer =
+            proscenia::evaluate_persp_lit_shading({0, 0, 0}, {0, 1, 0}, 2u, lights);
+        PROSCENIA_EXPECT(std::fabs(other_layer.r - 1.0f) < 1e-4f);
+
+        // Surface directly beneath spotlight is brighter than a far off-axis wall vertex.
+        const auto center_lit =
+            proscenia::evaluate_persp_lit_shading({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 1u, lights);
+        const auto far_lit =
+            proscenia::evaluate_persp_lit_shading({40.0f, -5.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, 1u, lights);
+        PROSCENIA_EXPECT(center_lit.r > far_lit.r + 0.05f);
+        PROSCENIA_EXPECT(center_lit.r <= 1.0f && far_lit.r >= 0.4f);
+
+        // 3. Large perspective triangle subdivision steps.
+        PROSCENIA_EXPECT(proscenia::compute_persp_subdiv_steps(2.0) == 1u);
+        PROSCENIA_EXPECT(proscenia::compute_persp_subdiv_steps(3.5) == 1u);
+        PROSCENIA_EXPECT(proscenia::compute_persp_subdiv_steps(15.0) == 5u);
+        PROSCENIA_EXPECT(proscenia::compute_persp_subdiv_steps(86.3) == 24u);
+
+        // 4. Live Camera.targetTexture Retina supersampling.
+        uint32_t rw = 0u, rh = 0u;
+        proscenia::compute_supersampled_rt_size(1280, 720, 2560u, 1440u, 4096u, rw, rh);
+        PROSCENIA_EXPECT(rw == 2560u && rh == 1440u);
+        // Non-matching portrait aspect (layered character RT) is never altered.
+        proscenia::compute_supersampled_rt_size(1500, 3000, 2560u, 1440u, 4096u, rw, rh);
+        PROSCENIA_EXPECT(rw == 1500u && rh == 3000u);
+        // Small thumbnail RT is never blown up.
+        proscenia::compute_supersampled_rt_size(320, 180, 2560u, 1440u, 4096u, rw, rh);
+        PROSCENIA_EXPECT(rw == 320u && rh == 180u);
+        // Respects max_rt_dim cap.
+        proscenia::compute_supersampled_rt_size(1280, 720, 2560u, 1440u, 1920u, rw, rh);
+        PROSCENIA_EXPECT(rw == 1920u && rh == 1440u);
+    });
 }

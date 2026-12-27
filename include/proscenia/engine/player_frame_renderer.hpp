@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -129,6 +130,45 @@ struct PlayerFrameStats {
     size_t sprite_draws = 0;
 };
 
+struct SceneLightInfo {
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Vec3 direction{0.0f, 0.0f, 1.0f};
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    float intensity = 1.0f;
+    float range = 10.0f;
+    int32_t type = 2; // 0=Spot, 1=Directional, 2=Point
+    float spot_angle_deg = 30.0f;
+    float inner_spot_angle_deg = 21.80208f;
+    int32_t culling_mask = -1;
+};
+
+// Summarizes a 1D/2D tone-curve LUT or tint swatch texture into an RGB multiplier for
+// vertex-colored 2D/3D toned sprites (e.g. _ToneTex + _ToneIntensity shaders).
+[[nodiscard]] Color compute_tone_lut_tint_from_rgba(std::span<const uint8_t> rgba, uint32_t w,
+                                                    uint32_t h) noexcept;
+
+// Blends `base` RGB toward `base * tone_rgb` by clamped `tone_intensity` in [0, 1].
+[[nodiscard]] Color apply_tone_intensity(const Color& base, float tone_intensity,
+                                         const Color& tone_rgb) noexcept;
+
+// Approximates URP/Standard Lit shading at a 3D world vertex from active Light components.
+// Returns (1,1,1,1) when no active light matches `layer_bit`.
+[[nodiscard]] Color evaluate_persp_lit_shading(
+    const Vec3& world_pos, const Vec3& world_normal, uint32_t layer_bit,
+    const std::vector<SceneLightInfo>& lights,
+    const Color& emission = Color{0.0f, 0.0f, 0.0f, 0.0f}) noexcept;
+
+// Chooses barycentric subdivision factor N (producing N*N sub-triangles) for large 3D
+// perspective triangles so painter's sort, affine UVs, and per-vertex lighting stay accurate.
+[[nodiscard]] uint32_t compute_persp_subdiv_steps(double max_edge_len) noexcept;
+
+// Computes GPU backing resolution for a live Camera.targetTexture, supersampling full-screen
+// aspect-matched RTs up to the physical display RT resolution (capped at 2x and max_rt_dim)
+// without changing logical RenderTexture dimensions seen by managed code.
+void compute_supersampled_rt_size(int32_t logical_w, int32_t logical_h, uint32_t screen_rt_w,
+                                  uint32_t screen_rt_h, uint32_t max_rt_dim, uint32_t& out_w,
+                                  uint32_t& out_h) noexcept;
+
 class PlayerFrameRenderer {
 public:
     PlayerFrameRenderer(AssetDatabase& assets, UnityObjectBridge& bridge,
@@ -238,6 +278,7 @@ private:
     };
 
     const SpriteTrimPadding* lookup_sprite_trim_padding(const NativeAssetObject* sp);
+    Color resolve_tone_lut_tint(const NativeAssetObject* tone_tex);
     const TmpSdfFont* get_tmp_sdf_font(const NativeAssetObject* font_nat);
     const CubismMethodCache& lookup_cubism_methods(proscenia_script_host_t* host,
                                                    proscenia_vm_class_t ccls);
@@ -271,6 +312,7 @@ private:
     std::unordered_map<const NativeAssetObject*, CubismDrawStaticCache> cubism_dcache_;
     std::unordered_map<const NativeAssetObject*, SpriteTrimPadding> sprite_trim_cache_;
     std::unordered_map<std::string, SpriteAtlasAsset> sprite_atlas_cache_;
+    std::unordered_map<std::string, Color> tone_lut_tint_cache_;
 
     std::string active_bg_key_;
     std::string active_bg_file_key_;
