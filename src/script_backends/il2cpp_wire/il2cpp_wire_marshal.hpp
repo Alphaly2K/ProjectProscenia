@@ -4,12 +4,14 @@
 #include "proscenia/script_abi/proscenia_script_host.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace proscenia::il2cpp_wire {
@@ -109,11 +111,24 @@ inline size_t win64_blit_array_elem_size(std::string_view signature,
     return 1u; // Default: byte[]
 }
 
+template <typename Fn>
+inline bool win64_callable_present(const Fn& fn) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<Fn>, std::nullptr_t>) {
+        return false;
+    } else if constexpr (std::is_pointer_v<std::decay_t<Fn>>) {
+        return fn != nullptr;
+    } else if constexpr (std::is_convertible_v<Fn, bool>) {
+        return static_cast<bool>(fn);
+    } else {
+        return true;
+    }
+}
+
 // Reads positional Win64 argument slot `slot_idx` (0-based, where slot 0 is RCX/XMM0,
 // slots 0..3 are in registers, and slot >= 4 is at [rsp + 0x28 + (slot - 4) * 8]).
+template <typename ReadFn>
 inline bool win64_read_slot(const wire_dllhost_call_frame_t& frame, size_t slot_idx, bool is_fp,
-                            const std::function<bool(uint64_t, void*, size_t)>& read_guest,
-                            uint64_t& out_bits) {
+                            const ReadFn& read_guest, uint64_t& out_bits) {
     if (slot_idx < 4u) {
         if (is_fp) {
             const uint64_t xmms[4] = {frame.xmm0, frame.xmm1, frame.xmm2, frame.xmm3};
@@ -124,18 +139,24 @@ inline bool win64_read_slot(const wire_dllhost_call_frame_t& frame, size_t slot_
         }
         return true;
     }
-    if (!read_guest || frame.rsp == 0u) {
+    if constexpr (std::is_same_v<std::decay_t<ReadFn>, std::nullptr_t>) {
         out_bits = 0u;
         return false;
+    } else {
+        if (!win64_callable_present(read_guest) || frame.rsp == 0u) {
+            out_bits = 0u;
+            return false;
+        }
+        const uint64_t stack_addr =
+            frame.rsp + 0x28ULL + static_cast<uint64_t>(slot_idx - 4u) * 8ULL;
+        uint64_t v = 0u;
+        if (!read_guest(stack_addr, &v, sizeof(v))) {
+            out_bits = 0u;
+            return false;
+        }
+        out_bits = v;
+        return true;
     }
-    const uint64_t stack_addr = frame.rsp + 0x28ULL + static_cast<uint64_t>(slot_idx - 4u) * 8ULL;
-    uint64_t v = 0u;
-    if (!read_guest(stack_addr, &v, sizeof(v))) {
-        out_bits = 0u;
-        return false;
-    }
-    out_bits = v;
-    return true;
 }
 
 inline float bits_to_f32(uint64_t bits) noexcept {
@@ -310,12 +331,12 @@ inline std::string from_wire_guest_windows_path(const std::filesystem::path& gue
 }
 
 // Encodes a return proscenia_value_t into Win64 call frame registers / hidden sret buffer.
-inline bool win64_encode_return(
-    Win64RetKind ret_kind, uint64_t sret_guest_addr, const proscenia_value_t& r,
-    const std::function<uint64_t(std::string_view)>& alloc_guest_il2cpp_string,
-    const std::function<uint64_t(void*)>& host_to_guest_ptr,
-    const std::function<bool(uint64_t, const void*, size_t)>& write_guest,
-    wire_dllhost_call_frame_t& frame) {
+template <typename AllocStrFn, typename PtrFn, typename WriteFn>
+inline bool win64_encode_return(Win64RetKind ret_kind, uint64_t sret_guest_addr,
+                                const proscenia_value_t& r,
+                                const AllocStrFn& alloc_guest_il2cpp_string,
+                                const PtrFn& host_to_guest_ptr, const WriteFn& write_guest,
+                                wire_dllhost_call_frame_t& frame) {
     frame.ret_rax = 0u;
     frame.ret_xmm0 = 0u;
     frame.ret_flags = 0u;
@@ -348,8 +369,10 @@ inline bool win64_encode_return(
             proscenia_abi_vec3_t v{};
             if (r.kind == PROSCENIA_VAL_VEC3) v = r.as.v3;
             frame.ret_rax = sret_guest_addr;
-            if (sret_guest_addr != 0u && write_guest) {
-                return write_guest(sret_guest_addr, &v, sizeof(v));
+            if constexpr (!std::is_same_v<std::decay_t<WriteFn>, std::nullptr_t>) {
+                if (sret_guest_addr != 0u && win64_callable_present(write_guest)) {
+                    return write_guest(sret_guest_addr, &v, sizeof(v));
+                }
             }
             return true;
         }
@@ -357,8 +380,10 @@ inline bool win64_encode_return(
             proscenia_abi_vec4_t v{};
             if (r.kind == PROSCENIA_VAL_VEC4 || r.kind == PROSCENIA_VAL_QUAT) v = r.as.v4;
             frame.ret_rax = sret_guest_addr;
-            if (sret_guest_addr != 0u && write_guest) {
-                return write_guest(sret_guest_addr, &v, sizeof(v));
+            if constexpr (!std::is_same_v<std::decay_t<WriteFn>, std::nullptr_t>) {
+                if (sret_guest_addr != 0u && win64_callable_present(write_guest)) {
+                    return write_guest(sret_guest_addr, &v, sizeof(v));
+                }
             }
             return true;
         }
@@ -375,15 +400,24 @@ inline bool win64_encode_return(
                 case PROSCENIA_VAL_U64: frame.ret_rax = r.as.u64; break;
                 case PROSCENIA_VAL_OBJECT: frame.ret_rax = r.as.obj; break;
                 case PROSCENIA_VAL_PTR:
-                    frame.ret_rax = host_to_guest_ptr
-                                        ? host_to_guest_ptr(r.as.ptr)
-                                        : static_cast<uint64_t>(
-                                              reinterpret_cast<uintptr_t>(r.as.ptr));
+                    if constexpr (!std::is_same_v<std::decay_t<PtrFn>, std::nullptr_t>) {
+                        frame.ret_rax =
+                            win64_callable_present(host_to_guest_ptr)
+                                ? host_to_guest_ptr(r.as.ptr)
+                                : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.as.ptr));
+                    } else {
+                        frame.ret_rax =
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.as.ptr));
+                    }
                     break;
                 case PROSCENIA_VAL_UTF8_VIEW:
-                    if (r.as.utf8.data && alloc_guest_il2cpp_string) {
-                        frame.ret_rax = alloc_guest_il2cpp_string(
-                            std::string_view(r.as.utf8.data, r.as.utf8.length));
+                    if constexpr (!std::is_same_v<std::decay_t<AllocStrFn>, std::nullptr_t>) {
+                        if (r.as.utf8.data && win64_callable_present(alloc_guest_il2cpp_string)) {
+                            frame.ret_rax = alloc_guest_il2cpp_string(
+                                std::string_view(r.as.utf8.data, r.as.utf8.length));
+                        } else {
+                            frame.ret_rax = 0u;
+                        }
                     } else {
                         frame.ret_rax = 0u;
                     }

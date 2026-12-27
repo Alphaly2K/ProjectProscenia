@@ -657,6 +657,37 @@ void test_live_manosaba_if_available() {
         }
         std::printf("  [LIVE] guest GC root ring survival ok (128 objects + 128 strings)\n");
 
+        // Verify pinned empty-string cache and host-managed strong GCHandle slab pool +
+        // lazy real guest GCHandle minting for get_gc_handle_intptr().
+        proscenia_vm_object_t empty1 = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_object_t empty2 = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->create_string(host, {"", 0u}, &empty1, &err) == PROSCENIA_SCRIPT_OK);
+        EXPECT(host->vtable->create_string(host, {nullptr, 0u}, &empty2, &err) ==
+               PROSCENIA_SCRIPT_OK);
+        EXPECT(empty1 != PROSCENIA_VM_HANDLE_NULL && empty1 == empty2);
+
+        proscenia_vm_object_t pool_obj = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->create_object(host, cls_obj, &pool_obj, &err) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_gc_handle_t pool_gh = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->retain_handle(host, pool_obj, 0, &pool_gh) == PROSCENIA_SCRIPT_OK);
+        EXPECT(pool_gh != PROSCENIA_VM_HANDLE_NULL);
+        EXPECT(host->vtable->collect_garbage(host, 1) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_object_t pool_resolved = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->resolve_handle(host, pool_gh, &pool_resolved) == PROSCENIA_SCRIPT_OK);
+        EXPECT(pool_resolved == pool_obj);
+        void* intptr1 = nullptr;
+        void* intptr2 = nullptr;
+        EXPECT(host->vtable->get_gc_handle_intptr(host, pool_gh, &intptr1) == PROSCENIA_SCRIPT_OK);
+        EXPECT(host->vtable->get_gc_handle_intptr(host, pool_gh, &intptr2) == PROSCENIA_SCRIPT_OK);
+        EXPECT(intptr1 != nullptr && intptr1 == intptr2);
+        EXPECT((static_cast<uint64_t>(reinterpret_cast<uintptr_t>(intptr1)) &
+                0x8000000000000000ULL) == 0u);
+        EXPECT(host->vtable->release_handle(host, pool_gh) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_object_t pool_after = PROSCENIA_VM_HANDLE_NULL;
+        EXPECT(host->vtable->resolve_handle(host, pool_gh, &pool_after) == PROSCENIA_SCRIPT_OK);
+        EXPECT(pool_after == PROSCENIA_VM_HANDLE_NULL);
+        std::printf("  [LIVE] empty-string cache + host strong GCHandle slab pool ok\n");
+
         EXPECT(host->vtable->shutdown(host) == PROSCENIA_SCRIPT_OK);
     }
     host->vtable->destroy(host);
