@@ -6,6 +6,7 @@
 #include "proscenia/assets/binary_reader.hpp"
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/core/log.hpp"
+#include "proscenia/engine/ui_scene_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -4004,14 +4005,206 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto cam_screen_point_to_ray = [](void*, proscenia_script_host_t*, uint32_t argc,
+    struct CameraRayOps {
+        static Quat q_norm(const Quat& q) noexcept {
+            const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            if (len <= 1e-6f) return Quat::identity();
+            const float inv = 1.0f / len;
+            return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+        }
+        static Quat q_mul(const Quat& a, const Quat& b) noexcept {
+            return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+        }
+        static Vec3 q_rot(const Quat& q, const Vec3& v) noexcept {
+            const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+            const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+            const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+            return {v.x + q.w * tx + (q.y * tz - q.z * ty),
+                    v.y + q.w * ty + (q.z * tx - q.x * tz),
+                    v.z + q.w * tz + (q.x * ty - q.y * tx)};
+        }
+        struct Frame {
+            float pw = 1280.0f;
+            float ph = 720.0f;
+            Rect rect{0.0f, 0.0f, 1.0f, 1.0f};
+            float rw = 1.0f;
+            float rh = 1.0f;
+            float aspect = 1280.0f / 720.0f;
+            Vec3 pos = Vec3::zero();
+            Vec3 right{1.0f, 0.0f, 0.0f};
+            Vec3 up{0.0f, 1.0f, 0.0f};
+            Vec3 fwd{0.0f, 0.0f, 1.0f};
+        };
+        static Frame compute(const UnityObjectBridge* self, const NativeAssetObject* cam) noexcept {
+            Frame f{};
+            if (cam && cam->cam_target_texture && cam->cam_target_texture->rt_width > 0 &&
+                cam->cam_target_texture->rt_height > 0) {
+                f.pw = static_cast<float>(cam->cam_target_texture->rt_width);
+                f.ph = static_cast<float>(cam->cam_target_texture->rt_height);
+            } else {
+                f.pw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_
+                                                                            : 1280);
+                f.ph = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_
+                                                                             : 720);
+            }
+            f.rect = cam ? cam->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+            f.rw = (f.rect.width > 1e-6f) ? f.rect.width : 1.0f;
+            f.rh = (f.rect.height > 1e-6f) ? f.rect.height : 1.0f;
+            f.aspect = (f.rh * f.ph > 1e-4f) ? ((f.rw * f.pw) / (f.rh * f.ph)) : (f.pw / f.ph);
+            if (cam && cam->owner_go) {
+                const Mat4d w = compute_world_mat4d(cam->owner_go);
+                f.pos = Vec3{static_cast<float>(w.m[12]), static_cast<float>(w.m[13]),
+                             static_cast<float>(w.m[14])};
+                const NativeAssetObject* chain[64]{};
+                int n = 0;
+                for (const auto* tr = cam->owner_go->transform; tr && n < 64; tr = tr->parent) {
+                    chain[n++] = tr;
+                }
+                Quat qw = Quat::identity();
+                for (int i = n - 1; i >= 0; --i) {
+                    qw = q_norm(q_mul(qw, q_norm(chain[i]->local_rotation)));
+                }
+                f.right = q_rot(qw, Vec3{1.0f, 0.0f, 0.0f});
+                f.up = q_rot(qw, Vec3{0.0f, 1.0f, 0.0f});
+                f.fwd = q_rot(qw, Vec3{0.0f, 0.0f, 1.0f});
+            }
+            return f;
+        }
+        static void viewport_to_ray(const Frame& f, const NativeAssetObject* cam, float vx,
+                                    float vy, float out_ray[6]) noexcept {
+            const float ndc_x = (vx - 0.5f) * 2.0f;
+            const float ndc_y = (vy - 0.5f) * 2.0f;
+            Vec3 origin = f.pos;
+            Vec3 dir = f.fwd;
+            if (cam && cam->cam_ortho) {
+                const float half_h = (cam->cam_ortho_size > 1e-4f) ? cam->cam_ortho_size : 5.0f;
+                const float half_w = std::max(1e-4f, half_h * f.aspect);
+                const float near_c = cam->cam_near;
+                origin = Vec3{
+                    f.pos.x + f.right.x * (ndc_x * half_w) + f.up.x * (ndc_y * half_h) +
+                        f.fwd.x * near_c,
+                    f.pos.y + f.right.y * (ndc_x * half_w) + f.up.y * (ndc_y * half_h) +
+                        f.fwd.y * near_c,
+                    f.pos.z + f.right.z * (ndc_x * half_w) + f.up.z * (ndc_y * half_h) +
+                        f.fwd.z * near_c,
+                };
+                dir = f.fwd;
+            } else {
+                const float fov_deg = std::clamp(
+                    (cam && cam->cam_fov > 1.0f) ? cam->cam_fov : 60.0f, 1.0f, 175.0f);
+                const float tan_half = std::tan(fov_deg * (3.14159265358979323846f / 360.0f));
+                const float ox = ndc_x * tan_half * f.aspect;
+                const float oy = ndc_y * tan_half;
+                Vec3 d{f.fwd.x + f.right.x * ox + f.up.x * oy,
+                       f.fwd.y + f.right.y * ox + f.up.y * oy,
+                       f.fwd.z + f.right.z * ox + f.up.z * oy};
+                const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+                if (len > 1e-6f) {
+                    const float inv = 1.0f / len;
+                    dir = Vec3{d.x * inv, d.y * inv, d.z * inv};
+                }
+            }
+            out_ray[0] = origin.x;
+            out_ray[1] = origin.y;
+            out_ray[2] = origin.z;
+            out_ray[3] = dir.x;
+            out_ray[4] = dir.y;
+            out_ray[5] = dir.z;
+        }
+        static Vec3 world_to_viewport(const Frame& f, const NativeAssetObject* cam,
+                                      const Vec3& p) noexcept {
+            const Vec3 rel{p.x - f.pos.x, p.y - f.pos.y, p.z - f.pos.z};
+            const float lx = rel.x * f.right.x + rel.y * f.right.y + rel.z * f.right.z;
+            const float ly = rel.x * f.up.x + rel.y * f.up.y + rel.z * f.up.z;
+            const float lz = rel.x * f.fwd.x + rel.y * f.fwd.y + rel.z * f.fwd.z;
+            if (!cam || cam->cam_ortho) {
+                const float half_h = (cam && cam->cam_ortho_size > 1e-4f) ? cam->cam_ortho_size
+                                                                          : 5.0f;
+                const float half_w = std::max(1e-4f, half_h * f.aspect);
+                return Vec3{0.5f + lx / (2.0f * half_w), 0.5f + ly / (2.0f * half_h), lz};
+            }
+            const float fov_deg = std::clamp(cam->cam_fov > 1.0f ? cam->cam_fov : 60.0f, 1.0f,
+                                             175.0f);
+            const float tan_half = std::tan(fov_deg * (3.14159265358979323846f / 360.0f));
+            const float denom =
+                (std::fabs(lz) > 1e-5f) ? lz : ((lz >= 0.0f) ? 1e-5f : -1e-5f);
+            return Vec3{0.5f + lx / (2.0f * denom * tan_half * f.aspect),
+                        0.5f + ly / (2.0f * denom * tan_half), lz};
+        }
+        static Vec3 viewport_to_world(const Frame& f, const NativeAssetObject* cam,
+                                      const Vec3& vp) noexcept {
+            const float ndc_x = (vp.x - 0.5f) * 2.0f;
+            const float ndc_y = (vp.y - 0.5f) * 2.0f;
+            float ox = 0.0f;
+            float oy = 0.0f;
+            if (!cam || cam->cam_ortho) {
+                const float half_h = (cam && cam->cam_ortho_size > 1e-4f) ? cam->cam_ortho_size
+                                                                          : 5.0f;
+                const float half_w = std::max(1e-4f, half_h * f.aspect);
+                ox = ndc_x * half_w;
+                oy = ndc_y * half_h;
+            } else {
+                const float fov_deg = std::clamp(cam->cam_fov > 1.0f ? cam->cam_fov : 60.0f, 1.0f,
+                                                 175.0f);
+                const float tan_half = std::tan(fov_deg * (3.14159265358979323846f / 360.0f));
+                ox = ndc_x * vp.z * tan_half * f.aspect;
+                oy = ndc_y * vp.z * tan_half;
+            }
+            return Vec3{f.pos.x + f.right.x * ox + f.up.x * oy + f.fwd.x * vp.z,
+                        f.pos.y + f.right.y * ox + f.up.y * oy + f.fwd.y * vp.z,
+                        f.pos.z + f.right.z * ox + f.up.z * oy + f.fwd.z * vp.z};
+        }
+    };
+    auto cam_screen_point_to_ray = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                       const proscenia_value_t* argv, proscenia_value_t*,
                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
         Vec2 p{};
-        if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-            std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+        if (argc >= 2) {
+            if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+            } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                p = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+            } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                p = Vec2{argv[1].as.v3.x, argv[1].as.v3.y};
+            }
         }
-        const float ray[6]{p.x, p.y, 0.0f, 0.0f, 0.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
+        const float vx = (p.x / f.pw - f.rect.x) / f.rw;
+        const float vy = (p.y / f.ph - f.rect.y) / f.rh;
+        float ray[6]{};
+        CameraRayOps::viewport_to_ray(f, n, vx, vy, ray);
+        if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+            std::memcpy(argv[3].as.ptr, ray, sizeof(ray));
+        } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, ray, sizeof(ray));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cam_viewport_point_to_ray = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t*,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const auto* n =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        Vec2 vp{};
+        if (argc >= 2) {
+            if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                std::memcpy(&vp, argv[1].as.ptr, sizeof(Vec2));
+            } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                vp = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+            } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                vp = Vec2{argv[1].as.v3.x, argv[1].as.v3.y};
+            }
+        }
+        const auto f = CameraRayOps::compute(self, n);
+        float ray[6]{};
+        CameraRayOps::viewport_to_ray(f, n, vp.x, vp.y, ray);
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, ray, sizeof(ray));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4023,20 +4216,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        const float rw = (r.width > 1e-6f) ? r.width : 1.0f;
-        const float rh = (r.height > 1e-6f) ? r.height : 1.0f;
-        const Vec3 v{(p.x / sw - r.x) / rw, (p.y / sh - r.y) / rh, p.z};
+        const Vec3 v{(p.x / f.pw - f.rect.x) / f.rw, (p.y / f.ph - f.rect.y) / f.rh, p.z};
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4051,18 +4240,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        const Vec3 v{(r.x + p.x * r.width) * sw, (r.y + p.y * r.height) * sh, p.z};
+        const Vec3 v{(f.rect.x + p.x * f.rect.width) * f.pw,
+                     (f.rect.y + p.y * f.rect.height) * f.ph, p.z};
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4077,33 +4265,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        Vec3 cw = Vec3::zero();
-        if (n && n->owner_go && n->owner_go->transform) {
-            const auto* tr = n->owner_go->transform;
-            int g = 0;
-            while (tr && g++ < 32) {
-                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
-                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
-                cw.z += tr->local_position.z;
-                tr = tr->parent;
-            }
-        }
-        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
-        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
-        const float half_w = std::max(0.01f, half_h * aspect);
-        const Vec3 v{0.5f + (p.x - cw.x) / (2.0f * half_w),
-                     0.5f + (p.y - cw.y) / (2.0f * half_h), p.z - cw.z};
+        const Vec3 v = CameraRayOps::world_to_viewport(f, n, p);
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4118,34 +4289,18 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        Vec3 cw = Vec3::zero();
-        if (n && n->owner_go && n->owner_go->transform) {
-            const auto* tr = n->owner_go->transform;
-            int g = 0;
-            while (tr && g++ < 32) {
-                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
-                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
-                cw.z += tr->local_position.z;
-                tr = tr->parent;
-            }
-        }
-        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
-        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
-        const float half_w = std::max(0.01f, half_h * aspect);
-        const float vx = 0.5f + (p.x - cw.x) / (2.0f * half_w);
-        const float vy = 0.5f + (p.y - cw.y) / (2.0f * half_h);
-        const Vec3 v{(r.x + vx * r.width) * sw, (r.y + vy * r.height) * sh, p.z - cw.z};
+        const Vec3 vp = CameraRayOps::world_to_viewport(f, n, p);
+        const Vec3 v{(f.rect.x + vp.x * f.rect.width) * f.pw,
+                     (f.rect.y + vp.y * f.rect.height) * f.ph, vp.z};
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4160,33 +4315,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        Vec3 cw = Vec3::zero();
-        if (n && n->owner_go && n->owner_go->transform) {
-            const auto* tr = n->owner_go->transform;
-            int g = 0;
-            while (tr && g++ < 32) {
-                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
-                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
-                cw.z += tr->local_position.z;
-                tr = tr->parent;
-            }
-        }
-        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
-        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
-        const float half_w = std::max(0.01f, half_h * aspect);
-        const Vec3 v{cw.x + (p.x - 0.5f) * (2.0f * half_w),
-                     cw.y + (p.y - 0.5f) * (2.0f * half_h), cw.z + p.z};
+        const Vec3 v = CameraRayOps::viewport_to_world(f, n, p);
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -4201,37 +4339,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        const float sw = static_cast<float>((self && self->screen_width_ > 0) ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>((self && self->screen_height_ > 0) ? self->screen_height_ : 720);
         const auto* n =
             (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
-        const Rect r = n ? n->cam_rect : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        const auto f = CameraRayOps::compute(self, n);
         Vec3 p = Vec3::zero();
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             std::memcpy(&p, argv[1].as.ptr, sizeof(Vec3));
         } else if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_VEC3) {
             p = Vec3{argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
         }
-        Vec3 cw = Vec3::zero();
-        if (n && n->owner_go && n->owner_go->transform) {
-            const auto* tr = n->owner_go->transform;
-            int g = 0;
-            while (tr && g++ < 32) {
-                cw.x = cw.x * tr->local_scale.x + tr->local_position.x;
-                cw.y = cw.y * tr->local_scale.y + tr->local_position.y;
-                cw.z += tr->local_position.z;
-                tr = tr->parent;
-            }
-        }
-        const float rw = (r.width > 1e-6f) ? r.width : 1.0f;
-        const float rh = (r.height > 1e-6f) ? r.height : 1.0f;
-        const float vx = (p.x / sw - r.x) / rw;
-        const float vy = (p.y / sh - r.y) / rh;
-        const float half_h = (n && n->cam_ortho_size > 0.01f) ? n->cam_ortho_size : 5.0f;
-        const float aspect = (r.height * sh > 1e-4f) ? ((r.width * sw) / (r.height * sh)) : (sw / sh);
-        const float half_w = std::max(0.01f, half_h * aspect);
-        const Vec3 v{cw.x + (vx - 0.5f) * (2.0f * half_w),
-                     cw.y + (vy - 0.5f) * (2.0f * half_h), cw.z + p.z};
+        const Vec3 vp{(p.x / f.pw - f.rect.x) / f.rw, (p.y / f.ph - f.rect.y) / f.rh, p.z};
+        const Vec3 v = CameraRayOps::viewport_to_world(f, n, vp);
         if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
             std::memcpy(argv[3].as.ptr, &v, sizeof(Vec3));
         } else if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
@@ -5542,6 +5660,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Camera::get_pixelHeight_Injected", cam_get_pixel_h},
         {"UnityEngine.Camera::ScreenPointToRay", cam_screen_point_to_ray},
         {"UnityEngine.Camera::ScreenPointToRay_Injected", cam_screen_point_to_ray},
+        {"UnityEngine.Camera::ViewportPointToRay", cam_viewport_point_to_ray},
+        {"UnityEngine.Camera::ViewportPointToRay_Injected", cam_viewport_point_to_ray},
         {"UnityEngine.Camera::get_targetDisplay", cam_zero_i32},
         {"UnityEngine.Camera::get_targetDisplay_Injected", cam_zero_i32},
         {"UnityEngine.Camera::ScreenToViewportPoint", cam_screen_to_viewport},

@@ -4813,4 +4813,300 @@ void register_script_abi_tests() {
             host->vtable->destroy(host);
             std::filesystem::remove_all(tmp_dir, ec);
         });
+
+    proscenia::test::register_test("script_abi.camera_screen_point_to_ray_and_rotated_transform_trs", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = PROSCENIA_VM_HANDLE_NULL;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(
+                             host, "UnityEngine.CoreModule", nullptr, 0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, core_asm, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, core_asm, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        static std::unordered_map<proscenia_vm_object_t, void*> s_cached_ptrs;
+        s_cached_ptrs.clear();
+        const auto* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t patched_vt = *orig_vt;
+        patched_vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name, void* ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) s_cached_ptrs[obj] = ptr;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        patched_vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name,
+                                      void** out_ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0 && out_ptr) {
+                auto it = s_cached_ptrs.find(obj);
+                *out_ptr = (it != s_cached_ptrs.end()) ? it->second : nullptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        host->vtable = &patched_vt;
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+
+        auto make_nat = [&](const char* name, int32_t cid) -> proscenia::NativeAssetObject* {
+            proscenia_vm_object_t obj = 0;
+            PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &obj, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            proscenia_value_t args[2]{};
+            args[0].kind = PROSCENIA_VAL_OBJECT;
+            args[0].as.obj = obj;
+            args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            args[1].as.utf8 = {name, std::strlen(name)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, args,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            void* raw = nullptr;
+            (void)host->vtable->get_field_ptr(host, obj, "m_CachedPtr", &raw);
+            auto* nat = bridge.find_native_mut(raw);
+            if (nat) nat->class_id = cid;
+            return nat;
+        };
+
+        // 1. Orthographic Camera::ScreenPointToRay_Injected (position, orthoSize, nearClip, rect).
+        bridge.set_screen_size(2560, 1440);
+        auto* cam_go = make_nat("OrthoCam", 1);
+        auto* cam_tr = make_nat("OrthoCamTr", 4);
+        auto* cam_nat = make_nat("OrthoCamComp", 20);
+        cam_tr->owner_go = cam_go;
+        cam_tr->local_position = proscenia::Vec3{2.0f, -1.0f, -10.0f};
+        cam_go->transform = cam_tr;
+        cam_nat->owner_go = cam_go;
+        cam_nat->cam_ortho = true;
+        cam_nat->cam_ortho_size = 7.2f;
+        cam_nat->cam_near = 0.3f;
+        cam_go->components.push_back(cam_nat);
+
+        proscenia::Vec2 sp_center{1280.0f, 720.0f};
+        float ray[6]{};
+        proscenia_value_t ray_args[4]{};
+        ray_args[0].kind = PROSCENIA_VAL_PTR; ray_args[0].as.ptr = cam_nat;
+        ray_args[1].kind = PROSCENIA_VAL_PTR; ray_args[1].as.ptr = &sp_center;
+        ray_args[2].kind = PROSCENIA_VAL_I32; ray_args[2].as.i32 = 2; // Mono
+        ray_args[3].kind = PROSCENIA_VAL_PTR; ray_args[3].as.ptr = ray;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ray[0], 2.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[1], -1.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[2], -9.7f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[3], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[4], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[5], 1.0f, 1e-4f);
+
+        // Off-center screen point (vx=0.75, vy=0.25) -> ndc=(+0.5, -0.5), half_w=12.8, half_h=7.2.
+        proscenia::Vec2 sp_off{2560.0f * 0.75f, 1440.0f * 0.25f};
+        ray_args[1].as.ptr = &sp_off;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ray[0], 2.0f + 6.4f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(ray[1], -1.0f - 3.6f, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(ray[2], -9.7f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[5], 1.0f, 1e-4f);
+
+        // Rotated camera (+90 deg around Y): fwd=(1,0,0), right=(0,0,-1), up=(0,1,0).
+        const float s45 = std::sqrt(0.5f);
+        cam_tr->local_rotation = proscenia::Quat{0.0f, s45, 0.0f, s45};
+        ray_args[1].as.ptr = &sp_center;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ray[0], 2.3f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[1], -1.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[2], -10.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[3], 1.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[4], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[5], 0.0f, 1e-4f);
+        cam_tr->local_rotation = proscenia::Quat::identity();
+
+        // 2. Perspective Camera::ScreenPointToRay_Injected (fov=90, aspect=16/9, sub-rect).
+        bridge.set_screen_size(1280, 720);
+        cam_nat->cam_ortho = false;
+        cam_nat->cam_fov = 90.0f;
+        cam_tr->local_position = proscenia::Vec3{1.0f, 2.0f, -5.0f};
+        proscenia::Vec2 sp_top{640.0f, 720.0f};
+        ray_args[1].as.ptr = &sp_top;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ray[0], 1.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[1], 2.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[2], -5.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[3], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[4], s45, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(ray[5], s45, 1e-3f);
+
+        // Sub-viewport cam_rect (0.25, 0.25, 0.5, 0.5): screen center maps to viewport (0.5, 0.5).
+        cam_nat->cam_rect = proscenia::Rect{0.25f, 0.25f, 0.5f, 0.5f};
+        proscenia::Vec2 sp_mid_hd{640.0f, 360.0f};
+        ray_args[1].as.ptr = &sp_mid_hd;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(ray[3], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[4], 0.0f, 1e-4f);
+        PROSCENIA_EXPECT_NEAR(ray[5], 1.0f, 1e-4f);
+        cam_nat->cam_rect = proscenia::Rect{0.0f, 0.0f, 1.0f, 1.0f};
+
+        // 3. Rotated 3D Transform hierarchy: TransformPoint / InverseTransformPoint / rotation.
+        auto* p_go = make_nat("RotParent", 1);
+        auto* p_tr = make_nat("RotParentTr", 4);
+        p_tr->owner_go = p_go;
+        p_tr->local_position = proscenia::Vec3{10.0f, 0.0f, 0.0f};
+        p_tr->local_rotation = proscenia::Quat{0.0f, 0.0f, s45, s45}; // +90 deg Z
+        p_tr->local_scale = proscenia::Vec3{2.0f, 2.0f, 2.0f};
+        p_go->transform = p_tr;
+
+        auto* c_go = make_nat("RotChild", 1);
+        auto* c_tr = make_nat("RotChildTr", 4);
+        c_tr->owner_go = c_go;
+        c_tr->parent = p_tr;
+        c_tr->local_position = proscenia::Vec3{3.0f, 0.0f, 0.0f};
+        c_go->transform = c_tr;
+        p_tr->children.push_back(c_tr);
+
+        proscenia::Vec3 c_local{1.0f, 0.0f, 0.0f};
+        proscenia::Vec3 c_world{};
+        proscenia::Vec3 c_back{};
+        proscenia_value_t tp_args[3]{};
+        tp_args[0].kind = PROSCENIA_VAL_PTR; tp_args[0].as.ptr = c_tr;
+        tp_args[1].kind = PROSCENIA_VAL_PTR; tp_args[1].as.ptr = &c_local;
+        tp_args[2].kind = PROSCENIA_VAL_PTR; tp_args[2].as.ptr = &c_world;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::TransformPoint_Injected", 3, tp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        // (10, 0, 0) + rotZ(90) * (2 * (3 + 1), 0, 0) = (10, 8, 0).
+        PROSCENIA_EXPECT_NEAR(c_world.x, 10.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_world.y, 8.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_world.z, 0.0f, 1e-3f);
+
+        tp_args[1].as.ptr = &c_world;
+        tp_args[2].as.ptr = &c_back;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::InverseTransformPoint_Injected", 3,
+                             tp_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(c_back.x, 1.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_back.y, 0.0f, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_back.z, 0.0f, 1e-3f);
+
+        proscenia::Quat c_rot{};
+        proscenia_value_t qr_args[2]{};
+        qr_args[0].kind = PROSCENIA_VAL_PTR; qr_args[0].as.ptr = c_tr;
+        qr_args[1].kind = PROSCENIA_VAL_PTR; qr_args[1].as.ptr = &c_rot;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::get_rotation_Injected", 2, qr_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(c_rot.z, s45, 1e-3f);
+        PROSCENIA_EXPECT_NEAR(c_rot.w, s45, 1e-3f);
+
+        // 4. End-to-end ScreenSpaceCamera rotated RectTransform raycast -> InverseTransformPoint.
+        bridge.set_screen_size(2560, 1440);
+        cam_nat->cam_ortho = true;
+        cam_nat->cam_ortho_size = 7.2f;
+        cam_nat->cam_near = 0.3f;
+        cam_tr->local_position = proscenia::Vec3{0.0f, 0.0f, -10.0f};
+        cam_tr->local_rotation = proscenia::Quat::identity();
+
+        auto* cv_go = make_nat("DebateCanvas", 1);
+        auto* cv_rt = make_nat("DebateCanvasRT", 224);
+        auto* cv_comp = make_nat("DebateCanvasComp", 223);
+        auto* cv_sc = make_nat("DebateCanvasScaler", 114);
+        cv_rt->owner_go = cv_go;
+        cv_go->transform = cv_rt;
+        cv_comp->owner_go = cv_go;
+        cv_comp->canvas_render_mode = 1; // ScreenSpaceCamera
+        cv_comp->canvas_world_camera = cam_nat;
+        cv_comp->canvas_plane_distance = 100.0f;
+        cv_sc->owner_go = cv_go;
+        cv_sc->canvas_scale_mode = 1;
+        cv_sc->canvas_ref_resolution = proscenia::Vec2{2560.0f, 1440.0f};
+        cv_sc->canvas_match_wh = 0.5f;
+        cv_go->components.push_back(cv_rt);
+        cv_go->components.push_back(cv_comp);
+        cv_go->components.push_back(cv_sc);
+
+        const float rad10 = 10.0f * (3.14159265358979323846f / 180.0f);
+        auto* wrap_go = make_nat("Wrapper", 1);
+        auto* wrap_rt = make_nat("WrapperRT", 224);
+        wrap_rt->owner_go = wrap_go;
+        wrap_rt->parent = cv_rt;
+        wrap_rt->anchor_min = proscenia::Vec2{0.5f, 0.5f};
+        wrap_rt->anchor_max = proscenia::Vec2{0.5f, 0.5f};
+        wrap_rt->pivot = proscenia::Vec2{0.5f, 0.5f};
+        wrap_rt->local_rotation = proscenia::Quat{0.0f, 0.0f, std::sin(rad10 * 0.5f),
+                                                  std::cos(rad10 * 0.5f)};
+        wrap_go->transform = wrap_rt;
+        cv_rt->children.push_back(wrap_rt);
+
+        auto* lbl_go = make_nat("DebateLabel", 1);
+        auto* lbl_rt = make_nat("DebateLabelRT", 224);
+        lbl_rt->owner_go = lbl_go;
+        lbl_rt->parent = wrap_rt;
+        lbl_rt->anchor_min = proscenia::Vec2{0.5f, 0.5f};
+        lbl_rt->anchor_max = proscenia::Vec2{0.5f, 0.5f};
+        lbl_rt->pivot = proscenia::Vec2{0.5f, 0.5f};
+        lbl_rt->anchored_position = proscenia::Vec2{200.0f, -150.0f};
+        lbl_go->transform = lbl_rt;
+        wrap_rt->children.push_back(lbl_rt);
+
+        // Project a known local point on DebateLabel to world -> screen -> ScreenPointToRay ->
+        // plane hit -> InverseTransformPoint, verifying exact local-space recovery.
+        proscenia::Vec3 target_local{180.0f, 40.0f, 0.0f};
+        proscenia::Vec3 target_world{};
+        tp_args[0].as.ptr = lbl_rt;
+        tp_args[1].as.ptr = &target_local;
+        tp_args[2].as.ptr = &target_world;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::TransformPoint_Injected", 3, tp_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::Vec3 screen_pt{};
+        proscenia_value_t ws_args[3]{};
+        ws_args[0].kind = PROSCENIA_VAL_PTR; ws_args[0].as.ptr = cam_nat;
+        ws_args[1].kind = PROSCENIA_VAL_PTR; ws_args[1].as.ptr = &target_world;
+        ws_args[2].kind = PROSCENIA_VAL_PTR; ws_args[2].as.ptr = &screen_pt;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::WorldToScreenPoint_Injected", 3, ws_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::Vec2 sp_hit{screen_pt.x, screen_pt.y};
+        ray_args[1].as.ptr = &sp_hit;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Camera::ScreenPointToRay_Injected", 4, ray_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        // Ray is parallel to +Z; plane is at Z = target_world.z (= 90.0f > ray[2] = -9.7f).
+        const float enter = (target_world.z - ray[2]) / ray[5];
+        PROSCENIA_EXPECT(enter > 0.0f);
+        proscenia::Vec3 hit_world{ray[0] + ray[3] * enter, ray[1] + ray[4] * enter,
+                                  ray[2] + ray[5] * enter};
+        proscenia::Vec3 recovered_local{};
+        tp_args[0].as.ptr = lbl_rt;
+        tp_args[1].as.ptr = &hit_world;
+        tp_args[2].as.ptr = &recovered_local;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Transform::InverseTransformPoint_Injected", 3,
+                             tp_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(recovered_local.x, target_local.x, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(recovered_local.y, target_local.y, 1e-2f);
+        PROSCENIA_EXPECT_NEAR(recovered_local.z, 0.0f, 1e-2f);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
 }

@@ -3097,6 +3097,96 @@ bool UnityObjectBridge::invoke_pointer_handler(proscenia_script_host_t* host,
                 ebuf[0] = '\0';
                 (void)host->vtable->invoke_method(host, m_pos, ped, 1u, &parg, nullptr, &eb);
             }
+            // Populate pointerCurrentRaycast / pointerPressRaycast (RaycastResult) with the
+            // owning Canvas's GraphicRaycaster module so PointerEventData.pressEventCamera and
+            // enterEventCamera resolve the ScreenSpaceCamera Canvas's worldCamera (public Unity
+            // EventSystems.PointerEventData contract, required by TMP_TextUtilities.FindIntersectingLink).
+            if ((host->vtable->capabilities & PROSCENIA_SCRIPT_CAP_WIN64_IL2CPP) != 0u) {
+                const NativeAssetObject* raycaster_comp = nullptr;
+                const NativeAssetObject* cur_tr =
+                    comp->owner_go ? comp->owner_go->transform : nullptr;
+                for (int depth = 0; cur_tr && depth < 64 && !raycaster_comp; ++depth) {
+                    if (cur_tr->owner_go) {
+                        for (const auto* c : cur_tr->owner_go->components) {
+                            if (!c || !c->enabled || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                                continue;
+                            }
+                            if (c->script_full_name.find("GraphicRaycaster") != std::string::npos ||
+                                c->script_full_name.find("BaseRaycaster") != std::string::npos) {
+                                raycaster_comp = c;
+                                break;
+                            }
+                        }
+                    }
+                    cur_tr = cur_tr->parent;
+                }
+                proscenia_vm_object_t rc_obj = PROSCENIA_VM_HANDLE_NULL;
+                if (raycaster_comp) {
+                    (void)host->vtable->resolve_handle(host, raycaster_comp->gc_handle, &rc_obj);
+                }
+                const auto cls_rr =
+                    resolve_class(host, "UnityEngine.UI", "UnityEngine.EventSystems", "RaycastResult");
+                proscenia_vm_object_t rr_obj = PROSCENIA_VM_HANDLE_NULL;
+                if (cls_rr != PROSCENIA_VM_HANDLE_NULL &&
+                    host->vtable->create_object(host, cls_rr, &rr_obj, &eb) == PROSCENIA_SCRIPT_OK &&
+                    rr_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    if (rc_obj != PROSCENIA_VM_HANDLE_NULL && host->vtable->set_field_object) {
+                        (void)host->vtable->set_field_object(host, rr_obj, "module", rc_obj);
+                    }
+                    if (hit_go_obj != PROSCENIA_VM_HANDLE_NULL && host->vtable->set_field_object) {
+                        (void)host->vtable->set_field_object(host, rr_obj, "m_GameObject",
+                                                             hit_go_obj);
+                    }
+                    if (host->vtable->get_serializable_fields && host->vtable->set_field_data &&
+                        host->vtable->box_value_bytes) {
+                        proscenia_field_desc_t rr_fields[24]{};
+                        size_t rr_fcount = 0u;
+                        if (host->vtable->get_serializable_fields(host, cls_rr, rr_fields, 24u,
+                                                                  &rr_fcount) ==
+                            PROSCENIA_SCRIPT_OK) {
+                            const Vec2 sp{input_.mouse_x, input_.mouse_y};
+                            for (size_t fi = 0; fi < rr_fcount; ++fi) {
+                                const auto& fd = rr_fields[fi];
+                                if (!fd.name) continue;
+                                if (std::strcmp(fd.name, "screenPosition") == 0 &&
+                                    fd.kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE &&
+                                    fd.value_class != PROSCENIA_VM_HANDLE_NULL) {
+                                    proscenia_vm_object_t boxed_sp = PROSCENIA_VM_HANDLE_NULL;
+                                    if (host->vtable->box_value_bytes(host, fd.value_class, &sp,
+                                                                      sizeof(sp), &boxed_sp) ==
+                                            PROSCENIA_SCRIPT_OK &&
+                                        boxed_sp != PROSCENIA_VM_HANDLE_NULL) {
+                                        (void)host->vtable->set_field_data(
+                                            host, rr_obj, fd.field_id, fd.kind, &boxed_sp,
+                                            sizeof(boxed_sp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    proscenia_value_t rr_arg{};
+                    rr_arg.kind = PROSCENIA_VAL_OBJECT;
+                    rr_arg.as.obj = rr_obj;
+                    proscenia_vm_method_t m_cur_rc = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->find_method(host, cls_ped, "set_pointerCurrentRaycast", 1u,
+                                                  &m_cur_rc) == PROSCENIA_SCRIPT_OK &&
+                        m_cur_rc != PROSCENIA_VM_HANDLE_NULL) {
+                        ebuf[0] = '\0';
+                        (void)host->vtable->invoke_method(host, m_cur_rc, ped, 1u, &rr_arg, nullptr,
+                                                          &eb);
+                    }
+                    if (is_press_phase) {
+                        proscenia_vm_method_t m_press_rc = PROSCENIA_VM_HANDLE_NULL;
+                        if (host->vtable->find_method(host, cls_ped, "set_pointerPressRaycast", 1u,
+                                                      &m_press_rc) == PROSCENIA_SCRIPT_OK &&
+                            m_press_rc != PROSCENIA_VM_HANDLE_NULL) {
+                            ebuf[0] = '\0';
+                            (void)host->vtable->invoke_method(host, m_press_rc, ped, 1u, &rr_arg,
+                                                              nullptr, &eb);
+                        }
+                    }
+                }
+            }
             if (is_scroll_phase) {
                 proscenia_vm_method_t m_sd = PROSCENIA_VM_HANDLE_NULL;
                 if (host->vtable->find_method(host, cls_ped, "set_scrollDelta", 1u, &m_sd) ==
@@ -3197,6 +3287,213 @@ std::string UnityObjectBridge::read_live_ui_text(proscenia_script_host_t* host,
     }
     if (max_vis == 0) {
         return {};
+    }
+
+    // Reconstruct per-character rich-text <color>/<size>/<alpha> from TMP_Text.m_textInfo when
+    // TMP_Text has preprocessed or dynamically styled spans (e.g. ITextPreprocessor styling
+    // <link> spans with highlight color and enlarged pointSize that are absent from raw m_text).
+    // Basis: public TextMeshPro TMP_Text.textInfo / TMP_CharacterInfo documentation.
+    bool maybe_preprocessed =
+        (text.find("<link") != std::string::npos || text.find("<style") != std::string::npos);
+    if (!maybe_preprocessed &&
+        (comp.ui_is_tmp || comp.script_full_name.find("TMP") != std::string::npos) &&
+        host->vtable->get_field_bytes) {
+        proscenia_vm_object_t preproc = PROSCENIA_VM_HANDLE_NULL;
+        size_t pp_got = 0u;
+        if (host->vtable->get_field_bytes(host, obj, "m_TextPreprocessor", &preproc,
+                                          sizeof(preproc), &pp_got) == PROSCENIA_SCRIPT_OK &&
+            pp_got == sizeof(preproc) && preproc != PROSCENIA_VM_HANDLE_NULL) {
+            maybe_preprocessed = true;
+        }
+    }
+    if (maybe_preprocessed && text.find("<sprite") == std::string::npos &&
+        host->vtable->get_field_bytes && host->vtable->get_array_data &&
+        host->vtable->box_value_bytes) {
+        proscenia_vm_object_t ti_obj = PROSCENIA_VM_HANDLE_NULL;
+        size_t ti_got = 0u;
+        if (host->vtable->get_field_bytes(host, obj, "m_textInfo", &ti_obj, sizeof(ti_obj),
+                                          &ti_got) != PROSCENIA_SCRIPT_OK ||
+            ti_got != sizeof(ti_obj) || ti_obj == PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_method_t m_gti = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, cls, "get_textInfo", 0u, &m_gti) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_gti != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t tiv{};
+                ebuf[0] = '\0';
+                if (host->vtable->invoke_method(host, m_gti, obj, 0u, nullptr, &tiv, &eb) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    tiv.kind == PROSCENIA_VAL_OBJECT) {
+                    ti_obj = tiv.as.obj;
+                }
+            }
+        }
+        int32_t char_count = 0;
+        proscenia_vm_object_t char_arr = PROSCENIA_VM_HANDLE_NULL;
+        size_t cc_got = 0u, ca_got = 0u;
+        if (ti_obj != PROSCENIA_VM_HANDLE_NULL &&
+            host->vtable->get_field_bytes(host, ti_obj, "characterCount", &char_count,
+                                          sizeof(char_count), &cc_got) == PROSCENIA_SCRIPT_OK &&
+            cc_got == sizeof(char_count) && char_count > 0 && char_count <= 2048 &&
+            host->vtable->get_field_bytes(host, ti_obj, "characterInfo", &char_arr,
+                                          sizeof(char_arr), &ca_got) == PROSCENIA_SCRIPT_OK &&
+            ca_got == sizeof(char_arr) && char_arr != PROSCENIA_VM_HANDLE_NULL) {
+            const void* arr_ptr = nullptr;
+            size_t arr_len = 0u, elem_sz = 0u;
+            const auto cls_ci = const_cast<UnityObjectBridge*>(this)->resolve_class(
+                host, "Unity.TextMeshPro", "TMPro", "TMP_CharacterInfo");
+            if (cls_ci != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->get_array_data(host, char_arr, &arr_ptr, &arr_len, &elem_sz) ==
+                    PROSCENIA_SCRIPT_OK &&
+                arr_ptr && elem_sz > 0u && arr_len > 0u) {
+                const size_t n_chars = std::min<size_t>(
+                    static_cast<size_t>(char_count),
+                    std::min<size_t>(arr_len, (max_vis > 0 && max_vis < 99999)
+                                                  ? static_cast<size_t>(max_vis)
+                                                  : static_cast<size_t>(char_count)));
+                const float base_fs = read_live_ui_font_size(host, comp);
+                const Color base_col = read_live_ui_color(host, comp, true, true);
+                const uint8_t base_r =
+                    static_cast<uint8_t>(std::clamp(std::round(base_col.r * 255.0f), 0.0f, 255.0f));
+                const uint8_t base_g =
+                    static_cast<uint8_t>(std::clamp(std::round(base_col.g * 255.0f), 0.0f, 255.0f));
+                const uint8_t base_b =
+                    static_cast<uint8_t>(std::clamp(std::round(base_col.b * 255.0f), 0.0f, 255.0f));
+
+                struct StyledChar {
+                    uint16_t u16 = 0u;
+                    float pt_size = 0.0f;
+                    uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
+                    bool visible = false;
+                };
+                std::vector<StyledChar> chars;
+                chars.reserve(n_chars);
+                bool has_sprite = false;
+                bool has_style_diff = false;
+                const auto* raw_bytes = static_cast<const uint8_t*>(arr_ptr);
+                for (size_t ci = 0; ci < n_chars; ++ci) {
+                    proscenia_vm_object_t boxed = PROSCENIA_VM_HANDLE_NULL;
+                    if (host->vtable->box_value_bytes(host, cls_ci, raw_bytes + ci * elem_sz,
+                                                      elem_sz, &boxed) != PROSCENIA_SCRIPT_OK ||
+                        boxed == PROSCENIA_VM_HANDLE_NULL) {
+                        has_sprite = true;
+                        break;
+                    }
+                    int32_t etype = 0;
+                    size_t got = 0u;
+                    if (host->vtable->get_field_bytes(host, boxed, "elementType", &etype,
+                                                      sizeof(etype), &got) == PROSCENIA_SCRIPT_OK &&
+                        got == sizeof(etype) && etype != 0) {
+                        has_sprite = true;
+                        break;
+                    }
+                    StyledChar sc{};
+                    (void)host->vtable->get_field_bytes(host, boxed, "character", &sc.u16,
+                                                        sizeof(sc.u16), &got);
+                    (void)host->vtable->get_field_bytes(host, boxed, "pointSize", &sc.pt_size,
+                                                        sizeof(sc.pt_size), &got);
+                    uint8_t col32[4]{base_r, base_g, base_b, 255u};
+                    if (host->vtable->get_field_bytes(host, boxed, "color", col32, sizeof(col32),
+                                                      &got) == PROSCENIA_SCRIPT_OK &&
+                        got == sizeof(col32)) {
+                        sc.r = col32[0];
+                        sc.g = col32[1];
+                        sc.b = col32[2];
+                        sc.a = col32[3];
+                    }
+                    uint8_t vis = 0u;
+                    if (host->vtable->get_field_bytes(host, boxed, "isVisible", &vis, sizeof(vis),
+                                                      &got) == PROSCENIA_SCRIPT_OK &&
+                        got == sizeof(vis)) {
+                        sc.visible = (vis != 0u);
+                    }
+                    if (sc.visible) {
+                        if (sc.pt_size > 1.0f && std::fabs(sc.pt_size - base_fs) > 0.5f) {
+                            has_style_diff = true;
+                        }
+                        if (std::abs(static_cast<int>(sc.r) - static_cast<int>(base_r)) > 2 ||
+                            std::abs(static_cast<int>(sc.g) - static_cast<int>(base_g)) > 2 ||
+                            std::abs(static_cast<int>(sc.b) - static_cast<int>(base_b)) > 2) {
+                            has_style_diff = true;
+                        }
+                    }
+                    chars.push_back(sc);
+                }
+                if (!has_sprite && has_style_diff && !chars.empty()) {
+                    std::string styled;
+                    styled.reserve(chars.size() * 8u);
+                    bool color_open = false;
+                    uint8_t cur_r = base_r, cur_g = base_g, cur_b = base_b;
+                    bool size_open = false;
+                    float cur_pt = base_fs;
+                    uint8_t cur_a = 255u;
+                    for (size_t ci = 0; ci < chars.size(); ++ci) {
+                        const auto& sc = chars[ci];
+                        if (sc.u16 == 0u || sc.u16 == '\r') continue;
+                        const bool is_ws = (sc.u16 == ' ' || sc.u16 == '\t' || sc.u16 == '\n');
+                        if (!is_ws && sc.visible) {
+                            const bool want_col =
+                                (std::abs(static_cast<int>(sc.r) - static_cast<int>(base_r)) > 2 ||
+                                 std::abs(static_cast<int>(sc.g) - static_cast<int>(base_g)) > 2 ||
+                                 std::abs(static_cast<int>(sc.b) - static_cast<int>(base_b)) > 2);
+                            if (want_col) {
+                                if (!color_open || sc.r != cur_r || sc.g != cur_g ||
+                                    sc.b != cur_b) {
+                                    if (color_open) styled += "</color>";
+                                    char ctag[24];
+                                    std::snprintf(ctag, sizeof(ctag), "<color=#%02X%02X%02X>",
+                                                  sc.r, sc.g, sc.b);
+                                    styled += ctag;
+                                    color_open = true;
+                                    cur_r = sc.r;
+                                    cur_g = sc.g;
+                                    cur_b = sc.b;
+                                }
+                            } else if (color_open) {
+                                styled += "</color>";
+                                color_open = false;
+                                cur_r = base_r;
+                                cur_g = base_g;
+                                cur_b = base_b;
+                            }
+                            const bool want_size =
+                                (sc.pt_size > 1.0f && std::fabs(sc.pt_size - base_fs) > 0.5f);
+                            if (want_size) {
+                                if (!size_open || std::fabs(sc.pt_size - cur_pt) > 0.5f) {
+                                    if (size_open) styled += "</size>";
+                                    char stag[32];
+                                    std::snprintf(stag, sizeof(stag), "<size=%.1f>", sc.pt_size);
+                                    styled += stag;
+                                    size_open = true;
+                                    cur_pt = sc.pt_size;
+                                }
+                            } else if (size_open) {
+                                styled += "</size>";
+                                size_open = false;
+                                cur_pt = base_fs;
+                            }
+                            if (sc.a != cur_a) {
+                                char atag[20];
+                                std::snprintf(atag, sizeof(atag), "<alpha=#%02X>", sc.a);
+                                styled += atag;
+                                cur_a = sc.a;
+                            }
+                        }
+                        uint32_t cp = sc.u16;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && ci + 1u < chars.size()) {
+                            const uint32_t lo = chars[ci + 1u].u16;
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                ++ci;
+                            }
+                        }
+                        append_codepoint_utf8(styled, cp);
+                    }
+                    if (size_open) styled += "</size>";
+                    if (color_open) styled += "</color>";
+                    return styled;
+                }
+            }
+        }
     }
     if (max_vis > 0 && max_vis < 99999) {
         // Count visible Unicode code points while skipping rich-text <...> tags.

@@ -2115,6 +2115,177 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct TransformWorldOps {
+        struct Mat4 {
+            double m[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            static Mat4 trs(const Vec3& t, const Quat& q, const Vec3& s) noexcept {
+                const double qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+                const double xx = qx * qx, yy = qy * qy, zz = qz * qz;
+                const double xy = qx * qy, xz = qx * qz, yz = qy * qz;
+                const double wx = qw * qx, wy = qw * qy, wz = qw * qz;
+                const double sx = s.x, sy = s.y, sz = s.z;
+                Mat4 out{};
+                out.m[0] = (1.0 - 2.0 * (yy + zz)) * sx;
+                out.m[1] = (2.0 * (xy + wz)) * sx;
+                out.m[2] = (2.0 * (xz - wy)) * sx;
+                out.m[4] = (2.0 * (xy - wz)) * sy;
+                out.m[5] = (1.0 - 2.0 * (xx + zz)) * sy;
+                out.m[6] = (2.0 * (yz + wx)) * sy;
+                out.m[8] = (2.0 * (xz + wy)) * sz;
+                out.m[9] = (2.0 * (yz - wx)) * sz;
+                out.m[10] = (1.0 - 2.0 * (xx + yy)) * sz;
+                out.m[12] = t.x;
+                out.m[13] = t.y;
+                out.m[14] = t.z;
+                out.m[15] = 1.0;
+                return out;
+            }
+            static Mat4 mul(const Mat4& a, const Mat4& b) noexcept {
+                Mat4 out{};
+                for (int col = 0; col < 4; ++col) {
+                    for (int row = 0; row < 4; ++row) {
+                        double sum = 0.0;
+                        for (int k = 0; k < 4; ++k) {
+                            sum += a.m[k * 4 + row] * b.m[col * 4 + k];
+                        }
+                        out.m[col * 4 + row] = sum;
+                    }
+                }
+                return out;
+            }
+            void transform_point(double px, double py, double pz, double& ox, double& oy,
+                                 double& oz) const noexcept {
+                ox = m[0] * px + m[4] * py + m[8] * pz + m[12];
+                oy = m[1] * px + m[5] * py + m[9] * pz + m[13];
+                oz = m[2] * px + m[6] * py + m[10] * pz + m[14];
+            }
+        };
+        static Quat q_norm(const Quat& q) noexcept {
+            const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            if (len <= 1e-6f) return Quat::identity();
+            const float inv = 1.0f / len;
+            return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+        }
+        static Quat q_conj(const Quat& q) noexcept { return {-q.x, -q.y, -q.z, q.w}; }
+        static Quat q_mul(const Quat& a, const Quat& b) noexcept {
+            return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+        }
+        static Vec3 q_rot(const Quat& q, const Vec3& v) noexcept {
+            const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+            const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+            const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+            return {v.x + q.w * tx + (q.y * tz - q.z * ty),
+                    v.y + q.w * ty + (q.z * tx - q.x * tz),
+                    v.z + q.w * tz + (q.x * ty - q.y * tx)};
+        }
+        static Mat4 invert_affine(const Mat4& m) noexcept {
+            // Column-major affine matrix [A, t; 0, 1] -> [A^-1, -A^-1 * t; 0, 1].
+            const double a00 = m.m[0], a10 = m.m[1], a20 = m.m[2];
+            const double a01 = m.m[4], a11 = m.m[5], a21 = m.m[6];
+            const double a02 = m.m[8], a12 = m.m[9], a22 = m.m[10];
+            const double c00 = a11 * a22 - a12 * a21;
+            const double c01 = -(a10 * a22 - a12 * a20);
+            const double c02 = a10 * a21 - a11 * a20;
+            const double det = a00 * c00 + a01 * c01 + a02 * c02;
+            Mat4 inv{};
+            if (std::fabs(det) < 1e-18) {
+                inv.m[12] = -m.m[12];
+                inv.m[13] = -m.m[13];
+                inv.m[14] = -m.m[14];
+                return inv;
+            }
+            const double inv_det = 1.0 / det;
+            const double c10 = -(a01 * a22 - a02 * a21);
+            const double c11 = a00 * a22 - a02 * a20;
+            const double c12 = -(a00 * a21 - a01 * a20);
+            const double c20 = a01 * a12 - a02 * a11;
+            const double c21 = -(a00 * a12 - a02 * a10);
+            const double c22 = a00 * a11 - a01 * a10;
+            // A^-1 = adj(A) / det = C^T / det (stored column-major).
+            inv.m[0] = c00 * inv_det;
+            inv.m[1] = c01 * inv_det;
+            inv.m[2] = c02 * inv_det;
+            inv.m[4] = c10 * inv_det;
+            inv.m[5] = c11 * inv_det;
+            inv.m[6] = c12 * inv_det;
+            inv.m[8] = c20 * inv_det;
+            inv.m[9] = c21 * inv_det;
+            inv.m[10] = c22 * inv_det;
+            const double tx = m.m[12], ty = m.m[13], tz = m.m[14];
+            inv.m[12] = -(inv.m[0] * tx + inv.m[4] * ty + inv.m[8] * tz);
+            inv.m[13] = -(inv.m[1] * tx + inv.m[5] * ty + inv.m[9] * tz);
+            inv.m[14] = -(inv.m[2] * tx + inv.m[6] * ty + inv.m[10] * tz);
+            inv.m[15] = 1.0;
+            return inv;
+        }
+        static void compute_matrix(const UnityObjectBridge* self, const NativeAssetObject* tr,
+                                   Mat4& out_l2w, Quat& out_q_world, int depth = 0) noexcept {
+            out_l2w = Mat4{};
+            out_q_world = Quat::identity();
+            if (!tr || depth > 8) return;
+            if (tr->class_id == 1) tr = tr->transform;
+            if (!tr) return;
+
+            const NativeAssetObject* chain[64]{};
+            int n = 0;
+            const bool is_rt = (tr->class_id == 224);
+            for (const auto* cur = tr; cur && n < 64; cur = cur->parent) {
+                if (is_rt && cur->class_id != 224) break;
+                chain[n++] = cur;
+                if (RectTransformHelper::is_root_screen_canvas(cur)) break;
+            }
+            Mat4 m{};
+            Quat q_acc = Quat::identity();
+            for (int i = n - 1; i >= 0; --i) {
+                const auto* cur = chain[i];
+                Vec3 lt = cur->local_position;
+                Quat lr = q_norm(cur->local_rotation);
+                const Vec3 ls = RectTransformHelper::effective_local_scale(self, cur);
+                if (cur->class_id == 224) {
+                    if (RectTransformHelper::is_root_screen_canvas(cur)) {
+                        lt = Vec3{0.0f, 0.0f, cur->local_position.z};
+                        if (cur->owner_go) {
+                            for (const auto* c : cur->owner_go->components) {
+                                if (c && c->class_id == 223 && c->enabled) {
+                                    if (c->canvas_render_mode == 1 && c->canvas_world_camera) {
+                                        const auto* cam = c->canvas_world_camera;
+                                        Mat4 cam_l2w{};
+                                        Quat cam_q = Quat::identity();
+                                        if (cam->owner_go && cam->owner_go->transform) {
+                                            compute_matrix(self, cam->owner_go->transform, cam_l2w,
+                                                           cam_q, depth + 1);
+                                        }
+                                        const Vec3 cam_fwd = q_rot(cam_q, Vec3{0.0f, 0.0f, 1.0f});
+                                        const float dist =
+                                            std::max(0.01f, c->canvas_plane_distance);
+                                        lt = Vec3{static_cast<float>(cam_l2w.m[12]) +
+                                                      cam_fwd.x * dist,
+                                                  static_cast<float>(cam_l2w.m[13]) +
+                                                      cam_fwd.y * dist,
+                                                  static_cast<float>(cam_l2w.m[14]) +
+                                                      cam_fwd.z * dist};
+                                        lr = cam_q;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (cur->parent && cur->parent->class_id == 224) {
+                        const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, cur);
+                        lt = Vec3{aref.x + cur->anchored_position.x,
+                                  aref.y + cur->anchored_position.y, cur->local_position.z};
+                    }
+                }
+                m = Mat4::mul(m, Mat4::trs(lt, lr, ls));
+                q_acc = q_norm(q_mul(q_acc, lr));
+            }
+            out_l2w = m;
+            out_q_world = q_acc;
+        }
+    };
     auto tr_set_vec3 = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                           const proscenia_value_t* argv, proscenia_value_t*,
                           proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -2123,25 +2294,34 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 Vec3 pos{};
                 std::memcpy(&pos, argv[1].as.ptr, sizeof(Vec3));
-                nat->local_position = pos;
                 if (nat->class_id == 224) {
-                    Vec2 parent_pos{0.0f, 0.0f};
-                    Vec2 parent_scale{1.0f, 1.0f};
-                    if (nat->parent && nat->parent->class_id == 224) {
-                        RectTransformHelper::calc_world_pivot(self, nat->parent, parent_pos,
-                                                              parent_scale);
+                    Vec3 new_local = pos;
+                    if (!RectTransformHelper::is_root_screen_canvas(nat) && nat->parent &&
+                        nat->parent->class_id == 224) {
+                        TransformWorldOps::Mat4 p_l2w{};
+                        Quat p_q = Quat::identity();
+                        TransformWorldOps::compute_matrix(self, nat->parent, p_l2w, p_q);
+                        const TransformWorldOps::Mat4 p_w2l = TransformWorldOps::invert_affine(p_l2w);
+                        double lx = 0.0, ly = 0.0, lz = 0.0;
+                        p_w2l.transform_point(pos.x, pos.y, pos.z, lx, ly, lz);
+                        new_local = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                         static_cast<float>(lz)};
                     }
-                    const float inv_sx =
-                        (std::fabs(parent_scale.x) > 1e-6f) ? (1.0f / parent_scale.x) : 1.0f;
-                    const float inv_sy =
-                        (std::fabs(parent_scale.y) > 1e-6f) ? (1.0f / parent_scale.y) : 1.0f;
-                    const Vec2 new_local{(pos.x - parent_pos.x) * inv_sx,
-                                         (pos.y - parent_pos.y) * inv_sy};
                     const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, nat);
-                    nat->local_position.x = new_local.x;
-                    nat->local_position.y = new_local.y;
+                    nat->local_position = new_local;
                     nat->anchored_position.x = new_local.x - aref.x;
                     nat->anchored_position.y = new_local.y - aref.y;
+                } else if (nat->parent) {
+                    TransformWorldOps::Mat4 p_l2w{};
+                    Quat p_q = Quat::identity();
+                    TransformWorldOps::compute_matrix(self, nat->parent, p_l2w, p_q);
+                    const TransformWorldOps::Mat4 p_w2l = TransformWorldOps::invert_affine(p_l2w);
+                    double lx = 0.0, ly = 0.0, lz = 0.0;
+                    p_w2l.transform_point(pos.x, pos.y, pos.z, lx, ly, lz);
+                    nat->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                               static_cast<float>(lz)};
+                } else {
+                    nat->local_position = pos;
                 }
             }
         }
@@ -2154,14 +2334,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         Vec3 pos = Vec3::zero();
         if (self && argc >= 1) {
             if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
-                pos = nat->local_position;
-                if (nat->class_id == 224) {
-                    Vec2 wp{0.0f, 0.0f};
-                    Vec2 ws{1.0f, 1.0f};
-                    RectTransformHelper::calc_world_pivot(self, nat, wp, ws);
-                    pos.x = wp.x;
-                    pos.y = wp.y;
-                }
+                TransformWorldOps::Mat4 l2w{};
+                Quat qw = Quat::identity();
+                TransformWorldOps::compute_matrix(self, nat, l2w, qw);
+                pos = Vec3{static_cast<float>(l2w.m[12]), static_cast<float>(l2w.m[13]),
+                           static_cast<float>(l2w.m[14])};
             }
         }
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
@@ -2190,6 +2367,43 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
             const Quat rot = nat ? nat->local_rotation : Quat::identity();
+            std::memcpy(argv[1].as.ptr, &rot, sizeof(Quat));
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tr_set_world_quat = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                Quat target{};
+                std::memcpy(&target, argv[1].as.ptr, sizeof(Quat));
+                target = TransformWorldOps::q_norm(target);
+                if (nat->parent && !RectTransformHelper::is_root_screen_canvas(nat) &&
+                    !(nat->class_id == 224 && nat->parent->class_id != 224)) {
+                    TransformWorldOps::Mat4 p_l2w{};
+                    Quat p_q = Quat::identity();
+                    TransformWorldOps::compute_matrix(self, nat->parent, p_l2w, p_q);
+                    nat->local_rotation = TransformWorldOps::q_norm(
+                        TransformWorldOps::q_mul(TransformWorldOps::q_conj(p_q), target));
+                } else {
+                    nat->local_rotation = target;
+                }
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto tr_get_world_quat = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            Quat rot = Quat::identity();
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                TransformWorldOps::Mat4 l2w{};
+                TransformWorldOps::compute_matrix(self, nat, l2w, rot);
+            }
             std::memcpy(argv[1].as.ptr, &rot, sizeof(Quat));
         }
         return PROSCENIA_SCRIPT_OK;
@@ -2441,50 +2655,6 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    struct TransformWorldOps {
-        static void compute(const UnityObjectBridge* self, const NativeAssetObject* tr, float& wx,
-                            float& wy, float& wz, float& sx, float& sy, float& sz) noexcept {
-            wx = 0.0f;
-            wy = 0.0f;
-            wz = 0.0f;
-            sx = 1.0f;
-            sy = 1.0f;
-            sz = 1.0f;
-            if (!tr) return;
-            if (tr->class_id == 1) tr = tr->transform;
-            if (!tr) return;
-            if (self && tr->class_id == 224) {
-                Vec2 wp{0.0f, 0.0f};
-                Vec2 ws{1.0f, 1.0f};
-                RectTransformHelper::calc_world_pivot(self, tr, wp, ws);
-                wx = wp.x;
-                wy = wp.y;
-                sx = ws.x;
-                sy = ws.y;
-                const NativeAssetObject* chain[32]{};
-                int n = 0;
-                for (const auto* cur = tr; cur && n < 32; cur = cur->parent) chain[n++] = cur;
-                for (int i = n - 1; i >= 0; --i) {
-                    const Vec3 ls = RectTransformHelper::effective_local_scale(self, chain[i]);
-                    wz += chain[i]->local_position.z * sz;
-                    sz *= ls.z;
-                }
-                return;
-            }
-            const NativeAssetObject* chain[32]{};
-            int n = 0;
-            for (const auto* cur = tr; cur && n < 32; cur = cur->parent) chain[n++] = cur;
-            for (int i = n - 1; i >= 0; --i) {
-                const Vec3 ls = RectTransformHelper::effective_local_scale(self, chain[i]);
-                wx += chain[i]->local_position.x * sx;
-                wy += chain[i]->local_position.y * sy;
-                wz += chain[i]->local_position.z * sz;
-                sx *= ls.x;
-                sy *= ls.y;
-                sz *= ls.z;
-            }
-        }
-    };
     auto tr_get_world_to_local = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t*,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -2495,17 +2665,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && h) {
             const auto* tr = self->find_native(extract_native_ptr(h, argv[0]));
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f, sx = 1.0f, sy = 1.0f, sz = 1.0f;
-            TransformWorldOps::compute(self, tr, wx, wy, wz, sx, sy, sz);
-            const float ix = (std::fabs(sx) > 1e-6f) ? (1.0f / sx) : 1.0f;
-            const float iy = (std::fabs(sy) > 1e-6f) ? (1.0f / sy) : 1.0f;
-            const float iz = (std::fabs(sz) > 1e-6f) ? (1.0f / sz) : 1.0f;
-            m[0] = ix;
-            m[5] = iy;
-            m[10] = iz;
-            m[12] = -wx * ix;
-            m[13] = -wy * iy;
-            m[14] = -wz * iz;
+            TransformWorldOps::Mat4 l2w{};
+            Quat qw = Quat::identity();
+            TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+            const TransformWorldOps::Mat4 w2l = TransformWorldOps::invert_affine(l2w);
+            for (int i = 0; i < 16; ++i) m[i] = static_cast<float>(w2l.m[i]);
         }
         std::memcpy(argv[1].as.ptr, m, sizeof(m));
         return PROSCENIA_SCRIPT_OK;
@@ -2522,11 +2686,13 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && h) {
             const auto* tr = self->find_native(extract_native_ptr(h, argv[0]));
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f, sx = 1.0f, sy = 1.0f, sz = 1.0f;
-            TransformWorldOps::compute(self, tr, wx, wy, wz, sx, sy, sz);
-            pt.x = (std::fabs(sx) > 1e-6f) ? ((pt.x - wx) / sx) : (pt.x - wx);
-            pt.y = (std::fabs(sy) > 1e-6f) ? ((pt.y - wy) / sy) : (pt.y - wy);
-            pt.z = (std::fabs(sz) > 1e-6f) ? ((pt.z - wz) / sz) : (pt.z - wz);
+            TransformWorldOps::Mat4 l2w{};
+            Quat qw = Quat::identity();
+            TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+            const TransformWorldOps::Mat4 w2l = TransformWorldOps::invert_affine(l2w);
+            double ox = 0.0, oy = 0.0, oz = 0.0;
+            w2l.transform_point(pt.x, pt.y, pt.z, ox, oy, oz);
+            pt = Vec3{static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)};
         }
         std::memcpy(argv[2].as.ptr, &pt, sizeof(pt));
         return PROSCENIA_SCRIPT_OK;
@@ -2543,36 +2709,17 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && h) {
             const auto* tr = self->find_native(extract_native_ptr(h, argv[0]));
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f, sx = 1.0f, sy = 1.0f, sz = 1.0f;
-            TransformWorldOps::compute(self, tr, wx, wy, wz, sx, sy, sz);
-            pt.x = wx + pt.x * sx;
-            pt.y = wy + pt.y * sy;
-            pt.z = wz + pt.z * sz;
+            TransformWorldOps::Mat4 l2w{};
+            Quat qw = Quat::identity();
+            TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+            double ox = 0.0, oy = 0.0, oz = 0.0;
+            l2w.transform_point(pt.x, pt.y, pt.z, ox, oy, oz);
+            pt = Vec3{static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)};
         }
         std::memcpy(argv[2].as.ptr, &pt, sizeof(pt));
         return PROSCENIA_SCRIPT_OK;
     };
     struct TransformDirOps {
-        static Quat q_norm(const Quat& q) noexcept {
-            const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-            if (len <= 1e-6f) return Quat::identity();
-            const float inv = 1.0f / len;
-            return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
-        }
-        static Quat q_mul(const Quat& a, const Quat& b) noexcept {
-            return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-                    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-                    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-                    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
-        }
-        static Vec3 q_rot(const Quat& q, const Vec3& v) noexcept {
-            const float tx = 2.0f * (q.y * v.z - q.z * v.y);
-            const float ty = 2.0f * (q.z * v.x - q.x * v.z);
-            const float tz = 2.0f * (q.x * v.y - q.y * v.x);
-            return {v.x + q.w * tx + (q.y * tz - q.z * ty),
-                    v.y + q.w * ty + (q.z * tx - q.x * tz),
-                    v.z + q.w * tz + (q.x * ty - q.y * tx)};
-        }
         static proscenia_script_status_t apply(void* ud, proscenia_script_host_t* h, uint32_t argc,
                                                const proscenia_value_t* argv, bool inverse,
                                                bool with_scale) {
@@ -2584,43 +2731,23 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             std::memcpy(&v, argv[1].as.ptr, sizeof(v));
             auto* self = static_cast<UnityObjectBridge*>(ud);
             if (self && h) {
-                void* cached = (argv[0].kind == PROSCENIA_VAL_PTR) ? argv[0].as.ptr : nullptr;
-                if (!cached && argv[0].kind == PROSCENIA_VAL_OBJECT && argv[0].as.obj &&
-                    h->vtable->get_field_ptr) {
-                    (void)h->vtable->get_field_ptr(h, argv[0].as.obj, "m_CachedPtr", &cached);
-                }
-                const auto* tr = self->find_native(cached);
+                const auto* tr = self->find_native(extract_native_ptr(h, argv[0]));
                 if (tr && tr->class_id == 1) tr = tr->transform;
-                if (with_scale) {
-                    if (!inverse) {
-                        for (int d = 0; tr && d < 32; ++d) {
-                            v.x *= tr->local_scale.x;
-                            v.y *= tr->local_scale.y;
-                            v.z *= tr->local_scale.z;
-                            v = q_rot(q_norm(tr->local_rotation), v);
-                            tr = tr->parent;
-                        }
-                    } else {
-                        const NativeAssetObject* chain[32]{};
-                        int count = 0;
-                        for (; tr && count < 32; tr = tr->parent) chain[count++] = tr;
-                        for (int i = count - 1; i >= 0; --i) {
-                            const auto* node = chain[i];
-                            const Quat q = q_norm(node->local_rotation);
-                            v = q_rot({-q.x, -q.y, -q.z, q.w}, v);
-                            if (std::fabs(node->local_scale.x) > 1e-6f) v.x /= node->local_scale.x;
-                            if (std::fabs(node->local_scale.y) > 1e-6f) v.y /= node->local_scale.y;
-                            if (std::fabs(node->local_scale.z) > 1e-6f) v.z /= node->local_scale.z;
-                        }
-                    }
-                } else {
+                if (tr) {
+                    TransformWorldOps::Mat4 l2w{};
                     Quat q_world = Quat::identity();
-                    for (int d = 0; tr && d < 32; ++d) {
-                        q_world = q_norm(q_mul(q_norm(tr->local_rotation), q_world));
-                        tr = tr->parent;
+                    TransformWorldOps::compute_matrix(self, tr, l2w, q_world);
+                    if (with_scale) {
+                        const TransformWorldOps::Mat4 m = inverse ? TransformWorldOps::invert_affine(l2w) : l2w;
+                        const double ox = m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z;
+                        const double oy = m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z;
+                        const double oz = m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z;
+                        v = Vec3{static_cast<float>(ox), static_cast<float>(oy),
+                                 static_cast<float>(oz)};
+                    } else {
+                        if (inverse) q_world = TransformWorldOps::q_conj(q_world);
+                        v = TransformWorldOps::q_rot(q_world, v);
                     }
-                    if (inverse) q_world = {-q_world.x, -q_world.y, -q_world.z, q_world.w};
-                    v = q_rot(q_world, v);
                 }
             }
             std::memcpy(argv[2].as.ptr, &v, sizeof(v));
@@ -2662,14 +2789,10 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && h) {
             const auto* tr = self->find_native(extract_native_ptr(h, argv[0]));
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f, sx = 1.0f, sy = 1.0f, sz = 1.0f;
-            TransformWorldOps::compute(self, tr, wx, wy, wz, sx, sy, sz);
-            m[0] = (std::fabs(sx) > 1e-6f) ? sx : 1.0f;
-            m[5] = (std::fabs(sy) > 1e-6f) ? sy : 1.0f;
-            m[10] = (std::fabs(sz) > 1e-6f) ? sz : 1.0f;
-            m[12] = wx;
-            m[13] = wy;
-            m[14] = wz;
+            TransformWorldOps::Mat4 l2w{};
+            Quat qw = Quat::identity();
+            TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+            for (int i = 0; i < 16; ++i) m[i] = static_cast<float>(l2w.m[i]);
         }
         std::memcpy(argv[1].as.ptr, m, sizeof(m));
         return PROSCENIA_SCRIPT_OK;
@@ -6047,8 +6170,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Transform::set_position_Injected", tr_set_vec3},
         {"UnityEngine.Transform::get_position", tr_get_vec3},
         {"UnityEngine.Transform::get_position_Injected", tr_get_vec3},
-        {"UnityEngine.Transform::set_rotation_Injected", tr_set_quat},
-        {"UnityEngine.Transform::get_rotation_Injected", tr_get_quat},
+        {"UnityEngine.Transform::set_rotation_Injected", tr_set_world_quat},
+        {"UnityEngine.Transform::get_rotation_Injected", tr_get_world_quat},
         {"UnityEngine.Transform::set_localRotation_Injected", tr_set_quat},
         {"UnityEngine.Transform::get_localRotation_Injected", tr_get_quat},
         {"UnityEngine.Transform::set_localScale_Injected", tr_set_scale},
