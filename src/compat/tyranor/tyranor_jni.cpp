@@ -1561,6 +1561,8 @@ void NativePlatformHost::run_loop() {
 
     std::vector<UiHitEntry> ui_hits;
     const proscenia::NativeAssetObject* active_slider_comp = nullptr;
+    const proscenia::NativeAssetObject* pressed_primary_comp = nullptr;
+    bool pressed_primary_is_slider = false;
     proscenia::Rect active_slider_rect{};
     int32_t active_slider_dir = 0;
     std::vector<const proscenia::NativeAssetObject*> active_pointer_comps;
@@ -1722,43 +1724,56 @@ void NativePlatformHost::run_loop() {
                 if (ev.action == 0 && inside) {
                     saw_down_this_frame = true;
                     active_slider_comp = nullptr;
+                    pressed_primary_comp = nullptr;
+                    pressed_primary_is_slider = false;
                     active_pointer_comps.clear();
                     obj_bridge->set_mouse_button(0, true);
                     const auto hit = resolve_ui_click_target(ui_hits, gx, gy);
-                    if (hit.hit && !hit.blocked) {
+                    if (hit.blocked || !hit.hit) {
+                        obj_bridge->clear_event_system_selection(script_host);
+                    } else {
                         char cbuf[256] = {};
                         proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
                         if (hit.primary_comp) {
-                            bool ok = false;
-                            if (hit.primary_slider) {
-                                active_slider_comp = hit.primary_comp;
-                                active_slider_rect = hit.primary_value_rect;
-                                active_slider_dir = hit.primary_slider_dir;
-                                const bool has_span = (active_slider_dir == 2 || active_slider_dir == 3)
-                                                          ? (active_slider_rect.height > 1.0f)
-                                                          : (active_slider_rect.width > 1.0f);
-                                if (has_span) {
-                                    const float vnorm = compute_slider_norm(
-                                        active_slider_rect, active_slider_dir, gx, gy);
-                                    ok = obj_bridge->invoke_slider_set(
-                                        script_host, hit.primary_comp, vnorm, &cerr);
-                                }
+                            if (!obj_bridge->is_selectable_interactable(script_host,
+                                                                          hit.primary_comp)) {
+                                obj_bridge->clear_event_system_selection(script_host);
                             } else {
-                                ok = obj_bridge->invoke_button_click(script_host, hit.primary_comp,
-                                                                     &cerr);
-                            }
-                            if (ok) ++click_count;
-                            for (const auto* sib : hit.pointer_comps) {
-                                cbuf[0] = '\0';
-                                (void)obj_bridge->invoke_pointer_handler(script_host, sib, &cerr,
-                                                                         0x3u);
-                                active_pointer_comps.push_back(sib);
+                                (void)obj_bridge->invoke_pointer_handler(
+                                    script_host, hit.primary_comp, &cerr, 0x02u);
+                                pressed_primary_comp = hit.primary_comp;
+                                pressed_primary_is_slider = hit.primary_slider;
+                                if (hit.primary_slider) {
+                                    active_slider_comp = hit.primary_comp;
+                                    active_slider_rect = hit.primary_value_rect;
+                                    active_slider_dir = hit.primary_slider_dir;
+                                    const bool has_span =
+                                        (active_slider_dir == 2 || active_slider_dir == 3)
+                                            ? (active_slider_rect.height > 1.0f)
+                                            : (active_slider_rect.width > 1.0f);
+                                    if (has_span) {
+                                        const float vnorm = compute_slider_norm(
+                                            active_slider_rect, active_slider_dir, gx, gy);
+                                        cbuf[0] = '\0';
+                                        if (obj_bridge->invoke_slider_set(
+                                                script_host, hit.primary_comp, vnorm, &cerr)) {
+                                            ++click_count;
+                                        }
+                                    }
+                                }
+                                for (const auto* sib : hit.pointer_comps) {
+                                    if (sib == hit.primary_comp) continue;
+                                    cbuf[0] = '\0';
+                                    (void)obj_bridge->invoke_pointer_handler(script_host, sib,
+                                                                             &cerr, 0x02u);
+                                    active_pointer_comps.push_back(sib);
+                                }
                             }
                         } else {
                             for (const auto* sib : hit.pointer_comps) {
                                 cbuf[0] = '\0';
                                 const bool ok = obj_bridge->invoke_pointer_handler(
-                                    script_host, sib, &cerr, 0x3u);
+                                    script_host, sib, &cerr, 0x02u);
                                 active_pointer_comps.push_back(sib);
                                 if (ok) ++click_count;
                             }
@@ -1788,26 +1803,38 @@ void NativePlatformHost::run_loop() {
                 } else if (ev.action == 1) {
                     active_slider_comp = nullptr;
                     obj_bridge->set_mouse_button(0, false);
-                    for (const auto* pc : active_pointer_comps) {
-                        bool still_live = false;
-                        for (const auto& h : ui_hits) {
-                            if (h.comp == pc) {
-                                still_live = true;
-                                break;
-                            }
-                        }
-                        if (!still_live) {
-                            for (const auto& up : obj_bridge->objects()) {
-                                if (up.get() == pc) {
-                                    still_live = true;
-                                    break;
+                    const auto up_hit = resolve_ui_click_target(ui_hits, gx, gy);
+                    if (pressed_primary_comp) {
+                        const proscenia::NativeAssetObject* target = pressed_primary_comp;
+                        const bool was_slider = pressed_primary_is_slider;
+                        pressed_primary_comp = nullptr;
+                        pressed_primary_is_slider = false;
+                        if (obj_bridge->is_object_alive(target)) {
+                            char cbuf[256] = {};
+                            proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
+                            (void)obj_bridge->invoke_pointer_handler(script_host, target, &cerr,
+                                                                     0x04u);
+                            if (!was_slider && up_hit.hit && !up_hit.blocked &&
+                                up_hit.primary_comp == target &&
+                                obj_bridge->is_object_alive(target) &&
+                                obj_bridge->is_selectable_interactable(script_host, target)) {
+                                cbuf[0] = '\0';
+                                if (obj_bridge->invoke_button_click(script_host, target, &cerr)) {
+                                    ++click_count;
                                 }
                             }
                         }
-                        if (!still_live) continue;
+                    }
+                    for (const auto* pc : active_pointer_comps) {
+                        if (!obj_bridge->is_object_alive(pc)) continue;
+                        const bool in_up_hit =
+                            up_hit.hit && !up_hit.blocked &&
+                            (std::find(up_hit.pointer_comps.begin(), up_hit.pointer_comps.end(),
+                                       pc) != up_hit.pointer_comps.end());
+                        const uint32_t mask = in_up_hit ? 0x0Cu : 0x04u;
                         char cbuf[256] = {};
                         proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
-                        (void)obj_bridge->invoke_pointer_handler(script_host, pc, &cerr, 0xCu);
+                        (void)obj_bridge->invoke_pointer_handler(script_host, pc, &cerr, mask);
                     }
                     active_pointer_comps.clear();
                 }
@@ -1824,6 +1851,8 @@ void NativePlatformHost::run_loop() {
                                                          &e);
             }
 
+            obj_bridge->clear_event_system_selection(script_host, true);
+            obj_bridge->pump_native_input(script_host);
             (void)runtime->step_frame(dt);
             obj_bridge->pump_async_operations(script_host);
             obj_bridge->awaken_instantiated_behaviours(script_host);

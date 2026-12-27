@@ -334,6 +334,11 @@ public:
                                               const NativeAssetObject* comp,
                                               proscenia_error_buf_t* out_err,
                                               uint32_t phase_mask = 0xFu);
+    // Clears EventSystem.current.currentSelectedGameObject via SetSelectedGameObject(null).
+    // When only_if_inactive is true, only clears if the currently selected GameObject is dead or
+    // inactive in the scene hierarchy.
+    void clear_event_system_selection(proscenia_script_host_t* host,
+                                      bool only_if_inactive = false);
     // Reads live text from UnityEngine.UI.Text or TMPro.TMP_Text (fallback: cached ui_text).
     [[nodiscard]] std::string read_live_ui_text(proscenia_script_host_t* host,
                                                 const NativeAssetObject& comp) const;
@@ -432,7 +437,13 @@ public:
         input_.scroll_x = dx;
         input_.scroll_y = dy;
     }
+    void add_scroll_delta(float dx, float dy) noexcept {
+        input_.scroll_x += dx;
+        input_.scroll_y += dy;
+    }
     void set_key(int unity_keycode, bool down) noexcept;
+    void release_all_keys() noexcept;
+    void pump_native_input(proscenia_script_host_t* host);
     void end_input_frame() noexcept;
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
@@ -968,6 +979,25 @@ private:
         std::unordered_set<int> keys_up;
         bool any_key_down = false;
     } input_;
+    struct NativeInputBridgeState {
+        bool has_device_cb = false;
+        bool devices_notified = false;
+        bool pumping = false;
+        bool needs_empty_flush = false;
+        bool last_btn0 = false;
+        bool last_btn1 = false;
+        bool last_btn2 = false;
+        float last_mx = -1.0f;
+        float last_my = -1.0f;
+        float last_scroll_x = 0.0f;
+        float last_scroll_y = 0.0f;
+        uint8_t last_keys[14]{};
+        uint32_t next_event_id = 1u;
+        proscenia_vm_class_t nis_cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_dev = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_before = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_notify_upd = PROSCENIA_VM_HANDLE_NULL;
+    } nis_state_;
     struct DownloadHandlerState {
         std::vector<uint8_t> bytes;
         std::u16string text_u16;

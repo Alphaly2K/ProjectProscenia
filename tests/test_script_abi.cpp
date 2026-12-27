@@ -5984,4 +5984,520 @@ void register_script_abi_tests() {
         host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.native_input_empty_flush_and_scroll_reset", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = 0;
+        proscenia_vm_assembly_t input_asm = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.InputModule", nullptr,
+                                                           0, &input_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_nis = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(
+                             host, input_asm, "UnityEngineInternal.Input", "NativeInputSystem",
+                             &cls_nis) == PROSCENIA_SCRIPT_OK);
+
+        struct CapturedUpdate {
+            int32_t update_type = -1;
+            int32_t event_count = -1;
+            int32_t size_in_bytes = -1;
+            uint16_t buttons = 0;
+            uint16_t click_count = 0;
+            float scroll_y = 0.0f;
+            uint8_t key_byte0 = 0;
+        };
+        struct MockNisCapture {
+            int devices_discovered = 0;
+            int before_updates = 0;
+            std::vector<CapturedUpdate> updates;
+        };
+        static MockNisCapture s_cap;
+        s_cap = {};
+
+        auto on_dev = [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t argc,
+                         const proscenia_value_t*, proscenia_value_t*,
+                         void*) -> proscenia_script_status_t {
+            if (argc == 2u) ++s_cap.devices_discovered;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        auto on_before = [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                            const proscenia_value_t*, proscenia_value_t*,
+                            void*) -> proscenia_script_status_t {
+            ++s_cap.before_updates;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        auto on_upd = [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t argc,
+                         const proscenia_value_t* argv, proscenia_value_t*,
+                         void*) -> proscenia_script_status_t {
+            if (argc >= 2u && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                struct NativeEventBuf {
+                    const uint8_t* event_buffer;
+                    int32_t event_count;
+                    int32_t size_in_bytes;
+                    int32_t capacity_in_bytes;
+                };
+                const auto* nb = static_cast<const NativeEventBuf*>(argv[1].as.ptr);
+                CapturedUpdate cu{};
+                cu.update_type = argv[0].as.i32;
+                cu.event_count = nb->event_count;
+                cu.size_in_bytes = nb->size_in_bytes;
+                if (nb->event_count > 0 && nb->event_buffer && nb->size_in_bytes >= 56) {
+                    uint32_t fmt = 0;
+                    std::memcpy(&fmt, nb->event_buffer + 20, sizeof(fmt));
+                    if (fmt == 0x4D4F5553u) { // MOUS
+                        std::memcpy(&cu.scroll_y, nb->event_buffer + 44, sizeof(cu.scroll_y));
+                        std::memcpy(&cu.buttons, nb->event_buffer + 48, sizeof(cu.buttons));
+                        std::memcpy(&cu.click_count, nb->event_buffer + 52, sizeof(cu.click_count));
+                    } else if (fmt == 0x4B455953u) { // KEYS
+                        cu.key_byte0 = nb->event_buffer[24];
+                    }
+                } else if (nb->event_count > 0 && nb->event_buffer && nb->size_in_bytes >= 40) {
+                    uint32_t fmt = 0;
+                    std::memcpy(&fmt, nb->event_buffer + 20, sizeof(fmt));
+                    if (fmt == 0x4B455953u) { // KEYS
+                        cu.key_byte0 = nb->event_buffer[24];
+                    }
+                }
+                s_cap.updates.push_back(cu);
+            }
+            return PROSCENIA_SCRIPT_OK;
+        };
+
+        proscenia_vm_method_t m_dev = 0, m_before = 0, m_upd = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_method(host, cls_nis, "NotifyDeviceDiscovered", 2u,
+                                                        on_dev, nullptr,
+                                                        &m_dev) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(host, cls_nis, "NotifyBeforeUpdate", 1u,
+                                                        on_before, nullptr,
+                                                        &m_before) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(host, cls_nis, "NotifyUpdate", 2u, on_upd,
+                                                        nullptr, &m_upd) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+
+        static proscenia_vm_assembly_t s_input_asm = 0;
+        s_input_asm = input_asm;
+        const proscenia_script_host_vtable_t* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t patched_vt = *orig_vt;
+        static proscenia_script_status_t (*s_orig_load_asm)(
+            proscenia_script_host_t*, const char*, const uint8_t*, size_t,
+            proscenia_vm_assembly_t*, proscenia_error_buf_t*) = nullptr;
+        s_orig_load_asm = orig_vt->load_assembly_bytes;
+        patched_vt.load_assembly_bytes = [](proscenia_script_host_t* h, const char* name,
+                                            const uint8_t* bytes, size_t len,
+                                            proscenia_vm_assembly_t* out_asm,
+                                            proscenia_error_buf_t* err) {
+            if (name && std::strcmp(name, "UnityEngine.InputModule") == 0 && out_asm) {
+                *out_asm = s_input_asm;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return s_orig_load_asm(h, name, bytes, len, out_asm, err);
+        };
+        patched_vt.create_string = [](proscenia_script_host_t*, proscenia_utf8_view_t,
+                                      proscenia_vm_object_t* out_obj,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+            static proscenia_vm_object_t next_str = 0x50000u;
+            if (out_obj) *out_obj = next_str++;
+            return PROSCENIA_SCRIPT_OK;
+        };
+        host->vtable = &patched_vt;
+
+        proscenia_value_t cb_arg{};
+        cb_arg.kind = PROSCENIA_VAL_BOOL;
+        cb_arg.as.b = 1u;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host,
+                             "UnityEngineInternal.Input.NativeInputSystem::"
+                             "set_hasDeviceDiscoveredCallback",
+                             1u, &cb_arg, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Getter icalls must NOT piggyback-pump NativeInputSystem.
+        bridge.set_pointer_pos(100.0f, 200.0f);
+        bridge.set_mouse_button(0, true);
+        float mpos[3]{};
+        proscenia_value_t mp_arg{};
+        mp_arg.kind = PROSCENIA_VAL_PTR;
+        mp_arg.as.ptr = mpos;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Input::get_mousePosition_Injected", 1u, &mp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(s_cap.devices_discovered == 0);
+        PROSCENIA_EXPECT(s_cap.updates.empty());
+
+        // Frame 1: Press -> discovers devices and sends 1 MouseState event.
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.devices_discovered == 2);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 1u);
+        if (s_cap.updates.size() == 1u) {
+            PROSCENIA_EXPECT(s_cap.updates[0].event_count == 1);
+            PROSCENIA_EXPECT(s_cap.updates[0].size_in_bytes == 56);
+            PROSCENIA_EXPECT(s_cap.updates[0].buttons == 1u);
+            PROSCENIA_EXPECT(s_cap.updates[0].click_count == 1u);
+        }
+        bridge.end_input_frame();
+
+        // Frame 2: Still held -> sends 0-event flush so InputSystem flips double-buffered state.
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 2u);
+        if (s_cap.updates.size() == 2u) {
+            PROSCENIA_EXPECT(s_cap.updates[1].event_count == 0);
+            PROSCENIA_EXPECT(s_cap.updates[1].size_in_bytes == 0);
+        }
+        bridge.end_input_frame();
+
+        // Frame 3: Still held -> no-op.
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 2u);
+        bridge.end_input_frame();
+
+        // Frame 4: Release -> sends 1 event (buttons=0, click_count=0).
+        bridge.set_mouse_button(0, false);
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 3u);
+        if (s_cap.updates.size() == 3u) {
+            PROSCENIA_EXPECT(s_cap.updates[2].event_count == 1);
+            PROSCENIA_EXPECT(s_cap.updates[2].buttons == 0u);
+            PROSCENIA_EXPECT(s_cap.updates[2].click_count == 0u);
+        }
+        bridge.end_input_frame();
+
+        // Frame 5: Post-release -> sends 0-event flush.
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 4u);
+        if (s_cap.updates.size() == 4u) {
+            PROSCENIA_EXPECT(s_cap.updates[3].event_count == 0);
+        }
+        bridge.end_input_frame();
+
+        // Frame 6: Idle -> no-op.
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 4u);
+        bridge.end_input_frame();
+
+        // Scroll delta sends non-zero scroll, then resets to 0 on next frame, then 0-event flush.
+        bridge.add_scroll_delta(0.0f, 2.0f);
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 5u);
+        if (s_cap.updates.size() == 5u) {
+            PROSCENIA_EXPECT(s_cap.updates[4].event_count == 1);
+            PROSCENIA_EXPECT_NEAR(s_cap.updates[4].scroll_y, 2.0f, 1e-4f);
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 6u);
+        if (s_cap.updates.size() == 6u) {
+            PROSCENIA_EXPECT(s_cap.updates[5].event_count == 1);
+            PROSCENIA_EXPECT_NEAR(s_cap.updates[5].scroll_y, 0.0f, 1e-4f);
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 7u);
+        if (s_cap.updates.size() == 7u) {
+            PROSCENIA_EXPECT(s_cap.updates[6].event_count == 0);
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 7u);
+        bridge.end_input_frame();
+
+        // Space key press -> hold -> release follows the same 1-event / 0-event / no-op cycle.
+        bridge.set_key(32, true);
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 8u);
+        if (s_cap.updates.size() == 8u) {
+            PROSCENIA_EXPECT(s_cap.updates[7].event_count == 1);
+            PROSCENIA_EXPECT(s_cap.updates[7].key_byte0 == (1u << 1u)); // Key.Space == 1
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 9u);
+        if (s_cap.updates.size() == 9u) {
+            PROSCENIA_EXPECT(s_cap.updates[8].event_count == 0);
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 9u);
+        bridge.end_input_frame();
+
+        bridge.set_key(32, false);
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 10u);
+        if (s_cap.updates.size() == 10u) {
+            PROSCENIA_EXPECT(s_cap.updates[9].event_count == 1);
+            PROSCENIA_EXPECT(s_cap.updates[9].key_byte0 == 0u);
+        }
+        bridge.end_input_frame();
+
+        bridge.pump_native_input(host);
+        PROSCENIA_EXPECT(s_cap.updates.size() == 11u);
+        if (s_cap.updates.size() == 11u) {
+            PROSCENIA_EXPECT(s_cap.updates[10].event_count == 0);
+        }
+        PROSCENIA_EXPECT(s_cap.before_updates == static_cast<int>(s_cap.updates.size()));
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.release_all_keys_resets_focus_lost_input", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+
+        auto query_bool_i32 = [&](const char* icall, int32_t arg) -> bool {
+            proscenia_value_t v{};
+            v.kind = PROSCENIA_VAL_I32;
+            v.as.i32 = arg;
+            proscenia_value_t r{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, icall, 1u, &v, &r, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(r.kind == PROSCENIA_VAL_BOOL);
+            return r.as.b != 0u;
+        };
+
+        bridge.set_key(32, true);
+        bridge.set_mouse_button(0, true);
+        bridge.set_mouse_button(1, true);
+        bridge.end_input_frame();
+
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyInt", 32));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButton", 1));
+
+        // Simulate focus loss: release mouse buttons and all held keys.
+        bridge.set_mouse_button(0, false);
+        bridge.set_mouse_button(1, false);
+        bridge.set_mouse_button(2, false);
+        bridge.release_all_keys();
+
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyInt", 32));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyUpInt", 32));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyInt", 323));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyUpInt", 323));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButton", 1));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 1));
+
+        bridge.end_input_frame();
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyUpInt", 32));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 1));
+
+        // Also ensure release_all_keys alone keeps mouse_held in sync when KeyCode.Mouse0 is held.
+        bridge.set_mouse_button(0, true);
+        bridge.end_input_frame();
+        bridge.release_all_keys();
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyInt", 323));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyUpInt", 323));
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.event_system_selection_only_on_down_and_clear", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = 0;
+        proscenia_vm_assembly_t ui_asm = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.UI", nullptr, 0,
+                                                           &ui_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        proscenia_vm_class_t cls_es = 0;
+        proscenia_vm_class_t cls_btn = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, core_asm, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, ui_asm, "UnityEngine.EventSystems",
+                                                       "EventSystem",
+                                                       &cls_es) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, ui_asm, "UnityEngine.UI", "Button",
+                                                       &cls_btn) == PROSCENIA_SCRIPT_OK);
+
+        static std::unordered_map<proscenia_vm_object_t, void*> s_cached;
+        static proscenia_vm_assembly_t s_ui_asm = 0;
+        static proscenia_vm_object_t s_ev_sys = 0;
+        static proscenia_vm_object_t s_selected = 0;
+        static std::vector<proscenia_vm_object_t> s_set_sel_calls;
+        s_cached.clear();
+        s_ui_asm = ui_asm;
+        s_selected = 0;
+        s_set_sel_calls.clear();
+
+        const proscenia_script_host_vtable_t* orig_vt = host->vtable;
+        static proscenia_script_status_t (*s_orig_load_asm2)(
+            proscenia_script_host_t*, const char*, const uint8_t*, size_t,
+            proscenia_vm_assembly_t*, proscenia_error_buf_t*) = nullptr;
+        s_orig_load_asm2 = orig_vt->load_assembly_bytes;
+        proscenia_script_host_vtable_t patched_vt = *orig_vt;
+        patched_vt.load_assembly_bytes = [](proscenia_script_host_t* h, const char* name,
+                                            const uint8_t* bytes, size_t len,
+                                            proscenia_vm_assembly_t* out_asm,
+                                            proscenia_error_buf_t* err) {
+            if (name && std::strcmp(name, "UnityEngine.UI") == 0 && out_asm) {
+                *out_asm = s_ui_asm;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return s_orig_load_asm2(h, name, bytes, len, out_asm, err);
+        };
+        patched_vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name, void* ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) {
+                s_cached[obj] = ptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        patched_vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name,
+                                      void** out_ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0 && out_ptr) {
+                auto it = s_cached.find(obj);
+                *out_ptr = (it != s_cached.end()) ? it->second : nullptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        host->vtable = &patched_vt;
+
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_es, &s_ev_sys, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_method_t m_cur = 0, m_get_sel = 0, m_set_sel = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_es, "get_current", 0u,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t* out_res,
+                                void*) -> proscenia_script_status_t {
+                                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                                 out_res->as.obj = s_ev_sys;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_cur) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_es, "get_currentSelectedGameObject", 0u,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t,
+                                const proscenia_value_t*, proscenia_value_t* out_res,
+                                void*) -> proscenia_script_status_t {
+                                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                                 out_res->as.obj = s_selected;
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_get_sel) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_method(
+                             host, cls_es, "SetSelectedGameObject", 1u,
+                             [](proscenia_script_host_t*, proscenia_vm_object_t, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t*,
+                                void*) -> proscenia_script_status_t {
+                                 if (argc >= 1u) {
+                                     s_selected = argv[0].as.obj;
+                                     s_set_sel_calls.push_back(argv[0].as.obj);
+                                 }
+                                 return PROSCENIA_SCRIPT_OK;
+                             },
+                             nullptr, &m_set_sel) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+
+        proscenia_vm_object_t go_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t create_args[2]{};
+        create_args[0].kind = PROSCENIA_VAL_OBJECT;
+        create_args[0].as.obj = go_obj;
+        create_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        create_args[1].as.utf8 = {"SelectableBtn", 13};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2u,
+                             create_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        auto* go_nat = const_cast<proscenia::NativeAssetObject*>(
+            bridge.find_go_by_name("SelectableBtn"));
+        PROSCENIA_EXPECT(go_nat != nullptr);
+
+        proscenia_vm_object_t btn_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_btn, &btn_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_gc_handle_t btn_gc = 0;
+        PROSCENIA_EXPECT(host->vtable->retain_handle(host, btn_obj, 0, &btn_gc) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::NativeAssetObject btn_nat{};
+        btn_nat.gc_handle = btn_gc;
+        btn_nat.owner_go = go_nat;
+
+        // Up and Click must NOT call SetSelectedGameObject.
+        PROSCENIA_EXPECT(!bridge.invoke_pointer_handler(host, &btn_nat, nullptr, 0x04u));
+        PROSCENIA_EXPECT(!bridge.invoke_pointer_handler(host, &btn_nat, nullptr, 0x08u));
+        PROSCENIA_EXPECT(s_set_sel_calls.empty());
+
+        // Down DOES call SetSelectedGameObject(hit_go_obj).
+        PROSCENIA_EXPECT(!bridge.invoke_pointer_handler(host, &btn_nat, nullptr, 0x02u));
+        PROSCENIA_EXPECT(s_set_sel_calls.size() == 1u);
+        PROSCENIA_EXPECT(s_set_sel_calls[0] == go_obj);
+        PROSCENIA_EXPECT(s_selected == go_obj);
+
+        // only_if_inactive keeps selection while GameObject is alive and active.
+        bridge.clear_event_system_selection(host, true);
+        PROSCENIA_EXPECT(s_selected == go_obj);
+        PROSCENIA_EXPECT(s_set_sel_calls.size() == 1u);
+
+        // Deactivating GameObject causes only_if_inactive to clear selection to null.
+        go_nat->active_self = false;
+        bridge.clear_event_system_selection(host, true);
+        PROSCENIA_EXPECT(s_selected == PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(s_set_sel_calls.size() == 2u);
+        PROSCENIA_EXPECT(s_set_sel_calls[1] == PROSCENIA_VM_HANDLE_NULL);
+
+        // Re-select active GO, then unconditional clear clears it; repeating is a no-op.
+        go_nat->active_self = true;
+        s_selected = go_obj;
+        bridge.clear_event_system_selection(host, false);
+        PROSCENIA_EXPECT(s_selected == PROSCENIA_VM_HANDLE_NULL);
+        PROSCENIA_EXPECT(s_set_sel_calls.size() == 3u);
+        bridge.clear_event_system_selection(host, false);
+        PROSCENIA_EXPECT(s_set_sel_calls.size() == 3u);
+
+        host->vtable->release_handle(host, btn_gc);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
 }
