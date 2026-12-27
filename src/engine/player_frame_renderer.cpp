@@ -421,6 +421,7 @@ void PlayerFrameRenderer::destroy_gpu_resources(RenderBackend& backend) {
     }
     cam_rt_gpu_.clear();
     cam_rt_views_.clear();
+    rt_blit_sources_.clear();
     cam_rt_bytes_ = 0u;
     for (auto h : mask_rt_pool_) {
         if (h != kNullTextureHandle) backend.destroy_texture(h);
@@ -473,6 +474,7 @@ void PlayerFrameRenderer::evict_texture(RenderBackend& backend, const NativeAsse
         cam_rt_gpu_.erase(it);
     }
     cam_rt_views_.erase(obj);
+    rt_blit_sources_.erase(obj);
 
     const std::string rt_key = "rt#" + std::to_string(obj->instance_id);
     if (auto it = gpu_textures_.find(rt_key); it != gpu_textures_.end()) {
@@ -872,6 +874,7 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
         if (auto it = cam_rt_gpu_.find(tex_nat);
             it != cam_rt_gpu_.end() && it->second.handle != kNullTextureHandle) {
             it->second.last_frame = frame_idx;
+            it->second.last_sampled_frame = frame_idx;
             auto& slot = cam_rt_views_[tex_nat];
             slot = GpuTextureEntry{it->second.handle, it->second.width, it->second.height,
                                    tex_nat->name_utf8, frame_idx, it->second.gpu_bytes, false, 0};
@@ -1537,6 +1540,45 @@ void draw_world_mesh_item(RenderBackend& backend, std::vector<Vertex2D>& mesh_ve
     ++stats.mesh_draws;
 }
 
+bool is_world_mesh_in_frustum(const FrameWorldMeshItem& wm, float target_w,
+                              float target_h) noexcept {
+    if (!wm.positions || wm.positions->empty()) return false;
+    double min_vx = 1e30, max_vx = -1e30;
+    double min_vy = 1e30, max_vy = -1e30;
+    double min_vz = 1e30, max_vz = -1e30;
+    for (const auto& p : *wm.positions) {
+        double wx = 0.0, wy = 0.0, wz = 0.0;
+        wm.world.transform_point(p.x, p.y, p.z, wx, wy, wz);
+        double vx = 0.0, vy = 0.0, vz = 0.0;
+        wm.cam.world_to_view(wx, wy, wz, vx, vy, vz);
+        min_vx = std::min(min_vx, vx);
+        max_vx = std::max(max_vx, vx);
+        min_vy = std::min(min_vy, vy);
+        max_vy = std::max(max_vy, vy);
+        min_vz = std::min(min_vz, vz);
+        max_vz = std::max(max_vz, vz);
+    }
+    const double near_z = static_cast<double>(wm.cam.near_clip);
+    const double far_z = static_cast<double>(wm.cam.far_clip);
+    if (max_vz <= near_z || min_vz >= far_z) return false;
+    if (wm.cam.ortho) {
+        const double half_h = static_cast<double>(std::max(0.01f, wm.cam.ortho_size)) * 1.1;
+        const double aspect =
+            static_cast<double>(target_w) / std::max(1.0, static_cast<double>(target_h));
+        const double half_w = half_h * aspect;
+        return max_vx >= -half_w && min_vx <= half_w && max_vy >= -half_h && min_vy <= half_h;
+    }
+    const double fov_rad = static_cast<double>(wm.cam.fov_deg) * (3.14159265358979323846 / 180.0);
+    const double tan_half_y = std::tan(fov_rad * 0.5) * 1.1;
+    const double aspect =
+        static_cast<double>(target_w) / std::max(1.0, static_cast<double>(target_h));
+    const double tan_half_x = tan_half_y * aspect;
+    const double z_far = std::max(near_z, max_vz);
+    const double x_bound = z_far * tan_half_x;
+    const double y_bound = z_far * tan_half_y;
+    return max_vx >= -x_bound && min_vx <= x_bound && max_vy >= -y_bound && min_vy <= y_bound;
+}
+
 template <typename EnsureTexFn>
 void draw_perspective_mesh_items(RenderBackend& backend, std::vector<Vertex2D>& mesh_verts,
                                  PlayerFrameStats& stats, const EnsureTexFn& ensure_tex,
@@ -1617,6 +1659,7 @@ void draw_perspective_mesh_items(RenderBackend& backend, std::vector<Vertex2D>& 
             (wm.index_count > 0u) ? std::min(wm.index_count, wm.indices->size() - idx_start)
                                   : (wm.indices->size() - idx_start);
         if (idx_count < 3u) continue;
+        if (!is_world_mesh_in_frustum(wm, target_w, target_h)) continue;
         const GpuTextureEntry* te = nullptr;
         if (wm.tex) {
             te = ensure_tex(wm.tex);
@@ -2770,9 +2813,22 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 }
                 const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
                 cam_rt_bytes_ += rt_bytes;
-                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, slot.last_sampled_frame, rt_bytes};
             }
             slot.last_frame = frame_idx;
+            {
+                std::vector<const NativeAssetObject*> srcs;
+                for (const auto& cmd : batch.cmds) {
+                    if (cmd.main_tex && cmd.main_tex->class_id == 84) {
+                        srcs.push_back(cmd.main_tex);
+                    }
+                }
+                if (!srcs.empty()) {
+                    rt_blit_sources_[rt] = std::move(srcs);
+                } else {
+                    rt_blit_sources_.erase(rt);
+                }
+            }
             // Pre-ensure textures before beginning the offscreen render pass.
             for (const auto& cmd : batch.cmds) {
                 (void)ensure_gpu_texture_obj(backend, cmd.main_tex, -1, frame_idx);
@@ -2840,19 +2896,87 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         }
         std::stable_sort(rt_cams.begin(), rt_cams.end(),
                          [](const CamInfo& a, const CamInfo& b) { return a.depth < b.depth; });
-        std::unordered_set<const NativeAssetObject*> cleared_rts;
+
+        // Determine which offscreen layer RTs (e.g. Naninovel LayeredActorBehaviour targets) are
+        // actually referenced by an in-frustum mesh of a visible camera, an active SpriteRenderer,
+        // a background material, or an active RawImage. Unreferenced/off-frustum layer RTs skip
+        // rendering so their 32-128 MB BC7 atlases are neither uploaded nor kept resident.
+        auto is_layer_rt_cam = [](const CamInfo& ci) noexcept {
+            return ((static_cast<uint32_t>(ci.culling_mask) & 1u) == 0u) && ci.ortho;
+        };
+        std::unordered_map<const NativeAssetObject*, std::pair<uint32_t, uint32_t>> rt_dims;
+        std::unordered_set<const NativeAssetObject*> layer_rt_targets;
         for (const auto& ci : rt_cams) {
             const auto* rt = ci.cam->cam_target_texture;
-            uint32_t rw = 1u;
-            uint32_t rh = 1u;
-            const bool is_layer_rt = ((static_cast<uint32_t>(ci.culling_mask) & 1u) == 0u) && ci.ortho;
-            if (is_layer_rt) {
+            uint32_t rw = 1u, rh = 1u;
+            if (is_layer_rt_cam(ci)) {
                 compute_capped_temp_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
                                             config_.max_rt_dim, rw, rh);
+                layer_rt_targets.insert(rt);
             } else {
                 compute_supersampled_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
                                              config_.max_rt_dim, rw, rh);
             }
+            rt_dims[rt] = {rw, rh};
+        }
+        std::unordered_set<const NativeAssetObject*> needed_layer_rts;
+        auto mark_needed = [&](const NativeAssetObject* t) {
+            if (t && t->class_id == 84) needed_layer_rts.insert(t);
+        };
+        for (const auto& wm : world_meshes) {
+            const auto* wcam = wm.cam.cam;
+            const auto* wrt = wcam ? wcam->cam_target_texture : nullptr;
+            if (wrt && layer_rt_targets.contains(wrt)) continue;
+            float tw = static_cast<float>(rt_w);
+            float th = static_cast<float>(rt_h);
+            if (wrt) {
+                if (auto dit = rt_dims.find(wrt); dit != rt_dims.end()) {
+                    tw = static_cast<float>(dit->second.first);
+                    th = static_cast<float>(dit->second.second);
+                }
+            }
+            if (!is_world_mesh_in_frustum(wm, tw, th)) continue;
+            mark_needed(wm.tex);
+        }
+        for (const auto* mat : bg_materials_) {
+            mark_needed(bridge_.get_material_texture(mat, "_MainTex"));
+            mark_needed(bridge_.get_material_texture(mat, "_TransitionTex"));
+        }
+        for (const auto& up : bridge_.objects()) {
+            const auto* obj = up.get();
+            if (!obj || !obj->owner_go || !is_hierarchy_active(obj->owner_go)) continue;
+            if (obj->class_id == 212 && obj->renderer_enabled && obj->sr_color.a > 0.01f &&
+                obj->sr_sprite && obj->sr_sprite->class_id == 213) {
+                mark_needed(obj->sr_sprite->sprite_texture);
+            } else if (obj->ui_has_graphic && obj->ui_is_raw_image) {
+                mark_needed(obj->ui_texture);
+                if (host) mark_needed(bridge_.read_live_ui_texture(host, *obj));
+            }
+        }
+        // Propagate transitively if an already-needed layer RT samples another layer RT.
+        bool added_transitive = true;
+        while (added_transitive) {
+            added_transitive = false;
+            for (const auto& wm : world_meshes) {
+                const auto* wrt = wm.cam.cam ? wm.cam.cam->cam_target_texture : nullptr;
+                if (!wrt || !needed_layer_rts.contains(wrt) || !layer_rt_targets.contains(wrt)) {
+                    continue;
+                }
+                if (wm.tex && wm.tex->class_id == 84 &&
+                    needed_layer_rts.insert(wm.tex).second) {
+                    added_transitive = true;
+                }
+            }
+        }
+
+        std::unordered_set<const NativeAssetObject*> cleared_rts;
+        for (const auto& ci : rt_cams) {
+            const auto* rt = ci.cam->cam_target_texture;
+            const bool is_layer_rt = is_layer_rt_cam(ci);
+            if (is_layer_rt && !needed_layer_rts.contains(rt)) {
+                continue;
+            }
+            const auto [rw, rh] = rt_dims[rt];
             struct RtCamSprite {
                 const NativeAssetObject* sr = nullptr;
                 const GpuTextureEntry* te = nullptr;
@@ -2891,8 +3015,11 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 rt_sprites.push_back(item);
             }
             bool has_rt_mesh = false;
+            const float rtfw = static_cast<float>(rw);
+            const float rtfh = static_cast<float>(rh);
             for (const auto& wm : world_meshes) {
                 if (wm.cam.cam == ci.cam) {
+                    if (!is_world_mesh_in_frustum(wm, rtfw, rtfh)) continue;
                     has_rt_mesh = true;
                     (void)ensure_gpu_texture_obj(backend, wm.tex, -1, frame_idx);
                 }
@@ -2925,7 +3052,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
                 }
                 const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
                 cam_rt_bytes_ += rt_bytes;
-                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, slot.last_sampled_frame, rt_bytes};
             }
             slot.last_frame = frame_idx;
             const bool first_pass = cleared_rts.insert(rt).second;
@@ -5268,6 +5395,166 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
         }
     }
 
+    // Skip offscreen Layer-12 (non-Default-layer ortho, no canvas) Camera.Render() calls when
+    // `target_rt` is not referenced by any in-frustum MeshRenderer or ImmediateMeshDraw of a
+    // visible camera, active SpriteRenderer, background material, or active RawImage. Prevents
+    // rendering 20+ off-camera courtroom characters and uploading 500+ MB of unused 8K BC7 atlases.
+    const bool is_layer_rt_pass = (!includes_default_layer && ci.ortho && rt_canvases.empty());
+    if (is_layer_rt_pass) {
+        bool referenced_visible = false;
+        if (!bg_materials_.empty()) {
+            for (const auto* mat : bg_materials_) {
+                if (bridge_.get_material_texture(mat, "_MainTex") == &target_rt ||
+                    bridge_.get_material_texture(mat, "_TransitionTex") == &target_rt) {
+                    referenced_visible = true;
+                    break;
+                }
+            }
+        }
+        std::vector<FrameCamInfo> viewer_cams;
+        // Collect target_rt and any downstream destination RTs that blit from target_rt.
+        std::unordered_set<const NativeAssetObject*> rt_closure;
+        rt_closure.insert(&target_rt);
+        bool closure_grew = true;
+        while (closure_grew) {
+            closure_grew = false;
+            for (const auto& [dst_rt, srcs] : rt_blit_sources_) {
+                if (!dst_rt || rt_closure.contains(dst_rt)) continue;
+                for (const auto* s : srcs) {
+                    if (rt_closure.contains(s)) {
+                        rt_closure.insert(dst_rt);
+                        closure_grew = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!referenced_visible) {
+            for (const auto& up : bridge_.objects()) {
+                const auto* vc = up.get();
+                if (!vc || vc == &cam || vc->class_id != 20 || !vc->enabled ||
+                    !is_hierarchy_active(vc->owner_go)) {
+                    continue;
+                }
+                const uint32_t vm = static_cast<uint32_t>(vc->cam_culling_mask);
+                if (((vm & 1u) == 0u) && vc->cam_ortho) continue; // skip sibling layer-RT cams
+                viewer_cams.push_back(make_frame_cam_info(vc));
+            }
+            const auto imm_snap = bridge_detail::get_immediate_mesh_draws_snapshot(&bridge_);
+            for (const auto& im : imm_snap) {
+                if (im.is_depth_only || im.positions.empty() || im.indices.size() < 3u) continue;
+                if (im.tint.a * im.opacity <= 0.005f) continue;
+                const bool match_main = (im.main_tex && rt_closure.contains(im.main_tex));
+                const bool match_trans = (im.trans_tex && im.trans_progress > 0.005f &&
+                                          rt_closure.contains(im.trans_tex));
+                if (!match_main && !match_trans) continue;
+                Mat4d world_m{};
+                for (int k = 0; k < 16; ++k) world_m.m[k] = static_cast<double>(im.matrix[k]);
+                const uint32_t imm_lb = 1u << (static_cast<uint32_t>(im.layer) & 31u);
+                for (const auto& vci : viewer_cams) {
+                    if (im.camera && im.camera != vci.cam) continue;
+                    if (!im.camera && (static_cast<uint32_t>(vci.culling_mask) & imm_lb) == 0u) {
+                        continue;
+                    }
+                    FrameWorldMeshItem probe_wm{};
+                    probe_wm.positions = &im.positions;
+                    probe_wm.world = world_m;
+                    probe_wm.cam = vci;
+                    const auto* vrt = vci.cam ? vci.cam->cam_target_texture : nullptr;
+                    const float tw = (vrt && vrt->rt_width > 0)
+                                         ? static_cast<float>(vrt->rt_width)
+                                         : static_cast<float>(last_rt_w_ ? last_rt_w_ : 2560u);
+                    const float th = (vrt && vrt->rt_height > 0)
+                                         ? static_cast<float>(vrt->rt_height)
+                                         : static_cast<float>(last_rt_h_ ? last_rt_h_ : 1440u);
+                    if (is_world_mesh_in_frustum(probe_wm, tw, th)) {
+                        referenced_visible = true;
+                        break;
+                    }
+                }
+                if (referenced_visible) break;
+            }
+        }
+        if (!referenced_visible) {
+            for (const auto& up : bridge_.objects()) {
+                const auto* obj = up.get();
+                if (!obj || !obj->owner_go || !is_hierarchy_active(obj->owner_go)) continue;
+                if (obj->class_id == 212 && obj->renderer_enabled && obj->sr_color.a > 0.01f &&
+                    obj->sr_sprite && obj->sr_sprite->class_id == 213 &&
+                    obj->sr_sprite->sprite_texture &&
+                    rt_closure.contains(obj->sr_sprite->sprite_texture)) {
+                    referenced_visible = true;
+                    break;
+                }
+                if (obj->ui_has_graphic && obj->ui_is_raw_image) {
+                    const auto* raw_live = host ? bridge_.read_live_ui_texture(host, *obj) : nullptr;
+                    if ((obj->ui_texture && rt_closure.contains(obj->ui_texture)) ||
+                        (raw_live && rt_closure.contains(raw_live))) {
+                        referenced_visible = true;
+                        break;
+                    }
+                }
+                if (obj->class_id == 23 && obj->renderer_enabled) {
+                    auto matches_rt = [&](const NativeAssetObject* t) {
+                        return t && rt_closure.contains(t);
+                    };
+                    bool uses_rt = matches_rt(bridge_.get_renderer_texture(obj, "_MainTex")) ||
+                                   matches_rt(bridge_.get_renderer_texture(obj, "_BaseMap"));
+                    if (!uses_rt) {
+                        const auto* m = bridge_.get_renderer_material(obj);
+                        if (m && (matches_rt(bridge_.get_material_texture(m, "_MainTex")) ||
+                                  matches_rt(bridge_.get_material_texture(m, "_BaseMap")) ||
+                                  matches_rt(bridge_.get_material_texture(m, "_TransitionTex")))) {
+                            uses_rt = true;
+                        }
+                    }
+                    if (!uses_rt) {
+                        for (const auto* sm : obj->renderer_materials) {
+                            if (sm &&
+                                (matches_rt(bridge_.get_material_texture(sm, "_MainTex")) ||
+                                 matches_rt(bridge_.get_material_texture(sm, "_BaseMap")) ||
+                                 matches_rt(bridge_.get_material_texture(sm, "_TransitionTex")))) {
+                                uses_rt = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!uses_rt) continue;
+                    const auto* mesh_nat = bridge_.find_mesh_filter_mesh(obj->owner_go);
+                    const auto* md = mesh_nat ? bridge_.get_mesh_data(mesh_nat) : nullptr;
+                    if (!md || md->positions.empty()) {
+                        referenced_visible = true;
+                        break;
+                    }
+                    const uint32_t lb = 1u << (obj->owner_go->layer & 31u);
+                    const Mat4d wm_mat = compute_world_mat4d(obj->owner_go);
+                    for (const auto& vci : viewer_cams) {
+                        if ((static_cast<uint32_t>(vci.culling_mask) & lb) == 0u) continue;
+                        FrameWorldMeshItem probe_wm{};
+                        probe_wm.positions = &md->positions;
+                        probe_wm.world = wm_mat;
+                        probe_wm.cam = vci;
+                        const auto* vrt = vci.cam ? vci.cam->cam_target_texture : nullptr;
+                        const float tw = (vrt && vrt->rt_width > 0)
+                                             ? static_cast<float>(vrt->rt_width)
+                                             : static_cast<float>(last_rt_w_ ? last_rt_w_ : 2560u);
+                        const float th = (vrt && vrt->rt_height > 0)
+                                             ? static_cast<float>(vrt->rt_height)
+                                             : static_cast<float>(last_rt_h_ ? last_rt_h_ : 1440u);
+                        if (is_world_mesh_in_frustum(probe_wm, tw, th)) {
+                            referenced_visible = true;
+                            break;
+                        }
+                    }
+                    if (referenced_visible) break;
+                }
+            }
+        }
+        if (!referenced_visible) {
+            return true;
+        }
+    }
+
     // If this camera composites offscreen RenderTextures (e.g. a Witch Trial ScreenCanvas RawImage
     // displaying RenderTexture_1 from a 3D perspective stage camera) and any active offscreen
     // camera's targetTexture has not yet been rendered, render that sub-camera first.
@@ -5663,7 +5950,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             if (rtr) {
                 const size_t rt_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
                 cam_rt_bytes_ += rt_bytes;
-                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, rt_bytes};
+                slot = CamRtEntry{rtr.value(), rw, rh, frame_idx, slot.last_sampled_frame, rt_bytes};
             } else {
                 slot = CamRtEntry{};
             }
@@ -5976,9 +6263,10 @@ void PlayerFrameRenderer::dump_memory_stats() const {
     std::vector<std::pair<size_t, std::string>> top_rt;
     for (const auto& [obj, e] : cam_rt_gpu_) {
         char buf[256];
-        std::snprintf(buf, sizeof(buf), "\"%s\" id=%d %ux%u last=%lld",
+        std::snprintf(buf, sizeof(buf), "\"%s\" id=%d %ux%u last=%lld sampled=%lld",
                       obj ? obj->name_utf8.c_str() : "?", obj ? obj->instance_id : 0, e.width,
-                      e.height, static_cast<long long>(e.last_frame));
+                      e.height, static_cast<long long>(e.last_frame),
+                      static_cast<long long>(e.last_sampled_frame));
         top_rt.emplace_back(e.gpu_bytes, buf);
     }
     std::sort(top_rt.begin(), top_rt.end(),

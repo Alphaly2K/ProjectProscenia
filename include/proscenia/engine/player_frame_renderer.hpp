@@ -265,6 +265,7 @@ private:
         uint32_t width = 0;
         uint32_t height = 0;
         int64_t last_frame = 0;
+        int64_t last_sampled_frame = -1;
         size_t gpu_bytes = 0;
     };
 
@@ -332,6 +333,8 @@ private:
     std::unordered_set<std::string> failed_textures_;
     std::unordered_map<const NativeAssetObject*, CamRtEntry> cam_rt_gpu_;
     std::unordered_map<const NativeAssetObject*, GpuTextureEntry> cam_rt_views_;
+    std::unordered_map<const NativeAssetObject*, std::vector<const NativeAssetObject*>>
+        rt_blit_sources_;
     std::vector<TextureHandle> mask_rt_pool_;
     std::vector<std::pair<uint32_t, uint32_t>> mask_rt_sizes_;
     std::vector<TextureHandle> thumb_mask_rt_pool_;

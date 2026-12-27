@@ -3503,6 +3503,15 @@ void register_engine_tests() {
             rt->instance_id = id;
             rt->rt_width = rw;
             rt->rt_height = rh;
+            // Mark RT as referenced by an active RawImage so layer-RT culling does not skip it.
+            auto* holder = spawn_go("RtRawImage");
+            holder->active_self = true;
+            auto* ri = alloc_obj("RawImage", 114);
+            ri->owner_go = holder;
+            ri->ui_has_graphic = true;
+            ri->ui_is_raw_image = true;
+            ri->ui_texture = rt;
+            holder->components.push_back(ri);
             return rt;
         };
         auto* rt_old1 = make_rt(1001, 16, 16);
@@ -3544,6 +3553,140 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(renderer.cached_cam_rt_count() == 1u);
         PROSCENIA_EXPECT(renderer.cam_rt_bytes() == 1024u);
         PROSCENIA_EXPECT(backend.destroyed.size() == 2u);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("engine.layer_rt_culling_skips_unreferenced_camera_render", [] {
+        struct CountingOffscreenBackend final : public proscenia::RenderBackend {
+            uint64_t next_id = 1u;
+            uint32_t rt_created = 0u;
+            uint32_t offscreen_begins = 0u;
+            [[nodiscard]] std::string_view name() const noexcept override { return "counting"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void end_frame() override {}
+            void shutdown() override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(
+                    proscenia::TextureHandle{next_id++});
+            }
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t, uint32_t, bool) override {
+                ++rt_created;
+                return proscenia::Result<proscenia::TextureHandle>::ok(
+                    proscenia::TextureHandle{next_id++});
+            }
+            [[nodiscard]] bool begin_offscreen_render_target(proscenia::TextureHandle,
+                                                             const proscenia::Color&) override {
+                ++offscreen_begins;
+                return true;
+            }
+            [[nodiscard]] bool end_offscreen_render_target() override { return true; }
+            void destroy_texture(proscenia::TextureHandle) override {}
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        proscenia_vm_object_t next_obj = 14000u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_obj = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            n->owner_go = nullptr;
+            g->active_self = false;
+            return n;
+        };
+
+        auto* main_go = spawn_go("MainCam");
+        main_go->active_self = true;
+        auto* main_cam = alloc_obj("MainCamera", 20);
+        main_cam->owner_go = main_go;
+        main_cam->enabled = true;
+        main_cam->cam_ortho = false;
+        main_cam->cam_culling_mask = 1;
+        main_go->components.push_back(main_cam);
+
+        auto* layer_rt = alloc_obj("TemporaryRenderTexture", 84);
+        layer_rt->rt_width = 32;
+        layer_rt->rt_height = 64;
+        auto* layer_go = spawn_go("CharCam");
+        layer_go->active_self = true;
+        auto* layer_cam = alloc_obj("LayerCamera", 20);
+        layer_cam->owner_go = layer_go;
+        layer_cam->enabled = false;
+        layer_cam->cam_ortho = true;
+        layer_cam->cam_culling_mask = 1 << 12;
+        layer_cam->cam_target_texture = layer_rt;
+        layer_go->components.push_back(layer_cam);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        CountingOffscreenBackend backend;
+
+        // 1. Unreferenced Layer-12 camera render is skipped cleanly without allocating an RT.
+        PROSCENIA_EXPECT(renderer.render_camera_to_rt(backend, host, *layer_cam, *layer_rt, 1));
+        PROSCENIA_EXPECT(backend.rt_created == 0u);
+        PROSCENIA_EXPECT(backend.offscreen_begins == 0u);
+        PROSCENIA_EXPECT(renderer.cached_cam_rt_count() == 0u);
+
+        // 2. Once an active RawImage references `layer_rt`, render_camera_to_rt executes normally.
+        auto* raw_go = spawn_go("RawImageHolder");
+        raw_go->active_self = true;
+        auto* raw_img = alloc_obj("RawImage", 114);
+        raw_img->owner_go = raw_go;
+        raw_img->ui_has_graphic = true;
+        raw_img->ui_is_raw_image = true;
+        raw_img->ui_texture = layer_rt;
+        raw_go->components.push_back(raw_img);
+        PROSCENIA_EXPECT(renderer.render_camera_to_rt(backend, host, *layer_cam, *layer_rt, 2));
+        PROSCENIA_EXPECT(backend.rt_created == 1u);
+        PROSCENIA_EXPECT(backend.offscreen_begins == 1u);
+        PROSCENIA_EXPECT(renderer.cached_cam_rt_count() == 1u);
 
         renderer.destroy_gpu_resources(backend);
         bridge.release_all(host);
