@@ -4590,8 +4590,12 @@ void PlayerFrameRenderer::render_ui_canvases(
                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
                     out_ui_hits->push_back(
                         UiHitEntry{comp, false, false, true, 0, hit_rect, hit_rect, go->name_utf8});
-                } else if (out_ui_hits && comp->is_pointer_handler && eff_interact && eff_blocks &&
-                           hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+                }
+                // Components such as UnityEngine.EventSystems.EventTrigger implement both
+                // IScrollHandler and IPointer*Handler, so emit pointer hits independently of
+                // is_scroll_rect instead of shadowing them.
+                if (out_ui_hits && comp->is_pointer_handler && eff_interact && eff_blocks &&
+                    hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
                     if (go_has_canvas && !has_raycast_graphic_for_handler(go, 0) && tr) {
                         // A root Canvas GO (e.g. Naninovel.UI.ContinueInputUI) may host an
                         // IPointerDown/Click handler whose transparent raycast Graphic lives on a

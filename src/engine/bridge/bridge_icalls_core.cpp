@@ -5040,9 +5040,18 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto app_quit_noop = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
-                            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
-        log_message(LogLevel::Warning, "Application.Quit requested (ignored in host)");
+    auto app_quit = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                       const proscenia_value_t* argv, proscenia_value_t*,
+                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t exit_code = 0;
+        if (argc >= 1 && (argv[0].kind == PROSCENIA_VAL_I32 || argv[0].kind == PROSCENIA_VAL_U32)) {
+            exit_code = argv[0].as.i32;
+        }
+        if (auto* self = static_cast<UnityObjectBridge*>(ud)) {
+            self->request_quit(exit_code);
+        }
+        log_message(LogLevel::Info,
+                    "Application.Quit requested (exitCode=" + std::to_string(exit_code) + ")");
         return PROSCENIA_SCRIPT_OK;
     };
     auto app_get_target_fps = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
@@ -6344,7 +6353,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Application::get_isBatchMode", app_get_is_editor},
         {"UnityEngine.Application::get_runInBackground", app_get_is_playing},
         {"UnityEngine.Application::set_runInBackground", tr_noop},
-        {"UnityEngine.Application::Quit", app_quit_noop},
+        {"UnityEngine.Application::Quit", app_quit},
+        {"UnityEngine.Application::Quit(System.Int32)", app_quit},
         {"UnityEngine.Application::get_targetFrameRate", app_get_target_fps},
         {"UnityEngine.Application::set_targetFrameRate", tr_noop},
         {"UnityEngine.Application::get_dataPath", app_get_data_path_str},

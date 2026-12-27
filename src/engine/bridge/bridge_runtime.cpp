@@ -48,6 +48,11 @@ NativeAssetObject* UnityObjectBridge::find_native_mut(const void* cached_ptr) no
     return it != by_ptr_.end() ? it->second : nullptr;
 }
 
+bool UnityObjectBridge::is_object_alive(const NativeAssetObject* obj) const noexcept {
+    if (!obj) return false;
+    return find_native(obj) == obj && !obj->destroyed;
+}
+
 const NativeAssetObject* UnityObjectBridge::find_go_by_name(std::string_view name) const noexcept {
     for (const auto& up : objects_) {
         if (up && up->class_id == 1 && up->name_utf8 == name) {
@@ -434,8 +439,11 @@ void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
 
 void UnityObjectBridge::set_mouse_button(int button, bool down) noexcept {
     if (button < 0 || button >= 5) return;
+    // Public Unity API: KeyCode.Mouse0..Mouse4 (323..327) mirror mouse button state.
+    const int mouse_keycode = 323 + button;
     if (down && !input_.mouse_held[button]) {
         input_.mouse_down[button] = true;
+        input_.keys_down.insert(mouse_keycode);
         input_.any_key_down = true;
         if (button == 0) {
             input_.touch_down_x = input_.mouse_x;
@@ -446,8 +454,14 @@ void UnityObjectBridge::set_mouse_button(int button, bool down) noexcept {
         }
     } else if (!down && input_.mouse_held[button]) {
         input_.mouse_up[button] = true;
+        input_.keys_up.insert(mouse_keycode);
     }
     input_.mouse_held[button] = down;
+    if (down) {
+        input_.keys_held.insert(mouse_keycode);
+    } else {
+        input_.keys_held.erase(mouse_keycode);
+    }
 }
 
 void UnityObjectBridge::set_key(int unity_keycode, bool down) noexcept {

@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
                      "[--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
                      "[--click-norm=FRAME:NX,NY] [--dump-frame=N:<path.png>] "
-                     "[--perf-phases]\n");
+                     "[--perf-phases] [--ignore-quit]\n");
         return 2;
     }
 
@@ -195,6 +195,7 @@ int main(int argc, char** argv) {
     int max_frames = 0; // 0 = run until window closes
     bool silent = false;
     bool skip_splash = false;
+    bool ignore_quit = false;
     bool perf_phases = false;
     bool mem_stats = false;
     bool diag_ui = false;
@@ -231,6 +232,8 @@ int main(int argc, char** argv) {
             silent = true;
         } else if (arg == "--skip-splash") {
             skip_splash = true;
+        } else if (arg == "--ignore-quit") {
+            ignore_quit = true;
         } else if (arg == "--perf-phases") {
             perf_phases = true;
         } else if (arg == "--mem-stats") {
@@ -1112,6 +1115,21 @@ int main(int argc, char** argv) {
     bool splash_active = !skip_splash;
     double splash_elapsed_ms = 0.0;
     bool quit_requested = false;
+    bool app_quit_triggered = false;
+    int app_exit_code = 0;
+    auto check_app_quit = [&]() -> bool {
+        if (!obj_bridge.quit_requested()) return false;
+        const int32_t code = obj_bridge.quit_exit_code();
+        if (ignore_quit) {
+            std::printf("[QUIT] ignored via --ignore-quit (exitCode=%d)\n", code);
+            obj_bridge.clear_quit_requested();
+            return false;
+        }
+        quit_requested = true;
+        app_quit_triggered = true;
+        app_exit_code = static_cast<int>(code);
+        return true;
+    };
     std::vector<UiHitEntry> ui_hits;
     const proscenia::NativeAssetObject* active_slider_comp = nullptr;
     proscenia::Rect active_slider_rect{};
@@ -1119,6 +1137,7 @@ int main(int argc, char** argv) {
     const proscenia::NativeAssetObject* pressed_primary_comp = nullptr;
     const proscenia::NativeAssetObject* hovered_go = nullptr;
     std::vector<const proscenia::NativeAssetObject*> hovered_comps;
+    bool mouse_inside_window = false;
     float last_canvas_mx = 0.0f;
     float last_canvas_my = 0.0f;
     std::vector<const proscenia::NativeAssetObject*> active_pointer_comps;
@@ -1147,37 +1166,47 @@ int main(int argc, char** argv) {
             const auto hit = resolve_ui_click_target(ui_hits, gx, gy_top);
             if (hit.hit && !hit.blocked) {
                 if (hit.primary_comp &&
+                    obj_bridge.is_object_alive(hit.primary_comp) &&
                     obj_bridge.is_selectable_interactable(host, hit.primary_comp)) {
                     next_go = hit.primary_comp->owner_go;
                     next_comps.push_back(hit.primary_comp);
                 }
                 for (const auto* sib : hit.pointer_comps) {
-                    if (!sib) continue;
+                    if (!sib || !obj_bridge.is_object_alive(sib)) continue;
                     if (!next_go) next_go = sib->owner_go;
                     if (sib != hit.primary_comp) next_comps.push_back(sib);
                 }
             }
         }
-        bool prev_still_live = false;
-        for (const auto* prev_c : hovered_comps) {
-            if (is_comp_in_hits(prev_c)) {
-                prev_still_live = true;
-                break;
+        if (next_go == hovered_go && next_comps == hovered_comps) {
+            bool all_alive = true;
+            for (const auto* c : hovered_comps) {
+                if (!obj_bridge.is_object_alive(c)) {
+                    all_alive = false;
+                    break;
+                }
             }
+            if (all_alive) return;
         }
-        if (!prev_still_live) {
-            hovered_go = nullptr;
-            hovered_comps.clear();
-        }
-        if (next_go == hovered_go) return;
-        for (const auto* prev_c : hovered_comps) {
-            if (!is_comp_in_hits(prev_c)) continue;
+        std::vector<const proscenia::NativeAssetObject*> prev_comps = std::move(hovered_comps);
+        hovered_go = next_go;
+        hovered_comps = std::move(next_comps);
+        // Always send OnPointerExit to any component leaving hover (even if it vanished from
+        // ui_hits due to a modal, CanvasGroup toggle, move, or disable), guarding liveness.
+        for (const auto* prev_c : prev_comps) {
+            if (!obj_bridge.is_object_alive(prev_c)) continue;
+            const bool staying =
+                std::find(hovered_comps.begin(), hovered_comps.end(), prev_c) !=
+                hovered_comps.end();
+            if (staying) continue;
             err_buf[0] = '\0';
             (void)obj_bridge.invoke_pointer_handler(host, prev_c, &err, 0x10u);
         }
-        hovered_go = next_go;
-        hovered_comps = std::move(next_comps);
         for (const auto* cur_c : hovered_comps) {
+            if (!obj_bridge.is_object_alive(cur_c)) continue;
+            const bool already =
+                std::find(prev_comps.begin(), prev_comps.end(), cur_c) != prev_comps.end();
+            if (already) continue;
             err_buf[0] = '\0';
             (void)obj_bridge.invoke_pointer_handler(host, cur_c, &err, 0x01u);
         }
@@ -1244,16 +1273,17 @@ int main(int argc, char** argv) {
     auto dispatch_pointer_up = [&](std::vector<const proscenia::NativeAssetObject*>& comps,
                                    bool log_auto) {
         if (!log_auto && pressed_primary_comp) {
-            if (is_comp_in_hits(pressed_primary_comp)) {
+            if (obj_bridge.is_object_alive(pressed_primary_comp)) {
                 err_buf[0] = '\0';
                 (void)obj_bridge.invoke_pointer_handler(host, pressed_primary_comp, &err, 0x04u);
             }
             pressed_primary_comp = nullptr;
         }
         for (const auto* pc : comps) {
-            if (!is_comp_in_hits(pc)) continue;
+            if (!obj_bridge.is_object_alive(pc)) continue;
+            const uint32_t mask = is_comp_in_hits(pc) ? 0xCu : 0x4u;
             err_buf[0] = '\0';
-            const bool ok = obj_bridge.invoke_pointer_handler(host, pc, &err, 0xCu);
+            const bool ok = obj_bridge.invoke_pointer_handler(host, pc, &err, mask);
             if (log_auto) {
                 std::printf("[UI] auto Pointer.UpClick ok=%d %s\n", ok ? 1 : 0, err_buf);
             }
@@ -1321,11 +1351,20 @@ int main(int argc, char** argv) {
                     obj_bridge.set_fullscreen_mode(3);
                     last_applied_fs_mode = 3;
                     break;
+                case SDL_EVENT_WINDOW_MOUSE_ENTER:
+                    mouse_inside_window = true;
+                    break;
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    mouse_inside_window = false;
+                    update_hover_state(last_canvas_mx, last_canvas_my, false);
+                    break;
                 case SDL_EVENT_MOUSE_MOTION: {
                     if (ev.motion.which == SDL_TOUCH_MOUSEID) break;
                     float mx = 0.0f, my_top = 0.0f;
                     const bool inside = proscenia::map_physical_to_canvas_point(
                         pres, ev.motion.x * scale_x, ev.motion.y * scale_y, mx, my_top);
+                    mouse_inside_window = inside;
                     update_pointer_top(mx, my_top);
                     update_hover_state(mx, my_top, inside);
                     if ((ev.motion.state & SDL_BUTTON_LMASK) != 0u && active_slider_comp &&
@@ -1349,15 +1388,13 @@ int main(int argc, char** argv) {
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         if (splash_active) {
                             splash_active = false;
-                            obj_bridge.set_mouse_button(0, true);
                         } else {
                             active_slider_comp = nullptr;
-                            const bool ui_handled =
-                                dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
-                            if (!ui_handled) {
-                                obj_bridge.set_mouse_button(0, true);
-                            }
+                            (void)dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
                         }
+                        // Public Unity contract: Input.GetMouseButtonDown(0) / KeyCode.Mouse0 fire
+                        // even when a UI Graphic/raycast blocker is under the pointer.
+                        obj_bridge.set_mouse_button(0, true);
                     } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                         obj_bridge.set_mouse_button(1, true);
                     }
@@ -1401,15 +1438,11 @@ int main(int argc, char** argv) {
                     if (!inside) break;
                     if (splash_active) {
                         splash_active = false;
-                        obj_bridge.set_mouse_button(0, true);
                     } else {
                         active_slider_comp = nullptr;
-                        const bool ui_handled =
-                            dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
-                        if (!ui_handled) {
-                            obj_bridge.set_mouse_button(0, true);
-                        }
+                        (void)dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
                     }
+                    obj_bridge.set_mouse_button(0, true);
                     break;
                 }
                 case SDL_EVENT_FINGER_MOTION: {
@@ -1485,7 +1518,7 @@ int main(int argc, char** argv) {
                     break;
             }
         }
-        if (quit_requested) break;
+        if (quit_requested || check_app_quit()) break;
 
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_frame_t).count(),
@@ -1510,14 +1543,12 @@ int main(int argc, char** argv) {
                 const float cx = nx * vw;
                 const float cy = ny * vh;
                 update_pointer_top(cx, cy);
-                const bool ui_handled =
-                    dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
-                if (!ui_handled) {
-                    obj_bridge.set_mouse_button(0, true);
-                }
+                (void)dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                obj_bridge.set_mouse_button(0, true);
                 auto_release_frame = frame_idx + 3;
             }
         }
+        if (check_app_quit()) break;
 
         const auto script_t0 = std::chrono::steady_clock::now();
         if (m_sleep != 0 && (frame_idx < 30 || (frame_idx & 15) == 0)) {
@@ -1569,6 +1600,7 @@ int main(int argc, char** argv) {
                             err_buf);
             }
         }
+        if (check_app_quit()) break;
 
         const auto script_t1 = std::chrono::steady_clock::now();
         const auto render_t0 = script_t1;
@@ -1720,6 +1752,11 @@ int main(int argc, char** argv) {
         }
 
         obj_bridge.end_input_frame();
+        // Re-evaluate hover state against the freshly rebuilt ui_hits every frame so UI layout
+        // changes, modals opening/closing, or hidden/disabled targets under a stationary cursor
+        // immediately fire OnPointerExit / OnPointerEnter.
+        update_hover_state(last_canvas_mx, last_canvas_my, mouse_inside_window);
+        if (check_app_quit()) break;
         if (perf_phases) {
             const auto frame_t1 = std::chrono::steady_clock::now();
             frame_perf.push_back(FramePerfSample{
@@ -1875,5 +1912,5 @@ int main(int argc, char** argv) {
     obj_bridge.release_all(host);
     runtime.shutdown();
     host->vtable->destroy(host);
-    return (drawables > 0) ? 0 : 1;
+    return app_quit_triggered ? app_exit_code : ((drawables > 0) ? 0 : 1);
 }

@@ -5811,4 +5811,177 @@ void register_script_abi_tests() {
         host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.application_quit_and_exit_code", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+        PROSCENIA_EXPECT(!bridge.quit_requested());
+        PROSCENIA_EXPECT(bridge.quit_exit_code() == 0);
+
+        // 0-arg Application.Quit() sets quit_requested with exitCode=0.
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Application::Quit", 0u,
+                                                    nullptr, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bridge.quit_requested());
+        PROSCENIA_EXPECT(bridge.quit_exit_code() == 0);
+
+        bridge.clear_quit_requested();
+        PROSCENIA_EXPECT(!bridge.quit_requested());
+        PROSCENIA_EXPECT(bridge.quit_exit_code() == 0);
+
+        // 1-arg Application.Quit(int exitCode) records the requested exit code.
+        proscenia_value_t code_arg{};
+        code_arg.kind = PROSCENIA_VAL_I32;
+        code_arg.as.i32 = 42;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Application::Quit", 1u,
+                                                    &code_arg, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bridge.quit_requested());
+        PROSCENIA_EXPECT(bridge.quit_exit_code() == 42);
+
+        bridge.clear_quit_requested();
+        code_arg.as.i32 = 7;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Application::Quit(System.Int32)", 1u, &code_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bridge.quit_requested());
+        PROSCENIA_EXPECT(bridge.quit_exit_code() == 7);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
+
+    proscenia::test::register_test("script_abi.mouse_button_mirrors_keycode_and_liveness", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t core_asm = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &core_asm, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, core_asm, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+
+        static std::unordered_map<proscenia_vm_object_t, void*> s_cached;
+        s_cached.clear();
+        const proscenia_script_host_vtable_t* orig_vt = host->vtable;
+        proscenia_script_host_vtable_t patched_vt = *orig_vt;
+        patched_vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name, void* ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) {
+                s_cached[obj] = ptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        patched_vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj,
+                                      const char* name,
+                                      void** out_ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0 && out_ptr) {
+                auto it = s_cached.find(obj);
+                *out_ptr = (it != s_cached.end()) ? it->second : nullptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        host->vtable = &patched_vt;
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, core_asm).has_value());
+
+        // Object liveness checks: null and foreign pointers are never alive.
+        proscenia::NativeAssetObject foreign{};
+        PROSCENIA_EXPECT(!bridge.is_object_alive(nullptr));
+        PROSCENIA_EXPECT(!bridge.is_object_alive(&foreign));
+
+        // Create a real GameObject through the icall and verify liveness transitions on destroy.
+        proscenia_vm_object_t go_obj = 0;
+        PROSCENIA_EXPECT(host->vtable->create_object(host, cls_go, &go_obj, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t create_args[2]{};
+        create_args[0].kind = PROSCENIA_VAL_OBJECT;
+        create_args[0].as.obj = go_obj;
+        create_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        create_args[1].as.utf8 = {"HoverTarget", 11};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 2u,
+                             create_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        const auto* go_nat = bridge.find_go_by_name("HoverTarget");
+        PROSCENIA_EXPECT(go_nat != nullptr);
+        PROSCENIA_EXPECT(bridge.is_object_alive(go_nat));
+
+        proscenia_value_t destroy_arg{};
+        destroy_arg.kind = PROSCENIA_VAL_PTR;
+        destroy_arg.as.ptr = const_cast<proscenia::NativeAssetObject*>(go_nat);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Object::DestroyImmediate",
+                                                    1u, &destroy_arg, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(!bridge.is_object_alive(go_nat));
+
+        // Mouse button 0 down/hold/up mirrors KeyCode.Mouse0 (323).
+        auto query_bool_i32 = [&](const char* icall, int32_t arg) -> bool {
+            proscenia_value_t v{};
+            v.kind = PROSCENIA_VAL_I32;
+            v.as.i32 = arg;
+            proscenia_value_t r{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, icall, 1u, &v, &r, nullptr) ==
+                             PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(r.kind == PROSCENIA_VAL_BOOL);
+            return r.as.b != 0u;
+        };
+
+        bridge.set_mouse_button(0, true);
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButtonDown", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyDownInt", 323));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyInt", 323));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyUpInt", 323));
+
+        bridge.end_input_frame();
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButtonDown", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyDownInt", 323));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyInt", 323));
+
+        bridge.set_mouse_button(0, false);
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButton", 0));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyInt", 323));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyUpInt", 323));
+
+        bridge.end_input_frame();
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetMouseButtonUp", 0));
+        PROSCENIA_EXPECT(!query_bool_i32("UnityEngine.Input::GetKeyUpInt", 323));
+
+        // Right mouse button (1) mirrors KeyCode.Mouse1 (324).
+        bridge.set_mouse_button(1, true);
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyDownInt", 324));
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyInt", 324));
+        bridge.set_mouse_button(1, false);
+        PROSCENIA_EXPECT(query_bool_i32("UnityEngine.Input::GetKeyUpInt", 324));
+        bridge.end_input_frame();
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+    });
 }

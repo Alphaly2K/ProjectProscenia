@@ -362,6 +362,17 @@ public:
         screen_width_ = width > 0 ? width : 1280;
         screen_height_ = height > 0 ? height : 720;
     }
+    // Application.Quit() state (never calls std::exit inside the engine).
+    void request_quit(int32_t exit_code = 0) noexcept {
+        quit_requested_ = true;
+        quit_exit_code_ = exit_code;
+    }
+    [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }
+    [[nodiscard]] int32_t quit_exit_code() const noexcept { return quit_exit_code_; }
+    void clear_quit_requested() noexcept {
+        quit_requested_ = false;
+        quit_exit_code_ = 0;
+    }
     // Optional app identity (from app.info) used for default Unity storage paths and
     // Application.{companyName,productName,version}. Must be called before register_icalls().
     void set_app_identity(std::string company_utf8, std::string product_utf8,
@@ -474,6 +485,8 @@ public:
     // Finds a native object header pointer if it belongs to this bridge.
     [[nodiscard]] const NativeAssetObject* find_native(const void* cached_ptr) const noexcept;
     [[nodiscard]] NativeAssetObject* find_native_mut(const void* cached_ptr) noexcept;
+    // Returns true if obj is owned by this bridge and has not been destroyed.
+    [[nodiscard]] bool is_object_alive(const NativeAssetObject* obj) const noexcept;
     // Resolves a Unity Transform.Find / FindRelativeTransformWithPath path from base.
     [[nodiscard]] static const NativeAssetObject* find_relative_transform(
         const NativeAssetObject* base, std::u16string_view path, bool active_only) noexcept;
@@ -933,6 +946,8 @@ private:
     std::unordered_map<std::string, std::string> prefs_str_;
     int32_t screen_width_ = 1280;
     int32_t screen_height_ = 720;
+    bool quit_requested_ = false;
+    int32_t quit_exit_code_ = 0;
     void* active_rt_ptr_ = nullptr;
     int32_t fullscreen_mode_ = 3; // FullScreenMode.Windowed
     struct InputState {
