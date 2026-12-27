@@ -3693,4 +3693,128 @@ void register_engine_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test(
+        "engine.texture2d_apply_non_readable_releases_cpu_rgba_after_upload", [] {
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_tex = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Texture2D",
+                                                       &cls_tex) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        auto create_runtime_tex = [&](proscenia_vm_object_t obj_id, int32_t w,
+                                      int32_t h) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t args[6]{};
+            args[0].kind = PROSCENIA_VAL_OBJECT;
+            args[0].as.obj = obj_id;
+            args[1].kind = PROSCENIA_VAL_I32;
+            args[1].as.i32 = w;
+            args[2].kind = PROSCENIA_VAL_I32;
+            args[2].as.i32 = h;
+            args[3].kind = PROSCENIA_VAL_I32;
+            args[3].as.i32 = 4; // RGBA32 / R8G8B8A8_UNorm
+            args[4].kind = PROSCENIA_VAL_I32;
+            args[4].as.i32 = 0;
+            args[5].kind = PROSCENIA_VAL_PTR;
+            args[5].as.ptr = nullptr;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Texture2D::Internal_CreateImpl",
+                                                        6, args, nullptr,
+                                                        nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 28) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+
+        auto* nr_tex = create_runtime_tex(15001u, 16, 16);
+        auto* r_tex = create_runtime_tex(15002u, 16, 16);
+        PROSCENIA_EXPECT(nr_tex != nullptr && r_tex != nullptr);
+
+        // Allocate writable RGBA buffers via GetWritableImageData.
+        auto alloc_writable = [&](proscenia::NativeAssetObject* t) {
+            proscenia_value_t a{};
+            a.kind = PROSCENIA_VAL_PTR;
+            a.as.ptr = t;
+            proscenia_value_t res{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Texture2D::GetWritableImageData", 1, &a, &res,
+                                 nullptr) == PROSCENIA_SCRIPT_OK);
+            PROSCENIA_EXPECT(res.kind == PROSCENIA_VAL_PTR && res.as.ptr != nullptr);
+        };
+        alloc_writable(nr_tex);
+        alloc_writable(r_tex);
+        PROSCENIA_EXPECT(nr_tex->runtime_rgba.size() == 16u * 16u * 4u);
+        PROSCENIA_EXPECT(r_tex->runtime_rgba.size() == 16u * 16u * 4u);
+
+        // Apply(updateMipmaps=false, makeNoLongerReadable=true) vs false.
+        auto apply_tex = [&](proscenia::NativeAssetObject* t, bool no_longer_readable) {
+            proscenia_value_t args[3]{};
+            args[0].kind = PROSCENIA_VAL_PTR;
+            args[0].as.ptr = t;
+            args[1].kind = PROSCENIA_VAL_BOOL;
+            args[1].as.b = 0;
+            args[2].kind = PROSCENIA_VAL_BOOL;
+            args[2].as.b = no_longer_readable ? 1 : 0;
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Texture2D::ApplyImpl", 3,
+                                                        args, nullptr,
+                                                        nullptr) == PROSCENIA_SCRIPT_OK);
+        };
+        apply_tex(nr_tex, true);
+        apply_tex(r_tex, false);
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        proscenia::NullRenderBackend backend;
+
+        // First upload: nr_tex frees CPU runtime_rgba and is non-evictable; r_tex keeps both.
+        const auto* e_nr1 = renderer.ensure_gpu_texture_obj(backend, nr_tex, 0, 1);
+        const auto* e_r1 = renderer.ensure_gpu_texture_obj(backend, r_tex, 0, 1);
+        PROSCENIA_EXPECT(e_nr1 != nullptr && e_nr1->handle != proscenia::kNullTextureHandle);
+        PROSCENIA_EXPECT(!e_nr1->evictable);
+        PROSCENIA_EXPECT(nr_tex->runtime_rgba.empty());
+        PROSCENIA_EXPECT(nr_tex->runtime_rgba.capacity() == 0u);
+
+        PROSCENIA_EXPECT(e_r1 != nullptr && e_r1->handle != proscenia::kNullTextureHandle);
+        PROSCENIA_EXPECT(e_r1->evictable);
+        PROSCENIA_EXPECT(r_tex->runtime_rgba.size() == 16u * 16u * 4u);
+
+        // Subsequent lookup must still return the live GPU handle even with runtime_rgba empty.
+        const auto* e_nr2 = renderer.ensure_gpu_texture_obj(backend, nr_tex, 0, 2);
+        PROSCENIA_EXPECT(e_nr2 != nullptr && e_nr2->handle == e_nr1->handle);
+
+        // ReinitializeImpl must release vector capacity, not just clear().
+        proscenia_value_t rargs[3]{};
+        rargs[0].kind = PROSCENIA_VAL_PTR;
+        rargs[0].as.ptr = r_tex;
+        rargs[1].kind = PROSCENIA_VAL_I32;
+        rargs[1].as.i32 = 4;
+        rargs[2].kind = PROSCENIA_VAL_I32;
+        rargs[2].as.i32 = 4;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Texture2D::ReinitializeImpl",
+                                                    3, rargs, nullptr,
+                                                    nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(r_tex->runtime_rgba.empty());
+        PROSCENIA_EXPECT(r_tex->runtime_rgba.capacity() == 0u);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

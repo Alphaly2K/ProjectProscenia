@@ -109,6 +109,11 @@ struct ImmediateGfxBridgeState {
     std::vector<Vec3> gl_pos;
     std::vector<Vec2> gl_uv;
     std::vector<Color> gl_col;
+    // Tracks RuntimeTexture2D instance_id -> runtime_tex_gen for textures where managed
+    // code called Texture2D.Apply(updateMipmaps, makeNoLongerReadable=true).
+    // Per Unity's public Texture2D.Apply documentation, once uploaded to the GPU the CPU
+    // pixel buffer is no longer readable and can be released immediately.
+    std::unordered_map<int32_t, uint32_t> non_readable_textures;
 };
 
 std::unordered_map<const UnityObjectBridge*, ImmediateGfxBridgeState>& imm_gfx_states() {
@@ -315,9 +320,32 @@ void erase_rt_descriptor(const UnityObjectBridge* bridge, const NativeAssetObjec
     auto it = imm_gfx_states().find(bridge);
     if (it == imm_gfx_states().end()) return;
     it->second.rt_descriptors.erase(nat);
+    it->second.non_readable_textures.erase(nat->instance_id);
     if (it->second.active_material == nat) {
         it->second.active_material = nullptr;
     }
+}
+
+void mark_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id,
+                                       uint32_t tex_gen) {
+    if (!bridge || instance_id == 0) return;
+    imm_gfx_states()[bridge].non_readable_textures[instance_id] = tex_gen;
+}
+
+bool is_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id,
+                                     uint32_t tex_gen) {
+    if (!bridge || instance_id == 0) return false;
+    auto it = imm_gfx_states().find(bridge);
+    if (it == imm_gfx_states().end()) return false;
+    auto nit = it->second.non_readable_textures.find(instance_id);
+    return nit != it->second.non_readable_textures.end() && nit->second == tex_gen;
+}
+
+void clear_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id) {
+    if (!bridge || instance_id == 0) return;
+    auto it = imm_gfx_states().find(bridge);
+    if (it == imm_gfx_states().end()) return;
+    it->second.non_readable_textures.erase(instance_id);
 }
 
 void clear_immediate_gfx_state(const UnityObjectBridge* bridge) {
@@ -1695,6 +1723,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             tex->runtime_rgba.assign(expected, 0u);
             tex->runtime_rgba_bottom_up = false;
         }
+        bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
         // When reading back from an active RenderTexture, map its logical dimensions to the
         // full framebuffer rather than cropping to the bottom-left corner on high-DPI displays.
         const float sw = static_cast<float>(
@@ -1990,6 +2019,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                 static_cast<size_t>(tex->rt_width) * static_cast<size_t>(tex->rt_height) * 4u;
             const size_t copy_bytes = std::min(expected, len * 4u);
             tex->runtime_rgba.resize(expected, 0u);
+            bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
             // Unity Texture2D pixel arrays are bottom-to-top; flip rows to top-down RGBA8.
             const size_t row_bytes = static_cast<size_t>(tex->rt_width) * 4u;
             const auto* src = static_cast<const uint8_t*>(data);
@@ -2010,6 +2040,19 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         if (auto* self = static_cast<UnityObjectBridge*>(ud); self && argc >= 1) {
             if (auto* tex = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 ++tex->runtime_tex_gen;
+                // Unity Texture2D.ApplyImpl(bool updateMipmaps, bool makeNoLongerReadable):
+                // record non-readable intent so PlayerFrameRenderer releases runtime_rgba
+                // immediately after uploading pixels to the GPU.
+                const bool make_non_readable =
+                    argc >= 3 &&
+                    ((argv[2].kind == PROSCENIA_VAL_BOOL && argv[2].as.b != 0) ||
+                     (argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 != 0));
+                if (make_non_readable && tex->class_id == 28 && !tex->runtime_rgba.empty()) {
+                    bridge_detail::mark_runtime_texture_non_readable(
+                        self, tex->instance_id, tex->runtime_tex_gen);
+                } else {
+                    bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -2155,6 +2198,7 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         if (tex->runtime_rgba.size() != sz) {
             tex->runtime_rgba.assign(sz, 0u);
         }
+        bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
         // Unity GetWritableImageData/GetRawTextureData expose bottom-to-top rows.
         tex->runtime_rgba_bottom_up = true;
         ++tex->runtime_tex_gen;
@@ -2245,7 +2289,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                 if (argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 >= 0) {
                     tex->rt_height = argv[2].as.i32;
                 }
-                tex->runtime_rgba.clear();
+                std::vector<uint8_t>().swap(tex->runtime_rgba);
+                bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
                 ++tex->runtime_tex_gen;
                 ok = true;
             }
@@ -2276,7 +2321,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                     // Public GraphicsFormat values: R8G8B8_SRGB=3, R8G8B8_UNorm=7.
                     tex->runtime_rgb24 = (gfx_fmt == 3 || gfx_fmt == 7);
                 }
-                tex->runtime_rgba.clear();
+                std::vector<uint8_t>().swap(tex->runtime_rgba);
+                bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
                 ++tex->runtime_tex_gen;
                 ok = true;
             }
@@ -2306,7 +2352,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                     // Public TextureFormat.RGB24 = 3.
                     tex->runtime_rgb24 = (argv[3].as.i32 == 3);
                 }
-                tex->runtime_rgba.clear();
+                std::vector<uint8_t>().swap(tex->runtime_rgba);
+                bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
                 ++tex->runtime_tex_gen;
                 ok = true;
             }

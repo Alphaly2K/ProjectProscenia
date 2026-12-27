@@ -16,9 +16,11 @@ option(PROSCENIA_ENABLE_GLES "Build EGL/OpenGL ES 3.0 rendering backend on Andro
 option(PROSCENIA_ENABLE_AVAUDIO "Build AVAudioEngine audio backend on Apple platforms" ON)
 option(PROSCENIA_ENABLE_AAUDIO "Build AAudio audio backend on Android (API 26+)" ON)
 option(PROSCENIA_ENABLE_OPUS "Build optional Ogg Opus decoder when libopus is found" ON)
+option(PROSCENIA_ENABLE_WEBP "Build optional WebP decoder when libwebpdecoder/libwebp is found" ON)
 option(PROSCENIA_ENABLE_SDL3 "Build optional SDL3 audio backend and unified SDL3 player when SDL3 is found" ON)
 option(PROSCENIA_ENABLE_TYRANOR_COMPAT "Build Tyranor-Next runtime module compatibility layer" ON)
 set(PROSCENIA_OPUS_DIR "" CACHE PATH "Optional prefix containing include/opus/opus.h and lib/libopus")
+set(PROSCENIA_WEBP_DIR "" CACHE PATH "Optional prefix containing include/webp/decode.h and lib/libwebpdecoder")
 set(PROSCENIA_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(PROSCENIA_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
 option(PROSCENIA_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI (OFF avoids quarantine leak)" OFF)
@@ -135,6 +137,18 @@ add_library(proscenia_engine STATIC
 target_include_directories(proscenia_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(proscenia_engine SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
 target_link_libraries(proscenia_engine PUBLIC proscenia_core proscenia_assets proscenia_script_abi)
+if(PROSCENIA_ENABLE_WEBP)
+    find_path(PROSCENIA_WEBP_INCLUDE_DIR webp/decode.h
+        HINTS "${PROSCENIA_WEBP_DIR}/include" /opt/homebrew/opt/webp/include /usr/local/opt/webp/include)
+    find_library(PROSCENIA_WEBP_LIBRARY NAMES webpdecoder webp
+        HINTS "${PROSCENIA_WEBP_DIR}/lib" /opt/homebrew/opt/webp/lib /usr/local/opt/webp/lib)
+    if(PROSCENIA_WEBP_INCLUDE_DIR AND PROSCENIA_WEBP_LIBRARY)
+        target_include_directories(proscenia_engine SYSTEM PRIVATE ${PROSCENIA_WEBP_INCLUDE_DIR})
+        target_link_libraries(proscenia_engine PRIVATE ${PROSCENIA_WEBP_LIBRARY})
+        target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_WEBP=1)
+        message(STATUS "Proscenia: enabling optional WebP decoder (${PROSCENIA_WEBP_LIBRARY})")
+    endif()
+endif()
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
     target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_GLES=1)
 endif()
@@ -245,6 +259,18 @@ if(APPLE AND PROSCENIA_ENABLE_AVAUDIO)
     proscenia_apply_warnings(proscenia_audio_av)
 endif()
 
+if(PROSCENIA_ENABLE_WEBP)
+    find_path(PROSCENIA_WEBP_INCLUDE_DIR webp/decode.h
+        HINTS "${PROSCENIA_WEBP_DIR}/include" /opt/homebrew/opt/webp/include /usr/local/opt/webp/include)
+    find_library(PROSCENIA_WEBP_LIBRARY NAMES webpdecoder webp
+        HINTS "${PROSCENIA_WEBP_DIR}/lib" /opt/homebrew/opt/webp/lib /usr/local/opt/webp/lib)
+    if(PROSCENIA_WEBP_INCLUDE_DIR AND PROSCENIA_WEBP_LIBRARY)
+        target_include_directories(proscenia_engine SYSTEM PRIVATE ${PROSCENIA_WEBP_INCLUDE_DIR})
+        target_link_libraries(proscenia_engine PRIVATE ${PROSCENIA_WEBP_LIBRARY})
+        target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_WEBP=1)
+        message(STATUS "Proscenia: enabling optional WebP decoder (${PROSCENIA_WEBP_LIBRARY})")
+    endif()
+endif()
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
     add_library(proscenia_render_gles STATIC
         src/render/gles/gles_render_backend.cpp
@@ -405,8 +431,13 @@ if(PROSCENIA_BUILD_TOOLS)
             target_link_libraries(proscenia_player PRIVATE
                 proscenia_render_metal
                 "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
-                "-framework CoreText" "-framework Foundation")
+                "-framework CoreText" "-framework ImageIO" "-framework Foundation")
             target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_METAL=1)
+            if(PROSCENIA_WEBP_INCLUDE_DIR AND PROSCENIA_WEBP_LIBRARY)
+                target_include_directories(proscenia_player SYSTEM PRIVATE ${PROSCENIA_WEBP_INCLUDE_DIR})
+                target_link_libraries(proscenia_player PRIVATE ${PROSCENIA_WEBP_LIBRARY})
+                target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_WEBP=1)
+            endif()
             set_source_files_properties(
                 tools/proscenia_player/apple_platform_media.mm
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

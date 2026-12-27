@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
 
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/object_decoders.hpp"
@@ -17,7 +20,36 @@
 
 namespace proscenia {
 
+namespace bridge_detail {
+bool is_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id,
+                                     uint32_t tex_gen);
+void clear_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id);
+} // namespace bridge_detail
+
 namespace {
+
+bool release_runtime_rgba_if_non_readable(const UnityObjectBridge& bridge,
+                                          NativeAssetObject* tex_nat) {
+    if (!tex_nat || tex_nat->class_id != 28 || tex_nat->runtime_rgba.empty()) return false;
+    if (!bridge_detail::is_runtime_texture_non_readable(&bridge, tex_nat->instance_id,
+                                                        tex_nat->runtime_tex_gen)) {
+        return false;
+    }
+    const size_t freed = tex_nat->runtime_rgba.capacity();
+    std::vector<uint8_t>().swap(tex_nat->runtime_rgba);
+    bridge_detail::clear_runtime_texture_non_readable(&bridge, tex_nat->instance_id);
+#if defined(__APPLE__)
+    static size_t s_pending_relief_bytes = 0u;
+    s_pending_relief_bytes += freed;
+    if (freed >= 4u * 1024u * 1024u || s_pending_relief_bytes >= 16u * 1024u * 1024u) {
+        s_pending_relief_bytes = 0u;
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
+#else
+    (void)freed;
+#endif
+    return true;
+}
 
 std::optional<CompressedTextureFormat> unity_format_to_compressed(int32_t fmt) noexcept {
     switch (fmt) {
@@ -484,6 +516,7 @@ void PlayerFrameRenderer::evict_texture(RenderBackend& backend, const NativeAsse
         gpu_textures_.erase(it);
     }
     runtime_tex_gens_.erase(rt_key);
+    bridge_detail::clear_runtime_texture_non_readable(&bridge_, obj->instance_id);
 
     if (!obj->file_key.empty() && obj->path_id != 0) {
         const std::string fkey = obj->file_key + "#" + std::to_string(obj->path_id);
@@ -882,22 +915,29 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
         }
         // Fall through to runtime_rgba when this RenderTexture was populated via Camera.Render().
     }
-    if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 && tex_nat->rt_height > 0) {
-        const std::string key = "rt#" + std::to_string(tex_nat->instance_id);
-        if (auto it = gpu_textures_.find(key); it != gpu_textures_.end()) {
-            const auto git = runtime_tex_gens_.find(key);
-            if (git != runtime_tex_gens_.end() && git->second == tex_nat->runtime_tex_gen) {
-                it->second.last_frame = frame_idx;
-                return &it->second;
+    // Check already-uploaded runtime GPU textures first so textures whose CPU-side
+    // runtime_rgba was released after Texture2D.Apply(..., makeNoLongerReadable=true)
+    // keep rendering from their live GPU handle without re-upload.
+    const std::string rt_key = "rt#" + std::to_string(tex_nat->instance_id);
+    if (auto it = gpu_textures_.find(rt_key); it != gpu_textures_.end()) {
+        const auto git = runtime_tex_gens_.find(rt_key);
+        if (git != runtime_tex_gens_.end() && git->second == tex_nat->runtime_tex_gen) {
+            it->second.last_frame = frame_idx;
+            if (release_runtime_rgba_if_non_readable(bridge_,
+                                                     const_cast<NativeAssetObject*>(tex_nat))) {
+                it->second.evictable = false;
             }
-            if (it->second.handle != kNullTextureHandle) {
-                backend.destroy_texture(it->second.handle);
-            }
-            gpu_tex_bytes_ = (gpu_tex_bytes_ >= it->second.gpu_bytes)
-                                 ? (gpu_tex_bytes_ - it->second.gpu_bytes)
-                                 : 0u;
-            gpu_textures_.erase(it);
+            return &it->second;
         }
+        if (it->second.handle != kNullTextureHandle) {
+            backend.destroy_texture(it->second.handle);
+        }
+        gpu_tex_bytes_ = (gpu_tex_bytes_ >= it->second.gpu_bytes)
+                             ? (gpu_tex_bytes_ - it->second.gpu_bytes)
+                             : 0u;
+        gpu_textures_.erase(it);
+    }
+    if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 && tex_nat->rt_height > 0) {
         std::vector<uint8_t> flipped;
         std::span<const uint8_t> upload_pixels = tex_nat->runtime_rgba;
         if (tex_nat->runtime_rgba_bottom_up) {
@@ -920,10 +960,13 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
         ++tex_uploaded_;
         const size_t gpu_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
         gpu_tex_bytes_ += gpu_bytes;
-        runtime_tex_gens_[key] = tex_nat->runtime_tex_gen;
+        runtime_tex_gens_[rt_key] = tex_nat->runtime_tex_gen;
+        const bool released_cpu = release_runtime_rgba_if_non_readable(
+            bridge_, const_cast<NativeAssetObject*>(tex_nat));
+        const bool evictable = !released_cpu && (tex_nat->class_id != 84);
         auto [it, _] = gpu_textures_.emplace(
-            key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx, gpu_bytes,
-                                 /*evictable=*/false, tex_nat->tex_unity_format});
+            rt_key, GpuTextureEntry{th_r.value(), w, h, tex_nat->name_utf8, frame_idx, gpu_bytes,
+                                    evictable, tex_nat->tex_unity_format});
         return &it->second;
     }
     if (tex_nat->class_id == 84) return nullptr;
@@ -6194,7 +6237,7 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
         if (!backend.end_offscreen_render_target()) {
             return false;
         }
-        target_rt.runtime_rgba.clear();
+        std::vector<uint8_t>().swap(target_rt.runtime_rgba);
         // Preserve logical RenderTexture dimensions (target_rt.rt_width/rt_height) seen by
         // managed code so pooled Layer-12 character RTs are never invalidated and reallocated
         // every frame when GPU backing resolution is capped by compute_capped_temp_rt_size().

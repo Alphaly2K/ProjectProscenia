@@ -23,6 +23,12 @@
 
 namespace proscenia {
 
+namespace bridge_detail {
+void mark_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id,
+                                       uint32_t tex_gen);
+void clear_runtime_texture_non_readable(const UnityObjectBridge* bridge, int32_t instance_id);
+} // namespace bridge_detail
+
 using namespace bridge_detail;
 
 void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
@@ -2985,6 +2991,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     tex->runtime_rgba = std::move(rgba);
                     tex->runtime_rgba_bottom_up = false;
                     ++tex->runtime_tex_gen;
+                    const bool mark_non_readable =
+                        argc >= 3 &&
+                        ((argv[2].kind == PROSCENIA_VAL_BOOL && argv[2].as.b != 0) ||
+                         (argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 != 0));
+                    if (mark_non_readable && tex->class_id == 28) {
+                        bridge_detail::mark_runtime_texture_non_readable(
+                            self, tex->instance_id, tex->runtime_tex_gen);
+                    } else {
+                        bridge_detail::clear_runtime_texture_non_readable(self, tex->instance_id);
+                    }
                     ok = true;
                 }
             }

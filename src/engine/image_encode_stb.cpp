@@ -9,6 +9,10 @@
 #include <limits>
 #include <vector>
 
+#if defined(PROSCENIA_HAS_WEBP)
+#include <webp/decode.h>
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
@@ -108,6 +112,27 @@ bool decode_image_rgba8(const uint8_t* raw_data, size_t raw_len, uint32_t& out_w
     if (!raw_data || raw_len == 0u || raw_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return false;
     }
+#if defined(PROSCENIA_HAS_WEBP)
+    // Decode RIFF/WEBP via libwebp (BSD-3-Clause) cross-platform, avoiding stb's lack of WebP
+    // support and Apple ImageIO's VP8L lossless WebP memory leak on macOS.
+    if (raw_len >= 12u && std::memcmp(raw_data, "RIFF", 4) == 0 &&
+        std::memcmp(raw_data + 8, "WEBP", 4) == 0) {
+        int ww = 0;
+        int wh = 0;
+        if (WebPGetInfo(raw_data, raw_len, &ww, &wh) && ww > 0 && wh > 0 &&
+            ww <= kMaxImageDim && wh <= kMaxImageDim) {
+            const size_t total = static_cast<size_t>(ww) * static_cast<size_t>(wh) * 4u;
+            out_rgba.resize(total);
+            if (WebPDecodeRGBAInto(raw_data, raw_len, out_rgba.data(), total, ww * 4)) {
+                out_w = static_cast<uint32_t>(ww);
+                out_h = static_cast<uint32_t>(wh);
+                return true;
+            }
+            out_rgba.clear();
+        }
+        return false;
+    }
+#endif
     int w = 0;
     int h = 0;
     int comp = 0;

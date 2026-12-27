@@ -3,6 +3,10 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
+#if defined(PROSCENIA_HAS_WEBP)
+#include <webp/decode.h>
+#endif
 
 #include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/asset_database.hpp"
@@ -618,33 +622,94 @@ int PlatformMediaAdapter::decode_image_rgba8(const uint8_t* raw_data, size_t raw
                                              uint8_t* out_buf, int32_t out_len, int32_t stride,
                                              int32_t* out_w, int32_t* out_h) {
     if (!raw_data || raw_len == 0u) return 0;
+#if defined(PROSCENIA_HAS_WEBP)
+    // Bypass Apple ImageIO WebPReadPlugin (VP8L lossless WebP leaks W*H*4+176KB per decode in
+    // DefaultPurgeableMallocZone on macOS 26.5) and decode directly via libwebp into out_buf.
+    if (raw_len >= 12u && std::memcmp(raw_data, "RIFF", 4) == 0 &&
+        std::memcmp(raw_data + 8, "WEBP", 4) == 0) {
+        int ww = 0;
+        int wh = 0;
+        if (!WebPGetInfo(raw_data, raw_len, &ww, &wh) || ww <= 0 || wh <= 0 ||
+            ww > 8192 || wh > 8192) {
+            return 0;
+        }
+        if (out_w) *out_w = ww;
+        if (out_h) *out_h = wh;
+        if (!out_buf) return 1;
+        const int64_t row_bytes = static_cast<int64_t>(ww) * 4;
+        const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
+        if (abs_stride < row_bytes || out_len <= 0) return 0;
+        const size_t min_span =
+            static_cast<size_t>(wh - 1) * static_cast<size_t>(abs_stride) +
+            static_cast<size_t>(row_bytes);
+        if (static_cast<size_t>(out_len) < min_span) return 0;
+        if (stride > 0) {
+            // Direct zero-copy decode for top-down positive stride.
+            return WebPDecodeRGBAInto(raw_data, raw_len, out_buf, static_cast<size_t>(out_len),
+                                      stride) != nullptr
+                       ? 1
+                       : 0;
+        }
+        // Negative stride (bottom-up destination): pass bottom row pointer via libwebp config.
+        WebPDecoderConfig cfg;
+        if (!WebPInitDecoderConfig(&cfg)) return 0;
+        cfg.output.colorspace = MODE_RGBA;
+        cfg.output.is_external_memory = 1;
+        cfg.output.u.RGBA.rgba = out_buf + static_cast<int64_t>(wh - 1) * stride;
+        cfg.output.u.RGBA.stride = stride;
+        cfg.output.u.RGBA.size = static_cast<size_t>(out_len);
+        const VP8StatusCode st = WebPDecode(raw_data, raw_len, &cfg);
+        WebPFreeDecBuffer(&cfg.output);
+        return (st == VP8_STATUS_OK) ? 1 : 0;
+    }
+#endif
     @autoreleasepool {
-        NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(raw_data)
-                                            length:raw_len
-                                      freeWhenDone:NO];
-        NSImage* img = [[NSImage alloc] initWithData:data];
-        if (!img) return 0;
-        CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
+        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault, raw_data, static_cast<CFIndex>(raw_len), kCFAllocatorNull);
+        if (!cf_data) return 0;
+        NSDictionary* opts = @{
+            (__bridge NSString*)kCGImageSourceShouldCache: @NO,
+            (__bridge NSString*)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        CGImageSourceRef src =
+            CGImageSourceCreateWithData(cf_data, (__bridge CFDictionaryRef)opts);
+        CFRelease(cf_data);
+        if (!src) return 0;
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        CFRelease(src);
         if (!cg) return 0;
         const size_t w = CGImageGetWidth(cg);
         const size_t h = CGImageGetHeight(cg);
-        if (w == 0u || h == 0u || w > 8192u || h > 8192u) return 0;
+        if (w == 0u || h == 0u || w > 8192u || h > 8192u) {
+            CGImageRelease(cg);
+            return 0;
+        }
         if (out_w) *out_w = static_cast<int32_t>(w);
         if (out_h) *out_h = static_cast<int32_t>(h);
-        if (!out_buf) return 1;
+        if (!out_buf) {
+            CGImageRelease(cg);
+            return 1;
+        }
         const int64_t row_bytes = static_cast<int64_t>(w) * 4;
         const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
-        if (abs_stride < row_bytes || out_len <= 0) return 0;
+        if (abs_stride < row_bytes || out_len <= 0) {
+            CGImageRelease(cg);
+            return 0;
+        }
         std::vector<uint8_t> tmp(w * h * 4u, 0u);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGContextRef ctx = CGBitmapContextCreate(
             tmp.data(), w, h, 8, w * 4u, cs,
             static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(cs);
-        if (!ctx) return 0;
+        if (!ctx) {
+            CGImageRelease(cg);
+            return 0;
+        }
         CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)),
                            cg);
         CGContextRelease(ctx);
+        CGImageRelease(cg);
         for (size_t i = 0; i < tmp.size(); i += 4u) {
             const uint32_t a = tmp[i + 3u];
             if (a > 0u && a < 255u) {
