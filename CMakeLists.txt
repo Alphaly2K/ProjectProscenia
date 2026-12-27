@@ -21,7 +21,7 @@ option(PROSCENIA_ENABLE_TYRANOR_COMPAT "Build Tyranor-Next runtime module compat
 set(PROSCENIA_OPUS_DIR "" CACHE PATH "Optional prefix containing include/opus/opus.h and lib/libopus")
 set(PROSCENIA_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
 set(PROSCENIA_LEANCLR_BUILD_DIR "" CACHE PATH "Path to prebuilt LeanCLR build directory containing libleanclr.a")
-option(PROSCENIA_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI" ON)
+option(PROSCENIA_LEANCLR_GC_DEBUG "Match LeanCLR LEANCLR_GC_DEBUG=ON ABI (OFF avoids quarantine leak)" OFF)
 set(PROSCENIA_HLSLCC_DIR "" CACHE PATH "Path to HLSLcc source root (optional DXBC->MSL tool)")
 set(PROSCENIA_HLSLCC_BUILD_DIR "" CACHE PATH "Path to prebuilt HLSLcc build directory containing libhlslcc.a")
 set(PROSCENIA_STB_DIR "" CACHE PATH "Path to directory containing stb_vorbis.c (optional FSB5 Vorbis smoke)")
