@@ -3,6 +3,10 @@
 #include "mock_script_backend.h"
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/shader_probe.hpp"
+#if defined(PROSCENIA_HAS_FREETYPE)
+#include "proscenia/engine/freetype_text_rasterizer.hpp"
+#endif
+#include "proscenia/engine/image_codec.hpp"
 #include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
 #include "proscenia/engine/scene_loader.hpp"
@@ -3817,4 +3821,163 @@ void register_engine_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+#if defined(PROSCENIA_HAS_WEBP)
+    proscenia::test::register_test("engine.webp_strided_probe_and_decode", [] {
+        // Synthetic 2x2 lossless VP8L WebP image:
+        // (255,0,0,255), (0,255,0,255), (0,0,255,255), (255,255,0,128).
+        static constexpr uint8_t kWebp2x2[] = {
+            0x52, 0x49, 0x46, 0x46, 0x30, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x23, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0x1f, 0x20, 0x10,
+            0x48, 0xde, 0x1f, 0x3a, 0x8d, 0xf9, 0x17, 0x10, 0x14, 0xf9, 0x3f, 0x9a, 0x80, 0xa0,
+            0xe8, 0xba, 0xe5, 0x22, 0x4f, 0x0e, 0xc2, 0x0d, 0x18, 0x22, 0xfa, 0x1f, 0x02, 0x00,
+        };
+        int32_t w = 0;
+        int32_t h = 0;
+        PROSCENIA_EXPECT(proscenia::decode_image_rgba8_strided(kWebp2x2, sizeof(kWebp2x2), nullptr,
+                                                               0, 0, &w, &h) == 1);
+        PROSCENIA_EXPECT(w == 2 && h == 2);
+
+        // Positive stride with 8-byte padding per row (stride = 16).
+        std::vector<uint8_t> pos_buf(32u, 0xAAu);
+        w = 0;
+        h = 0;
+        PROSCENIA_EXPECT(proscenia::decode_image_rgba8_strided(
+                             kWebp2x2, sizeof(kWebp2x2), pos_buf.data(),
+                             static_cast<int32_t>(pos_buf.size()), 16, &w, &h) == 1);
+        PROSCENIA_EXPECT(w == 2 && h == 2);
+        PROSCENIA_EXPECT(pos_buf[0] == 255u && pos_buf[1] == 0u && pos_buf[2] == 0u &&
+                         pos_buf[3] == 255u);
+        PROSCENIA_EXPECT(pos_buf[4] == 0u && pos_buf[5] == 255u && pos_buf[6] == 0u &&
+                         pos_buf[7] == 255u);
+        PROSCENIA_EXPECT(pos_buf[8] == 0xAAu);
+        PROSCENIA_EXPECT(pos_buf[16] == 0u && pos_buf[17] == 0u && pos_buf[18] == 255u &&
+                         pos_buf[19] == 255u);
+        PROSCENIA_EXPECT(pos_buf[20] == 255u && pos_buf[21] == 255u && pos_buf[22] == 0u &&
+                         pos_buf[23] == 128u);
+        PROSCENIA_EXPECT(pos_buf[24] == 0xAAu);
+
+        // Negative stride (bottom-up destination where out_buf points to row 0 at high address).
+        std::vector<uint8_t> neg_buf(32u, 0xBBu);
+        PROSCENIA_EXPECT(proscenia::decode_image_rgba8_strided(
+                             kWebp2x2, sizeof(kWebp2x2), neg_buf.data() + 16,
+                             static_cast<int32_t>(neg_buf.size()), -16, &w, &h) == 1);
+        PROSCENIA_EXPECT(neg_buf[16] == 255u && neg_buf[17] == 0u && neg_buf[18] == 0u &&
+                         neg_buf[19] == 255u);
+        PROSCENIA_EXPECT(neg_buf[20] == 0u && neg_buf[21] == 255u && neg_buf[22] == 0u &&
+                         neg_buf[23] == 255u);
+        PROSCENIA_EXPECT(neg_buf[24] == 0xBBu);
+        PROSCENIA_EXPECT(neg_buf[0] == 0u && neg_buf[1] == 0u && neg_buf[2] == 255u &&
+                         neg_buf[3] == 255u);
+        PROSCENIA_EXPECT(neg_buf[4] == 255u && neg_buf[5] == 255u && neg_buf[6] == 0u &&
+                         neg_buf[7] == 128u);
+        PROSCENIA_EXPECT(neg_buf[8] == 0xBBu);
+
+        // Reject undersized destination buffer cleanly.
+        std::vector<uint8_t> tiny(8u, 0u);
+        PROSCENIA_EXPECT(proscenia::decode_image_rgba8_strided(
+                             kWebp2x2, sizeof(kWebp2x2), tiny.data(),
+                             static_cast<int32_t>(tiny.size()), 8, &w, &h) == 0);
+    });
+#endif
+
+#if defined(PROSCENIA_HAS_FREETYPE)
+    proscenia::test::register_test("engine.freetype_cjk_latin_measure_and_rasterize", [] {
+        proscenia::FreeTypeTextRasterizer ft;
+        PROSCENIA_EXPECT(ft.fallback_font_count() > 0u);
+        const auto ops = ft.make_text_ops();
+        PROSCENIA_EXPECT(static_cast<bool>(ops.measure));
+        PROSCENIA_EXPECT(static_cast<bool>(ops.rasterize));
+        PROSCENIA_EXPECT(static_cast<bool>(ops.rasterize_alpha));
+        PROSCENIA_EXPECT(static_cast<bool>(ops.rasterize_rgba));
+        PROSCENIA_EXPECT(static_cast<bool>(ops.rasterize_styled));
+
+        const std::string mixed = "こんにちは世界！你好 Hello, Proscenia 123.";
+        proscenia::Vec2 sz{};
+        PROSCENIA_EXPECT(ops.measure(mixed, 28.0f, 360.0f, "", sz));
+        PROSCENIA_EXPECT(sz.x > 40.0f && sz.y > 20.0f);
+
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        PROSCENIA_EXPECT(ops.rasterize(mixed, 28.0f, 360u, 200u, 0, "", rgba, w, h));
+        PROSCENIA_EXPECT(w >= 12u && w <= 360u);
+        PROSCENIA_EXPECT(h >= 16u && h <= 200u);
+        PROSCENIA_EXPECT(rgba.size() == static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+
+        size_t nonzero_a = 0u;
+        bool rgb_all_white = true;
+        for (size_t i = 0; i < rgba.size(); i += 4u) {
+            if (rgba[i + 0u] != 255u || rgba[i + 1u] != 255u || rgba[i + 2u] != 255u) {
+                rgb_all_white = false;
+            }
+            if (rgba[i + 3u] > 0u) ++nonzero_a;
+        }
+        PROSCENIA_EXPECT(rgb_all_white);
+        PROSCENIA_EXPECT(nonzero_a > 100u);
+    });
+
+    proscenia::test::register_test("engine.freetype_alignment_autofit_and_styled", [] {
+        proscenia::FreeTypeTextRasterizer ft;
+        const auto ops = ft.make_text_ops();
+
+        auto x_centroid = [](const std::vector<uint8_t>& px, uint32_t w, uint32_t h) -> double {
+            double sum_w = 0.0;
+            double sum_x = 0.0;
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const double a = static_cast<double>(
+                        px[(static_cast<size_t>(y) * w + x) * 4u + 3u]);
+                    sum_w += a;
+                    sum_x += a * static_cast<double>(x);
+                }
+            }
+            return sum_w > 0.0 ? (sum_x / sum_w) : -1.0;
+        };
+
+        std::vector<uint8_t> one_line;
+        uint32_t ow = 0u, oh = 0u;
+        PROSCENIA_EXPECT(ops.rasterize("Test", 28.0f, 400u, 200u, 0, "", one_line, ow, oh));
+        std::vector<uint8_t> two_lines;
+        uint32_t tw = 0u, th = 0u;
+        PROSCENIA_EXPECT(ops.rasterize("Test\nLine2", 28.0f, 400u, 200u, 0, "", two_lines, tw, th));
+        PROSCENIA_EXPECT(th > oh);
+
+        // Styled per-codepoint RGBA (red then blue) and alpha masking.
+        const std::string ab = "AB";
+        const std::vector<uint8_t> char_rgba = {255u, 0u, 0u, 255u, 0u, 0u, 255u, 255u};
+        const std::vector<float> char_sz = {32.0f, 18.0f};
+        std::vector<uint8_t> styled;
+        uint32_t sw = 0u, sh = 0u;
+        PROSCENIA_EXPECT(ops.rasterize_styled(ab, nullptr, &char_rgba, &char_sz, 32.0f, 200u, 100u,
+                                              0, "", styled, sw, sh));
+        bool saw_red = false;
+        bool saw_blue = false;
+        for (size_t i = 0; i < styled.size(); i += 4u) {
+            if (styled[i + 3u] > 128u) {
+                if (styled[i + 0u] > 200u && styled[i + 2u] < 40u) saw_red = true;
+                if (styled[i + 2u] > 200u && styled[i + 0u] < 40u) saw_blue = true;
+            }
+        }
+        PROSCENIA_EXPECT(saw_red && saw_blue);
+
+        // Zero-alpha on first character shifts centroid to the right vs full opacity.
+        std::vector<uint8_t> full_ab, mask_ab;
+        uint32_t fw = 0u, fh = 0u, mw = 0u, mh = 0u;
+        const std::vector<uint8_t> alpha_full = {255u, 255u};
+        const std::vector<uint8_t> alpha_hide_first = {0u, 255u};
+        PROSCENIA_EXPECT(
+            ops.rasterize_alpha(ab, alpha_full, 36.0f, 200u, 100u, 0, "", full_ab, fw, fh));
+        PROSCENIA_EXPECT(ops.rasterize_alpha(ab, alpha_hide_first, 36.0f, 200u, 100u, 0, "",
+                                             mask_ab, mw, mh));
+        PROSCENIA_EXPECT(x_centroid(mask_ab, mw, mh) > x_centroid(full_ab, fw, fh) + 2.0);
+
+        // Serif fallback + auto-fit shrink into tight box.
+        std::vector<uint8_t> serif_px;
+        uint32_t rw = 0u, rh = 0u;
+        PROSCENIA_EXPECT(ops.rasterize("明朝体テスト Auto-fit shrink check 1234567890", 48.0f,
+                                       180u, 80u, 1, "TsukushiMincho", serif_px, rw, rh));
+        PROSCENIA_EXPECT(rw <= 180u && rh <= 80u);
+    });
+#endif
 }

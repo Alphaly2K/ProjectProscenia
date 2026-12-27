@@ -155,6 +155,48 @@ int decode_image_rgba8_strided(const uint8_t* raw_data, size_t raw_len, uint8_t*
     if (!raw_data || raw_len == 0u || raw_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return 0;
     }
+#if defined(PROSCENIA_HAS_WEBP)
+    // Probe and decode RIFF/WEBP directly via libwebp (zero intermediate RGBA copy).
+    if (raw_len >= 12u && std::memcmp(raw_data, "RIFF", 4) == 0 &&
+        std::memcmp(raw_data + 8, "WEBP", 4) == 0) {
+        int ww = 0;
+        int wh = 0;
+        if (!WebPGetInfo(raw_data, raw_len, &ww, &wh) || ww <= 0 || wh <= 0 ||
+            ww > kMaxImageDim || wh > kMaxImageDim) {
+            return 0;
+        }
+        if (out_w) *out_w = static_cast<int32_t>(ww);
+        if (out_h) *out_h = static_cast<int32_t>(wh);
+        if (!out_buf) return 1;
+        const int64_t row_bytes = static_cast<int64_t>(ww) * 4;
+        const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
+        if (abs_stride < row_bytes || out_len <= 0 ||
+            abs_stride > std::numeric_limits<int>::max()) {
+            return 0;
+        }
+        const int64_t min_span = static_cast<int64_t>(wh - 1) * abs_stride + row_bytes;
+        if (static_cast<int64_t>(out_len) < min_span) return 0;
+        if (stride > 0) {
+            return WebPDecodeRGBAInto(raw_data, raw_len, out_buf, static_cast<size_t>(out_len),
+                                      stride) != nullptr
+                       ? 1
+                       : 0;
+        }
+        // Negative stride (bottom-up destination where out_buf points to row 0 at the high end):
+        // decode flipped into the contiguous region starting at the lowest row address.
+        WebPDecoderConfig cfg;
+        if (!WebPInitDecoderConfig(&cfg)) return 0;
+        cfg.options.flip = 1;
+        cfg.output.colorspace = MODE_RGBA;
+        cfg.output.is_external_memory = 1;
+        cfg.output.u.RGBA.rgba = out_buf + static_cast<int64_t>(wh - 1) * stride;
+        cfg.output.u.RGBA.stride = static_cast<int>(abs_stride);
+        cfg.output.u.RGBA.size = static_cast<size_t>(out_len);
+        const VP8StatusCode st = WebPDecode(raw_data, raw_len, &cfg);
+        WebPFreeDecBuffer(&cfg.output);
+        return (st == VP8_STATUS_OK) ? 1 : 0;
+    }
+#endif
     if (!out_buf) {
         int w = 0;
         int h = 0;
@@ -174,7 +216,7 @@ int decode_image_rgba8_strided(const uint8_t* raw_data, size_t raw_len, uint8_t*
     const int64_t row_bytes = static_cast<int64_t>(w) * 4;
     const int64_t abs_stride = stride >= 0 ? stride : -static_cast<int64_t>(stride);
     if (abs_stride < row_bytes || out_len <= 0 ||
-        static_cast<int64_t>(out_len) < abs_stride * static_cast<int64_t>(h)) {
+        static_cast<int64_t>(out_len) < static_cast<int64_t>(h - 1u) * abs_stride + row_bytes) {
         return 0;
     }
     if (out_w) *out_w = static_cast<int32_t>(w);

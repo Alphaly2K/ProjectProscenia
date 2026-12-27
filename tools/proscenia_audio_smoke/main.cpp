@@ -1,7 +1,9 @@
 #include "proscenia/assets/binary_reader.hpp"
 #include "proscenia/assets/fsb5.hpp"
 #include "proscenia/assets/fsb5_vorbis_ogg.hpp"
-#if defined(PROSCENIA_HAS_AVAUDIO)
+#if defined(PROSCENIA_HAS_SDL_AUDIO)
+#include "proscenia/audio/sdl_audio_backend.hpp"
+#elif defined(PROSCENIA_HAS_AVAUDIO)
 #include "proscenia/audio/av_audio_backend.hpp"
 #endif
 
@@ -126,7 +128,32 @@ int main(int argc, char** argv) {
                 if (rms > 1e-5) ++nonzero_rms;
                 if (decoded_ok == 1u) {
                     first_rms = rms;
-#if defined(PROSCENIA_HAS_AVAUDIO)
+#if defined(PROSCENIA_HAS_SDL_AUDIO)
+                    if (play_ms > 0u) {
+                        proscenia::SdlAudioBackend audio;
+                        if (auto ir = audio.initialize(); ir) {
+                            proscenia::PcmAudioBuffer buf_desc{};
+                            buf_desc.sample_rate = static_cast<uint32_t>(rate);
+                            buf_desc.channels = static_cast<uint32_t>(ch);
+                            buf_desc.samples =
+                                std::span<const int16_t>(pcm, static_cast<size_t>(n));
+                            buf_desc.gain = 0.0f; // Silent gain for CI/automated verification.
+                            auto vr = audio.play_pcm_s16(buf_desc);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(play_ms));
+                            audio.update(static_cast<float>(play_ms) / 1000.0f);
+                            std::printf("sdl_audio_play: ok=%d voice=%llu active=%u rate=%d ch=%d frames=%d\n",
+                                        vr.has_value() ? 1 : 0,
+                                        static_cast<unsigned long long>(vr ? vr.value() : 0u),
+                                        audio.active_voice_count(), rate, ch, frames);
+                            audio.stop_all();
+                            audio.shutdown();
+                        } else {
+                            std::printf("sdl_audio_play: init_failed=%s\n",
+                                        ir.error().message.c_str());
+                            ++fail;
+                        }
+                    }
+#elif defined(PROSCENIA_HAS_AVAUDIO)
                     if (play_ms > 0u) {
                         proscenia::AVAudioEngineBackend av;
                         if (auto ir = av.initialize(); ir) {
