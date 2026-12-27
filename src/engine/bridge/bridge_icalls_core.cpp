@@ -82,14 +82,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                              const proscenia_value_t* argv, proscenia_value_t* out_res,
                              proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || argc < 1 || argv[0].kind != PROSCENIA_VAL_PTR) {
-            if (out_res) {
-                out_res->kind = PROSCENIA_VAL_OBJECT;
-                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
-            }
-            return PROSCENIA_SCRIPT_OK;
-        }
-        const auto* nat = self->find_native(argv[0].as.ptr);
+        const auto* nat =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
         if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             auto* wrap = static_cast<BlittableArrayWrapper*>(argv[1].as.ptr);
             if (nat) {
@@ -118,29 +112,69 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto text_data_ptr = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto text_get_text = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (!out_res) return PROSCENIA_SCRIPT_OK;
+        out_res->kind = PROSCENIA_VAL_OBJECT;
+        out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const auto* nat =
+            (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+        if (!h || !h->vtable || !h->vtable->create_string) return PROSCENIA_SCRIPT_OK;
+        const uint8_t* ptr = (nat && !nat->text_bytes.empty()) ? nat->text_bytes.data() : nullptr;
+        size_t len = nat ? nat->text_bytes.size() : 0u;
+        // Per Unity TextAsset.text docs: strip leading UTF-8 BOM if present.
+        if (ptr && len >= 3u && ptr[0] == 0xEFu && ptr[1] == 0xBBu && ptr[2] == 0xBFu) {
+            ptr += 3u;
+            len -= 3u;
+        }
+        proscenia_vm_object_t s = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_utf8_view_t view{ptr ? reinterpret_cast<const char*>(ptr) : "", len};
+        if (h->vtable->create_string(h, view, &s, out_err) == PROSCENIA_SCRIPT_OK) {
+            out_res->as.obj = s;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto text_internal_create = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t*,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || argv[0].kind != PROSCENIA_VAL_OBJECT ||
+            argv[0].as.obj == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        NativeAssetObject* nat = self->attach_native(h, argv[0].as.obj, 49, "");
+        if (nat && argc >= 2 && argv[1].kind == PROSCENIA_VAL_OBJECT &&
+            argv[1].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+            const std::string s = read_managed_string_utf8(h, argv[1].as.obj, 1u << 20);
+            nat->text_bytes.assign(s.begin(), s.end());
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto text_data_ptr = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                             const proscenia_value_t* argv, proscenia_value_t* out_res,
                             proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (!out_res) return PROSCENIA_SCRIPT_OK;
         out_res->kind = PROSCENIA_VAL_PTR;
         out_res->as.ptr = nullptr;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 out_res->as.ptr = const_cast<uint8_t*>(nat->text_bytes.data());
             }
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto text_data_size = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+    auto text_data_size = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                              const proscenia_value_t* argv, proscenia_value_t* out_res,
                              proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (!out_res) return PROSCENIA_SCRIPT_OK;
         out_res->kind = PROSCENIA_VAL_U64;
         out_res->as.u64 = 0u;
-        if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR) {
-            if (const auto* nat = self->find_native(argv[0].as.ptr)) {
+        if (self && argc >= 1) {
+            if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
                 out_res->as.u64 = nat->text_bytes.size();
             }
         }
@@ -6208,8 +6242,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Bindings.BindingsAllocator::Free", bindings_free},
+        {"UnityEngine.TextAsset::get_text", text_get_text},
+        {"UnityEngine.TextAsset::get_text_Injected", text_get_text},
+        {"UnityEngine.TextAsset::get_bytes", text_get_bytes},
         {"UnityEngine.TextAsset::get_bytes_Injected", text_get_bytes},
+        {"UnityEngine.TextAsset::Internal_CreateInstance", text_internal_create},
+        {"UnityEngine.TextAsset::GetDataPtr", text_data_ptr},
         {"UnityEngine.TextAsset::GetDataPtr_Injected", text_data_ptr},
+        {"UnityEngine.TextAsset::GetDataSize", text_data_size},
         {"UnityEngine.TextAsset::GetDataSize_Injected", text_data_size},
         {"UnityEngine.Resources::Load", resources_load},
         {"UnityEngine.ResourcesAPIInternal::Load", resources_load},

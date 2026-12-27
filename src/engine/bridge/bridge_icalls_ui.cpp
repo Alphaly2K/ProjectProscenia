@@ -1102,15 +1102,25 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::SetColor_Injected", cr_set_color},
         {"UnityEngine.CanvasRenderer::GetColor", cr_get_color},
         {"UnityEngine.CanvasRenderer::GetColor_Injected", cr_get_color},
+        {"UnityEngine.CanvasRenderer::SetMaterial", tr_noop},
         {"UnityEngine.CanvasRenderer::SetMaterial_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetTexture", tr_noop},
         {"UnityEngine.CanvasRenderer::SetTexture_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SetAlphaTexture", tr_noop},
         {"UnityEngine.CanvasRenderer::SetAlphaTexture_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::SetMesh", cr_set_mesh},
         {"UnityEngine.CanvasRenderer::SetMesh_Injected", cr_set_mesh},
+        {"UnityEngine.CanvasRenderer::EnableRectClipping", tr_noop},
         {"UnityEngine.CanvasRenderer::EnableRectClipping_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::DisableRectClipping", tr_noop},
         {"UnityEngine.CanvasRenderer::DisableRectClipping_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::set_clippingSoftness", tr_noop},
         {"UnityEngine.CanvasRenderer::set_clippingSoftness_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::get_clippingSoftness", tr_noop},
         {"UnityEngine.CanvasRenderer::get_clippingSoftness_Injected", tr_noop},
+        {"UnityEngine.CanvasRenderer::SplitIndicesStreamsInternal", tr_noop},
+        {"UnityEngine.CanvasRenderer::SplitUIVertexStreamsInternal", tr_noop},
+        {"UnityEngine.CanvasRenderer::CreateUIVertexStreamInternal", tr_noop},
         {"UnityEngine.CanvasRenderer::get_hasRectClipping", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasRectClipping_Injected", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasMoved", app_get_is_editor},
@@ -1340,6 +1350,79 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.GUIStyleState::set_background_Injected", tr_noop},
         {"UnityEngine.GUIStyleState::get_background_Injected", canvas_null_ptr},
         {"UnityEngine.TextGenerator::Internal_Create", dummy_handle_ptr},
+        {"UnityEngine.TextGenerator::Internal_Destroy", tr_noop},
+        {"UnityEngine.TextGenerator::get_vertexCount", cam_zero_i32},
+        {"UnityEngine.TextGenerator::get_characterCount", cam_zero_i32},
+        {"UnityEngine.TextGenerator::get_lineCount", cam_zero_i32},
+        {"UnityEngine.TextGenerator::get_fontSizeUsedForBestFit", cam_zero_i32},
+        {"UnityEngine.TextGenerator::GetVerticesArray", canvas_null_ptr},
+        {"UnityEngine.TextGenerator::GetCharactersArray", canvas_null_ptr},
+        {"UnityEngine.TextGenerator::GetLinesArray", canvas_null_ptr},
+        {"UnityEngine.TextGenerator::GetVerticesInternal",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             // Unity 2018.2's Text.OnPopulateMesh indexes cachedTextGenerator.verts[0] before
+             // checking (verts.Count - 4 <= 0). Ensure an empty List<UIVertex> holds 4 zeroed
+             // vertices so verts[0] never throws ArgumentOutOfRangeException while emitting 0 quads.
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || !h->vtable || !h->vtable->get_object_class ||
+                 !h->vtable->find_method || !h->vtable->invoke_method ||
+                 !h->vtable->create_object || argc < 2 || argv[1].kind != PROSCENIA_VAL_OBJECT ||
+                 argv[1].as.obj == PROSCENIA_VM_HANDLE_NULL) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             const proscenia_vm_object_t list_obj = argv[1].as.obj;
+             proscenia_vm_class_t list_cls = PROSCENIA_VM_HANDLE_NULL;
+             if (h->vtable->get_object_class(h, list_obj, &list_cls) != PROSCENIA_SCRIPT_OK ||
+                 list_cls == PROSCENIA_VM_HANDLE_NULL) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             proscenia_vm_method_t get_count_m = PROSCENIA_VM_HANDLE_NULL;
+             if (h->vtable->find_method(h, list_cls, "get_Count", 0u, &get_count_m) !=
+                     PROSCENIA_SCRIPT_OK ||
+                 get_count_m == PROSCENIA_VM_HANDLE_NULL) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             proscenia_value_t cnt_res{};
+             if (h->vtable->invoke_method(h, get_count_m, list_obj, 0u, nullptr, &cnt_res,
+                                          out_err) != PROSCENIA_SCRIPT_OK ||
+                 cnt_res.kind != PROSCENIA_VAL_I32 || cnt_res.as.i32 > 0) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             proscenia_vm_method_t ilist_add_m = PROSCENIA_VM_HANDLE_NULL;
+             if (h->vtable->find_method(h, list_cls, "System.Collections.IList.Add", 1u,
+                                        &ilist_add_m) != PROSCENIA_SCRIPT_OK ||
+                 ilist_add_m == PROSCENIA_VM_HANDLE_NULL) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             proscenia_vm_class_t uiv_cls =
+                 self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "UIVertex");
+             if (uiv_cls == PROSCENIA_VM_HANDLE_NULL) {
+                 uiv_cls = self->resolve_class(h, "UnityEngine.TextRenderingModule", "UnityEngine",
+                                               "UIVertex");
+             }
+             if (uiv_cls == PROSCENIA_VM_HANDLE_NULL) {
+                 uiv_cls = self->resolve_class(h, "UnityEngine", "UnityEngine", "UIVertex");
+             }
+             if (uiv_cls == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+             proscenia_vm_object_t boxed = PROSCENIA_VM_HANDLE_NULL;
+             if (h->vtable->create_object(h, uiv_cls, &boxed, out_err) != PROSCENIA_SCRIPT_OK ||
+                 boxed == PROSCENIA_VM_HANDLE_NULL) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             proscenia_value_t add_arg{};
+             add_arg.kind = PROSCENIA_VAL_OBJECT;
+             add_arg.as.obj = boxed;
+             for (int i = 0; i < 4; ++i) {
+                 (void)h->vtable->invoke_method(h, ilist_add_m, list_obj, 1u, &add_arg, nullptr,
+                                                out_err);
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.TextGenerator::GetCharactersInternal", tr_noop},
+        {"UnityEngine.TextGenerator::GetLinesInternal", tr_noop},
+        {"UnityEngine.TextGenerator::Populate_Internal", rt_false},
+        {"UnityEngine.TextGenerator::Populate_Internal_Injected", rt_false},
         {"UnityEngine.TextGenerator::get_rectExtents_Injected",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -1348,6 +1431,71 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
              }
              return PROSCENIA_SCRIPT_OK;
          }},
+        {"UnityEngine.Font::get_dynamic", rt_true},
+        {"UnityEngine.Font::get_ascent",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 12;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Font::get_fontSize",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 16;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Font::get_lineHeight",
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = 20;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Font::get_material", null_obj},
+        {"UnityEngine.Font::set_material", tr_noop},
+        {"UnityEngine.Font::get_fontNames",
+         [](void*, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res,
+            proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+                 if (h && h->vtable && h->vtable->create_string_array) {
+                     (void)h->vtable->create_string_array(h, nullptr, 0, &out_res->as.obj, out_err);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Font::set_fontNames", tr_noop},
+        {"UnityEngine.Font::get_characterInfo", null_obj},
+        {"UnityEngine.Font::set_characterInfo", tr_noop},
+        {"UnityEngine.Font::GetDefault", null_obj},
+        {"UnityEngine.Font::HasCharacter", rt_false},
+        {"UnityEngine.Font::GetOSInstalledFontNames",
+         [](void*, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res,
+            proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+                 if (h && h->vtable && h->vtable->create_string_array) {
+                     (void)h->vtable->create_string_array(h, nullptr, 0, &out_res->as.obj, out_err);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Font::Internal_CreateFont", tr_noop},
+        {"UnityEngine.Font::Internal_CreateDynamicFont", tr_noop},
+        {"UnityEngine.Font::GetCharacterInfo", rt_false},
+        {"UnityEngine.Font::RequestCharactersInTexture", tr_noop},
         {"UnityEngine.TouchScreenKeyboard::get_isInPlaceEditingAllowed", app_get_is_editor},
         {"UnityEngine.TouchScreenKeyboard::get_isSupported", app_get_is_editor},
     };

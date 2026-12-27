@@ -3383,7 +3383,10 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         size_t start = 0;
         size_t count = len;
-        if (argc >= 8 && argv[6].kind == PROSCENIA_VAL_I32 && argv[7].kind == PROSCENIA_VAL_I32) {
+        if (argc == 6 && argv[5].kind == PROSCENIA_VAL_I32) {
+            if (argv[5].as.i32 >= 0) count = std::min(len, static_cast<size_t>(argv[5].as.i32));
+        } else if (argc >= 8 && argv[6].kind == PROSCENIA_VAL_I32 &&
+                   argv[7].kind == PROSCENIA_VAL_I32) {
             if (argv[6].as.i32 > 0) start = static_cast<size_t>(argv[6].as.i32);
             if (argv[7].as.i32 >= 0) count = static_cast<size_t>(argv[7].as.i32);
             if (start > len) return PROSCENIA_SCRIPT_OK;
@@ -3391,16 +3394,23 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         }
         auto& md = self->meshes_[m];
         const auto* bytes = static_cast<const uint8_t*>(raw) + start * esz;
+        // Unity 2018.x uses InternalShaderChannel (Color=2, TexCoord0=3) with the 5-param
+        // SetArrayForChannelImpl (argc==6), whereas Unity 2019.3+ uses VertexAttribute
+        // (Tangent=2, Color=3, TexCoord0=4).
+        const bool legacy_channel_enum = (argc == 6);
         if (channel == 0 && fmt == 0 && dim == 3 && esz == sizeof(Vec3)) {
             md.positions.resize(count);
             std::memcpy(md.positions.data(), bytes, count * sizeof(Vec3));
-        } else if (channel == 4 && fmt == 0 && dim == 2 && esz == sizeof(Vec2)) {
+        } else if ((legacy_channel_enum ? channel == 3 : channel == 4) && fmt == 0 && dim == 2 &&
+                   esz == sizeof(Vec2)) {
             md.uvs.resize(count);
             std::memcpy(md.uvs.data(), bytes, count * sizeof(Vec2));
-        } else if (channel == 3 && fmt == 0 && dim == 4 && esz == sizeof(Color)) {
+        } else if ((legacy_channel_enum ? channel == 2 : channel == 3) && fmt == 0 && dim == 4 &&
+                   esz == sizeof(Color)) {
             md.colors.resize(count);
             std::memcpy(md.colors.data(), bytes, count * sizeof(Color));
-        } else if (channel == 3 && fmt == 2 && dim == 4 && esz == 4u) {
+        } else if ((legacy_channel_enum ? channel == 2 : channel == 3) && fmt == 2 && dim == 4 &&
+                   esz == 4u) {
             md.colors.resize(count);
             for (size_t i = 0; i < count; ++i) {
                 md.colors[i] = Color{static_cast<float>(bytes[i * 4 + 0]) / 255.0f,
@@ -3408,6 +3418,26 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
                                      static_cast<float>(bytes[i * 4 + 2]) / 255.0f,
                                      static_cast<float>(bytes[i * 4 + 3]) / 255.0f};
             }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto noalloc_extract_array = [](void*, proscenia_script_host_t* h, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        if (!out_res || !h || !h->vtable || !h->vtable->get_field_ptr || argc < 1 ||
+            argv[0].kind != PROSCENIA_VAL_OBJECT || argv[0].as.obj == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        void* items_raw = nullptr;
+        if (h->vtable->get_field_ptr(h, argv[0].as.obj, "_items", &items_raw) ==
+                PROSCENIA_SCRIPT_OK &&
+            items_raw) {
+            out_res->as.obj =
+                static_cast<proscenia_vm_object_t>(reinterpret_cast<uintptr_t>(items_raw));
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -3572,6 +3602,80 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
             proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
             if (h->vtable->resolve_handle(h, m->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
                 out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    static auto ensure_unique_mf_mesh = [](UnityObjectBridge* self, proscenia_script_host_t* h,
+                                           NativeAssetObject* mf,
+                                           proscenia_error_buf_t* out_err) -> const NativeAssetObject* {
+        if (!self || !h || !mf) return nullptr;
+        NativeAssetObject* m = mf->mesh_filter_mesh;
+        if (m && m->file_key.empty()) {
+            bool shared = false;
+            for (const auto& up : self->objects_) {
+                const auto* o = up.get();
+                if (o && o != mf && o->class_id == 33 && o->mesh_filter_mesh == m) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) return m;
+        }
+        if (self->cls_mesh_ == PROSCENIA_VM_HANDLE_NULL || !h->vtable->create_object) {
+            return m;
+        }
+        proscenia_vm_object_t mobj = PROSCENIA_VM_HANDLE_NULL;
+        if (h->vtable->create_object(h, self->cls_mesh_, &mobj, out_err) != PROSCENIA_SCRIPT_OK ||
+            mobj == PROSCENIA_VM_HANDLE_NULL) {
+            return m;
+        }
+        auto* cloned =
+            self->attach_native(h, mobj, 43, m ? (m->name_utf8 + " (Instance)") : "RuntimeMesh");
+        if (!cloned) return m;
+        if (m) {
+            if (auto mit = self->meshes_.find(m); mit != self->meshes_.end()) {
+                self->meshes_[cloned] = mit->second;
+            }
+        }
+        mf->mesh_filter_mesh = cloned;
+        return cloned;
+    };
+    auto mf_get_unique_mesh_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                     proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !out_res || !h->vtable->resolve_handle) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        auto* mf = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        const auto* m = ensure_unique_mf_mesh(self, h, mf, out_err);
+        if (m && m->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            (void)h->vtable->resolve_handle(h, m->gc_handle, &out_res->as.obj);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mf_get_unique_mesh = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && out_res &&
+            h->vtable->get_gc_handle_intptr) {
+            auto* mf = self->find_native_mut(argv[0].as.ptr);
+            const auto* m = ensure_unique_mf_mesh(self, h, mf, out_err);
+            if (m && m->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                void* p = nullptr;
+                if (h->vtable->get_gc_handle_intptr(h, m->gc_handle, &p) == PROSCENIA_SCRIPT_OK) {
+                    out_res->as.ptr = p;
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -7074,7 +7178,16 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.GL::Viewport_Injected", tr_noop},
         {"UnityEngine.GL::Flush", tr_noop},
         {"UnityEngine.GL::InvalidateState", tr_noop},
-        {"UnityEngine.GL::ImmediateColor", tr_noop},
+        {"UnityEngine.GL::ImmediateColor",
+         [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 4) {
+                 imm_gfx_states()[self].gl_cur_col =
+                     Color{argv[0].as.f32, argv[1].as.f32, argv[2].as.f32, argv[3].as.f32};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.GL::Begin", gl_begin},
         {"UnityEngine.GL::End", gl_end},
         {"UnityEngine.GL::Vertex3", gl_vertex3},
@@ -7263,6 +7376,9 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
          }},
         {"UnityEngine.Rendering.SplashScreen::get_isFinished", rt_true},
         {"UnityEngine.Rendering.SplashScreen::Stop", tr_noop},
+        {"UnityEngine.NoAllocHelpers::ExtractArrayFromList", noalloc_extract_array},
+        {"UnityEngine.NoAllocHelpers::ExtractArrayFromListT", noalloc_extract_array},
+        {"UnityEngine.NoAllocHelpers::Internal_ResizeList", tr_noop},
         {"UnityEngine.Mesh::Internal_Create", mesh_internal_create},
         {"UnityEngine.Mesh::ClearImpl", mesh_clear},
         {"UnityEngine.Mesh::ClearImpl_Injected", mesh_clear},
@@ -7344,8 +7460,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.MeshFilter::get_sharedMesh_Injected", mf_get_mesh},
         {"UnityEngine.MeshFilter::set_mesh", mf_set_mesh},
         {"UnityEngine.MeshFilter::set_mesh_Injected", mf_set_mesh},
-        {"UnityEngine.MeshFilter::get_mesh", mf_get_mesh_obj},
-        {"UnityEngine.MeshFilter::get_mesh_Injected", mf_get_mesh},
+        {"UnityEngine.MeshFilter::get_mesh", mf_get_unique_mesh_obj},
+        {"UnityEngine.MeshFilter::get_mesh_Injected", mf_get_unique_mesh},
         {"UnityEngine.Renderer::set_sharedMaterial", rend_set_material},
         {"UnityEngine.Renderer::set_sharedMaterial_Injected", rend_set_material},
         {"UnityEngine.Renderer::get_sharedMaterial", rend_get_material_obj},
