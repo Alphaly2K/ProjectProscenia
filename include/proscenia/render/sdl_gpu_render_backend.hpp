@@ -27,6 +27,13 @@ public:
     [[nodiscard]] Result<TextureHandle> create_texture_compressed(
         uint32_t width, uint32_t height, CompressedTextureFormat format,
         std::span<const uint8_t> block_data, bool origin_bottom_left = false) override;
+    [[nodiscard]] bool supports_streaming_compressed_upload() const noexcept override;
+    [[nodiscard]] Result<TextureHandle> create_texture_compressed_empty(
+        uint32_t width, uint32_t height, CompressedTextureFormat format,
+        bool origin_bottom_left = false) override;
+    [[nodiscard]] bool upload_texture_compressed_rows(
+        TextureHandle handle, uint32_t y_offset, uint32_t height_rows,
+        std::span<const uint8_t> block_data) override;
     [[nodiscard]] Result<TextureHandle> create_render_target(
         uint32_t width, uint32_t height, bool single_channel = false) override;
     void destroy_texture(TextureHandle handle) override;
@@ -66,6 +73,7 @@ public:
     // Pass nullptr to return to headless offscreen RGBA8 rendering.
     [[nodiscard]] Result<void> attach_window(void* sdl_window);
     [[nodiscard]] uint64_t presented_frames() const noexcept;
+    void dump_memory_stats() const;
 
 private:
     struct Impl;

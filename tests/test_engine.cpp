@@ -3392,4 +3392,162 @@ void register_engine_tests() {
         runtime.shutdown();
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("engine.capped_temp_rt_size_and_overbudget_eviction", [] {
+        uint32_t w = 0u, h = 0u;
+        // Portrait 1500x3000 capped to 1440px tall -> 720x1440 preserving aspect ratio.
+        proscenia::compute_capped_temp_rt_size(1500, 3000, 2560u, 1440u, 4096u, w, h);
+        PROSCENIA_EXPECT(w == 720u && h == 1440u);
+        // Portrait 2894x4096 -> 1017x1440.
+        proscenia::compute_capped_temp_rt_size(2894, 4096, 2560u, 1440u, 4096u, w, h);
+        PROSCENIA_EXPECT(w == 1017u && h == 1440u);
+        // Nearly square 3328x3541 -> 1353x1440.
+        proscenia::compute_capped_temp_rt_size(3328, 3541, 2560u, 1440u, 4096u, w, h);
+        PROSCENIA_EXPECT(w == 1353u && h == 1440u);
+        // Landscape 2560x1440 and smaller RTs are preserved verbatim.
+        proscenia::compute_capped_temp_rt_size(2560, 1440, 2560u, 1440u, 4096u, w, h);
+        PROSCENIA_EXPECT(w == 2560u && h == 1440u);
+        proscenia::compute_capped_temp_rt_size(800, 600, 2560u, 1440u, 4096u, w, h);
+        PROSCENIA_EXPECT(w == 800u && h == 600u);
+
+        // Fast over-budget cam_rt eviction (>2x budget evicts idle RTs after >2 frames while
+        // preserving logical rt_width/rt_height on the NativeAssetObject).
+        struct FakeRtBackend final : public proscenia::RenderBackend {
+            uint64_t next_id = 1u;
+            std::vector<proscenia::TextureHandle> destroyed;
+            [[nodiscard]] std::string_view name() const noexcept override { return "fake_rt"; }
+            [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
+                return proscenia::Result<void>::ok();
+            }
+            void resize(uint32_t, uint32_t) override {}
+            void begin_frame(const proscenia::FrameClearParams&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void end_frame() override {}
+            void shutdown() override {}
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_texture_rgba8(
+                uint32_t, uint32_t, std::span<const uint8_t>) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(
+                    proscenia::TextureHandle{next_id++});
+            }
+            [[nodiscard]] proscenia::Result<proscenia::TextureHandle> create_render_target(
+                uint32_t, uint32_t, bool) override {
+                return proscenia::Result<proscenia::TextureHandle>::ok(
+                    proscenia::TextureHandle{next_id++});
+            }
+            [[nodiscard]] bool begin_render_target(proscenia::TextureHandle, bool,
+                                                   const proscenia::Color&) override {
+                return true;
+            }
+            void end_render_target() override {}
+            void destroy_texture(proscenia::TextureHandle h) override { destroyed.push_back(h); }
+        };
+
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        PROSCENIA_EXPECT(runtime.initialize(proscenia::RuntimeConfig{}).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_vm_class_t cls_go = 0, cls_tr = 0;
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "GameObject",
+                                                       &cls_go) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(proscenia_mock_register_class(host, asm_core, "UnityEngine", "Transform",
+                                                       &cls_tr) == PROSCENIA_SCRIPT_OK);
+
+        proscenia::AssetDatabase assets(".");
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        proscenia_vm_object_t next_obj = 12000u;
+        auto spawn_go = [&](const char* nm) -> proscenia::NativeAssetObject* {
+            const size_t before = bridge.objects().size();
+            proscenia_value_t ga[2]{};
+            ga[0].kind = PROSCENIA_VAL_OBJECT;
+            ga[0].as.obj = next_obj++;
+            ga[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            ga[1].as.utf8 = {nm, std::strlen(nm)};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.GameObject::Internal_CreateGameObject", 2, ga,
+                                 nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+            for (size_t i = before; i < bridge.objects().size(); ++i) {
+                if (bridge.objects()[i] && bridge.objects()[i]->class_id == 1) {
+                    return bridge.find_native_mut(bridge.objects()[i].get());
+                }
+            }
+            return nullptr;
+        };
+        auto alloc_obj = [&](const char* nm, int32_t cid) -> proscenia::NativeAssetObject* {
+            auto* g = spawn_go(nm);
+            auto* n = bridge.find_native_mut(g->transform);
+            n->class_id = cid;
+            n->name_utf8 = nm;
+            n->owner_go = nullptr;
+            g->active_self = false;
+            return n;
+        };
+
+        proscenia::PlayerRendererConfig cfg{};
+        cfg.log_texture_uploads = false;
+        cfg.log_texture_failures = false;
+        // 3 RTs of 16x16 RGBA8 = 1024B each (3072B > 2 * 1024B budget).
+        cfg.cam_rt_budget_bytes = 1024u;
+        proscenia::PlayerFrameRenderer renderer(assets, bridge, cfg);
+        FakeRtBackend backend;
+
+        auto make_rt = [&](int32_t id, int32_t rw, int32_t rh) -> proscenia::NativeAssetObject* {
+            auto* rt = alloc_obj("TemporaryRenderTexture", 84);
+            PROSCENIA_EXPECT(rt != nullptr);
+            rt->instance_id = id;
+            rt->rt_width = rw;
+            rt->rt_height = rh;
+            return rt;
+        };
+        auto* rt_old1 = make_rt(1001, 16, 16);
+        auto* rt_old2 = make_rt(1002, 16, 16);
+        auto* rt_cur = make_rt(1003, 16, 16);
+
+        // Render each RT via an active ortho camera (layer mask excludes Default bit 0).
+        auto make_cam = [&](int32_t id, proscenia::NativeAssetObject* target) {
+            auto* go = spawn_go("LayerCam");
+            auto* cam = alloc_obj("Camera", 20);
+            go->active_self = true;
+            cam->owner_go = go;
+            cam->enabled = true;
+            cam->cam_ortho = true;
+            cam->cam_ortho_size = 5.0f;
+            cam->cam_culling_mask = 1 << 5;
+            cam->cam_target_texture = target;
+            cam->instance_id = id;
+            go->components.push_back(cam);
+            return cam;
+        };
+        auto* cam1 = make_cam(2001, rt_old1);
+        auto* cam2 = make_cam(2002, rt_old2);
+        auto* cam3 = make_cam(2003, rt_cur);
+
+        std::vector<proscenia::UiHitEntry> hits;
+        (void)renderer.render_frame(backend, host, 128.0f, 128.0f, 128u, 128u, 1, 16, hits);
+        PROSCENIA_EXPECT(renderer.cached_cam_rt_count() == 3u);
+        PROSCENIA_EXPECT(renderer.cam_rt_bytes() == 3072u);
+        // Logical dimensions must remain intact.
+        PROSCENIA_EXPECT(rt_old1->rt_width == 16 && rt_old1->rt_height == 16);
+
+        // Disable cam1 & cam2 so rt_old1 & rt_old2 become idle; at frame 4 (idle=3 > 2) and
+        // >2x budget (3072B > 2048B), both idle RTs are evicted immediately down to 1024B.
+        cam1->enabled = false;
+        cam2->enabled = false;
+        cam3->enabled = true;
+        (void)renderer.render_frame(backend, host, 128.0f, 128.0f, 128u, 128u, 4, 64, hits);
+        PROSCENIA_EXPECT(renderer.cached_cam_rt_count() == 1u);
+        PROSCENIA_EXPECT(renderer.cam_rt_bytes() == 1024u);
+        PROSCENIA_EXPECT(backend.destroyed.size() == 2u);
+
+        renderer.destroy_gpu_resources(backend);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

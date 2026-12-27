@@ -196,6 +196,7 @@ int main(int argc, char** argv) {
     bool silent = false;
     bool skip_splash = false;
     bool perf_phases = false;
+    bool mem_stats = false;
     bool diag_ui = false;
     std::vector<std::pair<int, std::string>> diag_go_targets;
     std::string invoke_beh_spec;
@@ -232,6 +233,8 @@ int main(int argc, char** argv) {
             skip_splash = true;
         } else if (arg == "--perf-phases") {
             perf_phases = true;
+        } else if (arg == "--mem-stats") {
+            mem_stats = true;
         } else if (arg == "--diag-ui") {
             diag_ui = true;
         } else if (arg.starts_with("--diag-go=")) {
@@ -1712,7 +1715,24 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::milli>(render_t1 - present_t0).count(),
             });
         }
+        if (mem_stats && (frame_idx == 600 || frame_idx == 1125 || frame_idx == 1250)) {
+            std::printf("=== [MEM-STATS] frame=%d ===\n", frame_idx);
+            assets.dump_memory_stats();
+            obj_bridge.dump_memory_stats();
+            frame_renderer.dump_memory_stats();
+            if (sdl_gpu_ptr) sdl_gpu_ptr->dump_memory_stats();
+            std::fflush(stdout);
+        }
         ++frame_idx;
+    }
+
+    if (mem_stats) {
+        std::printf("=== [MEM-STATS] exit frame=%d ===\n", frame_idx);
+        assets.dump_memory_stats();
+        obj_bridge.dump_memory_stats();
+        frame_renderer.dump_memory_stats();
+        if (sdl_gpu_ptr) sdl_gpu_ptr->dump_memory_stats();
+        std::fflush(stdout);
     }
 
     obj_bridge.invoke_application_quit(host);

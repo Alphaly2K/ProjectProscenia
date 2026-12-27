@@ -334,4 +334,41 @@ Result<void> UnityObjectBridge::register_icalls(proscenia_script_host_t* host,
     return Result<void>::ok();
 }
 
+void UnityObjectBridge::dump_memory_stats() const {
+    size_t rgba_bytes = 0u, rgba_cnt = 0u, text_bytes = 0u, mesh_bytes = 0u;
+    size_t destroyed_cnt = 0u, dh_bytes = 0u, wr_bytes = 0u;
+    for (const auto& up : objects_) {
+        if (!up) continue;
+        if (up->destroyed) ++destroyed_cnt;
+        if (!up->runtime_rgba.empty()) {
+            rgba_bytes += up->runtime_rgba.size();
+            ++rgba_cnt;
+        }
+        text_bytes += up->text_bytes.size();
+    }
+    for (const auto& [k, md] : meshes_) {
+        (void)k;
+        mesh_bytes += md.positions.size() * sizeof(Vec3) + md.uvs.size() * sizeof(Vec2) +
+                      md.colors.size() * sizeof(Color) + md.indices.size() * sizeof(uint32_t);
+    }
+    for (const auto& dh : download_handlers_) {
+        if (dh) dh_bytes += dh->bytes.size();
+    }
+    for (const auto& wr : web_requests_) {
+        if (wr) wr_bytes += wr->body.size();
+    }
+    std::printf("[MEM-BRIDGE] objs=%zu(destroyed=%zu, sizeof=%zu, est=%.2fMB) runtime_rgba=%zu(%.2fMB) "
+                "text=%.2fMB meshes=%zu(%.2fMB) bundles=%zu temp_rt_pool=%zu "
+                "dh=%zu(%.2fMB) wr=%zu(%.2fMB)\n",
+                objects_.size(), destroyed_cnt, sizeof(NativeAssetObject),
+                static_cast<double>(objects_.size() * sizeof(NativeAssetObject)) / (1024.0 * 1024.0),
+                rgba_cnt,
+                static_cast<double>(rgba_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(text_bytes) / (1024.0 * 1024.0), meshes_.size(),
+                static_cast<double>(mesh_bytes) / (1024.0 * 1024.0), asset_bundles_.size(),
+                temp_rt_pool_.size(), download_handlers_.size(),
+                static_cast<double>(dh_bytes) / (1024.0 * 1024.0), web_requests_.size(),
+                static_cast<double>(wr_bytes) / (1024.0 * 1024.0));
+}
+
 } // namespace proscenia

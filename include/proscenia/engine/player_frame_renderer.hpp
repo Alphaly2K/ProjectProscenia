@@ -170,6 +170,14 @@ void compute_supersampled_rt_size(int32_t logical_w, int32_t logical_h, uint32_t
                                   uint32_t screen_rt_h, uint32_t max_rt_dim, uint32_t& out_w,
                                   uint32_t& out_h) noexcept;
 
+// Computes GPU backing resolution for an offscreen TemporaryRenderTexture (e.g. Naninovel
+// LayeredActorBehaviour 1500x3000 or 3328x3541 composites), preserving exact aspect ratio while
+// capping oversized offscreen targets to the display resolution so unused super-resolution pixels
+// never bloat GPU VRAM.
+void compute_capped_temp_rt_size(int32_t logical_w, int32_t logical_h, uint32_t screen_rt_w,
+                                 uint32_t screen_rt_h, uint32_t max_rt_dim, uint32_t& out_w,
+                                 uint32_t& out_h) noexcept;
+
 class PlayerFrameRenderer {
 public:
     PlayerFrameRenderer(AssetDatabase& assets, UnityObjectBridge& bridge,
@@ -238,6 +246,7 @@ public:
     [[nodiscard]] size_t cam_rt_bytes() const noexcept { return cam_rt_bytes_; }
     [[nodiscard]] size_t cached_text_texture_count() const noexcept { return text_textures_.size(); }
     [[nodiscard]] size_t text_texture_bytes() const noexcept { return text_tex_bytes_; }
+    void dump_memory_stats() const;
 
 private:
     struct SpriteTrimPadding {
@@ -349,6 +358,8 @@ private:
     std::vector<const NativeAssetObject*> bg_materials_;
     int64_t loading_hold_until_ms_ = 0;
     int64_t current_frame_idx_ = 0;
+    uint32_t last_rt_w_ = 0u;
+    uint32_t last_rt_h_ = 0u;
     uint64_t tex_uploaded_ = 0;
     size_t gpu_tex_bytes_ = 0;
     size_t cam_rt_bytes_ = 0;

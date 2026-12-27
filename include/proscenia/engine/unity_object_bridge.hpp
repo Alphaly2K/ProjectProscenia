@@ -425,6 +425,7 @@ public:
     void end_input_frame() noexcept;
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
+    void dump_memory_stats() const;
     [[nodiscard]] const std::vector<std::unique_ptr<NativeAssetObject>>& objects() const noexcept {
         return objects_;
     }

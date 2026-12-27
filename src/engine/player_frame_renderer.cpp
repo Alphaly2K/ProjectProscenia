@@ -223,6 +223,43 @@ void compute_supersampled_rt_size(int32_t logical_w, int32_t logical_h, uint32_t
                                  base_h, cap);
 }
 
+void compute_capped_temp_rt_size(int32_t logical_w, int32_t logical_h, uint32_t screen_rt_w,
+                                 uint32_t screen_rt_h, uint32_t max_rt_dim, uint32_t& out_w,
+                                 uint32_t& out_h) noexcept {
+    const uint32_t cap = std::max<uint32_t>(1u, max_rt_dim);
+    const uint32_t bw =
+        static_cast<uint32_t>(std::clamp<int32_t>(logical_w, 1, static_cast<int32_t>(cap)));
+    const uint32_t bh =
+        static_cast<uint32_t>(std::clamp<int32_t>(logical_h, 1, static_cast<int32_t>(cap)));
+    out_w = bw;
+    out_h = bh;
+    if (screen_rt_w == 0u || screen_rt_h == 0u) return;
+
+    // Portrait character RTs (e.g. 1500x3000, 2894x4096) never exceed the physical framebuffer
+    // height on screen; landscape/square RTs never need more total pixels than the framebuffer.
+    const uint32_t max_portrait_h = std::max<uint32_t>(1440u, screen_rt_h);
+    const uint32_t max_landscape_w = std::max<uint32_t>(2560u, screen_rt_w);
+    const double max_area =
+        std::max<double>(static_cast<double>(screen_rt_w) * static_cast<double>(screen_rt_h),
+                         2560.0 * 1440.0);
+    double scale = 1.0;
+    if (bh > bw && bh > max_portrait_h) {
+        scale = std::min(scale, static_cast<double>(max_portrait_h) / static_cast<double>(bh));
+    } else if (bw > max_landscape_w) {
+        scale = std::min(scale, static_cast<double>(max_landscape_w) / static_cast<double>(bw));
+    }
+    const double area = static_cast<double>(bw) * static_cast<double>(bh);
+    if (area > max_area) {
+        scale = std::min(scale, std::sqrt(max_area / area));
+    }
+    if (scale < 0.999) {
+        out_w = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::round(static_cast<double>(bw) * scale)), 1u, cap);
+        out_h = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::round(static_cast<double>(bh) * scale)), 1u, cap);
+    }
+}
+
 Color PlayerFrameRenderer::resolve_tone_lut_tint(const NativeAssetObject* tone_tex) {
     if (!tone_tex || tone_tex->class_id != 28) return kDefaultToneDimRgb;
     if (!tone_tex->runtime_rgba.empty() && tone_tex->rt_width > 0 && tone_tex->rt_height > 0) {
@@ -551,13 +588,19 @@ void PlayerFrameRenderer::evict_cam_rts_if_needed(RenderBackend& backend, int64_
             ++it;
         }
     }
-    // 2. Byte-budgeted LRU eviction for idle character/offscreen RTs (>2s idle when over budget).
+    // 2. Byte-budgeted LRU eviction for idle character/offscreen RTs.
+    // Under heavy pressure (>2x budget), evict non-current RTs idle for >2 frames down to budget
+    // so transient character swaps never pile up hundreds of MB; otherwise retain for >120 frames.
     if (config_.cam_rt_budget_bytes == 0u) return;
+    const int64_t idle_threshold =
+        (cam_rt_bytes_ > config_.cam_rt_budget_bytes * 2u) ? 2 : 120;
     while (cam_rt_bytes_ > config_.cam_rt_budget_bytes) {
         auto victim = cam_rt_gpu_.end();
         for (auto it = cam_rt_gpu_.begin(); it != cam_rt_gpu_.end(); ++it) {
-            if (frame_idx - it->second.last_frame <= 120) continue;
-            if (victim == cam_rt_gpu_.end() || it->second.last_frame < victim->second.last_frame) {
+            if (frame_idx - it->second.last_frame <= idle_threshold) continue;
+            if (victim == cam_rt_gpu_.end() || it->second.last_frame < victim->second.last_frame ||
+                (it->second.last_frame == victim->second.last_frame &&
+                 it->second.gpu_bytes > victim->second.gpu_bytes)) {
                 victim = it;
             }
         }
@@ -707,24 +750,67 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
     const char* gpu_fmt_label = "RGBA8";
 
     // Prefer native GPU compressed upload (BC1/BC3/BC7, including Crunch -> BC1/BC3) when
-    // dimensions are 4x4-aligned and supported by the active RenderBackend.
+    // dimensions are 4x4-aligned and supported by the active RenderBackend. For raw BCn stream
+    // textures, upload in bounded 1 MB row strips (below macOS MALLOC_LARGE cache threshold) so
+    // 32-128 MB atlases never allocate a full-size CPU vector or retain empty MALLOC_LARGE pages.
+    bool used_stream_upload = false;
     if ((mw % 4u) == 0u && (mh % 4u) == 0u) {
         if (auto want_comp = unity_format_to_compressed(meta.texture_format);
             want_comp && backend.supports_compressed_texture(*want_comp)) {
-            auto mip0_r = assets_.extract_texture_mip0(*sf_r.value(), meta, ref_r.value().payload,
-                                                       max_dim);
-            if (mip0_r) {
-                const auto& c = mip0_r.value();
-                auto actual_comp = unity_format_to_compressed(c.unity_format);
-                if (actual_comp && backend.supports_compressed_texture(*actual_comp)) {
-                    auto th_r = backend.create_texture_compressed(
-                        c.width, c.height, *actual_comp, c.blocks, /*origin_bottom_left=*/true);
-                    if (th_r) {
-                        uploaded_handle = th_r.value();
-                        uploaded_w = c.width;
-                        uploaded_h = c.height;
-                        gpu_bytes = c.blocks.size();
-                        gpu_fmt_label = compressed_format_label(*actual_comp);
+            if ((meta.texture_format == 10 || meta.texture_format == 12 ||
+                 meta.texture_format == 25) &&
+                backend.supports_streaming_compressed_upload()) {
+                constexpr size_t kStreamChunkCap = 1u * 1024u * 1024u;
+                TextureHandle stream_handle = kNullTextureHandle;
+                uint32_t sw = 0u, sh = 0u;
+                size_t stotal = 0u;
+                const bool streamed = assets_.stream_texture_mip0_strips(
+                    *sf_r.value(), meta, max_dim, kStreamChunkCap,
+                    [&](uint32_t cw, uint32_t ch, int32_t cfmt, size_t total_bytes) -> bool {
+                        auto ac = unity_format_to_compressed(cfmt);
+                        if (!ac || !backend.supports_compressed_texture(*ac)) return false;
+                        auto thr = backend.create_texture_compressed_empty(
+                            cw, ch, *ac, /*origin_bottom_left=*/true);
+                        if (!thr) return false;
+                        stream_handle = thr.value();
+                        sw = cw;
+                        sh = ch;
+                        stotal = total_bytes;
+                        gpu_fmt_label = compressed_format_label(*ac);
+                        return true;
+                    },
+                    [&](uint32_t y_off, uint32_t h_rows,
+                        std::span<const uint8_t> strip_blocks) -> bool {
+                        return stream_handle != kNullTextureHandle &&
+                               backend.upload_texture_compressed_rows(stream_handle, y_off, h_rows,
+                                                                      strip_blocks);
+                    });
+                if (streamed && stream_handle != kNullTextureHandle) {
+                    uploaded_handle = stream_handle;
+                    uploaded_w = sw;
+                    uploaded_h = sh;
+                    gpu_bytes = stotal;
+                    used_stream_upload = true;
+                } else if (stream_handle != kNullTextureHandle) {
+                    backend.destroy_texture(stream_handle);
+                }
+            }
+            if (uploaded_handle == kNullTextureHandle) {
+                auto mip0_r = assets_.extract_texture_mip0(*sf_r.value(), meta,
+                                                           ref_r.value().payload, max_dim);
+                if (mip0_r) {
+                    const auto& c = mip0_r.value();
+                    auto actual_comp = unity_format_to_compressed(c.unity_format);
+                    if (actual_comp && backend.supports_compressed_texture(*actual_comp)) {
+                        auto th_r = backend.create_texture_compressed(
+                            c.width, c.height, *actual_comp, c.blocks, /*origin_bottom_left=*/true);
+                        if (th_r) {
+                            uploaded_handle = th_r.value();
+                            uploaded_w = c.width;
+                            uploaded_h = c.height;
+                            gpu_bytes = c.blocks.size();
+                            gpu_fmt_label = compressed_format_label(*actual_comp);
+                        }
                     }
                 }
             }
@@ -769,9 +855,10 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture(RenderBackend& ba
         if (uploaded_w != mw || uploaded_h != mh) {
             std::printf(" (gpu=%ux%u)", uploaded_w, uploaded_h);
         }
-        std::printf(" fmt=%s gpu=%s (%.2f MB) name_id=%d frame=%d\n",
-                    texture_format_name(meta.texture_format), gpu_fmt_label,
-                    static_cast<double>(gpu_bytes) / (1024.0 * 1024.0), name_id, frame_idx);
+        std::printf(" mips=%d fmt=%s gpu=%s (%.2f MB) stream=%d name_id=%d frame=%d\n",
+                    meta.mip_count, texture_format_name(meta.texture_format), gpu_fmt_label,
+                    static_cast<double>(gpu_bytes) / (1024.0 * 1024.0), used_stream_upload ? 1 : 0,
+                    name_id, frame_idx);
     }
     return &it->second;
 }
@@ -1877,6 +1964,8 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     PlayerFrameStats stats{};
     out_ui_hits.clear();
     current_frame_idx_ = frame_idx;
+    last_rt_w_ = rt_w;
+    last_rt_h_ = rt_h;
 
     // 1. Collect active cameras (for world-space MeshRenderer, SpriteRenderer, & targetTexture).
     using CamInfo = FrameCamInfo;
@@ -2662,10 +2751,10 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         bridge_detail::collect_dirty_rt_draw_batches(&bridge_, dirty_rts);
         for (const auto& [rt, batch] : dirty_rts) {
             if (!rt || rt->class_id != 84 || rt->rt_width <= 0 || rt->rt_height <= 0) continue;
-            const uint32_t rw = static_cast<uint32_t>(
-                std::clamp<int32_t>(rt->rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
-            const uint32_t rh = static_cast<uint32_t>(
-                std::clamp<int32_t>(rt->rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+            uint32_t rw = 1u;
+            uint32_t rh = 1u;
+            compute_capped_temp_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
+                                        config_.max_rt_dim, rw, rh);
             auto& slot = cam_rt_gpu_[rt];
             if (slot.handle == kNullTextureHandle || slot.width != rw || slot.height != rh) {
                 if (slot.handle != kNullTextureHandle) {
@@ -2756,8 +2845,14 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
             const auto* rt = ci.cam->cam_target_texture;
             uint32_t rw = 1u;
             uint32_t rh = 1u;
-            compute_supersampled_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
-                                         config_.max_rt_dim, rw, rh);
+            const bool is_layer_rt = ((static_cast<uint32_t>(ci.culling_mask) & 1u) == 0u) && ci.ortho;
+            if (is_layer_rt) {
+                compute_capped_temp_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
+                                            config_.max_rt_dim, rw, rh);
+            } else {
+                compute_supersampled_rt_size(rt->rt_width, rt->rt_height, rt_w, rt_h,
+                                             config_.max_rt_dim, rw, rh);
+            }
             struct RtCamSprite {
                 const NativeAssetObject* sr = nullptr;
                 const GpuTextureEntry* te = nullptr;
@@ -5140,15 +5235,22 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
         return false;
     }
     current_frame_idx_ = frame_idx;
-    const uint32_t rw = static_cast<uint32_t>(
-        std::clamp<int32_t>(target_rt.rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
-    const uint32_t rh = static_cast<uint32_t>(
-        std::clamp<int32_t>(target_rt.rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
-    const float vw = static_cast<float>(rw);
-    const float vh = static_cast<float>(rh);
     const uint32_t mask = static_cast<uint32_t>(cam.cam_culling_mask);
     const bool includes_default_layer = (mask & 1u) != 0u;
     const FrameCamInfo ci = make_frame_cam_info(&cam);
+    uint32_t rw = 1u;
+    uint32_t rh = 1u;
+    if (!includes_default_layer && ci.ortho && last_rt_w_ > 0u && last_rt_h_ > 0u) {
+        compute_capped_temp_rt_size(target_rt.rt_width, target_rt.rt_height, last_rt_w_,
+                                    last_rt_h_, config_.max_rt_dim, rw, rh);
+    } else {
+        rw = static_cast<uint32_t>(
+            std::clamp<int32_t>(target_rt.rt_width, 1, static_cast<int32_t>(config_.max_rt_dim)));
+        rh = static_cast<uint32_t>(
+            std::clamp<int32_t>(target_rt.rt_height, 1, static_cast<int32_t>(config_.max_rt_dim)));
+    }
+    const float vw = static_cast<float>(rw);
+    const float vh = static_cast<float>(rh);
 
     // Collect active ScreenSpaceCamera / WorldSpace canvases explicitly assigned to `cam` whose
     // layer matches `cam.cam_culling_mask`. Never draw ScreenSpaceOverlay or other-camera canvases.
@@ -5802,8 +5904,9 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
             return false;
         }
         target_rt.runtime_rgba.clear();
-        target_rt.rt_width = static_cast<int32_t>(rw);
-        target_rt.rt_height = static_cast<int32_t>(rh);
+        // Preserve logical RenderTexture dimensions (target_rt.rt_width/rt_height) seen by
+        // managed code so pooled Layer-12 character RTs are never invalidated and reallocated
+        // every frame when GPU backing resolution is capped by compute_capped_temp_rt_size().
         ++target_rt.runtime_tex_gen;
         return true;
     }
@@ -5827,6 +5930,102 @@ bool PlayerFrameRenderer::render_camera_to_rt_impl(RenderBackend& backend,
     target_rt.runtime_rgba_bottom_up = false;
     ++target_rt.runtime_tex_gen;
     return true;
+}
+
+void PlayerFrameRenderer::dump_memory_stats() const {
+    size_t mask_bytes = 0u;
+    for (const auto& [w, h] : mask_rt_sizes_) mask_bytes += static_cast<size_t>(w) * h;
+    size_t thumb_mask_bytes = 0u;
+    for (const auto& [w, h] : thumb_mask_rt_sizes_) thumb_mask_bytes += static_cast<size_t>(w) * h;
+    const size_t sm_bytes = static_cast<size_t>(sprite_mask_rt_w_) * sprite_mask_rt_h_;
+    const size_t um_bytes = static_cast<size_t>(ui_mask_rt_w_) * ui_mask_rt_h_;
+    size_t sdf_bytes = 0u;
+    for (const auto& [k, f] : sdf_fonts_) {
+        (void)k;
+        if (f) sdf_bytes += f->inline_atlas.size();
+    }
+    std::printf("[MEM-RENDERER] frame=%lld gpu_tex=%zu(%.2fMB) cam_rt=%zu(%.2fMB) "
+                "text_tex=%zu(%.2fMB) mask_pool=%zu(%.2fMB) thumb_mask=%zu(%.2fMB) "
+                "sm_rt=%ux%u(%.2fMB) ui_rt=%ux%u(%.2fMB) sdf=%zu(%.2fMB)\n",
+                static_cast<long long>(current_frame_idx_), gpu_textures_.size(),
+                static_cast<double>(gpu_tex_bytes_) / (1024.0 * 1024.0), cam_rt_gpu_.size(),
+                static_cast<double>(cam_rt_bytes_) / (1024.0 * 1024.0), text_textures_.size(),
+                static_cast<double>(text_tex_bytes_) / (1024.0 * 1024.0), mask_rt_pool_.size(),
+                static_cast<double>(mask_bytes) / (1024.0 * 1024.0), thumb_mask_rt_pool_.size(),
+                static_cast<double>(thumb_mask_bytes) / (1024.0 * 1024.0), sprite_mask_rt_w_,
+                sprite_mask_rt_h_, static_cast<double>(sm_bytes) / (1024.0 * 1024.0), ui_mask_rt_w_,
+                ui_mask_rt_h_, static_cast<double>(um_bytes) / (1024.0 * 1024.0), sdf_fonts_.size(),
+                static_cast<double>(sdf_bytes) / (1024.0 * 1024.0));
+    std::vector<std::pair<size_t, std::string>> top_tex;
+    for (const auto& [k, e] : gpu_textures_) {
+        if (e.gpu_bytes >= 2u * 1024u * 1024u) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "\"%s\" %ux%u last=%lld evict=%d", e.name.c_str(),
+                          e.width, e.height, static_cast<long long>(e.last_frame),
+                          e.evictable ? 1 : 0);
+            top_tex.emplace_back(e.gpu_bytes, buf);
+        }
+    }
+    std::sort(top_tex.begin(), top_tex.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < std::min<size_t>(20u, top_tex.size()); ++i) {
+        std::printf("  [MEM-TEX] %.2fMB %s\n",
+                    static_cast<double>(top_tex[i].first) / (1024.0 * 1024.0),
+                    top_tex[i].second.c_str());
+    }
+    std::vector<std::pair<size_t, std::string>> top_rt;
+    for (const auto& [obj, e] : cam_rt_gpu_) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "\"%s\" id=%d %ux%u last=%lld",
+                      obj ? obj->name_utf8.c_str() : "?", obj ? obj->instance_id : 0, e.width,
+                      e.height, static_cast<long long>(e.last_frame));
+        top_rt.emplace_back(e.gpu_bytes, buf);
+    }
+    std::sort(top_rt.begin(), top_rt.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < std::min<size_t>(40u, top_rt.size()); ++i) {
+        std::printf("  [MEM-CAMRT] %.2fMB %s\n",
+                    static_cast<double>(top_rt[i].first) / (1024.0 * 1024.0),
+                    top_rt[i].second.c_str());
+    }
+    // Print how many active Renderers/Materials/RawImages reference each cached cam RT.
+    for (const auto& up : bridge_.objects()) {
+        const auto* obj = up.get();
+        if (!obj) continue;
+        if (obj->class_id == 23 && obj->renderer_enabled && obj->owner_go &&
+            is_hierarchy_active(obj->owner_go)) {
+            const auto* m = bridge_.get_renderer_material(obj);
+            const auto* t0 = bridge_.get_renderer_texture(obj, "_MainTex");
+            const auto* t1 = m ? bridge_.get_material_texture(m, "_TransitionTex") : nullptr;
+            if ((t0 && t0->class_id == 84) || (t1 && t1->class_id == 84)) {
+                std::printf("  [MEM-RT-USE] MR go=\"%s\" main_rt=%d trans_rt=%d prog=%.2f\n",
+                            obj->owner_go->name_utf8.c_str(),
+                            (t0 && t0->class_id == 84) ? t0->instance_id : 0,
+                            (t1 && t1->class_id == 84) ? t1->instance_id : 0,
+                            m ? bridge_.get_material_float(m, "_TransitionProgress").value_or(0.0f)
+                              : 0.0f);
+            }
+        } else if (obj->class_id == 21 &&
+                   (obj->name_utf8.find("Transitional") != std::string::npos ||
+                    obj->name_utf8.find("Character") != std::string::npos ||
+                    obj->name_utf8.find("Layered") != std::string::npos)) {
+            const auto* t0 = bridge_.get_material_texture(obj, "_MainTex");
+            const auto* t1 = bridge_.get_material_texture(obj, "_TransitionTex");
+            if ((t0 && t0->class_id == 84) || (t1 && t1->class_id == 84)) {
+                std::printf("  [MEM-RT-USE] MAT \"%s\" main_rt=%d trans_rt=%d prog=%.2f\n",
+                            obj->name_utf8.c_str(),
+                            (t0 && t0->class_id == 84) ? t0->instance_id : 0,
+                            (t1 && t1->class_id == 84) ? t1->instance_id : 0,
+                            bridge_.get_material_float(obj, "_TransitionProgress").value_or(0.0f));
+            }
+        } else if (obj->ui_has_graphic && obj->ui_is_raw_image && obj->owner_go &&
+                   obj->ui_texture && obj->ui_texture->class_id == 84) {
+            std::printf("  [MEM-RT-USE] RawImage go=\"%s\" active=%d rt=%d (%dx%d)\n",
+                        obj->owner_go->name_utf8.c_str(), is_hierarchy_active(obj->owner_go) ? 1 : 0,
+                        obj->ui_texture->instance_id, obj->ui_texture->rt_width,
+                        obj->ui_texture->rt_height);
+        }
+    }
 }
 
 } // namespace proscenia

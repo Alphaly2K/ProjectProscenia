@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -315,6 +316,11 @@ struct SdlGpuRenderBackend::Impl {
     SDL_GPUTransferBuffer* idx_upload = nullptr;
     size_t idx_upload_cap = 0;
 
+    static constexpr size_t kMaxTexUploadChunkBytes = 8u * 1024u * 1024u;
+    SDL_GPUTransferBuffer* tex_upload = nullptr;
+    size_t tex_upload_cap = 0;
+    bool tex_upload_used_this_frame = false;
+
     SDL_GPUTransferBuffer* download_buf = nullptr;
     size_t download_cap_bytes = 0;
     std::vector<uint8_t> last_capture_rgba;
@@ -503,58 +509,205 @@ struct SdlGpuRenderBackend::Impl {
         return true;
     }
 
-    bool upload_texture_bytes_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
-                                        std::span<const uint8_t> data, size_t nbytes,
-                                        bool tightly_packed) const {
-        if (nbytes == 0u || nbytes > static_cast<size_t>(std::numeric_limits<Uint32>::max()) ||
-            data.size() < nbytes) {
-            return false;
+    bool ensure_tex_upload_buffer(size_t nbytes) {
+        const size_t want = std::min(std::max<size_t>(nbytes, 64u * 1024u), kMaxTexUploadChunkBytes);
+        if (tex_upload && tex_upload_cap >= want) return true;
+        if (tex_upload) {
+            SDL_ReleaseGPUTransferBuffer(device, tex_upload);
+            tex_upload = nullptr;
+            tex_upload_cap = 0;
         }
         SDL_GPUTransferBufferCreateInfo ti{};
         ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        ti.size = static_cast<Uint32>(nbytes);
-        SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device, &ti);
-        if (!tb) return false;
-        void* mapped = SDL_MapGPUTransferBuffer(device, tb, false);
-        if (!mapped) {
-            SDL_ReleaseGPUTransferBuffer(device, tb);
+        ti.size = static_cast<Uint32>(want);
+        tex_upload = SDL_CreateGPUTransferBuffer(device, &ti);
+        if (!tex_upload) return false;
+        tex_upload_cap = want;
+        return true;
+    }
+
+    void release_tex_upload_buffer() {
+        if (tex_upload && device) {
+            SDL_ReleaseGPUTransferBuffer(device, tex_upload);
+        }
+        tex_upload = nullptr;
+        tex_upload_cap = 0;
+    }
+
+    bool upload_texture_bytes_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
+                                        std::span<const uint8_t> data, size_t nbytes,
+                                        bool tightly_packed, uint32_t block_h = 1u,
+                                        size_t row_pitch_bytes = 0u) {
+        if (nbytes == 0u || nbytes > static_cast<size_t>(std::numeric_limits<Uint32>::max()) ||
+            data.size() < nbytes || w == 0u || h == 0u) {
             return false;
         }
+        if (block_h == 0u) block_h = 1u;
+        const size_t total_block_rows = (static_cast<size_t>(h) + block_h - 1u) / block_h;
+        if (row_pitch_bytes == 0u) {
+            row_pitch_bytes = nbytes / std::max<size_t>(1u, total_block_rows);
+        }
+        if (row_pitch_bytes == 0u || !ensure_tex_upload_buffer(std::min(nbytes, kMaxTexUploadChunkBytes))) {
+            return false;
+        }
+        tex_upload_used_this_frame = true;
+
+        // Upload in horizontal row/block strips capped at kMaxTexUploadChunkBytes (8 MB) and wait
+        // on the copy fence per strip so burst uploads (e.g. 700+ MB of BC7 atlases in one frame)
+        // never keep hundreds of MB of in-flight staging buffers alive simultaneously on Metal.
+        const size_t max_rows_per_chunk =
+            std::max<size_t>(1u, tex_upload_cap / row_pitch_bytes);
+        const bool can_chunk =
+            !in_frame && (nbytes > tex_upload_cap) && (row_pitch_bytes <= tex_upload_cap);
+        const size_t wait_threshold = 256u * 1024u;
+
+        if (!can_chunk && nbytes > tex_upload_cap) {
+            // Single-row fallback if a single compressed/RGBA row ever exceeds 8 MB.
+            SDL_GPUTransferBufferCreateInfo ti{};
+            ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            ti.size = static_cast<Uint32>(nbytes);
+            SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device, &ti);
+            if (!tb) return false;
+            void* mapped = SDL_MapGPUTransferBuffer(device, tb, false);
+            if (!mapped) {
+                SDL_ReleaseGPUTransferBuffer(device, tb);
+                return false;
+            }
+            std::memcpy(mapped, data.data(), nbytes);
+            SDL_UnmapGPUTransferBuffer(device, tb);
+            SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+            if (!cmd) {
+                SDL_ReleaseGPUTransferBuffer(device, tb);
+                return false;
+            }
+            SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+            if (!cp) {
+                (void)SDL_CancelGPUCommandBuffer(cmd);
+                SDL_ReleaseGPUTransferBuffer(device, tb);
+                return false;
+            }
+            SDL_GPUTextureTransferInfo src{};
+            src.transfer_buffer = tb;
+            src.offset = 0;
+            src.pixels_per_row = tightly_packed ? 0u : w;
+            src.rows_per_layer = tightly_packed ? 0u : h;
+            SDL_GPUTextureRegion dst{};
+            dst.texture = tex;
+            dst.w = w;
+            dst.h = h;
+            dst.d = 1;
+            SDL_UploadToGPUTexture(cp, &src, &dst, false);
+            SDL_EndGPUCopyPass(cp);
+            bool ok = false;
+            if (SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) {
+                (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+                SDL_ReleaseGPUFence(device, fence);
+                ok = true;
+            }
+            SDL_ReleaseGPUTransferBuffer(device, tb);
+            return ok;
+        }
+
+        size_t block_row = 0u;
+        while (block_row < total_block_rows) {
+            const size_t chunk_block_rows =
+                can_chunk ? std::min(max_rows_per_chunk, total_block_rows - block_row)
+                          : total_block_rows;
+            const uint32_t dst_y = static_cast<uint32_t>(block_row * block_h);
+            const uint32_t chunk_h =
+                std::min<uint32_t>(static_cast<uint32_t>(chunk_block_rows * block_h), h - dst_y);
+            const size_t src_off = block_row * row_pitch_bytes;
+            const size_t chunk_bytes = std::min(chunk_block_rows * row_pitch_bytes, nbytes - src_off);
+            if (chunk_bytes == 0u || chunk_h == 0u) break;
+
+            void* mapped = SDL_MapGPUTransferBuffer(device, tex_upload, true);
+            if (!mapped) return false;
+            std::memcpy(mapped, data.data() + src_off, chunk_bytes);
+            SDL_UnmapGPUTransferBuffer(device, tex_upload);
+
+            SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+            if (!cmd) return false;
+            SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+            if (!cp) {
+                (void)SDL_CancelGPUCommandBuffer(cmd);
+                return false;
+            }
+            SDL_GPUTextureTransferInfo src{};
+            src.transfer_buffer = tex_upload;
+            src.offset = 0;
+            src.pixels_per_row = tightly_packed ? 0u : w;
+            src.rows_per_layer = tightly_packed ? 0u : chunk_h;
+            SDL_GPUTextureRegion dst{};
+            dst.texture = tex;
+            dst.y = dst_y;
+            dst.w = w;
+            dst.h = chunk_h;
+            dst.d = 1;
+            SDL_UploadToGPUTexture(cp, &src, &dst, false);
+            SDL_EndGPUCopyPass(cp);
+
+            const bool wait_now = can_chunk || (chunk_bytes >= wait_threshold) ||
+                                  (block_row + chunk_block_rows < total_block_rows);
+            if (wait_now) {
+                SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+                if (!fence) return false;
+                (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+                SDL_ReleaseGPUFence(device, fence);
+            } else {
+                if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
+            }
+            block_row += chunk_block_rows;
+        }
+        return true;
+    }
+
+    bool upload_texture_strip_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t y_offset,
+                                        uint32_t chunk_h, std::span<const uint8_t> data,
+                                        size_t nbytes, bool tightly_packed) {
+        if (!tex || w == 0u || chunk_h == 0u || nbytes == 0u ||
+            nbytes > static_cast<size_t>(std::numeric_limits<Uint32>::max()) ||
+            data.size() < nbytes || !ensure_tex_upload_buffer(nbytes)) {
+            return false;
+        }
+        tex_upload_used_this_frame = true;
+        if (nbytes > tex_upload_cap) return false;
+        void* mapped = SDL_MapGPUTransferBuffer(device, tex_upload, true);
+        if (!mapped) return false;
         std::memcpy(mapped, data.data(), nbytes);
-        SDL_UnmapGPUTransferBuffer(device, tb);
+        SDL_UnmapGPUTransferBuffer(device, tex_upload);
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-        if (!cmd) {
-            SDL_ReleaseGPUTransferBuffer(device, tb);
-            return false;
-        }
+        if (!cmd) return false;
         SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
         if (!cp) {
             (void)SDL_CancelGPUCommandBuffer(cmd);
-            SDL_ReleaseGPUTransferBuffer(device, tb);
             return false;
         }
         SDL_GPUTextureTransferInfo src{};
-        src.transfer_buffer = tb;
+        src.transfer_buffer = tex_upload;
         src.offset = 0;
         src.pixels_per_row = tightly_packed ? 0u : w;
-        src.rows_per_layer = tightly_packed ? 0u : h;
+        src.rows_per_layer = tightly_packed ? 0u : chunk_h;
         SDL_GPUTextureRegion dst{};
         dst.texture = tex;
+        dst.y = y_offset;
         dst.w = w;
-        dst.h = h;
+        dst.h = chunk_h;
         dst.d = 1;
         SDL_UploadToGPUTexture(cp, &src, &dst, false);
         SDL_EndGPUCopyPass(cp);
-        const bool ok = SDL_SubmitGPUCommandBuffer(cmd);
-        SDL_ReleaseGPUTransferBuffer(device, tb);
-        return ok;
+        SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (!fence) return false;
+        (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+        SDL_ReleaseGPUFence(device, fence);
+        return true;
     }
 
     bool upload_texture_immediate(SDL_GPUTexture* tex, uint32_t w, uint32_t h,
-                                  std::span<const uint8_t> rgba) const {
-        const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-        return upload_texture_bytes_immediate(tex, w, h, rgba, nbytes, false);
+                                  std::span<const uint8_t> rgba) {
+        const size_t row_bytes = static_cast<size_t>(w) * 4u;
+        const size_t nbytes = row_bytes * static_cast<size_t>(h);
+        return upload_texture_bytes_immediate(tex, w, h, rgba, nbytes, false, 1u, row_bytes);
     }
 
     void update_scissor_state(const Rect* rect) {
@@ -774,6 +927,64 @@ uint64_t SdlGpuRenderBackend::presented_frames() const noexcept {
     return impl_ ? impl_->presented_frames : 0u;
 }
 
+void SdlGpuRenderBackend::dump_memory_stats() const {
+    if (!impl_) return;
+    size_t tex_sampled_bytes = 0u, tex_rt_bytes = 0u;
+    size_t sampled_cnt = 0u, rt_cnt = 0u;
+    size_t bc1_b = 0u, bc3_b = 0u, bc7_b = 0u, rgba_b = 0u, r8_b = 0u;
+    for (const auto& [h, e] : impl_->textures) {
+        (void)h;
+        const size_t sz =
+            static_cast<size_t>(SDL_CalculateGPUTextureFormatSize(e.format, e.width, e.height, 1u));
+        if (e.is_rt) {
+            tex_rt_bytes += sz;
+            ++rt_cnt;
+        } else {
+            tex_sampled_bytes += sz;
+            ++sampled_cnt;
+        }
+        switch (e.format) {
+            case SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM: bc1_b += sz; break;
+            case SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM: bc3_b += sz; break;
+            case SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM: bc7_b += sz; break;
+            case SDL_GPU_TEXTUREFORMAT_R8_UNORM: r8_b += sz; break;
+            default: rgba_b += sz; break;
+        }
+    }
+    const size_t ct_b = impl_->color_target
+                            ? static_cast<size_t>(impl_->color_target_w) * impl_->color_target_h * 4u
+                            : 0u;
+    const size_t off_b = impl_->offscreen_target
+                             ? static_cast<size_t>(impl_->offscreen_target_w) *
+                                   impl_->offscreen_target_h * 4u
+                             : 0u;
+    const size_t total_gpu = tex_sampled_bytes + tex_rt_bytes + ct_b + off_b +
+                             impl_->vtx_cap_bytes + impl_->idx_cap_bytes + impl_->vtx_upload_cap +
+                             impl_->idx_upload_cap + impl_->tex_upload_cap +
+                             impl_->download_cap_bytes;
+    std::printf("[MEM-SDLGPU] total=%.2fMB sampled=%zu(%.2fMB) rt=%zu(%.2fMB) "
+                "fmt[BC1=%.2f BC3=%.2f BC7=%.2f RGBA=%.2f R8=%.2f] "
+                "color_t=%ux%u(%.2fMB) offscreen_t=%ux%u(%.2fMB) "
+                "dyn=%.2fMB tex_up=%.2fMB dl=%.2fMB last_cap=%.2fMB\n",
+                static_cast<double>(total_gpu) / (1024.0 * 1024.0), sampled_cnt,
+                static_cast<double>(tex_sampled_bytes) / (1024.0 * 1024.0), rt_cnt,
+                static_cast<double>(tex_rt_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(bc1_b) / (1024.0 * 1024.0),
+                static_cast<double>(bc3_b) / (1024.0 * 1024.0),
+                static_cast<double>(bc7_b) / (1024.0 * 1024.0),
+                static_cast<double>(rgba_b) / (1024.0 * 1024.0),
+                static_cast<double>(r8_b) / (1024.0 * 1024.0), impl_->color_target_w,
+                impl_->color_target_h, static_cast<double>(ct_b) / (1024.0 * 1024.0),
+                impl_->offscreen_target_w, impl_->offscreen_target_h,
+                static_cast<double>(off_b) / (1024.0 * 1024.0),
+                static_cast<double>(impl_->vtx_cap_bytes + impl_->idx_cap_bytes +
+                                    impl_->vtx_upload_cap + impl_->idx_upload_cap) /
+                    (1024.0 * 1024.0),
+                static_cast<double>(impl_->tex_upload_cap) / (1024.0 * 1024.0),
+                static_cast<double>(impl_->download_cap_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(impl_->last_capture_rgba.size()) / (1024.0 * 1024.0));
+}
+
 Result<TextureHandle> SdlGpuRenderBackend::create_texture_rgba8(
     uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) {
     if (!impl_ || !impl_->device) {
@@ -859,8 +1070,12 @@ Result<TextureHandle> SdlGpuRenderBackend::create_texture_compressed(
             ErrorCode::InternalError,
             std::string("SDL_CreateGPUTexture(BCn) failed: ") + SDL_GetError());
     }
+    const size_t block_bytes =
+        (format == CompressedTextureFormat::BC1_RGBA) ? 8u : 16u;
+    const size_t block_row_bytes = (static_cast<size_t>(width) / 4u) * block_bytes;
     if (!impl_->upload_texture_bytes_immediate(tex, width, height, block_data,
-                                               static_cast<size_t>(expected), true)) {
+                                               static_cast<size_t>(expected), true, 4u,
+                                               block_row_bytes)) {
         SDL_ReleaseGPUTexture(impl_->device, tex);
         return Result<TextureHandle>::fail(ErrorCode::InternalError,
                                            "SDL_gpu compressed texture upload failed");
@@ -869,6 +1084,67 @@ Result<TextureHandle> SdlGpuRenderBackend::create_texture_compressed(
     impl_->textures.emplace(
         h, Impl::TexEntry{tex, width, height, sdl_fmt, false, origin_bottom_left});
     return Result<TextureHandle>::ok(h);
+}
+
+bool SdlGpuRenderBackend::supports_streaming_compressed_upload() const noexcept {
+    return impl_ && impl_->device != nullptr;
+}
+
+Result<TextureHandle> SdlGpuRenderBackend::create_texture_compressed_empty(
+    uint32_t width, uint32_t height, CompressedTextureFormat format, bool origin_bottom_left) {
+    if (!impl_ || !impl_->device) {
+        return Result<TextureHandle>::fail(ErrorCode::InvalidArgument,
+                                           "SdlGpuRenderBackend not initialized");
+    }
+    if (!supports_compressed_texture(format)) {
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported,
+                                           "Compressed texture format not supported by GPU device");
+    }
+    if (width == 0u || height == 0u || (width % 4u) != 0u || (height % 4u) != 0u) {
+        return Result<TextureHandle>::fail(
+            ErrorCode::InvalidArgument,
+            "Compressed BCn texture dimensions must be non-zero multiples of 4");
+    }
+    const SDL_GPUTextureFormat sdl_fmt = to_sdl_compressed_format(format);
+    if (sdl_fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        return Result<TextureHandle>::fail(ErrorCode::Unsupported, "Unknown compressed format");
+    }
+    SDL_GPUTextureCreateInfo ci{};
+    ci.type = SDL_GPU_TEXTURETYPE_2D;
+    ci.format = sdl_fmt;
+    ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ci.width = width;
+    ci.height = height;
+    ci.layer_count_or_depth = 1;
+    ci.num_levels = 1;
+    ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture* tex = SDL_CreateGPUTexture(impl_->device, &ci);
+    if (!tex) {
+        return Result<TextureHandle>::fail(
+            ErrorCode::InternalError,
+            std::string("SDL_CreateGPUTexture(BCn-stream) failed: ") + SDL_GetError());
+    }
+    const TextureHandle h = impl_->next_tex++;
+    impl_->textures.emplace(
+        h, Impl::TexEntry{tex, width, height, sdl_fmt, false, origin_bottom_left});
+    return Result<TextureHandle>::ok(h);
+}
+
+bool SdlGpuRenderBackend::upload_texture_compressed_rows(TextureHandle handle, uint32_t y_offset,
+                                                         uint32_t height_rows,
+                                                         std::span<const uint8_t> block_data) {
+    if (!impl_ || !impl_->device || impl_->in_frame || handle == kNullTextureHandle) return false;
+    auto it = impl_->textures.find(handle);
+    if (it == impl_->textures.end() || !it->second.tex) return false;
+    const auto& e = it->second;
+    if ((y_offset % 4u) != 0u || (height_rows % 4u) != 0u || height_rows == 0u ||
+        y_offset >= e.height || height_rows > e.height - y_offset) {
+        return false;
+    }
+    const Uint32 expected = SDL_CalculateGPUTextureFormatSize(e.format, e.width, height_rows, 1u);
+    if (expected == 0u || block_data.size() < static_cast<size_t>(expected)) return false;
+    return impl_->upload_texture_strip_immediate(e.tex, e.width, y_offset, height_rows, block_data,
+                                                 static_cast<size_t>(expected), true);
 }
 
 Result<TextureHandle> SdlGpuRenderBackend::create_render_target(uint32_t width, uint32_t height,
@@ -1520,6 +1796,10 @@ void SdlGpuRenderBackend::end_frame() {
     }
 
     if (!is_offscreen) ++impl_->presented_frames;
+    if (!impl_->tex_upload_used_this_frame && impl_->tex_upload) {
+        impl_->release_tex_upload_buffer();
+    }
+    impl_->tex_upload_used_this_frame = false;
     impl_->flush_deferred_destroys();
 }
 
@@ -1634,6 +1914,7 @@ void SdlGpuRenderBackend::shutdown() {
             SDL_ReleaseGPUTransferBuffer(impl_->device, impl_->idx_upload);
             impl_->idx_upload = nullptr;
         }
+        impl_->release_tex_upload_buffer();
         if (impl_->download_buf) {
             SDL_ReleaseGPUTransferBuffer(impl_->device, impl_->download_buf);
             impl_->download_buf = nullptr;

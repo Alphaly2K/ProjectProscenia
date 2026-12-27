@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 
@@ -610,6 +611,64 @@ Result<TranscodedCompressedMip0> AssetDatabase::extract_texture_mip0(
                                     meta.name);
 }
 
+bool AssetDatabase::stream_texture_mip0_strips(
+    const LoadedSerializedFile& owner, const Texture2DMeta& meta, uint32_t max_dim,
+    size_t max_chunk_bytes,
+    const std::function<bool(uint32_t width, uint32_t height, int32_t unity_format,
+                             size_t total_bytes)>& begin_fn,
+    const CompressedStripFn& strip_fn) const {
+    if (!begin_fn || !strip_fn || meta.width <= 0 || meta.height <= 0) return false;
+    const int32_t fmt = meta.texture_format;
+    // Only stream raw block-compressed BC1/BC3/BC7 textures stored in a sidecar stream file.
+    if (fmt != 10 && fmt != 12 && fmt != 25) return false;
+    if (meta.stream_data.path.empty() || meta.stream_data.size == 0u) return false;
+
+    const uint32_t w = static_cast<uint32_t>(meta.width);
+    const uint32_t h = static_cast<uint32_t>(meta.height);
+    if ((w % 4u) != 0u || (h % 4u) != 0u) return false;
+    const SelectedMip sel = select_mip_for_max_dim(w, h, meta.mip_count, fmt, max_dim, true);
+    if (max_dim > 0u && (sel.width > max_dim || sel.height > max_dim)) return false;
+    if ((sel.width % 4u) != 0u || (sel.height % 4u) != 0u) return false;
+
+    const size_t mip_bytes = expected_texture_mip0_bytes(sel.width, sel.height, fmt);
+    if (mip_bytes == 0u || sel.byte_offset + static_cast<uint64_t>(mip_bytes) > meta.stream_data.size) {
+        return false;
+    }
+    const size_t block_bytes = (fmt == 10) ? 8u : 16u;
+    const size_t block_row_bytes = (static_cast<size_t>(sel.width) / 4u) * block_bytes;
+    const size_t total_block_rows = static_cast<size_t>(sel.height) / 4u;
+    if (block_row_bytes == 0u || max_chunk_bytes < block_row_bytes) return false;
+    const size_t rows_per_chunk = std::max<size_t>(1u, max_chunk_bytes / block_row_bytes);
+
+    std::string stream_path = meta.stream_data.path;
+    const uint64_t base_off = meta.stream_data.offset + sel.byte_offset;
+    // Probe fallback sidecar name once before calling begin_fn.
+    auto test_r = read_stream_slice(stream_path, base_off, block_row_bytes);
+    if (!test_r && test_r.error().code == ErrorCode::NotFound) {
+        stream_path = owner.key + ".resS";
+        test_r = read_stream_slice(stream_path, base_off, block_row_bytes);
+    }
+    if (!test_r || test_r.value().size() < block_row_bytes) return false;
+
+    if (!begin_fn(sel.width, sel.height, fmt, mip_bytes)) return false;
+
+    size_t block_row = 0u;
+    while (block_row < total_block_rows) {
+        const size_t chunk_block_rows = std::min(rows_per_chunk, total_block_rows - block_row);
+        const size_t chunk_bytes = chunk_block_rows * block_row_bytes;
+        const uint64_t off = base_off + static_cast<uint64_t>(block_row) * block_row_bytes;
+        auto slice_r = read_stream_slice(stream_path, off, chunk_bytes);
+        if (!slice_r || slice_r.value().size() < chunk_bytes) return false;
+        const uint32_t y_off = static_cast<uint32_t>(block_row * 4u);
+        const uint32_t h_rows = static_cast<uint32_t>(chunk_block_rows * 4u);
+        if (!strip_fn(y_off, h_rows, std::span<const uint8_t>(slice_r.value().data(), chunk_bytes))) {
+            return false;
+        }
+        block_row += chunk_block_rows;
+    }
+    return true;
+}
+
 Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
     const LoadedSerializedFile& owner, const Texture2DMeta& meta,
     std::span<const uint8_t> object_payload, uint32_t max_dim) const {
@@ -677,6 +736,44 @@ Result<DecodedImageRgba8> AssetDatabase::decode_texture_rgba8(
     return Result<DecodedImageRgba8>::fail(
         ErrorCode::FormatError, "Texture2D has neither valid stream data nor inline payload: " +
                                     meta.name);
+}
+
+size_t AssetDatabase::total_raw_bytes() const noexcept {
+    size_t total = 0u;
+    for (const auto& [k, f] : files_) {
+        (void)k;
+        if (f) total += f->raw_bytes.size();
+    }
+    return total;
+}
+
+void AssetDatabase::dump_memory_stats() const {
+    size_t total_raw = 0u;
+    size_t total_objs = 0u;
+    std::vector<std::pair<size_t, std::string>> largest;
+    largest.reserve(files_.size());
+    for (const auto& [k, f] : files_) {
+        if (!f) continue;
+        total_raw += f->raw_bytes.size();
+        total_objs += f->file.objects.size();
+        largest.emplace_back(f->raw_bytes.size(), k + " (" + f->full_path + ")");
+    }
+    std::sort(largest.begin(), largest.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    size_t mount_blocks = 0u;
+    for (const auto& m : bundle_mounts_) {
+        if (m) mount_blocks += m->directory.blocks.size();
+    }
+    std::printf("[MEM-ASSETS] files=%zu raw=%.2fMB objs=%zu mounts=%zu mount_blocks=%zu\n",
+                files_.size(), static_cast<double>(total_raw) / (1024.0 * 1024.0), total_objs,
+                bundle_mounts_.size(), mount_blocks);
+    const size_t top = std::min<size_t>(10u, largest.size());
+    for (size_t i = 0; i < top; ++i) {
+        if (largest[i].first < 256u * 1024u) break;
+        std::printf("  [MEM-ASSETS-FILE] %.2fMB %s\n",
+                    static_cast<double>(largest[i].first) / (1024.0 * 1024.0),
+                    largest[i].second.c_str());
+    }
 }
 
 } // namespace proscenia

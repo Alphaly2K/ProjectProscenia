@@ -91,6 +91,30 @@ public:
         return Result<TextureHandle>::fail(ErrorCode::Unsupported,
                                            "create_texture_compressed not supported by backend");
     }
+    // Optional streaming compressed texture upload so large BCn textures (32-128 MB) can be read
+    // and uploaded in bounded row strips without allocating full-texture CPU/staging buffers.
+    [[nodiscard]] virtual bool supports_streaming_compressed_upload() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual Result<TextureHandle> create_texture_compressed_empty(
+        uint32_t width, uint32_t height, CompressedTextureFormat format,
+        bool origin_bottom_left = false) {
+        (void)width;
+        (void)height;
+        (void)format;
+        (void)origin_bottom_left;
+        return Result<TextureHandle>::fail(
+            ErrorCode::Unsupported, "create_texture_compressed_empty not supported by backend");
+    }
+    [[nodiscard]] virtual bool upload_texture_compressed_rows(
+        TextureHandle handle, uint32_t y_offset, uint32_t height_rows,
+        std::span<const uint8_t> block_data) {
+        (void)handle;
+        (void)y_offset;
+        (void)height_rows;
+        (void)block_data;
+        return false;
+    }
     // Optional offscreen render target usable as a texture handle (single_channel=true for masks).
     [[nodiscard]] virtual Result<TextureHandle> create_render_target(
         uint32_t width, uint32_t height, bool single_channel = false) {

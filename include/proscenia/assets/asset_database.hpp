@@ -7,6 +7,7 @@
 #include "proscenia/core/result.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -100,9 +101,26 @@ public:
         const LoadedSerializedFile& owner, const Texture2DMeta& meta,
         std::span<const uint8_t> object_payload = {}, uint32_t max_dim = 0u) const;
 
+    // Streams raw GPU-ready BC1/BC3/BC7 mip-0 rows in block-aligned strips capped at
+    // `max_chunk_bytes` so huge textures (32-128 MB) never allocate a single full-size CPU buffer.
+    // Returns false when the format/source cannot be streamed (caller falls back to extract_texture_mip0).
+    using CompressedStripFn = std::function<bool(uint32_t y_offset, uint32_t height_rows,
+                                                 std::span<const uint8_t> strip_blocks)>;
+    [[nodiscard]] bool stream_texture_mip0_strips(
+        const LoadedSerializedFile& owner, const Texture2DMeta& meta, uint32_t max_dim,
+        size_t max_chunk_bytes,
+        const std::function<bool(uint32_t width, uint32_t height, int32_t unity_format,
+                                 size_t total_bytes)>& begin_fn,
+        const CompressedStripFn& strip_fn) const;
+
     [[nodiscard]] Result<DecodedImageRgba8> decode_texture_rgba8(
         const LoadedSerializedFile& owner, const Texture2DMeta& meta,
         std::span<const uint8_t> object_payload = {}, uint32_t max_dim = 0u) const;
+
+    [[nodiscard]] size_t loaded_file_count() const noexcept { return files_.size(); }
+    [[nodiscard]] size_t bundle_mount_count() const noexcept { return bundle_mounts_.size(); }
+    [[nodiscard]] size_t total_raw_bytes() const noexcept;
+    void dump_memory_stats() const;
 
 private:
     struct MountedUnityFs;

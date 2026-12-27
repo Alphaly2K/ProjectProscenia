@@ -1999,4 +1999,90 @@ void register_asset_tests() {
             }
         }
     });
+
+    proscenia::test::register_test("assets.stream_texture_mip0_strips_chunks_and_validates", [] {
+        // Synthetic 8x16 BC7 texture (2x4 blocks = 8 blocks * 16B = 128B) stored in a temp .resS.
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "proscenia_test_stream_strips";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        const std::filesystem::path ress_path = tmp_dir / "tex.resS";
+        std::vector<uint8_t> expected(128u);
+        for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>(i);
+        {
+            std::ofstream ofs(ress_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(expected.data()),
+                      static_cast<std::streamsize>(expected.size()));
+        }
+
+        proscenia::AssetDatabase assets(tmp_dir.string());
+        proscenia::LoadedSerializedFile owner{};
+        owner.key = "cab-stream";
+
+        proscenia::Texture2DMeta meta{};
+        meta.name = "SyntheticBC7";
+        meta.width = 8;
+        meta.height = 16;
+        meta.mip_count = 1;
+        meta.texture_format = 25; // BC7
+        meta.stream_data.path = ress_path.string();
+        meta.stream_data.offset = 0u;
+        meta.stream_data.size = static_cast<uint32_t>(expected.size());
+
+        // Block row = (8/4)*16 = 32B. Capping chunk at 64B yields 2 strips of 8 pixel rows each.
+        bool began = false;
+        uint32_t begin_w = 0u, begin_h = 0u;
+        int32_t begin_fmt = 0;
+        size_t begin_total = 0u;
+        std::vector<uint8_t> reassembled(expected.size(), 0u);
+        std::vector<std::pair<uint32_t, uint32_t>> strips;
+        const bool ok = assets.stream_texture_mip0_strips(
+            owner, meta, /*max_dim=*/0u, /*max_chunk_bytes=*/64u,
+            [&](uint32_t w, uint32_t h, int32_t fmt, size_t total) {
+                began = true;
+                begin_w = w;
+                begin_h = h;
+                begin_fmt = fmt;
+                begin_total = total;
+                return true;
+            },
+            [&](uint32_t y_off, uint32_t h_rows, std::span<const uint8_t> data) {
+                strips.emplace_back(y_off, h_rows);
+                const size_t byte_off = (static_cast<size_t>(y_off) / 4u) * 32u;
+                std::memcpy(reassembled.data() + byte_off, data.data(), data.size());
+                return true;
+            });
+        PROSCENIA_EXPECT(ok && began);
+        PROSCENIA_EXPECT(begin_w == 8u && begin_h == 16u && begin_fmt == 25 &&
+                         begin_total == expected.size());
+        PROSCENIA_EXPECT(strips.size() == 2u);
+        PROSCENIA_EXPECT(strips[0].first == 0u && strips[0].second == 8u);
+        PROSCENIA_EXPECT(strips[1].first == 8u && strips[1].second == 8u);
+        PROSCENIA_EXPECT(reassembled == expected);
+
+        // Reject when max_chunk_bytes < single block row (32B) or unsupported format (RGBA32=4).
+        bool bad_called = false;
+        const bool too_small = assets.stream_texture_mip0_strips(
+            owner, meta, 0u, 16u,
+            [&](uint32_t, uint32_t, int32_t, size_t) {
+                bad_called = true;
+                return true;
+            },
+            [](uint32_t, uint32_t, std::span<const uint8_t>) { return true; });
+        PROSCENIA_EXPECT(!too_small && !bad_called);
+
+        proscenia::Texture2DMeta rgba_meta = meta;
+        rgba_meta.texture_format = 4; // RGBA32
+        const bool wrong_fmt = assets.stream_texture_mip0_strips(
+            owner, rgba_meta, 0u, 64u,
+            [&](uint32_t, uint32_t, int32_t, size_t) {
+                bad_called = true;
+                return true;
+            },
+            [](uint32_t, uint32_t, std::span<const uint8_t>) { return true; });
+        PROSCENIA_EXPECT(!wrong_fmt && !bad_called);
+
+        std::filesystem::remove_all(tmp_dir, ec);
+    });
 }
