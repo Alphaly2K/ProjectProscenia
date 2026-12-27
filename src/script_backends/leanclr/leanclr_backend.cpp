@@ -63,8 +63,10 @@ struct LeanClrImpl {
     std::unordered_map<std::string, std::vector<uint8_t>> memory_assemblies;
     std::unordered_map<std::string, std::unique_ptr<RegisteredIcall>> icalls;
     std::unordered_map<proscenia_vm_assembly_t, LeanclrAssembly*> assemblies;
+    std::unordered_map<const LeanclrAssembly*, proscenia_vm_assembly_t> assembly_handles_by_ptr;
     std::unordered_map<proscenia_vm_class_t, LeanclrClass*> classes;
     std::unordered_map<proscenia_vm_method_t, const LeanclrMethodInfo*> methods;
+    std::unordered_map<const LeanclrMethodInfo*, proscenia_vm_method_t> method_handles_by_ptr;
     std::unordered_map<proscenia_vm_object_t, void*> active_handles;
     std::unordered_map<const leanclr::metadata::RtClass*, proscenia_vm_class_t> class_handles_by_ptr;
     std::vector<const leanclr::metadata::RtFieldInfo*> field_defs;
@@ -1631,6 +1633,7 @@ proscenia_script_status_t lc_shutdown(proscenia_script_host_t* host) {
     }
     impl->active_handles.clear();
     impl->methods.clear();
+    impl->method_handles_by_ptr.clear();
     impl->classes.clear();
     impl->class_handles_by_ptr.clear();
     impl->field_defs.clear();
@@ -1640,6 +1643,7 @@ proscenia_script_status_t lc_shutdown(proscenia_script_host_t* host) {
     impl->cls_serialize_ref = nullptr;
     impl->unity_meta_resolved = false;
     impl->assemblies.clear();
+    impl->assembly_handles_by_ptr.clear();
     impl->icalls.clear();
     impl->memory_assemblies.clear();
     if (impl->initialized) {
@@ -1714,8 +1718,14 @@ proscenia_script_status_t lc_load_assembly_bytes(proscenia_script_host_t* host,
         format_exception_err(out_err, prefix, ex);
         return PROSCENIA_SCRIPT_ERR_IO;
     }
+    if (auto ait = impl->assembly_handles_by_ptr.find(ass);
+        ait != impl->assembly_handles_by_ptr.end()) {
+        *out_assembly = ait->second;
+        return PROSCENIA_SCRIPT_OK;
+    }
     const proscenia_vm_assembly_t handle = impl->next_handle_id++;
     impl->assemblies.emplace(handle, ass);
+    impl->assembly_handles_by_ptr.emplace(ass, handle);
     impl->stats.loaded_assemblies = impl->assemblies.size();
     *out_assembly = handle;
     return PROSCENIA_SCRIPT_OK;
@@ -1825,8 +1835,14 @@ proscenia_script_status_t lc_find_method(proscenia_script_host_t* host, prosceni
     if (ex || !m) {
         return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     }
+    if (auto mit = impl->method_handles_by_ptr.find(m);
+        mit != impl->method_handles_by_ptr.end()) {
+        *out_method = mit->second;
+        return PROSCENIA_SCRIPT_OK;
+    }
     const proscenia_vm_method_t h = impl->next_handle_id++;
     impl->methods.emplace(h, m);
+    impl->method_handles_by_ptr.emplace(m, h);
     *out_method = h;
     return PROSCENIA_SCRIPT_OK;
 }
