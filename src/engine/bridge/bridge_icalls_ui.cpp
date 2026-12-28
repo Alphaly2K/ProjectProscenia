@@ -56,6 +56,40 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
                 offset = Vec4{argv[3].as.v4.x, argv[3].as.v4.y, argv[3].as.v4.z, argv[3].as.v4.w};
             }
         }
+        const float sw = static_cast<float>(self->screen_width_ > 0 ? self->screen_width_ : 1280);
+        const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : 720);
+        // Fast path: match against the exact screen-space rect rendered & clipped this frame
+        // (honors LayoutGroup, ContentSizeFitter, localScale, CanvasScaler, and Mask/RectMask2D).
+        if (self->ui_layout_gen() > 0u && rt->rt_last_screen_rect_gen == self->ui_layout_gen()) {
+            const float gy = sh - sp.y;
+            const Rect& r = rt->rt_last_screen_rect;
+            const float sc = (rt->rt_last_ui_scale > 1e-4f) ? rt->rt_last_ui_scale : 1.0f;
+            const float min_x = r.x + offset.x * sc;
+            const float max_x = r.x + r.width - offset.z * sc;
+            const float min_y = r.y + offset.w * sc;
+            const float max_y = r.y + r.height - offset.y * sc;
+            const Rect& clip = rt->rt_last_clipped_rect;
+            const bool in_clip = (sp.x >= clip.x && sp.x <= clip.x + clip.width &&
+                                  gy >= clip.y && gy <= clip.y + clip.height);
+            out_res->as.b = (in_clip && sp.x >= min_x && sp.x <= max_x && gy >= min_y &&
+                             gy <= max_y)
+                                ? 1
+                                : 0;
+            return PROSCENIA_SCRIPT_OK;
+        }
+        // Inactive or disabled-ancestor-Canvas RectTransforms must never accept raycast hits.
+        for (const NativeAssetObject* cur = rt; cur; cur = cur->parent) {
+            if (cur->owner_go) {
+                if (!cur->owner_go->active_self) {
+                    return PROSCENIA_SCRIPT_OK;
+                }
+                for (const auto* c : cur->owner_go->components) {
+                    if (c && c->class_id == 223 && !c->enabled) {
+                        return PROSCENIA_SCRIPT_OK;
+                    }
+                }
+            }
+        }
         std::vector<const NativeAssetObject*> chain;
         for (const NativeAssetObject* cur = rt; cur && chain.size() < 32; cur = cur->parent) {
             if (cur->class_id != 224) break;
@@ -73,8 +107,6 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         }
         const NativeAssetObject* root = chain.back();
         const Vec2 root_sz = RectTransformHelper::calc_size(self, root, 0);
-        const float sw = static_cast<float>(self->screen_width_ > 0 ? self->screen_width_ : 1280);
-        const float sh = static_cast<float>(self->screen_height_ > 0 ? self->screen_height_ : 720);
         const float sx = (root_sz.x > 1e-3f) ? (sw / root_sz.x) : 1.0f;
         const float sy = (root_sz.y > 1e-3f) ? (sh / root_sz.y) : 1.0f;
         // Root Screen Space Canvases always use effective pivot (0.5, 0.5) matching
@@ -83,17 +115,20 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
             RectTransformHelper::is_root_screen_canvas(root) ? Vec2{0.5f, 0.5f} : root->pivot;
         // Origin at bottom-left of screen in canvas-logical units.
         Vec2 pivot_pos{root_sz.x * root_pivot.x, root_sz.y * root_pivot.y};
+        float acc_sx = 1.0f, acc_sy = 1.0f;
         for (size_t i = chain.size() - 1; i > 0; --i) {
             const NativeAssetObject* ch = chain[i - 1];
             const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, ch);
-            pivot_pos.x += aref.x + ch->anchored_position.x;
-            pivot_pos.y += aref.y + ch->anchored_position.y;
+            pivot_pos.x += (aref.x + ch->anchored_position.x) * acc_sx;
+            pivot_pos.y += (aref.y + ch->anchored_position.y) * acc_sy;
+            acc_sx *= std::fabs(ch->local_scale.x);
+            acc_sy *= std::fabs(ch->local_scale.y);
         }
         const Vec2 sz = RectTransformHelper::calc_size(self, rt, 0);
-        const float min_x = (pivot_pos.x - sz.x * rt->pivot.x + offset.x) * sx;
-        const float min_y = (pivot_pos.y - sz.y * rt->pivot.y + offset.y) * sy;
-        const float max_x = (pivot_pos.x + sz.x * (1.0f - rt->pivot.x) - offset.z) * sx;
-        const float max_y = (pivot_pos.y + sz.y * (1.0f - rt->pivot.y) - offset.w) * sy;
+        const float min_x = (pivot_pos.x - sz.x * rt->pivot.x * acc_sx + offset.x) * sx;
+        const float min_y = (pivot_pos.y - sz.y * rt->pivot.y * acc_sy + offset.y) * sy;
+        const float max_x = (pivot_pos.x + sz.x * (1.0f - rt->pivot.x) * acc_sx - offset.z) * sx;
+        const float max_y = (pivot_pos.y + sz.y * (1.0f - rt->pivot.y) * acc_sy - offset.w) * sy;
         out_res->as.b = (sp.x >= min_x && sp.x <= max_x && sp.y >= min_y && sp.y <= max_y) ? 1 : 0;
         return PROSCENIA_SCRIPT_OK;
     };
@@ -1075,13 +1110,65 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto cr_get_abs_depth = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t d = -1;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                d = nat->cr_absolute_depth;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = d;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto cr_get_rel_depth = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t d = -1;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                d = nat->cr_relative_depth;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = d;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto canvas_get_render_order = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
+        int32_t ord = 0;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            if (const auto* nat = CanvasIcallHelper::extract_nat(self, h, argv[0])) {
+                if (nat->canvas_render_order >= 0) {
+                    ord = nat->canvas_render_order;
+                } else if (const auto* eff = CanvasIcallHelper::effective_sorting_canvas(nat)) {
+                    ord = eff->canvas_sorting_order;
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = ord;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.CanvasRenderer::set_hasPopInstruction", tr_noop},
         {"UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected", tr_noop},
         {"UnityEngine.CanvasRenderer::get_hasPopInstruction", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasPopInstruction_Injected", app_get_is_editor},
-        {"UnityEngine.CanvasRenderer::get_absoluteDepth", cam_zero_i32},
-        {"UnityEngine.CanvasRenderer::get_absoluteDepth_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_absoluteDepth", cr_get_abs_depth},
+        {"UnityEngine.CanvasRenderer::get_absoluteDepth_Injected", cr_get_abs_depth},
         {"UnityEngine.CanvasRenderer::set_cull", cr_set_cull},
         {"UnityEngine.CanvasRenderer::set_cull_Injected", cr_set_cull},
         {"UnityEngine.CanvasRenderer::get_cull", cr_get_cull},
@@ -1125,8 +1212,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.CanvasRenderer::get_hasRectClipping_Injected", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasMoved", app_get_is_editor},
         {"UnityEngine.CanvasRenderer::get_hasMoved_Injected", app_get_is_editor},
-        {"UnityEngine.CanvasRenderer::get_relativeDepth", cam_zero_i32},
-        {"UnityEngine.CanvasRenderer::get_relativeDepth_Injected", cam_zero_i32},
+        {"UnityEngine.CanvasRenderer::get_relativeDepth", cr_get_rel_depth},
+        {"UnityEngine.CanvasRenderer::get_relativeDepth_Injected", cr_get_rel_depth},
         {"UnityEngine.CanvasRenderer::get_materialCount", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::get_materialCount_Injected", cam_zero_i32},
         {"UnityEngine.CanvasRenderer::set_materialCount", tr_noop},
@@ -1154,8 +1241,8 @@ void UnityObjectBridge::append_icalls_ui(IcallBindingList& out) {
         {"UnityEngine.Canvas::set_renderMode_Injected", canvas_set_render_mode},
         {"UnityEngine.Canvas::get_sortingOrder", canvas_get_sorting_order},
         {"UnityEngine.Canvas::get_sortingOrder_Injected", canvas_get_sorting_order},
-        {"UnityEngine.Canvas::get_renderOrder", canvas_get_sorting_order},
-        {"UnityEngine.Canvas::get_renderOrder_Injected", canvas_get_sorting_order},
+        {"UnityEngine.Canvas::get_renderOrder", canvas_get_render_order},
+        {"UnityEngine.Canvas::get_renderOrder_Injected", canvas_get_render_order},
         {"UnityEngine.Canvas::set_sortingOrder", canvas_set_sorting_order},
         {"UnityEngine.Canvas::set_sortingOrder_Injected", canvas_set_sorting_order},
         {"UnityEngine.Canvas::get_sortingLayerID", canvas_get_sorting_layer_id},

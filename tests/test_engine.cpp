@@ -3980,4 +3980,167 @@ void register_engine_tests() {
         PROSCENIA_EXPECT(rw <= 180u && rh <= 80u);
     });
 #endif
+
+    proscenia::test::register_test(
+        "ui.resolve_click_bubbles_past_hover_only_child_to_slider_and_toggle", [] {
+            // Hierarchy: Underlay (blocker), Slider -> Fill (hover-only 0x11),
+            // Toggle -> Highlighted (hover-only 0x11)
+            proscenia::NativeAssetObject underlay_go{};
+            underlay_go.class_id = 1;
+            underlay_go.active_self = true;
+            underlay_go.name_utf8 = "Underlay";
+
+            proscenia::NativeAssetObject slider_go{}, slider_tr{}, slider_comp{};
+            slider_go.class_id = 1;
+            slider_go.active_self = true;
+            slider_go.name_utf8 = "Slider";
+            slider_tr.class_id = 224;
+            slider_tr.owner_go = &slider_go;
+            slider_go.transform = &slider_tr;
+            slider_comp.class_id = 114;
+            slider_comp.enabled = true;
+            slider_comp.is_slider = true;
+            slider_comp.owner_go = &slider_go;
+            slider_go.components.push_back(&slider_comp);
+
+            proscenia::NativeAssetObject fill_go{}, fill_tr{}, fill_hover{};
+            fill_go.class_id = 1;
+            fill_go.active_self = true;
+            fill_go.name_utf8 = "Fill";
+            fill_tr.class_id = 224;
+            fill_tr.owner_go = &fill_go;
+            fill_tr.parent = &slider_tr;
+            fill_go.transform = &fill_tr;
+            fill_hover.class_id = 114;
+            fill_hover.enabled = true;
+            fill_hover.is_pointer_handler = true;
+            fill_hover.pointer_handler_mask = 0x11u; // Enter/Exit only
+            fill_hover.owner_go = &fill_go;
+            fill_go.components.push_back(&fill_hover);
+
+            proscenia::NativeAssetObject toggle_go{}, toggle_tr{}, toggle_comp{};
+            toggle_go.class_id = 1;
+            toggle_go.active_self = true;
+            toggle_go.name_utf8 = "OptionItemToggle_1";
+            toggle_tr.class_id = 224;
+            toggle_tr.owner_go = &toggle_go;
+            toggle_go.transform = &toggle_tr;
+            toggle_comp.class_id = 114;
+            toggle_comp.enabled = true;
+            toggle_comp.is_toggle = true;
+            toggle_comp.owner_go = &toggle_go;
+            toggle_go.components.push_back(&toggle_comp);
+
+            proscenia::NativeAssetObject hl_go{}, hl_tr{}, hl_hover{};
+            hl_go.class_id = 1;
+            hl_go.active_self = true;
+            hl_go.name_utf8 = "Highlighted";
+            hl_tr.class_id = 224;
+            hl_tr.owner_go = &hl_go;
+            hl_tr.parent = &toggle_tr;
+            hl_go.transform = &hl_tr;
+            hl_hover.class_id = 114;
+            hl_hover.enabled = true;
+            hl_hover.is_pointer_handler = true;
+            hl_hover.pointer_handler_mask = 0x11u; // Enter/Exit only
+            hl_hover.owner_go = &hl_go;
+            hl_go.components.push_back(&hl_hover);
+
+            const proscenia::Rect full{0.0f, 0.0f, 1000.0f, 1000.0f};
+            const proscenia::Rect s_rect{100.0f, 100.0f, 400.0f, 30.0f};
+            const proscenia::Rect t_rect{100.0f, 200.0f, 200.0f, 50.0f};
+            std::vector<proscenia::UiHitEntry> hits;
+            hits.push_back({nullptr, false, false, false, 0, full, full, "Underlay", &underlay_go,
+                            0u});
+            hits.push_back(
+                {&slider_comp, false, true, false, 0, s_rect, s_rect, "Slider", &slider_go, 0u});
+            hits.push_back(
+                {&fill_hover, true, false, false, 0, s_rect, s_rect, "Fill", &fill_go, 0x11u});
+            hits.push_back(
+                {&toggle_comp, false, false, false, 0, t_rect, t_rect, "OptionItemToggle_1",
+                 &toggle_go, 0u});
+            hits.push_back(
+                {&hl_hover, true, false, false, 0, t_rect, t_rect, "Highlighted", &hl_go, 0x11u});
+
+            // Click on Slider Fill bubbles up past hover-only handler to Slider.
+            const auto sh = proscenia::resolve_ui_click_target(hits, 250.0f, 115.0f);
+            PROSCENIA_EXPECT(sh.hit && !sh.blocked);
+            PROSCENIA_EXPECT(sh.primary_comp == &slider_comp);
+            PROSCENIA_EXPECT(sh.primary_slider);
+            PROSCENIA_EXPECT(sh.pointer_comps.empty());
+
+            // Click on Toggle Highlighted bubbles up past hover-only handler to Toggle.
+            const auto th = proscenia::resolve_ui_click_target(hits, 150.0f, 225.0f);
+            PROSCENIA_EXPECT(th.hit && !th.blocked);
+            PROSCENIA_EXPECT(th.primary_comp == &toggle_comp);
+            PROSCENIA_EXPECT(!th.primary_slider);
+
+            // Hover chain on Slider Fill includes both child hover handler and parent Slider.
+            const auto hv = proscenia::collect_ui_hover_comps(hits, 250.0f, 115.0f);
+            PROSCENIA_EXPECT(hv.size() == 2u);
+            PROSCENIA_EXPECT(hv[0] == &fill_hover);
+            PROSCENIA_EXPECT(hv[1] == &slider_comp);
+
+            // Click on empty Underlay blocks cleanly without falling through.
+            const auto uh = proscenia::resolve_ui_click_target(hits, 800.0f, 800.0f);
+            PROSCENIA_EXPECT(uh.hit && uh.blocked);
+            PROSCENIA_EXPECT(uh.blocked_name == "Underlay");
+        });
+
+    proscenia::test::register_test(
+        "ui.root_canvases_ignore_nested_canvas_under_disabled_parent_canvas", [] {
+            std::vector<std::unique_ptr<proscenia::NativeAssetObject>> objs;
+            auto make = [&]() {
+                objs.push_back(std::make_unique<proscenia::NativeAssetObject>());
+                return objs.back().get();
+            };
+
+            auto* root_go = make();
+            root_go->class_id = 1;
+            root_go->active_self = true;
+            root_go->name_utf8 = "OptionsUI";
+            auto* root_tr = make();
+            root_tr->class_id = 224;
+            root_tr->owner_go = root_go;
+            root_go->transform = root_tr;
+            auto* root_cv = make();
+            root_cv->class_id = 223;
+            root_cv->enabled = true;
+            root_cv->owner_go = root_go;
+            root_go->components.push_back(root_cv);
+
+            auto* page_go = make();
+            page_go->class_id = 1;
+            page_go->active_self = true;
+            page_go->name_utf8 = "Page_Graphics";
+            auto* page_tr = make();
+            page_tr->class_id = 224;
+            page_tr->owner_go = page_go;
+            page_tr->parent = root_tr;
+            page_go->transform = page_tr;
+            auto* page_cv = make();
+            page_cv->class_id = 223;
+            page_cv->enabled = false; // Disabled parent Canvas hiding inactive tab page!
+            page_cv->owner_go = page_go;
+            page_go->components.push_back(page_cv);
+
+            auto* child_go = make();
+            child_go->class_id = 1;
+            child_go->active_self = true;
+            child_go->name_utf8 = "ScreenModeToggle";
+            auto* child_tr = make();
+            child_tr->class_id = 224;
+            child_tr->owner_go = child_go;
+            child_tr->parent = page_tr;
+            child_go->transform = child_tr;
+            auto* child_cv = make();
+            child_cv->class_id = 223;
+            child_cv->enabled = true; // Nested Canvas still enabled under disabled parent!
+            child_cv->owner_go = child_go;
+            child_go->components.push_back(child_cv);
+
+            const auto roots = proscenia::collect_sorted_root_canvases(objs);
+            PROSCENIA_EXPECT(roots.size() == 1u);
+            PROSCENIA_EXPECT(roots[0].go == root_go);
+        });
 }

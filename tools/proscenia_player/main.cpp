@@ -1148,6 +1148,7 @@ int main(int argc, char** argv) {
     float auto_release_x = 0.0f;
     float auto_release_y = 0.0f;
     uint64_t button_clicks = 0;
+    bool last_managed_ui_input = false;
     size_t last_ui_quads = 0;
     size_t last_ui_texts = 0;
     size_t last_buttons = 0;
@@ -1156,22 +1157,23 @@ int main(int argc, char** argv) {
     int async_pump_errs = 0;
 
     auto update_hover_state = [&](float gx, float gy_top, bool inside) {
+        const bool managed_ui = obj_bridge.has_active_input_system_ui_module();
+        if (managed_ui != last_managed_ui_input) {
+            last_managed_ui_input = managed_ui;
+            std::printf("[UI] input_router=%s\n", managed_ui ? "managed_input_system" : "host");
+        }
         const proscenia::NativeAssetObject* next_go = nullptr;
         std::vector<const proscenia::NativeAssetObject*> next_comps;
-        if (inside && !splash_active) {
-            const auto hit = resolve_ui_click_target(ui_hits, gx, gy_top);
-            if (hit.hit && !hit.blocked) {
-                if (hit.primary_comp &&
-                    obj_bridge.is_object_alive(hit.primary_comp) &&
-                    obj_bridge.is_selectable_interactable(host, hit.primary_comp)) {
-                    next_go = hit.primary_comp->owner_go;
-                    next_comps.push_back(hit.primary_comp);
+        if (inside && !splash_active && !managed_ui) {
+            auto hovered = proscenia::collect_ui_hover_comps(ui_hits, gx, gy_top);
+            for (const auto* c : hovered) {
+                if (!c || !obj_bridge.is_object_alive(c)) continue;
+                if ((c->is_button || c->is_toggle || c->is_dropdown || c->is_slider) &&
+                    !obj_bridge.is_selectable_interactable(host, c)) {
+                    continue;
                 }
-                for (const auto* sib : hit.pointer_comps) {
-                    if (!sib || !obj_bridge.is_object_alive(sib)) continue;
-                    if (!next_go) next_go = sib->owner_go;
-                    if (sib != hit.primary_comp) next_comps.push_back(sib);
-                }
+                if (!next_go) next_go = c->owner_go;
+                next_comps.push_back(c);
             }
         }
         if (next_go == hovered_go && next_comps == hovered_comps) {
@@ -1452,7 +1454,7 @@ int main(int argc, char** argv) {
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         if (splash_active) {
                             splash_active = false;
-                        } else {
+                        } else if (!obj_bridge.has_active_input_system_ui_module()) {
                             active_slider_comp = nullptr;
                             (void)dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
                         }
@@ -1475,7 +1477,11 @@ int main(int argc, char** argv) {
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         active_slider_comp = nullptr;
                         obj_bridge.set_mouse_button(0, false);
-                        dispatch_pointer_up(mx, my_top, active_pointer_comps, false);
+                        if (!obj_bridge.has_active_input_system_ui_module()) {
+                            dispatch_pointer_up(mx, my_top, active_pointer_comps, false);
+                        } else {
+                            active_pointer_comps.clear();
+                        }
                     } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                         obj_bridge.set_mouse_button(1, false);
                     } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
@@ -1485,7 +1491,7 @@ int main(int argc, char** argv) {
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
                     obj_bridge.add_scroll_delta(ev.wheel.x, ev.wheel.y);
-                    if (!splash_active) {
+                    if (!splash_active && !obj_bridge.has_active_input_system_ui_module()) {
                         if (const auto* sr = proscenia::resolve_ui_scroll_target(
                                 ui_hits, last_canvas_mx, last_canvas_my)) {
                             err_buf[0] = '\0';
@@ -1506,7 +1512,7 @@ int main(int argc, char** argv) {
                     if (!inside) break;
                     if (splash_active) {
                         splash_active = false;
-                    } else {
+                    } else if (!obj_bridge.has_active_input_system_ui_module()) {
                         active_slider_comp = nullptr;
                         (void)dispatch_pointer_down(mx, my_top, false, active_pointer_comps);
                     }
@@ -1522,7 +1528,7 @@ int main(int argc, char** argv) {
                         pres, ev.tfinger.x * static_cast<float>(cur_w),
                         ev.tfinger.y * static_cast<float>(cur_h), mx, my_top);
                     update_pointer_top(mx, my_top);
-                    if (active_slider_comp &&
+                    if (!obj_bridge.has_active_input_system_ui_module() && active_slider_comp &&
                         ((active_slider_dir == 2 || active_slider_dir == 3)
                              ? (active_slider_rect.height > 1.0f)
                              : (active_slider_rect.width > 1.0f))) {
@@ -1544,7 +1550,11 @@ int main(int argc, char** argv) {
                     update_pointer_top(mx, my_top);
                     active_slider_comp = nullptr;
                     obj_bridge.set_mouse_button(0, false);
-                    dispatch_pointer_up(mx, my_top, active_pointer_comps, false);
+                    if (!obj_bridge.has_active_input_system_ui_module()) {
+                        dispatch_pointer_up(mx, my_top, active_pointer_comps, false);
+                    } else {
+                        active_pointer_comps.clear();
+                    }
                     break;
                 }
                 case SDL_EVENT_KEY_DOWN:
@@ -1605,7 +1615,12 @@ int main(int argc, char** argv) {
             update_pointer_top(auto_release_x, auto_release_y);
             update_hover_state(auto_release_x, auto_release_y, true);
             obj_bridge.set_mouse_button(0, false);
-            dispatch_pointer_up(auto_release_x, auto_release_y, auto_pointer_comps, true);
+            if (!obj_bridge.has_active_input_system_ui_module()) {
+                dispatch_pointer_up(auto_release_x, auto_release_y, auto_pointer_comps, true);
+            } else {
+                auto_pointer_comps.clear();
+                ++button_clicks;
+            }
         }
         if (!auto_clicks.empty() && !splash_active) {
             for (const auto& [cf, nx, ny] : auto_clicks) {
@@ -1613,7 +1628,12 @@ int main(int argc, char** argv) {
                 const float cx = nx * vw;
                 const float cy = ny * vh;
                 update_pointer_top(cx, cy);
-                (void)dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                if (!obj_bridge.has_active_input_system_ui_module()) {
+                    (void)dispatch_pointer_down(cx, cy, true, auto_pointer_comps);
+                } else {
+                    std::printf("[UI] auto ManagedClick frame=%d pos=(%.1f,%.1f)\n",
+                                frame_idx, cx, cy);
+                }
                 obj_bridge.set_mouse_button(0, true);
                 auto_release_frame = frame_idx + 2;
                 auto_release_x = cx;
@@ -1631,7 +1651,9 @@ int main(int argc, char** argv) {
                 std::printf("[UI] auto Hold.Down frame=%d hold_frames=%d pos=(%.1f,%.1f) "
                             "release_pos=(%.1f,%.1f)\n",
                             frame_idx, hold_len, cx1, cy1, cx2, cy2);
-                (void)dispatch_pointer_down(cx1, cy1, true, auto_pointer_comps);
+                if (!obj_bridge.has_active_input_system_ui_module()) {
+                    (void)dispatch_pointer_down(cx1, cy1, true, auto_pointer_comps);
+                }
                 obj_bridge.set_mouse_button(0, true);
                 auto_release_frame = frame_idx + hold_len;
                 auto_release_x = cx2;

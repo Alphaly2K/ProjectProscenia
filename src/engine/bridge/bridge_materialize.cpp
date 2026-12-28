@@ -332,27 +332,39 @@ void UnityObjectBridge::deserialize_managed_fields(
         }
         if (!owner_nat->is_button && !owner_nat->is_toggle && !owner_nat->is_dropdown &&
             !owner_nat->is_slider) {
-            proscenia_vm_method_t m_pd = PROSCENIA_VM_HANDLE_NULL;
-            proscenia_vm_method_t m_pc = PROSCENIA_VM_HANDLE_NULL;
-            proscenia_vm_method_t m_pe = PROSCENIA_VM_HANDLE_NULL;
-            proscenia_vm_method_t m_px = PROSCENIA_VM_HANDLE_NULL;
-            const bool has_pd =
-                (host->vtable->find_method(host, root_cls, "OnPointerDown", 1u, &m_pd) ==
-                     PROSCENIA_SCRIPT_OK &&
-                 m_pd != PROSCENIA_VM_HANDLE_NULL);
-            const bool has_pc =
-                (host->vtable->find_method(host, root_cls, "OnPointerClick", 1u, &m_pc) ==
-                     PROSCENIA_SCRIPT_OK &&
-                 m_pc != PROSCENIA_VM_HANDLE_NULL);
-            const bool has_pe =
-                (host->vtable->find_method(host, root_cls, "OnPointerEnter", 1u, &m_pe) ==
-                     PROSCENIA_SCRIPT_OK &&
-                 m_pe != PROSCENIA_VM_HANDLE_NULL);
-            const bool has_px =
-                (host->vtable->find_method(host, root_cls, "OnPointerExit", 1u, &m_px) ==
-                     PROSCENIA_SCRIPT_OK &&
-                 m_px != PROSCENIA_VM_HANDLE_NULL);
-            if (has_pd || has_pc || has_pe || has_px) {
+            uint8_t pmask = 0u;
+            proscenia_vm_method_t m_probe = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnPointerEnter", 1u, &m_probe) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_probe != PROSCENIA_VM_HANDLE_NULL) {
+                pmask |= 0x01u;
+            }
+            m_probe = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnPointerDown", 1u, &m_probe) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_probe != PROSCENIA_VM_HANDLE_NULL) {
+                pmask |= 0x02u;
+            }
+            m_probe = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnPointerUp", 1u, &m_probe) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_probe != PROSCENIA_VM_HANDLE_NULL) {
+                pmask |= 0x04u;
+            }
+            m_probe = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnPointerClick", 1u, &m_probe) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_probe != PROSCENIA_VM_HANDLE_NULL) {
+                pmask |= 0x08u;
+            }
+            m_probe = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->find_method(host, root_cls, "OnPointerExit", 1u, &m_probe) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m_probe != PROSCENIA_VM_HANDLE_NULL) {
+                pmask |= 0x10u;
+            }
+            owner_nat->pointer_handler_mask = pmask;
+            if (pmask != 0u) {
                 owner_nat->is_pointer_handler = true;
             }
         }
@@ -3301,8 +3313,34 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                         }
                         NativeAssetObject* cc =
                             attach_native(host, c_obj, sc->class_id, dst_go->name_utf8);
+                        if (sc->class_id == 114 && host->vtable->find_method &&
+                            host->vtable->invoke_method) {
+                            proscenia_vm_method_t ctor = PROSCENIA_VM_HANDLE_NULL;
+                            if (host->vtable->find_method(host, s_cls, ".ctor", 0u, &ctor) ==
+                                    PROSCENIA_SCRIPT_OK &&
+                                ctor != PROSCENIA_VM_HANDLE_NULL) {
+                                char cbuf[256] = {};
+                                proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
+                                (void)host->vtable->invoke_method(host, ctor, c_obj, 0u, nullptr,
+                                                                  nullptr, &cerr);
+                            }
+                        }
                         cc->owner_go = dst_go;
                         cc->enabled = sc->enabled;
+                        cc->script_full_name = sc->script_full_name;
+                        cc->is_button = sc->is_button;
+                        cc->is_toggle = sc->is_toggle;
+                        cc->is_dropdown = sc->is_dropdown;
+                        cc->is_slider = sc->is_slider;
+                        cc->is_scroll_rect = sc->is_scroll_rect;
+                        cc->is_pointer_handler = sc->is_pointer_handler;
+                        cc->pointer_handler_mask = sc->pointer_handler_mask;
+                        cc->ui_has_graphic = sc->ui_has_graphic;
+                        cc->ui_is_raw_image = sc->ui_is_raw_image;
+                        cc->ui_has_text = sc->ui_has_text;
+                        cc->ui_is_tmp = sc->ui_is_tmp;
+                        cc->ui_has_mask = sc->ui_has_mask;
+                        cc->ui_has_rect_mask_2d = sc->ui_has_rect_mask_2d;
                         cc->canvas_sorting_order = sc->canvas_sorting_order;
                         cc->canvas_sorting_layer_id = sc->canvas_sorting_layer_id;
                         cc->canvas_override_sorting = sc->canvas_override_sorting;

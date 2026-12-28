@@ -4116,6 +4116,27 @@ void PlayerFrameRenderer::render_ui_canvases(
 
     std::vector<DeferredOverlayCanvas> deferred_overlays;
     size_t canvas_hits_start = 0;
+    const uint64_t ui_gen =
+        (!masks_only && !dump_all_canvases && !dump_single_go && out_ui_hits != nullptr)
+            ? bridge_.next_ui_layout_gen()
+            : 0u;
+    int32_t next_canvas_render_order = 0;
+    int32_t next_abs_depth = 0;
+    int32_t next_rel_depth = 0;
+    float cur_cam_depth = 0.0f;
+    int32_t cur_sorting_layer_id = 0;
+    if (ui_gen != 0u) {
+        for (const auto& up : bridge_.objects()) {
+            const auto* o = up.get();
+            if (!o) continue;
+            if (o->class_id == 222) {
+                o->cr_absolute_depth = -1;
+                o->cr_relative_depth = -1;
+            } else if (o->class_id == 223) {
+                o->canvas_render_order = -1;
+            }
+        }
+    }
 
     auto walk_ui = [&](auto&& fn, const NativeAssetObject* go, const Rect& parent_rect,
                        float parent_alpha, bool parent_interactable, bool parent_blocks,
@@ -4183,7 +4204,7 @@ void PlayerFrameRenderer::render_ui_canvases(
                     deferred_overlays.push_back(DeferredOverlayCanvas{
                         go, parent_rect, ov_rect, comp->canvas_sorting_order, parent_alpha,
                         parent_interactable, parent_blocks, accum_rot, parent_sx, parent_sy,
-                        parent_flip_x, parent_flip_y});
+                        parent_flip_x, parent_flip_y, cur_cam_depth, cur_sorting_layer_id});
                     return;
                 }
             }
@@ -4199,6 +4220,11 @@ void PlayerFrameRenderer::render_ui_canvases(
         bool go_has_button = false;
         bool go_has_canvas = false;
         bool go_has_disabled_canvas = false;
+        bool go_has_any_raycaster = false;
+        bool go_has_enabled_raycaster = false;
+        const NativeAssetObject* go_enabled_canvas = nullptr;
+        const NativeAssetObject* go_cr_comp = nullptr;
+        bool go_has_enabled_graphic = false;
         bool cr_cull = false;
         float cr_alpha = 1.0f;
         Color cr_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -4211,12 +4237,24 @@ void PlayerFrameRenderer::render_ui_canvases(
                 go_has_disabled_canvas = true;
                 continue;
             }
+            if (comp->class_id == 114 &&
+                comp->script_full_name == "UnityEngine.UI.GraphicRaycaster") {
+                go_has_any_raycaster = true;
+                if (comp->enabled) go_has_enabled_raycaster = true;
+            }
             if (!comp->enabled) continue;
-            if (comp->class_id == 223) go_has_canvas = true;
+            if (comp->class_id == 223) {
+                go_has_canvas = true;
+                go_enabled_canvas = comp;
+            }
             if (comp->class_id == 222) {
+                go_cr_comp = comp;
                 cr_cull = comp->cr_cull;
                 cr_alpha = comp->cr_alpha;
                 cr_color = comp->cr_color;
+            }
+            if (comp->ui_has_graphic || comp->ui_has_text) {
+                go_has_enabled_graphic = true;
             }
             if (comp->class_id == 225) {
                 eff_alpha = combine_canvas_group_alpha(eff_alpha, comp->canvas_alpha,
@@ -4251,6 +4289,9 @@ void PlayerFrameRenderer::render_ui_canvases(
         // - CanvasGroup.alpha == 0 hides visuals, but elements retain interactability and
         //   raycast participation while blocksRaycasts == true (e.g. hover-highlighted buttons).
         if (go_has_disabled_canvas && !dump_tree) return;
+        if (go_has_any_raycaster && !go_has_enabled_raycaster) {
+            eff_blocks = false;
+        }
         if (eff_alpha <= 0.01f && (!eff_blocks || !out_ui_hits || masks_only) && !dump_tree) return;
 
         Rect rect = override_rect
@@ -4311,6 +4352,20 @@ void PlayerFrameRenderer::render_ui_canvases(
         const float local_rot = quat_to_screen_rotation_rad(tr->local_rotation);
         const float eff_rot =
             accum_rot + ((parent_flip_x != parent_flip_y) ? -local_rot : local_rot);
+
+        if (ui_gen != 0u && !dump_tree && !masks_only) {
+            if (go_enabled_canvas) {
+                go_enabled_canvas->canvas_render_order = next_canvas_render_order++;
+            }
+            tr->rt_last_screen_rect = rect;
+            tr->rt_last_clipped_rect = intersect_rect(current_scissor(), rect);
+            tr->rt_last_ui_scale = ui_scale;
+            tr->rt_last_screen_rect_gen = ui_gen;
+            if (go_cr_comp && !cr_cull && go_has_enabled_graphic) {
+                go_cr_comp->cr_absolute_depth = next_abs_depth++;
+                go_cr_comp->cr_relative_depth = next_rel_depth++;
+            }
+        }
 
         if (dump_tree && depth <= 9) {
             std::string indent(static_cast<size_t>(depth * 2), ' ');
@@ -4636,8 +4691,20 @@ void PlayerFrameRenderer::render_ui_canvases(
             ((cull_mask & (1u << (static_cast<uint32_t>(go->layer) & 31u))) != 0u);
         if (!dump_tree && !masks_only) {
             const Rect hit_rect = intersect_rect(current_scissor(), rect);
-            if (out_ui_hits && !next_inside_interactive && !cr_cull && cr_alpha > 0.01f &&
-                eff_blocks && hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
+            // Honor Unity GraphicRaycaster semantics: any enabled Graphic with raycastTarget
+            // enabled participates in hit-testing regardless of alpha (transparent blockers and
+            // button/slider/toggle child graphics). Ancestor bubbling in resolve_ui_click_target
+            // promotes child hits to enclosing interactive controls and blocks otherwise.
+            bool go_has_primary_ctrl = false;
+            for (const auto* c : go->components) {
+                if (c && c->enabled &&
+                    (c->is_button || c->is_toggle || c->is_dropdown || c->is_slider)) {
+                    go_has_primary_ctrl = true;
+                    break;
+                }
+            }
+            if (out_ui_hits && !cr_cull && eff_blocks && !go_has_primary_ctrl &&
+                hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
                 const auto comps_snapshot = go->components;
                 for (const auto* comp : comps_snapshot) {
                     if (!comp || !comp->enabled || !comp->ui_has_graphic ||
@@ -4645,12 +4712,9 @@ void PlayerFrameRenderer::render_ui_canvases(
                         continue;
                     }
                     if (has_mask && !show_mask_graphic) continue;
-                    const Color hit_col = bridge_.read_live_ui_color(host, *comp, false, false);
-                    if (hit_col.a * cr_color.a * cr_alpha * eff_alpha > 0.05f) {
-                        out_ui_hits->push_back(UiHitEntry{nullptr, false, false, false, 0, hit_rect,
-                                                          hit_rect, go->name_utf8});
-                        break;
-                    }
+                    out_ui_hits->push_back(UiHitEntry{nullptr, false, false, false, 0, hit_rect,
+                                                      hit_rect, go->name_utf8, go, 0u});
+                    break;
                 }
             }
 
@@ -4678,36 +4742,38 @@ void PlayerFrameRenderer::render_ui_canvases(
                                     csy *= std::fabs((*ci)->local_scale.y);
                                 }
                                 track = cr;
-                                const float hh = std::max(
-                                    {track.height,
-                                     std::fabs(handle_tr->size_delta.y) * csy *
-                                         std::fabs(handle_tr->local_scale.y),
-                                     40.0f * ui_scale});
-                                const float pad = 16.0f * ui_scale;
-                                s_hit = Rect{track.x - pad,
-                                             track.y + track.height * 0.5f - hh * 0.5f,
-                                             track.width + pad * 2.0f, hh};
+                                const Rect handle_r =
+                                    compute_rect_transform_scaled(handle_tr, cr, csx, csy);
+                                const float min_x = std::min({rect.x, track.x, handle_r.x});
+                                const float min_y = std::min({rect.y, track.y, handle_r.y});
+                                const float max_x = std::max(
+                                    {rect.x + rect.width, track.x + track.width,
+                                     handle_r.x + handle_r.width});
+                                const float max_y = std::max(
+                                    {rect.y + rect.height, track.y + track.height,
+                                     handle_r.y + handle_r.height});
+                                s_hit = Rect{min_x, min_y, max_x - min_x, max_y - min_y};
                             }
                         }
                     }
                     s_hit = intersect_rect(current_scissor(), s_hit);
                     if (s_hit.width > 1.0f && s_hit.height > 1.0f) {
                         const int32_t sdir = bridge_.get_slider_direction(host, *comp);
-                        out_ui_hits->push_back(
-                            UiHitEntry{comp, false, true, false, sdir, s_hit, track, go->name_utf8});
+                        out_ui_hits->push_back(UiHitEntry{comp, false, true, false, sdir, s_hit,
+                                                          track, go->name_utf8, go, 0u});
                         ++stats.ui_buttons;
                     }
                 } else if (out_ui_hits &&
                            (comp->is_button || comp->is_toggle || comp->is_dropdown) &&
                            eff_interact && eff_blocks && hit_rect.width > 1.0f &&
                            hit_rect.height > 1.0f) {
-                    out_ui_hits->push_back(
-                        UiHitEntry{comp, false, false, false, 0, hit_rect, hit_rect, go->name_utf8});
+                    out_ui_hits->push_back(UiHitEntry{comp, false, false, false, 0, hit_rect,
+                                                      hit_rect, go->name_utf8, go, 0u});
                     ++stats.ui_buttons;
                 } else if (out_ui_hits && comp->is_scroll_rect && eff_interact && eff_blocks &&
                            hit_rect.width > 1.0f && hit_rect.height > 1.0f) {
-                    out_ui_hits->push_back(
-                        UiHitEntry{comp, false, false, true, 0, hit_rect, hit_rect, go->name_utf8});
+                    out_ui_hits->push_back(UiHitEntry{comp, false, false, true, 0, hit_rect,
+                                                      hit_rect, go->name_utf8, go, 0u});
                 }
                 // Components such as UnityEngine.EventSystems.EventTrigger implement both
                 // IScrollHandler and IPointer*Handler, so emit pointer hits independently of
@@ -4733,7 +4799,7 @@ void PlayerFrameRenderer::render_ui_canvases(
                                     std::min(canvas_hits_start, out_ui_hits->size()));
                             out_ui_hits->insert(
                                 ins, UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect,
-                                                go->name_utf8});
+                                                go->name_utf8, go, comp->pointer_handler_mask});
                         }
                     } else {
                         insert_ui_pointer_hit(*out_ui_hits, canvas_hits_start, comp, go_has_canvas,
@@ -5339,8 +5405,6 @@ void PlayerFrameRenderer::render_ui_canvases(
 
         const auto children_snapshot = tr->children;
         if (active_layout) {
-            std::vector<const NativeAssetObject*> layout_children;
-            std::vector<const NativeAssetObject*> free_children;
             std::vector<Vec2> child_sizes;
             std::vector<Vec2> child_flex;
             for (const auto* ch_tr : children_snapshot) {
@@ -5350,10 +5414,8 @@ void PlayerFrameRenderer::render_ui_canvases(
                 }
                 const auto le = get_game_object_layout_element(ch_tr->owner_go);
                 if (le.ignore_layout) {
-                    free_children.push_back(ch_tr->owner_go);
                     continue;
                 }
-                layout_children.push_back(ch_tr->owner_go);
                 const Rect nat_r = compute_rect_transform_scaled(ch_tr, rect, ui_scale, ui_scale);
                 const Vec2 pref =
                     measure_preferred(measure_preferred, ch_tr->owner_go, rect, depth + 1);
@@ -5377,15 +5439,22 @@ void PlayerFrameRenderer::render_ui_canvases(
             scaled_spec.grid_spacing.y *= ui_scale;
             const auto solved =
                 solve_layout_group_children(rect, scaled_spec, child_sizes, child_flex);
-            for (const auto* fgo : free_children) {
-                fn(fn, fgo, rect, eff_alpha, eff_interact, eff_blocks, nullptr, eff_rot, depth + 1,
-                   dump_tree, next_inside_interactive, false, eff_sx, eff_sy, eff_flip_x,
-                   eff_flip_y);
-            }
-            for (size_t ci = 0; ci < layout_children.size(); ++ci) {
-                fn(fn, layout_children[ci], rect, eff_alpha, eff_interact, eff_blocks, &solved[ci],
-                   eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx, eff_sy,
-                   eff_flip_x, eff_flip_y);
+            size_t layout_i = 0u;
+            for (const auto* ch_tr : children_snapshot) {
+                if (!ch_tr || !ch_tr->owner_go || !ch_tr->owner_go->active_self ||
+                    ch_tr->class_id != 224) {
+                    continue;
+                }
+                const auto le = get_game_object_layout_element(ch_tr->owner_go);
+                if (le.ignore_layout) {
+                    fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact, eff_blocks, nullptr,
+                       eff_rot, depth + 1, dump_tree, next_inside_interactive, false, eff_sx,
+                       eff_sy, eff_flip_x, eff_flip_y);
+                } else if (layout_i < solved.size()) {
+                    fn(fn, ch_tr->owner_go, rect, eff_alpha, eff_interact, eff_blocks,
+                       &solved[layout_i++], eff_rot, depth + 1, dump_tree, next_inside_interactive,
+                       false, eff_sx, eff_sy, eff_flip_x, eff_flip_y);
+                }
             }
         } else {
             for (const auto* ch_tr : children_snapshot) {
@@ -5431,13 +5500,54 @@ void PlayerFrameRenderer::render_ui_canvases(
         return;
     }
 
+    auto overlay_before = [](const DeferredOverlayCanvas& ov, const RootCanvasItem& rc) {
+        if (std::fabs(ov.cam_depth - rc.cam_depth) > 1e-4f) {
+            return ov.cam_depth < rc.cam_depth;
+        }
+        if (ov.sorting_layer_id != rc.sorting_layer_id) {
+            return ov.sorting_layer_id < rc.sorting_layer_id;
+        }
+        return ov.sorting_order < rc.sorting_order;
+    };
+    auto flush_overlays_before = [&](const RootCanvasItem* next_rc) {
+        while (!deferred_overlays.empty()) {
+            std::stable_sort(
+                deferred_overlays.begin(), deferred_overlays.end(),
+                [](const DeferredOverlayCanvas& a, const DeferredOverlayCanvas& b) {
+                    if (std::fabs(a.cam_depth - b.cam_depth) > 1e-4f) {
+                        return a.cam_depth < b.cam_depth;
+                    }
+                    if (a.sorting_layer_id != b.sorting_layer_id) {
+                        return a.sorting_layer_id < b.sorting_layer_id;
+                    }
+                    return a.sorting_order < b.sorting_order;
+                });
+            if (next_rc && !overlay_before(deferred_overlays.front(), *next_rc)) break;
+            const DeferredOverlayCanvas ov = deferred_overlays.front();
+            deferred_overlays.erase(deferred_overlays.begin());
+            ui_scale = ov.scale_x;
+            cur_cam_depth = ov.cam_depth;
+            cur_sorting_layer_id = ov.sorting_layer_id;
+            next_rel_depth = 0;
+            pref_memo.clear();
+            canvas_hits_start = out_ui_hits ? out_ui_hits->size() : 0u;
+            walk_ui(walk_ui, ov.go, ov.parent_rect, ov.alpha, ov.interact, ov.blocks, &ov.rect,
+                    ov.rot, 1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y, ov.flip_x,
+                    ov.flip_y);
+        }
+    };
+
     for (const auto& rc : root_canvases) {
+        flush_overlays_before(&rc);
         if (!masks_only && draw_world_before_canvas) {
             flush_ui_quads();
             draw_world_before_canvas(&rc);
         }
         ui_scale = compute_canvas_scale_factor(rc.go, vw, vh);
         canvas_ref_ppu = compute_canvas_ref_ppu(rc.go);
+        cur_cam_depth = rc.cam_depth;
+        cur_sorting_layer_id = rc.sorting_layer_id;
+        next_rel_depth = 0;
         pref_memo.clear();
         canvas_hits_start = out_ui_hits ? out_ui_hits->size() : 0u;
         walk_ui(walk_ui, rc.go, root_rect, rc.anc_alpha, rc.anc_interact, rc.anc_blocks,
@@ -5448,20 +5558,7 @@ void PlayerFrameRenderer::render_ui_canvases(
         flush_ui_quads();
         draw_world_before_canvas(nullptr);
     }
-    if (!deferred_overlays.empty()) {
-        std::stable_sort(deferred_overlays.begin(), deferred_overlays.end(),
-                         [](const DeferredOverlayCanvas& a, const DeferredOverlayCanvas& b) {
-                             return a.sorting_order < b.sorting_order;
-                         });
-        for (const auto& ov : deferred_overlays) {
-            ui_scale = ov.scale_x;
-            pref_memo.clear();
-            canvas_hits_start = out_ui_hits ? out_ui_hits->size() : 0u;
-            walk_ui(walk_ui, ov.go, ov.parent_rect, ov.alpha, ov.interact, ov.blocks, &ov.rect,
-                    ov.rot, 1, /*dump_tree=*/false, false, true, ov.scale_x, ov.scale_y, ov.flip_x,
-                    ov.flip_y);
-        }
-    }
+    flush_overlays_before(nullptr);
     if (!masks_only) {
         flush_ui_quads();
     }

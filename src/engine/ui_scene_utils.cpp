@@ -682,15 +682,48 @@ void insert_ui_pointer_hit(std::vector<UiHitEntry>& ui_hits, size_t canvas_hits_
                            std::string_view go_name) {
     if (!comp || !comp->owner_go) return;
     if (has_raycast_graphic_for_handler(comp->owner_go, 0)) {
-        ui_hits.push_back(
-            UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect, std::string(go_name)});
+        ui_hits.push_back(UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect,
+                                     std::string(go_name), comp->owner_go,
+                                     comp->pointer_handler_mask});
     } else if (!go_has_canvas) {
         const auto ins = ui_hits.begin() +
                          static_cast<std::ptrdiff_t>(std::min(canvas_hits_start, ui_hits.size()));
         ui_hits.insert(ins, UiHitEntry{comp, true, false, false, 0, hit_rect, hit_rect,
-                                       std::string(go_name)});
+                                       std::string(go_name), comp->owner_go,
+                                       comp->pointer_handler_mask});
     }
 }
+
+namespace {
+
+bool is_primary_selectable_comp(const NativeAssetObject* c) noexcept {
+    return c && c->enabled && (c->is_slider || c->is_button || c->is_toggle || c->is_dropdown);
+}
+
+bool is_press_click_handler_comp(const NativeAssetObject* c) noexcept {
+    if (!c || !c->enabled || !c->is_pointer_handler) return false;
+    return (c->pointer_handler_mask & 0x0Eu) != 0u || c->pointer_handler_mask == 0u;
+}
+
+bool is_hover_handler_comp(const NativeAssetObject* c) noexcept {
+    if (!c || !c->enabled || !c->is_pointer_handler) return false;
+    return (c->pointer_handler_mask & 0x11u) != 0u || c->pointer_handler_mask == 0u;
+}
+
+bool is_node_raycast_interactable(const NativeAssetObject* go, bool& ignore_higher) noexcept {
+    if (!go || !go->active_self) return false;
+    for (const auto* c : go->components) {
+        if (!c) continue;
+        if (c->class_id == 223 && !c->enabled) return false;
+        if (c->enabled && c->class_id == 225 && !ignore_higher) {
+            if (!c->canvas_blocks_raycasts || !c->canvas_interactable) return false;
+            if (c->canvas_ignore_parent_groups) ignore_higher = true;
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, float gx, float gy) {
     UiClickTarget out{};
@@ -700,46 +733,142 @@ UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, fl
         if (gx < rc.x || gx > rc.x + rc.width || gy < rc.y || gy > rc.y + rc.height) {
             continue;
         }
+        const NativeAssetObject* hit_go =
+            it->owner_go ? it->owner_go : (it->comp ? it->comp->owner_go : nullptr);
         out.hit = true;
         out.hit_name = it->name;
-        if (!it->comp) {
-            out.blocked = true;
-            out.blocked_name = it->name;
+        out.hit_go = hit_go;
+        // Preserve synthetic unit-test entries that provide neither owner_go nor comp->owner_go.
+        if (!hit_go) {
+            if (!it->comp) {
+                out.blocked = true;
+                out.blocked_name = it->name;
+                return out;
+            }
+            if (!it->is_pointer_only) {
+                out.primary_comp = it->comp;
+                out.primary_slider = it->is_slider;
+                out.primary_slider_dir = it->slider_dir;
+                out.primary_value_rect = it->value_rect;
+            } else {
+                out.pointer_comps.push_back(it->comp);
+            }
             return out;
         }
-        const auto* hit_go = it->comp->owner_go;
-        if (!it->is_pointer_only) {
+        // If we directly hit a primary control entry, select it and gather sibling press/click
+        // handlers on its GameObject.
+        if (it->comp && !it->is_pointer_only) {
             out.primary_comp = it->comp;
             out.primary_slider = it->is_slider;
             out.primary_slider_dir = it->slider_dir;
             out.primary_value_rect = it->value_rect;
-        } else if (hit_go) {
-            for (auto it2 = it; it2 != ui_hits.rend(); ++it2) {
-                if (it2->is_scroll_rect) continue;
-                if (!it2->comp || it2->comp->owner_go != hit_go) break;
-                if (!it2->is_pointer_only) {
-                    const auto& r2 = it2->rect;
-                    if (gx >= r2.x && gx <= r2.x + r2.width && gy >= r2.y &&
-                        gy <= r2.y + r2.height) {
-                        out.primary_comp = it2->comp;
-                        out.primary_slider = it2->is_slider;
-                        out.primary_slider_dir = it2->slider_dir;
-                        out.primary_value_rect = it2->value_rect;
-                        break;
-                    }
-                }
-            }
-        }
-        if (hit_go) {
             for (const auto* sib : hit_go->components) {
-                if (sib && sib->enabled && sib->is_pointer_handler) {
+                if (is_press_click_handler_comp(sib)) {
                     out.pointer_comps.push_back(sib);
                 }
             }
-        } else if (it->is_pointer_only) {
-            out.pointer_comps.push_back(it->comp);
+            return out;
         }
+        // If we directly hit a press/click pointer handler entry, check if a primary control
+        // shares this GameObject (matching ExecuteEvents ordering), else dispatch handlers here.
+        if (it->comp && it->is_pointer_only && is_press_click_handler_comp(it->comp)) {
+            for (const auto* sib : hit_go->components) {
+                if (is_primary_selectable_comp(sib)) {
+                    out.primary_comp = sib;
+                    if (sib->is_slider) {
+                        for (auto it2 = ui_hits.rbegin(); it2 != ui_hits.rend(); ++it2) {
+                            if (it2->comp == sib && it2->is_slider) {
+                                out.primary_slider = true;
+                                out.primary_slider_dir = it2->slider_dir;
+                                out.primary_value_rect = it2->value_rect;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            for (const auto* sib : hit_go->components) {
+                if (is_press_click_handler_comp(sib)) {
+                    out.pointer_comps.push_back(sib);
+                }
+            }
+            return out;
+        }
+        // Hit a child Graphic (comp == nullptr) or a hover-only pointer handler (e.g.
+        // PointerStayingSpriteSwapper): bubble up the Transform hierarchy matching Unity
+        // ExecuteEvents.GetEventHandler<IPointerDownHandler / IPointerClickHandler>.
+        bool ignore_higher = false;
+        const NativeAssetObject* cur = hit_go;
+        for (int depth = 0; cur && depth < 32; ++depth) {
+            if (!is_node_raycast_interactable(cur, ignore_higher)) break;
+            const NativeAssetObject* found_primary = nullptr;
+            std::vector<const NativeAssetObject*> found_handlers;
+            for (const auto* c : cur->components) {
+                if (!found_primary && is_primary_selectable_comp(c)) {
+                    found_primary = c;
+                }
+                if (is_press_click_handler_comp(c)) {
+                    found_handlers.push_back(c);
+                }
+            }
+            if (found_primary || !found_handlers.empty()) {
+                out.hit_name = cur->name_utf8;
+                out.primary_comp = found_primary;
+                if (found_primary && found_primary->is_slider) {
+                    for (auto it2 = ui_hits.rbegin(); it2 != ui_hits.rend(); ++it2) {
+                        if (it2->comp == found_primary && it2->is_slider) {
+                            out.primary_slider = true;
+                            out.primary_slider_dir = it2->slider_dir;
+                            out.primary_value_rect = it2->value_rect;
+                            break;
+                        }
+                    }
+                }
+                out.pointer_comps = std::move(found_handlers);
+                return out;
+            }
+            cur = (cur->transform && cur->transform->parent) ? cur->transform->parent->owner_go
+                                                             : nullptr;
+        }
+        out.blocked = true;
+        out.blocked_name = it->name;
         return out;
+    }
+    return out;
+}
+
+std::vector<const NativeAssetObject*> collect_ui_hover_comps(const std::vector<UiHitEntry>& ui_hits,
+                                                             float gx, float gy) {
+    std::vector<const NativeAssetObject*> out;
+    const NativeAssetObject* hit_go = nullptr;
+    for (auto it = ui_hits.rbegin(); it != ui_hits.rend(); ++it) {
+        if (it->is_scroll_rect) continue;
+        const auto& rc = it->rect;
+        if (gx < rc.x || gx > rc.x + rc.width || gy < rc.y || gy > rc.y + rc.height) {
+            continue;
+        }
+        hit_go = it->owner_go ? it->owner_go : (it->comp ? it->comp->owner_go : nullptr);
+        if (!hit_go && it->comp) {
+            out.push_back(it->comp);
+            return out;
+        }
+        break;
+    }
+    if (!hit_go) return out;
+    bool ignore_higher = false;
+    const NativeAssetObject* cur = hit_go;
+    for (int depth = 0; cur && depth < 32; ++depth) {
+        if (!is_node_raycast_interactable(cur, ignore_higher)) break;
+        for (const auto* c : cur->components) {
+            if (is_primary_selectable_comp(c) || is_hover_handler_comp(c)) {
+                if (std::find(out.begin(), out.end(), c) == out.end()) {
+                    out.push_back(c);
+                }
+            }
+        }
+        cur = (cur->transform && cur->transform->parent) ? cur->transform->parent->owner_go
+                                                         : nullptr;
     }
     return out;
 }
@@ -799,7 +928,7 @@ std::vector<RootCanvasItem> collect_sorted_root_canvases(
                 }
                 for (const auto* pc : p->owner_go->components) {
                     if (!pc) continue;
-                    if (pc->class_id == 223 && pc->enabled) {
+                    if (pc->class_id == 223) {
                         has_parent_canvas = true;
                     }
                     if (pc->class_id == 225 && pc->enabled && !ignore_higher) {

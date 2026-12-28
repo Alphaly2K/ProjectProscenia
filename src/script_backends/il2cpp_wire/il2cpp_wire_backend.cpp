@@ -2922,6 +2922,21 @@ void format_guest_exception(Il2CppWireImpl* impl, uint64_t exc_addr, const char*
                             in_to_string = false;
                             if (!detail.empty()) {
                                 std::string extra;
+                                if (detail.find("  at ") == std::string::npos &&
+                                    impl->exp.format_stack_trace != 0u) {
+                                    GuestAlloc g_st(impl, 1024u);
+                                    if (g_st) {
+                                        const uint8_t z = 0u;
+                                        (void)guest_write(impl, g_st.addr, &z, 1u);
+                                        (void)gcall3(impl, impl->exp.format_stack_trace, exc_addr,
+                                                     g_st.addr, 1024u);
+                                        const std::string st =
+                                            guest_read_cstr(impl, g_st.addr, 1024u);
+                                        if (!st.empty()) {
+                                            extra += "\n[stack] " + st;
+                                        }
+                                    }
+                                }
                                 if (impl->exp.field_get_offset != 0u) {
                                     uint64_t f_inner =
                                         find_field_recursive(impl, ecls, "_innerException");

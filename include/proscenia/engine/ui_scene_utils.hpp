@@ -97,6 +97,8 @@ struct UiHitEntry {
     Rect rect{};
     Rect value_rect{}; // slider track bounds used for [0, 1] normalization
     std::string name;
+    const NativeAssetObject* owner_go = nullptr;
+    uint8_t pointer_mask = 0u;
 };
 
 // Returns true if `node` (or a non-interactive, non-Canvas descendant within depth <= 2) holds an
@@ -122,13 +124,19 @@ struct UiClickTarget {
     Rect primary_value_rect{};
     std::string hit_name;
     std::vector<const NativeAssetObject*> pointer_comps;
+    const NativeAssetObject* hit_go = nullptr;
 };
 
 // Resolves a screen-space pointer down event against `ui_hits` (topmost first).
 // Matches Unity ExecuteEvents ordering: primary UGUI control (Button/Toggle/Dropdown/Slider)
-// updates before sibling IPointer*Handler / EventTrigger callbacks; hitting a pointer-only
-// control dispatches all enabled sibling pointer handlers on its GameObject and stops.
+// updates before sibling IPointer*Handler / EventTrigger callbacks; hitting a child graphic or
+// hover-only handler bubbles up to the nearest ancestor Selectable or press/click handler.
 UiClickTarget resolve_ui_click_target(const std::vector<UiHitEntry>& ui_hits, float gx, float gy);
+
+// Collects the ancestor chain of Selectables and hover-capable pointer handlers starting from the
+// topmost UI raycast hit at `(gx, gy)`, matching Unity ExecuteEvents OnPointerEnter/Exit bubbling.
+std::vector<const NativeAssetObject*> collect_ui_hover_comps(const std::vector<UiHitEntry>& ui_hits,
+                                                             float gx, float gy);
 
 // Resolves the topmost active ScrollRect entry containing `(gx, gy)` for mouse-wheel OnScroll.
 const NativeAssetObject* resolve_ui_scroll_target(const std::vector<UiHitEntry>& ui_hits, float gx,
@@ -160,6 +168,8 @@ struct DeferredOverlayCanvas {
     float scale_y = 1.0f;
     bool flip_x = false;
     bool flip_y = false;
+    float cam_depth = 0.0f;
+    int32_t sorting_layer_id = 0;
 };
 
 // Collects active, visible root Canvases with CanvasGroup ancestor propagation and sorts them by

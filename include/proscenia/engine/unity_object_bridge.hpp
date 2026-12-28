@@ -151,6 +151,9 @@ struct NativeAssetObject {
     std::u16string canvas_sorting_layer_name_utf16 = u"Default";
     int32_t canvas_additional_shader_channels = 0;
     bool canvas_override_sorting = false;
+    mutable int32_t canvas_render_order = -1;
+    mutable int32_t cr_absolute_depth = -1;
+    mutable int32_t cr_relative_depth = -1;
     int32_t canvas_scale_mode = 0;        // 0=ConstantPixelSize, 1=ScaleWithScreenSize
     int32_t canvas_screen_match_mode = 0; // 0=MatchWidthOrHeight, 1=Expand, 2=Shrink
     Vec2 canvas_ref_resolution{1920.0f, 1080.0f};
@@ -164,6 +167,10 @@ struct NativeAssetObject {
     Vec2 anchored_position{0.0f, 0.0f};
     Vec2 size_delta{100.0f, 100.0f};
     Vec2 pivot{0.5f, 0.5f};
+    mutable Rect rt_last_screen_rect{};
+    mutable Rect rt_last_clipped_rect{};
+    mutable float rt_last_ui_scale = 1.0f;
+    mutable uint64_t rt_last_screen_rect_gen = 0u;
 
     // Sprite metadata (class_id == 213).
     Rect sprite_rect{0.0f, 0.0f, 0.0f, 0.0f};
@@ -246,6 +253,7 @@ struct NativeAssetObject {
     bool is_slider = false;
     bool is_scroll_rect = false;
     bool is_pointer_handler = false;
+    uint8_t pointer_handler_mask = 0u; // 0x01=Enter, 0x02=Down, 0x04=Up, 0x08=Click, 0x10=Exit
 
     // MeshFilter / Renderer runtime bindings (class_id == 33 / 23 / 212).
     NativeAssetObject* mesh_filter_mesh = nullptr;
@@ -305,6 +313,11 @@ public:
     // RectTransform sizeDelta/anchors change its computed rect dimensions.
     void notify_rect_transform_dimensions_changed(proscenia_script_host_t* host,
                                                   NativeAssetObject* root_go);
+    // Fires OnCanvasHierarchyChanged() down an active GameObject subtree when a Canvas is added,
+    // toggled, or reparented (Unity UIBehaviour.OnCanvasHierarchyChanged contract).
+    void notify_canvas_hierarchy_changed(proscenia_script_host_t* host, NativeAssetObject* root_go);
+    // Fires OnTransformParentChanged() down an active GameObject subtree on Transform.SetParent.
+    void notify_transform_parent_changed(proscenia_script_host_t* host, NativeAssetObject* root_go);
     // Invokes a zero-arg instance method on the first materialized MonoBehaviour matching full_name.
     [[nodiscard]] bool invoke_behaviour_method(proscenia_script_host_t* host,
                                                const std::string& full_name,
@@ -445,6 +458,9 @@ public:
     void release_all_keys() noexcept;
     void pump_native_input(proscenia_script_host_t* host);
     void end_input_frame() noexcept;
+    [[nodiscard]] bool has_active_input_system_ui_module() const noexcept;
+    uint64_t next_ui_layout_gen() noexcept { return ++ui_layout_gen_; }
+    [[nodiscard]] uint64_t ui_layout_gen() const noexcept { return ui_layout_gen_; }
 
     [[nodiscard]] size_t loaded_object_count() const noexcept { return objects_.size(); }
     void dump_memory_stats() const;
@@ -1053,6 +1069,9 @@ private:
     std::u16string last_json_utf16_;
     std::vector<uint8_t> last_encoded_png_;
     std::unordered_set<NativeAssetObject*> rect_dim_notify_active_;
+    std::unordered_set<NativeAssetObject*> canvas_hier_notify_active_;
+    std::unordered_set<NativeAssetObject*> parent_change_notify_active_;
+    uint64_t ui_layout_gen_ = 0u;
 };
 
 } // namespace proscenia

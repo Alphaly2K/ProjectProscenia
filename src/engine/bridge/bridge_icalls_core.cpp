@@ -1405,11 +1405,17 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     comp_nat->is_custom_layout_element = true;
                 }
                 if (!comp_nat->is_button && !comp_nat->is_toggle && !comp_nat->is_dropdown &&
-                    !comp_nat->is_slider &&
-                    (has_m("OnPointerDown", 1u) || has_m("OnPointerUp", 1u) ||
-                     has_m("OnPointerClick", 1u) || has_m("OnPointerEnter", 1u) ||
-                     has_m("OnPointerExit", 1u))) {
-                    comp_nat->is_pointer_handler = true;
+                    !comp_nat->is_slider) {
+                    uint8_t pmask = 0u;
+                    if (has_m("OnPointerEnter", 1u)) pmask |= 0x01u;
+                    if (has_m("OnPointerDown", 1u)) pmask |= 0x02u;
+                    if (has_m("OnPointerUp", 1u)) pmask |= 0x04u;
+                    if (has_m("OnPointerClick", 1u)) pmask |= 0x08u;
+                    if (has_m("OnPointerExit", 1u)) pmask |= 0x10u;
+                    comp_nat->pointer_handler_mask = pmask;
+                    if (pmask != 0u) {
+                        comp_nat->is_pointer_handler = true;
+                    }
                 }
                 // Check Canvas after lazy-resolving UIModule class handles as well.
                 if (comp_nat->class_id == 114 && has_m("get_overrideSorting", 0u)) {
@@ -1503,6 +1509,10 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     invoke_lc("OnEnable");
                 }
             }
+        }
+        if (comp_nat->class_id == 223 && !go_nat->is_prefab_template &&
+            is_go_hierarchy_active(go_nat)) {
+            self->notify_canvas_hierarchy_changed(h, go_nat);
         }
         if (comp_nat->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res) {
             if (return_object && h->vtable->resolve_handle) {
@@ -2035,6 +2045,27 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 child->anchored_position.y = new_local.y - new_aref.y;
                 child->local_scale.x = old_world_scale.x * inv_sx;
                 child->local_scale.y = old_world_scale.y * inv_sy;
+            }
+            if (old_parent != new_parent && child->owner_go &&
+                !child->owner_go->is_prefab_template && !child->owner_go->destroyed &&
+                is_go_hierarchy_active(child->owner_go)) {
+                auto has_canvas_ancestor = [](const NativeAssetObject* tr) -> bool {
+                    for (const NativeAssetObject* cur = tr; cur; cur = cur->parent) {
+                        if (!cur->owner_go) continue;
+                        for (const auto* c : cur->owner_go->components) {
+                            if (c && c->class_id == 223) return true;
+                        }
+                    }
+                    return false;
+                };
+                const bool notify_canvas =
+                    (child->class_id == 224) || has_canvas_ancestor(old_parent) ||
+                    has_canvas_ancestor(new_parent);
+                self->notify_transform_parent_changed(h, child->owner_go);
+                if (notify_canvas && !child->owner_go->destroyed &&
+                    is_go_hierarchy_active(child->owner_go)) {
+                    self->notify_canvas_hierarchy_changed(h, child->owner_go);
+                }
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -3576,6 +3607,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                             n->on_enable_called = false;
                             invoke_behaviour_sync_phase(h, n, "OnDisable");
                         }
+                    } else if (n->class_id == 223 && n->owner_go && !n->is_prefab_template &&
+                               !n->destroyed && is_go_hierarchy_active(n->owner_go)) {
+                        self->notify_canvas_hierarchy_changed(h, n->owner_go);
                     }
                 }
             }

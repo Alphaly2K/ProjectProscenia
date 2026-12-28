@@ -54,6 +54,19 @@ bool UnityObjectBridge::is_object_alive(const NativeAssetObject* obj) const noex
     return find_native(obj) == obj && !obj->destroyed;
 }
 
+bool UnityObjectBridge::has_active_input_system_ui_module() const noexcept {
+    if (!nis_state_.has_device_cb) return false;
+    for (const auto& up : objects_) {
+        const auto* obj = up.get();
+        if (!obj || obj->destroyed || !obj->enabled || obj->class_id != 114) continue;
+        if (obj->script_full_name == "UnityEngine.InputSystem.UI.InputSystemUIInputModule" &&
+            is_go_hierarchy_active(obj->owner_go)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const NativeAssetObject* UnityObjectBridge::find_go_by_name(std::string_view name) const noexcept {
     for (const auto& up : objects_) {
         if (up && up->class_id == 1 && up->name_utf8 == name) {
@@ -1834,6 +1847,102 @@ void UnityObjectBridge::notify_rect_transform_dimensions_changed(proscenia_scrip
             }
         }
         rect_dim_notify_active_.erase(go);
+    };
+    dfs(dfs, root_go, 0);
+}
+
+void UnityObjectBridge::notify_canvas_hierarchy_changed(proscenia_script_host_t* host,
+                                                        NativeAssetObject* root_go) {
+    if (!host || !host->vtable || !root_go || root_go->is_prefab_template ||
+        !root_go->active_self || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    struct ScopeErase {
+        std::unordered_set<NativeAssetObject*>& set;
+        NativeAssetObject* key;
+        ~ScopeErase() { set.erase(key); }
+    };
+    auto dfs = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+        if (!go || !go->active_self || go->is_prefab_template || depth > 24) return;
+        if (!canvas_hier_notify_active_.insert(go).second) return;
+        ScopeErase guard{canvas_hier_notify_active_, go};
+        // Do not skip GOs with disabled Canvas: Unity delivers OnCanvasHierarchyChanged across
+        // the active subtree so child Graphics re-evaluate GetComponentsInParent<Canvas>(false).
+        const auto comps_snap = go->components;
+        for (auto* c : comps_snap) {
+            if (!c || c->class_id != 114 || !c->enabled || c->destroyed ||
+                c->is_prefab_template || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, c->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+                obj != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+                host->vtable->find_method(host, cls, "OnCanvasHierarchyChanged", 0u, &m) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char ebuf[128] = {};
+                proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                (void)host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &eb);
+            }
+        }
+        if (go->transform) {
+            const auto ch_snap = go->transform->children;
+            for (auto* ch : ch_snap) {
+                if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+            }
+        }
+    };
+    dfs(dfs, root_go, 0);
+}
+
+void UnityObjectBridge::notify_transform_parent_changed(proscenia_script_host_t* host,
+                                                        NativeAssetObject* root_go) {
+    if (!host || !host->vtable || !root_go || root_go->is_prefab_template ||
+        !root_go->active_self || !host->vtable->resolve_handle ||
+        !host->vtable->get_object_class || !host->vtable->find_method ||
+        !host->vtable->invoke_method) {
+        return;
+    }
+    struct ScopeErase {
+        std::unordered_set<NativeAssetObject*>& set;
+        NativeAssetObject* key;
+        ~ScopeErase() { set.erase(key); }
+    };
+    auto dfs = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+        if (!go || !go->active_self || go->is_prefab_template || depth > 24) return;
+        if (!parent_change_notify_active_.insert(go).second) return;
+        ScopeErase guard{parent_change_notify_active_, go};
+        const auto comps_snap = go->components;
+        for (auto* c : comps_snap) {
+            if (!c || c->class_id != 114 || !c->enabled || c->destroyed ||
+                c->is_prefab_template || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                continue;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, c->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+                obj != PROSCENIA_VM_HANDLE_NULL &&
+                host->vtable->get_object_class(host, obj, &cls) == PROSCENIA_SCRIPT_OK &&
+                host->vtable->find_method(host, cls, "OnTransformParentChanged", 0u, &m) ==
+                    PROSCENIA_SCRIPT_OK &&
+                m != PROSCENIA_VM_HANDLE_NULL) {
+                char ebuf[128] = {};
+                proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+                (void)host->vtable->invoke_method(host, m, obj, 0u, nullptr, nullptr, &eb);
+            }
+        }
+        if (go->transform) {
+            const auto ch_snap = go->transform->children;
+            for (auto* ch : ch_snap) {
+                if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+            }
+        }
     };
     dfs(dfs, root_go, 0);
 }
