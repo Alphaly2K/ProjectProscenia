@@ -229,6 +229,8 @@ int main(int argc, char** argv) {
     bool start_fullscreen = false;
     std::string renderer_choice = "sdl_gpu";
     std::vector<std::tuple<int, float, float>> auto_clicks;
+    std::vector<std::tuple<int, float, float>> auto_moves;
+    std::vector<std::tuple<int, float, float>> auto_taps;
     std::vector<std::tuple<int, int, float, float, float, float>> auto_holds;
     std::vector<std::pair<int, std::string>> dump_frames;
 
@@ -272,6 +274,20 @@ int main(int argc, char** argv) {
             float nx = 0.5f, ny = 0.5f;
             if (std::sscanf(s.c_str(), "%d:%f,%f", &cf, &nx, &ny) == 3) {
                 auto_clicks.emplace_back(cf, nx, ny);
+            }
+        } else if (arg.starts_with("--move-norm=")) {
+            const std::string s = parse_str_flag(arg, "--move-norm=");
+            int cf = 0;
+            float nx = 0.5f, ny = 0.5f;
+            if (std::sscanf(s.c_str(), "%d:%f,%f", &cf, &nx, &ny) == 3) {
+                auto_moves.emplace_back(cf, nx, ny);
+            }
+        } else if (arg.starts_with("--tap-norm=")) {
+            const std::string s = parse_str_flag(arg, "--tap-norm=");
+            int cf = 0;
+            float nx = 0.5f, ny = 0.5f;
+            if (std::sscanf(s.c_str(), "%d:%f,%f", &cf, &nx, &ny) == 3) {
+                auto_taps.emplace_back(cf, nx, ny);
             }
         } else if (arg.starts_with("--hold-norm=")) {
             const std::string s = parse_str_flag(arg, "--hold-norm=");
@@ -499,6 +515,13 @@ int main(int argc, char** argv) {
                 obj_bridge.console_log_path_utf8().c_str());
 
     // 3. Initialize SDL3 window, input subsystem, and cross-platform RenderBackend.
+#if defined(__APPLE__)
+    // SDL3 on macOS with Spaces enabled conflicts with non-resizable windows: creating the window
+    // unfocused and ignoring programmatic SDL_SetWindowFullscreen(true). Disabling Spaces keeps
+    // focus consistent across windowed/fullscreen transitions without force-stealing focus.
+    (void)SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+#endif
+    (void)SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
         obj_bridge.release_all(host);
@@ -509,7 +532,9 @@ int main(int argc, char** argv) {
     const bool want_metal = (renderer_choice == "metal");
     // Keep the window non-resizable so user drag-resizing cannot alter the viewport
     // aspect ratio or break Unity CanvasScaler / anchored UI layouts.
-    SDL_WindowFlags win_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    // Start hidden until boot completes so the OS never sees an unresponsive visible window
+    // during blocking GPU/Audio/Font/Scene initialization.
+    SDL_WindowFlags win_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
 #if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
     if (want_metal) win_flags |= SDL_WINDOW_METAL;
 #endif
@@ -527,8 +552,9 @@ int main(int argc, char** argv) {
     }
     (void)SDL_SetWindowResizable(window, false);
     (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    bool window_shown = false;
+    int32_t pending_fs_mode = start_fullscreen ? 1 : 3;
     if (start_fullscreen) {
-        (void)SDL_SetWindowFullscreen(window, true);
         obj_bridge.set_fullscreen_mode(1);
     }
 
@@ -552,7 +578,7 @@ int main(int argc, char** argv) {
     obj_bridge.set_screen_size(static_cast<int32_t>(last_render_w),
                                static_cast<int32_t>(last_render_h));
 
-    auto apply_windowed_aspect_size = [&](uint32_t req_w, uint32_t req_h) {
+    auto apply_windowed_aspect_size = [&](uint32_t req_w, uint32_t req_h, bool force_recenter) {
         int32_t max_w = 0, max_h = 0;
         SDL_Rect usable{};
         if (const SDL_DisplayID did = SDL_GetDisplayForWindow(window);
@@ -564,11 +590,30 @@ int main(int argc, char** argv) {
         int32_t target_h = static_cast<int32_t>(req_h);
         proscenia::compute_aspect_fit_window_size(target_w, target_h, max_w, max_h, target_w,
                                                   target_h);
-        (void)SDL_SetWindowSize(window, target_w, target_h);
-        (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        int cur_pt_w = 0, cur_pt_h = 0;
+        (void)SDL_GetWindowSize(window, &cur_pt_w, &cur_pt_h);
+        if (force_recenter || cur_pt_w != target_w || cur_pt_h != target_h) {
+            (void)SDL_SetWindowSize(window, target_w, target_h);
+            (void)SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
     };
 
     int32_t last_applied_fs_mode = start_fullscreen ? 1 : 3;
+    auto apply_window_mode = [&](int32_t fs_mode) {
+        const bool is_fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0u;
+        if (fs_mode != 3) {
+            if (!is_fs) {
+                (void)SDL_SetWindowFullscreen(window, true);
+            }
+        } else {
+            const bool was_fs = is_fs || (last_applied_fs_mode != 3);
+            if (is_fs) {
+                (void)SDL_SetWindowFullscreen(window, false);
+            }
+            apply_windowed_aspect_size(locked_canvas_w, locked_canvas_h, was_fs);
+        }
+        last_applied_fs_mode = fs_mode;
+    };
     obj_bridge.set_screen_mode_callback([&](int32_t req_w, int32_t req_h, int32_t fs_mode) {
         if (req_w >= 320 && req_h >= 240 &&
             (static_cast<uint32_t>(req_w) != last_render_w ||
@@ -578,16 +623,9 @@ int main(int argc, char** argv) {
         }
         std::printf("[SCREEN] SetResolution %dx%d mode=%d (locked=%ux%u)\n", req_w, req_h, fs_mode,
                     locked_canvas_w, locked_canvas_h);
-        if (max_frames == 0 || start_fullscreen) {
-            if (fs_mode != 3) {
-                (void)SDL_SetWindowFullscreen(window, true);
-            } else {
-                const bool is_fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0u;
-                if (is_fs || last_applied_fs_mode != 3) {
-                    (void)SDL_SetWindowFullscreen(window, false);
-                }
-                apply_windowed_aspect_size(locked_canvas_w, locked_canvas_h);
-            }
+        pending_fs_mode = fs_mode;
+        if (window_shown && (max_frames == 0 || start_fullscreen)) {
+            apply_window_mode(fs_mode);
         }
         int cur_w_px = static_cast<int>(fb_w);
         int cur_h_px = static_cast<int>(fb_h);
@@ -600,7 +638,6 @@ int main(int argc, char** argv) {
         last_render_h = last_pres.render_height;
         obj_bridge.set_screen_size(static_cast<int32_t>(last_render_w),
                                    static_cast<int32_t>(last_render_h));
-        last_applied_fs_mode = fs_mode;
     });
 
     std::unique_ptr<proscenia::RenderBackend> renderer_owner;
@@ -811,6 +848,16 @@ int main(int argc, char** argv) {
     uint64_t audio_play_events = 0;
     uint64_t audio_voices_started = 0;
     std::unordered_map<int32_t, uint64_t> source_voices;
+    std::unordered_map<int32_t, std::vector<uint64_t>> source_oneshot_voices;
+    constexpr size_t kMaxOneshotVoicesPerSource = 16u;
+    auto record_oneshot_voice = [&](int32_t src_id, uint64_t vid) {
+        if (src_id == 0 || vid == 0u) return;
+        auto& vec = source_oneshot_voices[src_id];
+        if (vec.size() >= kMaxOneshotVoicesPerSource) {
+            vec.erase(vec.begin());
+        }
+        vec.push_back(vid);
+    };
     struct ActiveAudioStream {
         uint64_t voice_id = 0;
         const proscenia::NativeAssetObject* clip = nullptr;
@@ -968,8 +1015,12 @@ int main(int argc, char** argv) {
             std::free(pcm);
             if (vr) {
                 ++audio_voices_started;
-                if (!one_shot && src.instance_id != 0) {
-                    source_voices[src.instance_id] = vr.value();
+                if (src.instance_id != 0) {
+                    if (!one_shot) {
+                        source_voices[src.instance_id] = vr.value();
+                    } else {
+                        record_oneshot_voice(src.instance_id, vr.value());
+                    }
                 }
                 std::printf("[AUDIO] started voice=%llu rate=%d ch=%d frames=%d loop=%d "
                             "gain=%.2f\n",
@@ -990,6 +1041,13 @@ int main(int argc, char** argv) {
             source_voices.erase(it);
             std::printf("[AUDIO] stopped source=%d\n", src.instance_id);
         }
+        if (auto it = source_oneshot_voices.find(src.instance_id);
+            it != source_oneshot_voices.end()) {
+            if (audio_ready) {
+                for (uint64_t vid : it->second) audio.stop_voice(vid);
+            }
+            source_oneshot_voices.erase(it);
+        }
         if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
             if (audio_ready) audio.stop_voice(it->second.voice_id);
             active_streams.erase(it);
@@ -1002,6 +1060,10 @@ int main(int argc, char** argv) {
             const float g = std::clamp(effective_volume, 0.0f, 1.0f);
             if (auto it = source_voices.find(src.instance_id); it != source_voices.end()) {
                 audio.set_voice_gain(it->second, g);
+            }
+            if (auto it = source_oneshot_voices.find(src.instance_id);
+                it != source_oneshot_voices.end()) {
+                for (uint64_t vid : it->second) audio.set_voice_gain(vid, g);
             }
             if (auto it = active_streams.find(src.instance_id); it != active_streams.end()) {
                 audio.set_voice_gain(it->second.voice_id, g);
@@ -1337,6 +1399,19 @@ int main(int argc, char** argv) {
     uint32_t logged_ren_w = 0u, logged_ren_h = 0u;
     bool logged_lb = false;
 
+    // Show the window now that heavy boot initialization has completed and the event loop is
+    // ready to pump events immediately. Apply any deferred fullscreen/windowed resolution mode
+    // only after showing so macOS transitions cleanly.
+    if (!window_shown) {
+        (void)SDL_ShowWindow(window);
+        window_shown = true;
+        if (max_frames == 0 || start_fullscreen) {
+            apply_window_mode(pending_fs_mode);
+        }
+        const SDL_WindowFlags init_fl = SDL_GetWindowFlags(window);
+        obj_bridge.set_app_focused((init_fl & SDL_WINDOW_INPUT_FOCUS) != 0u);
+    }
+
     while (!quit_requested && (max_frames == 0 || frame_idx < max_frames)) {
         const auto frame_t0 = std::chrono::steady_clock::now();
         int cur_pt_w = 1, cur_pt_h = 1, cur_fb_w = 1, cur_fb_h = 1;
@@ -1400,7 +1475,19 @@ int main(int argc, char** argv) {
                     mouse_inside_window = false;
                     update_hover_state(last_canvas_mx, last_canvas_my, false);
                     break;
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                    obj_bridge.set_app_focused(true);
+                    if (static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+                        trace_in) {
+                        std::fprintf(stderr, "[SDL-IN] f=%d FOCUS_GAINED\n", frame_idx);
+                    }
+                    break;
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    obj_bridge.set_app_focused(false);
+                    if (static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+                        trace_in) {
+                        std::fprintf(stderr, "[SDL-IN] f=%d FOCUS_LOST\n", frame_idx);
+                    }
                     mouse_inside_window = false;
                     active_slider_comp = nullptr;
                     for (int b = 0; b < 3; ++b) {
@@ -1449,6 +1536,19 @@ int main(int argc, char** argv) {
                     float mx = 0.0f, my_top = 0.0f;
                     const bool inside = proscenia::map_physical_to_canvas_point(
                         pres, ev.button.x * scale_x, ev.button.y * scale_y, mx, my_top);
+                    static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+                    if (trace_in) {
+                        std::fprintf(stderr,
+                                     "[SDL-IN] f=%d DOWN btn=%u clicks=%u which=%u "
+                                     "raw=(%.1f,%.1f) canvas=(%.1f,%.1f) inside=%d managed=%d "
+                                     "splash=%d\n",
+                                     frame_idx, static_cast<unsigned>(ev.button.button),
+                                     static_cast<unsigned>(ev.button.clicks),
+                                     static_cast<unsigned>(ev.button.which), ev.button.x,
+                                     ev.button.y, mx, my_top, inside ? 1 : 0,
+                                     obj_bridge.has_active_input_system_ui_module() ? 1 : 0,
+                                     splash_active ? 1 : 0);
+                    }
                     update_pointer_top(mx, my_top);
                     if (!inside) break;
                     if (ev.button.button == SDL_BUTTON_LEFT) {
@@ -1473,6 +1573,17 @@ int main(int argc, char** argv) {
                     float mx = 0.0f, my_top = 0.0f;
                     (void)proscenia::map_physical_to_canvas_point(
                         pres, ev.button.x * scale_x, ev.button.y * scale_y, mx, my_top);
+                    static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+                    if (trace_in) {
+                        std::fprintf(stderr,
+                                     "[SDL-IN] f=%d UP btn=%u clicks=%u which=%u "
+                                     "raw=(%.1f,%.1f) canvas=(%.1f,%.1f) managed=%d\n",
+                                     frame_idx, static_cast<unsigned>(ev.button.button),
+                                     static_cast<unsigned>(ev.button.clicks),
+                                     static_cast<unsigned>(ev.button.which), ev.button.x,
+                                     ev.button.y, mx, my_top,
+                                     obj_bridge.has_active_input_system_ui_module() ? 1 : 0);
+                    }
                     update_pointer_top(mx, my_top);
                     if (ev.button.button == SDL_BUTTON_LEFT) {
                         active_slider_comp = nullptr;
@@ -1571,14 +1682,11 @@ int main(int argc, char** argv) {
                             const bool is_fs =
                                 (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0u;
                             if (!is_fs) {
-                                (void)SDL_SetWindowFullscreen(window, true);
+                                apply_window_mode(1);
                                 obj_bridge.set_fullscreen_mode(1);
-                                last_applied_fs_mode = 1;
                             } else {
-                                (void)SDL_SetWindowFullscreen(window, false);
-                                apply_windowed_aspect_size(locked_canvas_w, locked_canvas_h);
+                                apply_window_mode(3);
                                 obj_bridge.set_fullscreen_mode(3);
-                                last_applied_fs_mode = 3;
                             }
                         } else {
                             if (splash_active) splash_active = false;
@@ -1620,6 +1728,30 @@ int main(int argc, char** argv) {
             } else {
                 auto_pointer_comps.clear();
                 ++button_clicks;
+            }
+        }
+        if (!auto_moves.empty() && !splash_active) {
+            for (const auto& [mf, nx, ny] : auto_moves) {
+                if (mf != frame_idx) continue;
+                const float cx = nx * vw;
+                const float cy = ny * vh;
+                mouse_inside_window = true;
+                update_pointer_top(cx, cy);
+                update_hover_state(cx, cy, true);
+                std::printf("[UI] auto Move frame=%d pos=(%.1f,%.1f)\n", frame_idx, cx, cy);
+            }
+        }
+        if (!auto_taps.empty() && !splash_active) {
+            for (const auto& [tf, nx, ny] : auto_taps) {
+                if (tf != frame_idx) continue;
+                const float cx = nx * vw;
+                const float cy = ny * vh;
+                mouse_inside_window = true;
+                update_pointer_top(cx, cy);
+                obj_bridge.set_mouse_button(0, true);
+                obj_bridge.set_mouse_button(0, false);
+                std::printf("[UI] auto Tap(same-frame) frame=%d pos=(%.1f,%.1f)\n", frame_idx, cx,
+                            cy);
             }
         }
         if (!auto_clicks.empty() && !splash_active) {

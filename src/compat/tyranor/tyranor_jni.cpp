@@ -918,6 +918,16 @@ void NativePlatformHost::run_loop() {
         return ins_it->second.valid ? &ins_it->second : nullptr;
     };
     std::unordered_map<int32_t, uint64_t> source_voices;
+    std::unordered_map<int32_t, std::vector<uint64_t>> source_oneshot_voices;
+#if defined(PROSCENIA_HAS_AAUDIO)
+    constexpr size_t kMaxOneshotVoicesPerSource = 16u;
+    auto record_oneshot_voice = [&](int32_t src_id, uint64_t vid) {
+        if (src_id == 0 || vid == 0u) return;
+        auto& vec = source_oneshot_voices[src_id];
+        if (vec.size() >= kMaxOneshotVoicesPerSource) vec.erase(vec.begin());
+        vec.push_back(vid);
+    };
+#endif
     std::unordered_map<int32_t, ActiveAudioStream> active_streams;
     int32_t next_oneshot_stream_id = -1;
     std::vector<float> stream_scratch;
@@ -1260,8 +1270,12 @@ void NativePlatformHost::run_loop() {
                                                    ? 0.0f
                                                    : std::clamp(volume, 0.0f, 1.0f);
                                     if (auto vr = audio.play_pcm_s16(buf); vr && vr.value() != 0u) {
-                                        if (!one_shot && src.instance_id != 0) {
-                                            source_voices[src.instance_id] = vr.value();
+                                        if (src.instance_id != 0) {
+                                            if (!one_shot) {
+                                                source_voices[src.instance_id] = vr.value();
+                                            } else {
+                                                record_oneshot_voice(src.instance_id, vr.value());
+                                            }
                                         }
                                         if (audio_voices_started < 12u) {
                                             __android_log_print(
@@ -1292,6 +1306,11 @@ void NativePlatformHost::run_loop() {
                                 audio.stop_voice(it->second);
                                 source_voices.erase(it);
                             }
+                            if (auto it = source_oneshot_voices.find(src.instance_id);
+                                it != source_oneshot_voices.end()) {
+                                for (uint64_t vid : it->second) audio.stop_voice(vid);
+                                source_oneshot_voices.erase(it);
+                            }
                             if (auto it = active_streams.find(src.instance_id);
                                 it != active_streams.end()) {
                                 close_active_stream(it->second);
@@ -1309,6 +1328,10 @@ void NativePlatformHost::run_loop() {
                             if (auto it = source_voices.find(src.instance_id);
                                 it != source_voices.end()) {
                                 audio.set_voice_gain(it->second, gain);
+                            }
+                            if (auto it = source_oneshot_voices.find(src.instance_id);
+                                it != source_oneshot_voices.end()) {
+                                for (uint64_t vid : it->second) audio.set_voice_gain(vid, gain);
                             }
                             if (auto it = active_streams.find(src.instance_id);
                                 it != active_streams.end()) {

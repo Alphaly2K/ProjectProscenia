@@ -329,8 +329,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto mixer_find_groups = [](void* ud, proscenia_script_host_t* h, uint32_t,
-                                const proscenia_value_t*, proscenia_value_t* out_res,
+    auto mixer_find_groups = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (out_res) {
@@ -338,20 +338,354 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
         }
         if (!self || !h || self->cls_audio_mixer_group_ == PROSCENIA_VM_HANDLE_NULL ||
-            !h->vtable->create_object || !h->vtable->create_object_array) {
+            !h->vtable->create_object_array) {
             return PROSCENIA_SCRIPT_OK;
         }
-        proscenia_vm_object_t grp = PROSCENIA_VM_HANDLE_NULL;
-        if (h->vtable->create_object(h, self->cls_audio_mixer_group_, &grp, out_err) ==
-                PROSCENIA_SCRIPT_OK &&
-            grp != PROSCENIA_VM_HANDLE_NULL) {
-            (void)self->attach_native(h, grp, 243, "Master");
-            proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
-            if (h->vtable->create_object_array(h, self->cls_audio_mixer_group_, &grp, 1u, &arr,
-                                               out_err) == PROSCENIA_SCRIPT_OK &&
-                out_res) {
-                out_res->as.obj = arr;
+        NativeAssetObject* mixer_nat =
+            (argc >= 1) ? self->find_native_mut(extract_native_ptr(h, argv[0])) : nullptr;
+        std::string sub_path = (argc >= 2) ? uwr_read_span_or_str(argv[1]) : std::string{};
+        while (!sub_path.empty() && sub_path.front() == '/') sub_path.erase(sub_path.begin());
+        while (!sub_path.empty() && sub_path.back() == '/') sub_path.pop_back();
+
+        std::vector<proscenia_vm_object_t> matched_objs;
+        if (mixer_nat) {
+            auto mit = self->audio_mixers_.find(mixer_nat);
+            if (mit != self->audio_mixers_.end() && !mit->second.group_objects.empty() &&
+                h->vtable->resolve_handle) {
+                auto build_group_path = [](const NativeAssetObject* g) {
+                    std::vector<std::string> parts;
+                    const NativeAssetObject* cur = g;
+                    for (int depth = 0; cur && depth < 32; ++depth) {
+                        parts.push_back(cur->name_utf8);
+                        if (cur->audio_mixer_parent_group == cur) break;
+                        cur = cur->audio_mixer_parent_group;
+                    }
+                    std::string out;
+                    for (size_t i = parts.size(); i > 0; --i) {
+                        if (!out.empty()) out.push_back('/');
+                        out += parts[i - 1u];
+                    }
+                    return out;
+                };
+                const std::string sub_low = to_lower_ascii(sub_path);
+                auto matches_path = [&](const NativeAssetObject* g, bool case_insensitive) {
+                    if (!g || g->destroyed) return false;
+                    if (sub_path.empty()) return true;
+                    const std::string full = build_group_path(g);
+                    const std::string gn = case_insensitive ? to_lower_ascii(g->name_utf8) : g->name_utf8;
+                    const std::string fp = case_insensitive ? to_lower_ascii(full) : full;
+                    const std::string sp = case_insensitive ? sub_low : sub_path;
+                    if (gn == sp || fp == sp) return true;
+                    if (fp.size() > sp.size() && fp.starts_with(sp) && fp[sp.size()] == '/') {
+                        return true;
+                    }
+                    if (fp.size() > sp.size() && fp.ends_with(sp) &&
+                        fp[fp.size() - sp.size() - 1u] == '/') {
+                        return true;
+                    }
+                    return false;
+                };
+                auto collect = [&](bool ci) {
+                    for (NativeAssetObject* g : mit->second.group_objects) {
+                        if (!matches_path(g, ci) || g->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                            continue;
+                        }
+                        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                        if (h->vtable->resolve_handle(h, g->gc_handle, &obj) ==
+                                PROSCENIA_SCRIPT_OK &&
+                            obj != PROSCENIA_VM_HANDLE_NULL) {
+                            matched_objs.push_back(obj);
+                        }
+                    }
+                };
+                collect(false);
+                if (matched_objs.empty() && !sub_path.empty()) {
+                    collect(true);
+                }
             }
+        }
+        if (matched_objs.empty() && h->vtable->create_object) {
+            proscenia_vm_object_t grp = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_object(h, self->cls_audio_mixer_group_, &grp, out_err) ==
+                    PROSCENIA_SCRIPT_OK &&
+                grp != PROSCENIA_VM_HANDLE_NULL) {
+                NativeAssetObject* gn = self->attach_native(
+                    h, grp, 243, sub_path.empty() ? "Master" : sub_path);
+                if (mixer_nat) {
+                    gn->audio_mixer_owner = mixer_nat;
+                    auto& md = self->audio_mixers_[mixer_nat];
+                    if (std::find(md.group_objects.begin(), md.group_objects.end(), gn) ==
+                        md.group_objects.end()) {
+                        md.group_objects.push_back(gn);
+                    }
+                    if (!md.master_group) md.master_group = gn;
+                }
+                matched_objs.push_back(grp);
+            }
+        }
+        proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+        if (h->vtable->create_object_array(h, self->cls_audio_mixer_group_, matched_objs.data(),
+                                           matched_objs.size(), &arr, out_err) ==
+                PROSCENIA_SCRIPT_OK &&
+            out_res) {
+            out_res->as.obj = arr;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mixer_set_float = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        bool ok = false;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 3) {
+            NativeAssetObject* mixer_nat = self->find_native_mut(extract_native_ptr(h, argv[0]));
+            const std::string name = uwr_read_span_or_str(argv[1]);
+            const float val = (argv[2].kind == PROSCENIA_VAL_F32) ? argv[2].as.f32
+                              : (argv[2].kind == PROSCENIA_VAL_F64)
+                                  ? static_cast<float>(argv[2].as.f64)
+                                  : 0.0f;
+            if (mixer_nat && !name.empty() && std::isfinite(val)) {
+                auto& md = self->audio_mixers_[mixer_nat];
+                const uint32_t crc = unity_crc32(name);
+                if (auto pit = md.exposed_crc_to_param_index.find(crc);
+                    pit != md.exposed_crc_to_param_index.end()) {
+                    md.param_overrides[pit->second] = val;
+                    ok = true;
+                    log_message(LogLevel::Info, "[AUDIO] AudioMixer.SetFloat \"" + name +
+                                                    "\" = " + std::to_string(val) + " dB");
+                    self->notify_all_audio_volumes(mixer_nat);
+                } else if (md.exposed_crc_to_param_index.empty()) {
+                    md.unmapped_overrides[name] = val;
+                    ok = true;
+                    self->notify_all_audio_volumes(mixer_nat);
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = ok ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mixer_get_float = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        bool ok = false;
+        float out_val = 0.0f;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 3) {
+            const NativeAssetObject* mixer_nat = self->find_native(extract_native_ptr(h, argv[0]));
+            const std::string name = uwr_read_span_or_str(argv[1]);
+            if (mixer_nat && !name.empty()) {
+                if (auto mit = self->audio_mixers_.find(mixer_nat);
+                    mit != self->audio_mixers_.end()) {
+                    const auto& md = mit->second;
+                    const uint32_t crc = unity_crc32(name);
+                    if (auto pit = md.exposed_crc_to_param_index.find(crc);
+                        pit != md.exposed_crc_to_param_index.end()) {
+                        const uint32_t pidx = pit->second;
+                        if (auto ov = md.param_overrides.find(pidx);
+                            ov != md.param_overrides.end()) {
+                            out_val = ov->second;
+                        } else if (pidx < md.default_values.size()) {
+                            out_val = md.default_values[pidx];
+                        }
+                        ok = true;
+                    } else if (auto uov = md.unmapped_overrides.find(name);
+                               uov != md.unmapped_overrides.end()) {
+                        out_val = uov->second;
+                        ok = true;
+                    }
+                }
+            }
+            if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                std::memcpy(argv[2].as.ptr, &out_val, sizeof(float));
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = ok ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mixer_clear_float = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        bool ok = false;
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            NativeAssetObject* mixer_nat = self->find_native_mut(extract_native_ptr(h, argv[0]));
+            const std::string name = uwr_read_span_or_str(argv[1]);
+            if (mixer_nat && !name.empty()) {
+                if (auto mit = self->audio_mixers_.find(mixer_nat);
+                    mit != self->audio_mixers_.end()) {
+                    auto& md = mit->second;
+                    const uint32_t crc = unity_crc32(name);
+                    if (auto pit = md.exposed_crc_to_param_index.find(crc);
+                        pit != md.exposed_crc_to_param_index.end()) {
+                        md.param_overrides.erase(pit->second);
+                        ok = true;
+                        self->notify_all_audio_volumes(mixer_nat);
+                    } else if (md.unmapped_overrides.erase(name) > 0u) {
+                        ok = true;
+                        self->notify_all_audio_volumes(mixer_nat);
+                    }
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = ok ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mixer_group_get_mixer_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !out_res || !h->vtable->resolve_handle) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* grp = self->find_native(extract_native_ptr(h, argv[0]));
+        if (grp && grp->audio_mixer_owner &&
+            grp->audio_mixer_owner->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, grp->audio_mixer_owner->gc_handle, &obj) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto mixer_group_get_mixer_ptr = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !out_res || !h->vtable->get_gc_handle_intptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* grp = self->find_native(extract_native_ptr(h, argv[0]));
+        if (grp && grp->audio_mixer_owner &&
+            grp->audio_mixer_owner->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            void* gc_ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, grp->audio_mixer_owner->gc_handle, &gc_ptr) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = gc_ptr;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto audio_set_mixer_group = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t*,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (auto* src = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                void* grp_ptr = extract_native_ptr(h, argv[1]);
+                src->audio_output_mixer_group =
+                    grp_ptr ? self->find_native_mut(grp_ptr) : nullptr;
+                self->notify_audio_source_volume(src);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto audio_get_mixer_group_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !out_res || !h->vtable->resolve_handle) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        if (src && src->audio_output_mixer_group &&
+            src->audio_output_mixer_group->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, src->audio_output_mixer_group->gc_handle, &obj) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = obj;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto audio_get_mixer_group_ptr = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_PTR;
+            out_res->as.ptr = nullptr;
+        }
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1 || !out_res || !h->vtable->get_gc_handle_intptr) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const auto* src = self->find_native(extract_native_ptr(h, argv[0]));
+        if (src && src->audio_output_mixer_group &&
+            src->audio_output_mixer_group->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+            void* gc_ptr = nullptr;
+            if (h->vtable->get_gc_handle_intptr(h, src->audio_output_mixer_group->gc_handle,
+                                                &gc_ptr) == PROSCENIA_SCRIPT_OK) {
+                out_res->as.ptr = gc_ptr;
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto listener_get_volume = [](void* ud, proscenia_script_host_t*, uint32_t,
+                                  const proscenia_value_t*, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            out_res->as.f32 = self ? self->audio_listener_volume_ : 1.0f;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto listener_set_volume = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t*,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            const float v = (argv[0].kind == PROSCENIA_VAL_F32) ? argv[0].as.f32
+                            : (argv[0].kind == PROSCENIA_VAL_F64)
+                                ? static_cast<float>(argv[0].as.f64)
+                                : self->audio_listener_volume_;
+            if (std::isfinite(v)) {
+                self->audio_listener_volume_ = std::max(0.0f, v);
+                self->notify_all_audio_volumes(nullptr);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto listener_get_pause = [](void* ud, proscenia_script_host_t*, uint32_t,
+                                 const proscenia_value_t*, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = (self && self->audio_listener_pause_) ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto listener_set_pause = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            self->audio_listener_pause_ = (argv[0].kind == PROSCENIA_VAL_BOOL)
+                                              ? (argv[0].as.b != 0)
+                                              : (argv[0].as.i32 != 0);
+            self->notify_all_audio_volumes(nullptr);
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -650,9 +984,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         if (self && argc >= 2) {
             if (auto* src = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 src->audio_volume = argv[1].as.f32;
-                if (self->audio_volume_cb_) {
-                    self->audio_volume_cb_(*src, src->audio_mute ? 0.0f : src->audio_volume);
-                }
+                self->notify_audio_source_volume(src);
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -722,9 +1054,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         if (self && argc >= 2) {
             if (auto* src = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
                 src->audio_mute = (argv[1].as.b != 0);
-                if (self->audio_volume_cb_) {
-                    self->audio_volume_cb_(*src, src->audio_mute ? 0.0f : src->audio_volume);
-                }
+                self->notify_audio_source_volume(src);
             }
         }
         return PROSCENIA_SCRIPT_OK;
@@ -765,7 +1095,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         src->audio_paused = false;
         src->audio_playing = (src->bound_clip != nullptr);
         if (self->audio_play_cb_ && src->bound_clip) {
-            const float vol = src->audio_mute ? 0.0f : src->audio_volume;
+            const float vol = self->compute_audio_source_effective_volume(src);
             self->audio_play_cb_(*src, *src->bound_clip, src->audio_loop, vol, false);
         }
         return PROSCENIA_SCRIPT_OK;
@@ -782,7 +1112,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         if (!src || !clip) return PROSCENIA_SCRIPT_OK;
         const float scale = (argc >= 3 && argv[2].kind == PROSCENIA_VAL_F32) ? argv[2].as.f32 : 1.0f;
         if (self->audio_play_cb_) {
-            const float vol = src->audio_mute ? 0.0f : (src->audio_volume * scale);
+            const float vol = self->compute_audio_source_effective_volume(src, scale);
             self->audio_play_cb_(*src, *clip, false, vol, true);
         }
         return PROSCENIA_SCRIPT_OK;
@@ -813,6 +1143,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                 if (src->audio_playing) {
                     src->audio_paused = true;
                     src->audio_playing = false;
+                    self->notify_audio_source_volume(src);
                 }
             }
         }
@@ -827,6 +1158,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                 if (src->audio_paused && src->bound_clip != nullptr) {
                     src->audio_paused = false;
                     src->audio_playing = true;
+                    self->notify_audio_source_volume(src);
                 }
             }
         }
@@ -1412,7 +1744,7 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
                     ? static_cast<uint64_t>(static_cast<double>(src->audio_time) * freq)
                     : 0u;
             if (!read_clip_channel(self, clip, offset, count, channel, dst)) return false;
-            const float gain = src->audio_volume;
+            const float gain = self->compute_audio_source_effective_volume(src);
             if (gain != 1.0f) {
                 for (uint32_t i = 0; i < count; ++i) dst[i] *= gain;
             }
@@ -1831,10 +2163,14 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
     };
 
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
+        {"UnityEngine.Audio.AudioMixer::FindMatchingGroups", mixer_find_groups},
         {"UnityEngine.Audio.AudioMixer::FindMatchingGroups_Injected", mixer_find_groups},
-        {"UnityEngine.Audio.AudioMixer::SetFloat_Injected", rt_true},
-        {"UnityEngine.Audio.AudioMixer::GetFloat_Injected", rt_true},
-        {"UnityEngine.Audio.AudioMixer::ClearFloat_Injected", rt_true},
+        {"UnityEngine.Audio.AudioMixer::SetFloat", mixer_set_float},
+        {"UnityEngine.Audio.AudioMixer::SetFloat_Injected", mixer_set_float},
+        {"UnityEngine.Audio.AudioMixer::GetFloat", mixer_get_float},
+        {"UnityEngine.Audio.AudioMixer::GetFloat_Injected", mixer_get_float},
+        {"UnityEngine.Audio.AudioMixer::ClearFloat", mixer_clear_float},
+        {"UnityEngine.Audio.AudioMixer::ClearFloat_Injected", mixer_clear_float},
         {"UnityEngine.Video.VideoPlayer::set_playOnAwake_Injected", tr_noop},
         {"UnityEngine.Video.VideoPlayer::get_playOnAwake_Injected", rt_false},
         {"UnityEngine.Video.VideoPlayer::set_isLooping_Injected", vp_set_loop},
@@ -1968,15 +2304,15 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::get_panStereo", shader_zero_f32},
         {"UnityEngine.AudioSource::set_spatialBlend", tr_noop},
         {"UnityEngine.AudioSource::set_spatialBlend_Injected", tr_noop},
-        {"UnityEngine.AudioSource::set_outputAudioMixerGroup", tr_noop},
-        {"UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected", tr_noop},
-        {"UnityEngine.AudioSource::get_outputAudioMixerGroup", null_obj},
-        {"UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected", null_ptr},
+        {"UnityEngine.AudioSource::set_outputAudioMixerGroup", audio_set_mixer_group},
+        {"UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected", audio_set_mixer_group},
+        {"UnityEngine.AudioSource::get_outputAudioMixerGroup", audio_get_mixer_group_obj},
+        {"UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected", audio_get_mixer_group_ptr},
         {"UnityEngine.AudioSettings::get_dspTime", zero_f64},
-        {"UnityEngine.AudioListener::get_volume", one_f32},
-        {"UnityEngine.AudioListener::set_volume", tr_noop},
-        {"UnityEngine.AudioListener::get_pause", rt_false},
-        {"UnityEngine.AudioListener::set_pause", tr_noop},
+        {"UnityEngine.AudioListener::get_volume", listener_get_volume},
+        {"UnityEngine.AudioListener::set_volume", listener_set_volume},
+        {"UnityEngine.AudioListener::get_pause", listener_get_pause},
+        {"UnityEngine.AudioListener::set_pause", listener_set_pause},
         {"UnityEngine.AudioSource::set_clip", audio_set_clip},
         {"UnityEngine.AudioSource::set_clip_Injected", audio_set_clip},
         {"UnityEngine.AudioSource::set_resource_Injected", audio_set_clip},
@@ -2166,14 +2502,8 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
          anim_clip_info_resolve_obj},
         {"UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr_Injected",
          anim_clip_info_resolve},
-        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer", null_obj},
-        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected", canvas_null_ptr},
-        {"UnityEngine.Audio.AudioMixer::SetFloat", rt_true},
-        {"UnityEngine.Audio.AudioMixer::SetFloat_Injected", rt_true},
-        {"UnityEngine.Audio.AudioMixer::GetFloat", rt_true},
-        {"UnityEngine.Audio.AudioMixer::GetFloat_Injected", rt_true},
-        {"UnityEngine.Audio.AudioMixer::ClearFloat", rt_true},
-        {"UnityEngine.Audio.AudioMixer::ClearFloat_Injected", rt_true},
+        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer", mixer_group_get_mixer_obj},
+        {"UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected", mixer_group_get_mixer_ptr},
         {"UnityEngine.AnimationClip::Internal_CreateAnimationClip", anim_clip_create},
         {"UnityEngine.AnimationClip::Internal_CreateAnimationClip_Injected", anim_clip_create},
         {"UnityEngine.AnimationClip::set_legacy", tr_noop},

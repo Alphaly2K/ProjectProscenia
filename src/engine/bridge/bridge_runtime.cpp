@@ -146,6 +146,9 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     anim_playable_assets_.clear();
     control_playable_assets_.clear();
     audio_playable_assets_.clear();
+    audio_mixers_.clear();
+    audio_listener_volume_ = 1.0f;
+    audio_listener_pause_ = false;
     pd_runtime_.clear();
     cls_property_name_ = PROSCENIA_VM_HANDLE_NULL;
     property_name_lookup_attempted_ = false;
@@ -511,6 +514,11 @@ void UnityObjectBridge::release_all_keys() noexcept {
     input_.any_key_down = false;
 }
 
+double UnityObjectBridge::nis_current_time_sec() noexcept {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 void UnityObjectBridge::pump_native_input(proscenia_script_host_t* host) {
     if (!host || !host->vtable) return;
     auto& st = nis_state_;
@@ -521,8 +529,7 @@ void UnityObjectBridge::pump_native_input(proscenia_script_host_t* host) {
         ~PumpGuard() { flag = false; }
     } guard{st.pumping};
 
-    static const auto t0 = std::chrono::steady_clock::now();
-    const double now_t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double now_t = nis_current_time_sec();
 
     if (st.m_notify_upd == PROSCENIA_VM_HANDLE_NULL && host->vtable->find_method &&
         host->vtable->invoke_method) {
@@ -707,6 +714,15 @@ void UnityObjectBridge::pump_native_input(proscenia_script_host_t* host) {
                 static_cast<uint16_t>((b0 ? 1u : 0u) | (b1 ? 2u : 0u) | (b2 ? 4u : 0u));
             mev.display_index = 0u;
             mev.click_count = (b0 && !st.last_btn0) ? 1u : 0u;
+            static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+            if (trace_in) {
+                std::fprintf(stderr,
+                             "[NIS] pump dirty=(m=%d,k=%d,flush=%d) pos=(%.1f,%.1f) "
+                             "delta=(%.1f,%.1f) b0=%d last_b0=%d cc=%u t=%.3f\n",
+                             mouse_dirty ? 1 : 0, key_dirty ? 1 : 0,
+                             st.needs_empty_flush ? 1 : 0, mx, my, mev.delta_x, mev.delta_y,
+                             b0 ? 1 : 0, st.last_btn0 ? 1 : 0, mev.click_count, now_t);
+            }
             std::memcpy(raw_buf + ev_off, &mev, sizeof(mev));
             ev_off += static_cast<int32_t>(sizeof(mev));
             ++ev_cnt;
@@ -737,6 +753,13 @@ void UnityObjectBridge::pump_native_input(proscenia_script_host_t* host) {
         // delta, and scroll after exactly one frame.
         st.needs_empty_flush = true;
     } else {
+        static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+        if (trace_in) {
+            std::fprintf(stderr,
+                         "[NIS] pump dirty=(m=0,k=0,flush=1) pos=(%.1f,%.1f) "
+                         "delta=(0.0,0.0) b0=%d last_b0=%d cc=0 t=%.3f\n",
+                         mx, my, b0 ? 1 : 0, st.last_btn0 ? 1 : 0, now_t);
+        }
         st.needs_empty_flush = false;
     }
 
@@ -1590,6 +1613,7 @@ void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
         anim_playable_assets_.erase(target);
         control_playable_assets_.erase(target);
         audio_playable_assets_.erase(target);
+        audio_mixers_.erase(target);
         pd_runtime_.erase(target);
         clip_pcm_samples_.erase(target);
         asset_bundle_manifests_.erase(target);
@@ -1954,6 +1978,84 @@ const NativeAssetObject* UnityObjectBridge::find_by_instance_id(
         if (up && up->instance_id == instance_id) return up.get();
     }
     return nullptr;
+}
+
+float UnityObjectBridge::compute_audio_source_effective_volume(
+    const NativeAssetObject* src, float extra_scale) const noexcept {
+    if (!src || src->audio_mute || src->audio_paused || audio_listener_pause_) {
+        return 0.0f;
+    }
+    const float src_vol = std::isfinite(src->audio_volume) ? std::max(0.0f, src->audio_volume) : 1.0f;
+    const float scale = std::isfinite(extra_scale) ? std::max(0.0f, extra_scale) : 1.0f;
+    const float listener_vol =
+        std::isfinite(audio_listener_volume_) ? std::max(0.0f, audio_listener_volume_) : 1.0f;
+    float gain = src_vol * scale * listener_vol;
+    if (gain <= 0.0f) return 0.0f;
+
+    const NativeAssetObject* cur = src->audio_output_mixer_group;
+    for (int hop = 0; cur && hop < 32; ++hop) {
+        const NativeAssetObject* mixer_obj = cur->audio_mixer_owner;
+        const NativeAudioMixerData* mdata = nullptr;
+        if (mixer_obj) {
+            if (auto mit = audio_mixers_.find(mixer_obj); mit != audio_mixers_.end()) {
+                mdata = &mit->second;
+            }
+        }
+        const NativeAssetObject* next_parent = cur->audio_mixer_parent_group;
+        if (mdata) {
+            int32_t gidx = cur->audio_mixer_group_index;
+            if (gidx < 0 || static_cast<size_t>(gidx) >= mdata->groups.size()) {
+                for (size_t i = 0; i < mdata->groups.size(); ++i) {
+                    if (mdata->groups[i].group_obj == cur ||
+                        (cur->audio_mixer_group_has_guid &&
+                         mdata->groups[i].guid == cur->audio_mixer_group_guid)) {
+                        gidx = static_cast<int32_t>(i);
+                        break;
+                    }
+                }
+            }
+            if (gidx >= 0 && static_cast<size_t>(gidx) < mdata->groups.size()) {
+                const auto& g = mdata->groups[static_cast<size_t>(gidx)];
+                if (g.mute) return 0.0f;
+                float db = 0.0f;
+                if (auto ov = mdata->param_overrides.find(g.volume_index);
+                    ov != mdata->param_overrides.end()) {
+                    db = ov->second;
+                } else if (g.volume_index < mdata->default_values.size()) {
+                    db = mdata->default_values[g.volume_index];
+                }
+                if (!std::isfinite(db) || db <= -80.0f) return 0.0f;
+                gain *= std::pow(10.0f, std::clamp(db, -80.0f, 20.0f) / 20.0f);
+                if (!next_parent && g.parent_index >= 0 &&
+                    static_cast<size_t>(g.parent_index) < mdata->groups.size()) {
+                    next_parent = mdata->groups[static_cast<size_t>(g.parent_index)].group_obj;
+                }
+            }
+        }
+        if (next_parent == cur) break;
+        cur = next_parent;
+    }
+    return std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 0.0f;
+}
+
+void UnityObjectBridge::notify_audio_source_volume(const NativeAssetObject* src) const {
+    if (!audio_volume_cb_ || !src || src->class_id != 82 || src->destroyed) return;
+    audio_volume_cb_(*src, compute_audio_source_effective_volume(src));
+}
+
+void UnityObjectBridge::notify_all_audio_volumes(const NativeAssetObject* filter_mixer) const {
+    if (!audio_volume_cb_) return;
+    for (const auto& up : objects_) {
+        const auto* src = up.get();
+        if (!src || src->class_id != 82 || src->destroyed) continue;
+        if (filter_mixer != nullptr) {
+            if (!src->audio_output_mixer_group ||
+                src->audio_output_mixer_group->audio_mixer_owner != filter_mixer) {
+                continue;
+            }
+        }
+        audio_volume_cb_(*src, compute_audio_source_effective_volume(src));
+    }
 }
 
 void UnityObjectBridge::step_audio_sources(float dt) noexcept {
@@ -3319,11 +3421,8 @@ void UnityObjectBridge::evaluate_playable_director(proscenia_script_host_t* host
                             if (auto apit = audio_playable_assets_.find(c.asset);
                                 apit != audio_playable_assets_.end() && apit->second.clip &&
                                 !apit->second.clip->destroyed) {
-                                const float vol =
-                                    bound_src->audio_mute
-                                        ? 0.0f
-                                        : (bound_src->audio_volume * tr.audio_volume *
-                                           apit->second.volume);
+                                const float vol = compute_audio_source_effective_volume(
+                                    bound_src, tr.audio_volume * apit->second.volume);
                                 audio_play_cb_(*bound_src, *apit->second.clip, apit->second.loop,
                                                vol, true);
                             }

@@ -1873,6 +1873,416 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                         }
                     }
                 }
+            } else if (cid == 241) {
+                // Public Unity AudioMixerController / AudioMixer (class_id 241) layout.
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                if (auto nm = r.read_aligned_string(); nm) {
+                    nat->name_utf8 = nm.value();
+                    nat->name_utf16 = utf8_to_utf16_basic(nm.value());
+                }
+                PPtr output_grp_pp{}, master_grp_pp{}, start_snap_pp{};
+                std::vector<PPtr> snap_pptrs;
+                bool hdr_ok = read_pptr_raw(r, output_grp_pp) && read_pptr_raw(r, master_grp_pp);
+                if (hdr_ok) {
+                    if (auto sc = r.read_u32(); sc && sc.value() <= 256u) {
+                        snap_pptrs.reserve(sc.value());
+                        for (uint32_t i = 0; i < sc.value(); ++i) {
+                            PPtr sp{};
+                            if (!read_pptr_raw(r, sp)) {
+                                hdr_ok = false;
+                                break;
+                            }
+                            snap_pptrs.push_back(sp);
+                        }
+                    } else {
+                        hdr_ok = false;
+                    }
+                }
+                if (hdr_ok) {
+                    hdr_ok = read_pptr_raw(r, start_snap_pp);
+                }
+                if (hdr_ok) {
+                    (void)r.read_f32(); // m_SuspendThreshold
+                    (void)r.read_u8();  // m_EnableSuspend
+                    (void)r.align(4u);
+                    (void)r.read_i32(); // m_UpdateMode
+                }
+
+                NativeAudioMixerData mdata{};
+                if (hdr_ok && r.remaining() >= 4u) {
+                    bool ok = true;
+                    // groups
+                    auto gcnt = r.read_u32();
+                    if (!gcnt || gcnt.value() > 512u) ok = false;
+                    if (ok) {
+                        mdata.groups.reserve(gcnt.value());
+                        for (uint32_t i = 0; i < gcnt.value(); ++i) {
+                            auto p_idx = r.read_i32();
+                            auto v_idx = r.read_u32();
+                            auto pt_idx = r.read_u32();
+                            auto mu = r.read_u8();
+                            (void)r.read_u8(); // solo
+                            (void)r.read_u8(); // bypassEffects
+                            (void)r.read_u8(); // pad
+                            if (!p_idx || !v_idx || !pt_idx || !mu) {
+                                ok = false;
+                                break;
+                            }
+                            NativeAudioMixerData::GroupEntry ge{};
+                            ge.parent_index = p_idx.value();
+                            ge.volume_index = v_idx.value();
+                            ge.pitch_index = pt_idx.value();
+                            ge.mute = (mu.value() != 0u);
+                            mdata.groups.push_back(std::move(ge));
+                        }
+                    }
+                    // groupGUIDs
+                    if (ok) {
+                        auto gg_cnt = r.read_u32();
+                        if (!gg_cnt || gg_cnt.value() > 512u) {
+                            ok = false;
+                        } else {
+                            for (uint32_t i = 0; i < gg_cnt.value(); ++i) {
+                                auto gb = r.read_bytes(16u);
+                                if (!gb) {
+                                    ok = false;
+                                    break;
+                                }
+                                if (i < mdata.groups.size()) {
+                                    std::memcpy(mdata.groups[i].guid.data(), gb.value().data(), 16u);
+                                }
+                            }
+                        }
+                    }
+                    // effects
+                    if (ok) {
+                        auto ecnt = r.read_u32();
+                        if (!ecnt || ecnt.value() > 1024u) {
+                            ok = false;
+                        } else {
+                            for (uint32_t i = 0; i < ecnt.value(); ++i) {
+                                if (!r.skip(20u)) {
+                                    ok = false;
+                                    break;
+                                }
+                                (void)r.read_u8(); // bypass
+                                (void)r.align(4u);
+                                auto pcnt = r.read_u32();
+                                if (!pcnt || pcnt.value() > 512u ||
+                                    !r.skip(static_cast<size_t>(pcnt.value()) * 4u)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // effectGUIDs + numSideChainBuffers
+                    if (ok) {
+                        auto eg_cnt = r.read_u32();
+                        if (!eg_cnt || eg_cnt.value() > 1024u ||
+                            !r.skip(static_cast<size_t>(eg_cnt.value()) * 16u) ||
+                            !r.read_u32()) {
+                            ok = false;
+                        }
+                    }
+                    // snapshots
+                    size_t start_snap_idx = 0u;
+                    if (start_snap_pp.path_id != 0) {
+                        for (size_t i = 0; i < snap_pptrs.size(); ++i) {
+                            if (snap_pptrs[i].file_id == start_snap_pp.file_id &&
+                                snap_pptrs[i].path_id == start_snap_pp.path_id) {
+                                start_snap_idx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        auto scnt = r.read_u32();
+                        if (!scnt || scnt.value() > 256u) {
+                            ok = false;
+                        } else {
+                            for (uint32_t i = 0; i < scnt.value(); ++i) {
+                                if (!r.read_u32()) { // nameHash
+                                    ok = false;
+                                    break;
+                                }
+                                auto vcnt = r.read_u32();
+                                if (!vcnt || vcnt.value() > 4096u) {
+                                    ok = false;
+                                    break;
+                                }
+                                std::vector<float> vals;
+                                if (i == start_snap_idx) vals.reserve(vcnt.value());
+                                for (uint32_t vi = 0; vi < vcnt.value(); ++vi) {
+                                    auto fv = r.read_f32();
+                                    if (!fv) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if (i == start_snap_idx) vals.push_back(fv.value());
+                                }
+                                if (!ok) break;
+                                if (i == start_snap_idx) {
+                                    mdata.default_values = std::move(vals);
+                                }
+                                auto tt_cnt = r.read_u32();
+                                if (!tt_cnt || tt_cnt.value() > 4096u ||
+                                    !r.skip(static_cast<size_t>(tt_cnt.value()) * 4u)) {
+                                    ok = false;
+                                    break;
+                                }
+                                auto ti_cnt = r.read_u32();
+                                if (!ti_cnt || ti_cnt.value() > 4096u ||
+                                    !r.skip(static_cast<size_t>(ti_cnt.value()) * 4u)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // snapshotGUIDs
+                    if (ok) {
+                        auto sg_cnt = r.read_u32();
+                        if (!sg_cnt || sg_cnt.value() > 256u ||
+                            !r.skip(static_cast<size_t>(sg_cnt.value()) * 16u)) {
+                            ok = false;
+                        }
+                    }
+                    // groupNameBuffer (NUL-separated names aligned to 4)
+                    if (ok) {
+                        auto gnb_len = r.read_u32();
+                        if (!gnb_len || gnb_len.value() > 65536u) {
+                            ok = false;
+                        } else {
+                            auto gnb = r.read_bytes(gnb_len.value());
+                            if (!gnb) {
+                                ok = false;
+                            } else {
+                                (void)r.align(4u);
+                                size_t gi = 0u;
+                                size_t pos = 0u;
+                                const auto buf = gnb.value();
+                                while (gi < mdata.groups.size() && pos < buf.size()) {
+                                    size_t end = pos;
+                                    while (end < buf.size() && buf[end] != 0u) ++end;
+                                    if (end > pos) {
+                                        mdata.groups[gi].name.assign(
+                                            reinterpret_cast<const char*>(buf.data() + pos),
+                                            end - pos);
+                                    }
+                                    pos = end + 1u;
+                                    ++gi;
+                                }
+                            }
+                        }
+                    }
+                    // snapshotNameBuffer + pluginEffectNameBuffer
+                    for (int bi = 0; bi < 2 && ok; ++bi) {
+                        auto blen = r.read_u32();
+                        if (!blen || blen.value() > 65536u || !r.skip(blen.value())) {
+                            ok = false;
+                            break;
+                        }
+                        (void)r.align(4u);
+                    }
+                    // exposedParameterNames (CRC32) + exposedParameterIndices
+                    if (ok && r.remaining() >= 8u) {
+                        auto pn_cnt = r.read_u32();
+                        std::vector<uint32_t> pnames;
+                        if (pn_cnt && pn_cnt.value() <= 1024u) {
+                            pnames.reserve(pn_cnt.value());
+                            for (uint32_t i = 0; i < pn_cnt.value(); ++i) {
+                                auto nv = r.read_u32();
+                                if (!nv) {
+                                    ok = false;
+                                    break;
+                                }
+                                pnames.push_back(nv.value());
+                            }
+                        } else {
+                            ok = false;
+                        }
+                        if (ok) {
+                            auto pi_cnt = r.read_u32();
+                            if (pi_cnt && pi_cnt.value() <= 1024u) {
+                                const uint32_t n =
+                                    std::min(pi_cnt.value(), static_cast<uint32_t>(pnames.size()));
+                                for (uint32_t i = 0; i < pi_cnt.value(); ++i) {
+                                    auto iv = r.read_u32();
+                                    if (!iv) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if (i < n) {
+                                        mdata.exposed_crc_to_param_index[pnames[i]] = iv.value();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Insert BEFORE recursing into m_MasterGroup so cyclic AudioMixerGroup ->
+                // AudioMixer links bind directly into this map entry.
+                auto [mit, _] = audio_mixers_.insert_or_assign(nat, std::move(mdata));
+                if (master_grp_pp.path_id != 0) {
+                    if (auto gref = assets_->resolve_pptr(*ref.file, master_grp_pp); gref) {
+                        if (auto gnat = materialize_object(host, gref.value(), out_err, depth + 1);
+                            gnat && gnat.value()) {
+                            mit->second.master_group = gnat.value();
+                            gnat.value()->audio_mixer_owner = nat;
+                        }
+                    }
+                }
+                // Wire parent pointers from serialized group parent indices when missing.
+                for (auto& g : mit->second.groups) {
+                    if (g.group_obj && !g.group_obj->audio_mixer_parent_group &&
+                        g.parent_index >= 0 &&
+                        static_cast<size_t>(g.parent_index) < mit->second.groups.size()) {
+                        g.group_obj->audio_mixer_parent_group =
+                            mit->second.groups[static_cast<size_t>(g.parent_index)].group_obj;
+                    }
+                }
+                log_message(LogLevel::Info,
+                            "[AUDIO] Materialized AudioMixer \"" + nat->name_utf8 + "\" groups=" +
+                                std::to_string(mit->second.groups.size()) + " exposed=" +
+                                std::to_string(mit->second.exposed_crc_to_param_index.size()));
+            } else if (cid == 243) {
+                // Public Unity AudioMixerGroupController / AudioMixerGroup (class_id 243).
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                if (auto nm = r.read_aligned_string(); nm) {
+                    nat->name_utf8 = nm.value();
+                    nat->name_utf16 = utf8_to_utf16_basic(nm.value());
+                }
+                PPtr mixer_pp{};
+                const bool has_mixer = read_pptr_raw(r, mixer_pp);
+                if (auto gb = r.read_bytes(16u); gb) {
+                    std::memcpy(nat->audio_mixer_group_guid.data(), gb.value().data(), 16u);
+                    nat->audio_mixer_group_has_guid = true;
+                }
+                std::vector<PPtr> child_pptrs;
+                if (auto ccnt = r.read_u32(); ccnt && ccnt.value() <= 256u) {
+                    child_pptrs.reserve(ccnt.value());
+                    for (uint32_t i = 0; i < ccnt.value(); ++i) {
+                        PPtr cp{};
+                        if (!read_pptr_raw(r, cp)) break;
+                        child_pptrs.push_back(cp);
+                    }
+                }
+                NativeAssetObject* mixer_nat = nullptr;
+                if (has_mixer && mixer_pp.path_id != 0) {
+                    if (auto mref = assets_->resolve_pptr(*ref.file, mixer_pp); mref) {
+                        if (auto mn = materialize_object(host, mref.value(), out_err, depth + 1);
+                            mn && mn.value()) {
+                            mixer_nat = mn.value();
+                            nat->audio_mixer_owner = mixer_nat;
+                            if (auto mit = audio_mixers_.find(mixer_nat);
+                                mit != audio_mixers_.end()) {
+                                auto& md = mit->second;
+                                if (std::find(md.group_objects.begin(), md.group_objects.end(),
+                                              nat) == md.group_objects.end()) {
+                                    md.group_objects.push_back(nat);
+                                }
+                                int32_t matched_idx = -1;
+                                if (nat->audio_mixer_group_has_guid) {
+                                    for (size_t gi = 0; gi < md.groups.size(); ++gi) {
+                                        if (md.groups[gi].guid == nat->audio_mixer_group_guid) {
+                                            matched_idx = static_cast<int32_t>(gi);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (matched_idx < 0 && !nat->name_utf8.empty()) {
+                                    for (size_t gi = 0; gi < md.groups.size(); ++gi) {
+                                        if (md.groups[gi].group_obj == nullptr &&
+                                            md.groups[gi].name == nat->name_utf8) {
+                                            matched_idx = static_cast<int32_t>(gi);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (matched_idx >= 0) {
+                                    nat->audio_mixer_group_index = matched_idx;
+                                    md.groups[static_cast<size_t>(matched_idx)].group_obj = nat;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (const auto& cp : child_pptrs) {
+                    if (cp.path_id == 0) continue;
+                    if (auto cref = assets_->resolve_pptr(*ref.file, cp); cref) {
+                        if (auto cn = materialize_object(host, cref.value(), out_err, depth + 1);
+                            cn && cn.value()) {
+                            cn.value()->audio_mixer_parent_group = nat;
+                            if (mixer_nat && !cn.value()->audio_mixer_owner) {
+                                cn.value()->audio_mixer_owner = mixer_nat;
+                            }
+                        }
+                    }
+                }
+            } else if (cid == 82) {
+                // Public Unity AudioSource (class_id 82). Guard optional trailing fields so
+                // compact test fixtures (m_GameObject + m_Enabled) preserve default properties.
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                PPtr go_pp{};
+                if (read_pptr_raw(r, go_pp) && go_pp.path_id != 0) {
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pp); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                               depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                        }
+                    }
+                }
+                if (auto en_r = r.read_u8(); en_r) {
+                    nat->enabled = (en_r.value() != 0u);
+                    (void)r.align(4u);
+                }
+                PPtr mixer_grp_pp{};
+                if (r.remaining() >= 12u && read_pptr_raw(r, mixer_grp_pp) &&
+                    mixer_grp_pp.path_id != 0) {
+                    if (auto gref = assets_->resolve_pptr(*ref.file, mixer_grp_pp); gref) {
+                        if (auto gnat =
+                                materialize_object(host, gref.value(), out_err, depth + 1);
+                            gnat && gnat.value()) {
+                            nat->audio_output_mixer_group = gnat.value();
+                        }
+                    }
+                }
+                PPtr clip_pp{};
+                if (r.remaining() >= 12u && read_pptr_raw(r, clip_pp) && clip_pp.path_id != 0) {
+                    if (auto cref = assets_->resolve_pptr(*ref.file, clip_pp); cref) {
+                        if (auto cnat =
+                                materialize_object(host, cref.value(), out_err, depth + 1);
+                            cnat && cnat.value()) {
+                            nat->bound_clip = cnat.value();
+                        }
+                    }
+                }
+                if (r.remaining() >= 1u) {
+                    (void)r.read_u8(); // m_PlayOnAwake
+                    (void)r.align(4u);
+                }
+                if (r.remaining() >= 4u) {
+                    if (auto vr = r.read_f32();
+                        vr && std::isfinite(vr.value()) && vr.value() >= 0.0f &&
+                        vr.value() <= 10.0f) {
+                        nat->audio_volume = vr.value();
+                    }
+                }
+                if (r.remaining() >= 4u) {
+                    if (auto pr = r.read_f32();
+                        pr && std::isfinite(pr.value()) && pr.value() >= -3.0f &&
+                        pr.value() <= 3.0f) {
+                        nat->audio_pitch = pr.value();
+                    }
+                }
+                if (r.remaining() >= 1u) {
+                    if (auto lr = r.read_u8(); lr) nat->audio_loop = (lr.value() != 0u);
+                }
+                if (r.remaining() >= 1u) {
+                    if (auto mr = r.read_u8(); mr) nat->audio_mute = (mr.value() != 0u);
+                }
             } else if (cid == 83) {
                 if (auto am_r = decode_audio_clip_meta(ref.payload, be); am_r) {
                     const auto& am = am_r.value();

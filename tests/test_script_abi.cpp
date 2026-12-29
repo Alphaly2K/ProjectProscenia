@@ -6500,4 +6500,477 @@ void register_script_abi_tests() {
         host->vtable = orig_vt;
         host->vtable->destroy(host);
     });
+
+    proscenia::test::register_test("script_abi.audio_mixer_volume_and_focus_sync", [] {
+        proscenia_script_host_t* host = nullptr;
+        char err[256] = {};
+        proscenia_error_buf_t eb{err, sizeof(err)};
+        PROSCENIA_EXPECT(proscenia_mock_backend_descriptor()->create_host(&host, &eb) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        proscenia::RuntimeConfig cfg{};
+        cfg.forbid_jit = true;
+        PROSCENIA_EXPECT(runtime.initialize(cfg).has_value());
+
+        proscenia_vm_assembly_t asm_core = 0, asm_audio = 0;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core, &eb) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.AudioModule", nullptr,
+                                                           0, &asm_audio, &eb) == PROSCENIA_SCRIPT_OK);
+        auto reg_cls = [&](proscenia_vm_assembly_t a, const char* ns, const char* name) {
+            proscenia_vm_class_t c = 0;
+            PROSCENIA_EXPECT(proscenia_mock_register_class(host, a, ns, name, &c) ==
+                             PROSCENIA_SCRIPT_OK);
+            return c;
+        };
+        (void)reg_cls(asm_core, "UnityEngine", "GameObject");
+        (void)reg_cls(asm_core, "UnityEngine", "Transform");
+        (void)reg_cls(asm_core, "UnityEngine", "Component");
+        (void)reg_cls(asm_audio, "UnityEngine.Audio", "AudioMixer");
+        (void)reg_cls(asm_audio, "UnityEngine.Audio", "AudioMixerGroup");
+        (void)reg_cls(asm_audio, "UnityEngine", "AudioSource");
+        (void)reg_cls(asm_audio, "UnityEngine", "AudioListener");
+        (void)reg_cls(asm_audio, "UnityEngine", "AudioClip");
+
+        static std::unordered_map<proscenia_vm_object_t, void*> s_cached_ptr;
+        static std::unordered_map<proscenia_vm_object_t, std::vector<proscenia_vm_object_t>>
+            s_arrays;
+        static proscenia_vm_assembly_t s_asm_audio = 0;
+        static proscenia_script_status_t (*s_orig_create_arr)(
+            proscenia_script_host_t*, proscenia_vm_class_t, const proscenia_vm_object_t*, size_t,
+            proscenia_vm_object_t*, proscenia_error_buf_t*) = nullptr;
+        s_cached_ptr.clear();
+        s_arrays.clear();
+        s_asm_audio = asm_audio;
+        const auto* orig_vt = host->vtable;
+        s_orig_create_arr = orig_vt->create_object_array;
+        proscenia_script_host_vtable_t vt = *orig_vt;
+        vt.create_object_array = [](proscenia_script_host_t* h, proscenia_vm_class_t elem_cls,
+                                    const proscenia_vm_object_t* items, size_t count,
+                                    proscenia_vm_object_t* out_arr,
+                                    proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+            const auto st = s_orig_create_arr(h, elem_cls, items, count, out_arr, out_err);
+            if (st == PROSCENIA_SCRIPT_OK && out_arr && *out_arr != PROSCENIA_VM_HANDLE_NULL) {
+                s_arrays[*out_arr] =
+                    items ? std::vector<proscenia_vm_object_t>(items, items + count)
+                          : std::vector<proscenia_vm_object_t>(count, 0);
+            }
+            return st;
+        };
+        vt.load_assembly_bytes = [](proscenia_script_host_t*, const char* name, const uint8_t*,
+                                    size_t, proscenia_vm_assembly_t* out_asm,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+            if (name && out_asm && std::strcmp(name, "UnityEngine.AudioModule") == 0) {
+                *out_asm = s_asm_audio;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        vt.set_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj, const char* name,
+                              void* ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0) {
+                s_cached_ptr[obj] = ptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        vt.get_field_ptr = [](proscenia_script_host_t*, proscenia_vm_object_t obj, const char* name,
+                              void** out_ptr) -> proscenia_script_status_t {
+            if (name && std::strcmp(name, "m_CachedPtr") == 0 && out_ptr) {
+                auto it = s_cached_ptr.find(obj);
+                *out_ptr = (it != s_cached_ptr.end()) ? it->second : nullptr;
+                return PROSCENIA_SCRIPT_OK;
+            }
+            return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
+        };
+        host->vtable = &vt;
+
+        auto pu8 = [](std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); };
+        auto pu16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto pu32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto pi32 = [&](std::vector<uint8_t>& b, int32_t v) { pu32(b, static_cast<uint32_t>(v)); };
+        auto pu64 = [](std::vector<uint8_t>& b, uint64_t v) {
+            for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto pi64 = [&](std::vector<uint8_t>& b, int64_t v) { pu64(b, static_cast<uint64_t>(v)); };
+        auto pbe32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 3; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto pbe64 = [](std::vector<uint8_t>& b, uint64_t v) {
+            for (int i = 7; i >= 0; --i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto pf32 = [&](std::vector<uint8_t>& b, float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            pu32(b, u);
+        };
+        auto pzeros = [](std::vector<uint8_t>& b, size_t n) { b.insert(b.end(), n, 0u); };
+        auto palign4 = [](std::vector<uint8_t>& b) {
+            while ((b.size() % 4u) != 0u) b.push_back(0u);
+        };
+        auto pstr = [&](std::vector<uint8_t>& b, const std::string& s) {
+            pu32(b, static_cast<uint32_t>(s.size()));
+            b.insert(b.end(), s.begin(), s.end());
+            palign4(b);
+        };
+        auto pcstr = [](std::vector<uint8_t>& b, const std::string& s) {
+            b.insert(b.end(), s.begin(), s.end());
+            b.push_back(0u);
+        };
+        auto ppptr = [&](std::vector<uint8_t>& b, int32_t fid, int64_t pid) {
+            pi32(b, fid);
+            pi64(b, pid);
+        };
+        auto crc32 = [](const std::string& s) -> uint32_t {
+            uint32_t c = 0xFFFFFFFFu;
+            for (char ch : s) {
+                c ^= static_cast<uint32_t>(static_cast<unsigned char>(ch));
+                for (int k = 0; k < 8; ++k) c = (c >> 1u) ^ (0xEDB88320u & (0u - (c & 1u)));
+            }
+            return ~c;
+        };
+
+        struct ObjDef {
+            int64_t pid;
+            int32_t cid;
+            std::vector<uint8_t> payload;
+        };
+        std::vector<ObjDef> objs;
+        const uint8_t guid_master[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const uint8_t guid_bgm[16] = {21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
+        const uint8_t guid_sfx[16] = {41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56};
+
+        // GameObject #1 with Transform #2 and AudioSource #3 (routed to BGM group #12, volume=0.8)
+        {
+            std::vector<uint8_t> p;
+            pu32(p, 2u);
+            ppptr(p, 0, 2);
+            ppptr(p, 0, 3);
+            pu32(p, 0u);
+            pstr(p, "BgmPlayer");
+            pu16(p, 0u);
+            pu8(p, 1u);
+            objs.push_back({1, 1, std::move(p)});
+        }
+        {
+            std::vector<uint8_t> p;
+            ppptr(p, 0, 1);
+            pf32(p, 0.f); pf32(p, 0.f); pf32(p, 0.f); pf32(p, 1.f);
+            pf32(p, 0.f); pf32(p, 0.f); pf32(p, 0.f);
+            pf32(p, 1.f); pf32(p, 1.f); pf32(p, 1.f);
+            pu32(p, 0u);
+            ppptr(p, 0, 0);
+            objs.push_back({2, 4, std::move(p)});
+        }
+        {
+            // AudioSource #3: outputAudioMixerGroup = #12 (BGM), clip = #0, PlayOnAwake=0, vol=0.8, pitch=1.0, loop=1, mute=0
+            std::vector<uint8_t> p;
+            ppptr(p, 0, 1);
+            pu8(p, 1u); pzeros(p, 3u);
+            ppptr(p, 0, 12);
+            ppptr(p, 0, 0);
+            pu8(p, 0u); pzeros(p, 3u);
+            pf32(p, 0.8f);
+            pf32(p, 1.0f);
+            pu8(p, 1u);
+            pu8(p, 0u);
+            pzeros(p, 2u);
+            objs.push_back({3, 82, std::move(p)});
+        }
+        // AudioMixer #10 ("TestMixer") with Master (#11), BGM (#12), SFX (#13)
+        {
+            std::vector<uint8_t> p;
+            pstr(p, "TestMixer");
+            ppptr(p, 0, 0);  // m_OutputGroup
+            ppptr(p, 0, 11); // m_MasterGroup
+            pu32(p, 1u); ppptr(p, 0, 14); // m_Snapshots
+            ppptr(p, 0, 14); // m_StartSnapshot
+            pf32(p, -80.0f); // m_SuspendThreshold
+            pu8(p, 1u); pzeros(p, 3u); // m_EnableSuspend
+            pi32(p, 0); // m_UpdateMode
+            // groups: Master (parent=-1, vol=0, pitch=1), BGM (parent=0, vol=2, pitch=3), SFX (parent=0, vol=4, pitch=5)
+            pu32(p, 3u);
+            pi32(p, -1); pu32(p, 0u); pu32(p, 1u); pzeros(p, 4u);
+            pi32(p, 0);  pu32(p, 2u); pu32(p, 3u); pzeros(p, 4u);
+            pi32(p, 0);  pu32(p, 4u); pu32(p, 5u); pzeros(p, 4u);
+            // groupGUIDs
+            pu32(p, 3u);
+            p.insert(p.end(), guid_master, guid_master + 16);
+            p.insert(p.end(), guid_bgm, guid_bgm + 16);
+            p.insert(p.end(), guid_sfx, guid_sfx + 16);
+            // effects, effectGUIDs, numSideChainBuffers
+            pu32(p, 0u); pu32(p, 0u); pu32(p, 0u);
+            // snapshots (1)
+            pu32(p, 1u);
+            pu32(p, 0x12345678u);
+            pu32(p, 6u);
+            pf32(p, 0.f); pf32(p, 1.f); pf32(p, 0.f); pf32(p, 1.f); pf32(p, 0.f); pf32(p, 1.f);
+            pu32(p, 0u); pu32(p, 0u);
+            // snapshotGUIDs
+            pu32(p, 1u); pzeros(p, 16u);
+            // groupNameBuffer, snapshotNameBuffer, pluginEffectNameBuffer
+            const std::string gnb = std::string("Master\0BGM\0SFX\0", 15);
+            pu32(p, static_cast<uint32_t>(gnb.size()));
+            p.insert(p.end(), gnb.begin(), gnb.end());
+            palign4(p);
+            const std::string snb = std::string("Snapshot\0", 9);
+            pu32(p, static_cast<uint32_t>(snb.size()));
+            p.insert(p.end(), snb.begin(), snb.end());
+            palign4(p);
+            pu32(p, 1u); pu8(p, 0u); palign4(p);
+            // exposedParameterNames / Indices
+            pu32(p, 3u);
+            pu32(p, crc32("Master Volume"));
+            pu32(p, crc32("BGM Volume"));
+            pu32(p, crc32("SFX Volume"));
+            pu32(p, 3u);
+            pu32(p, 0u);
+            pu32(p, 2u);
+            pu32(p, 4u);
+            objs.push_back({10, 241, std::move(p)});
+        }
+        // Master group #11
+        {
+            std::vector<uint8_t> p;
+            pstr(p, "Master");
+            ppptr(p, 0, 10);
+            p.insert(p.end(), guid_master, guid_master + 16);
+            pu32(p, 2u); ppptr(p, 0, 12); ppptr(p, 0, 13);
+            objs.push_back({11, 243, std::move(p)});
+        }
+        // BGM group #12
+        {
+            std::vector<uint8_t> p;
+            pstr(p, "BGM");
+            ppptr(p, 0, 10);
+            p.insert(p.end(), guid_bgm, guid_bgm + 16);
+            pu32(p, 0u);
+            objs.push_back({12, 243, std::move(p)});
+        }
+        // SFX group #13
+        {
+            std::vector<uint8_t> p;
+            pstr(p, "SFX");
+            ppptr(p, 0, 10);
+            p.insert(p.end(), guid_sfx, guid_sfx + 16);
+            pu32(p, 0u);
+            objs.push_back({13, 243, std::move(p)});
+        }
+
+        std::unordered_map<int32_t, int32_t> cid_to_tidx;
+        std::vector<int32_t> type_cids;
+        for (const auto& o : objs) {
+            if (cid_to_tidx.find(o.cid) == cid_to_tidx.end()) {
+                cid_to_tidx[o.cid] = static_cast<int32_t>(type_cids.size());
+                type_cids.push_back(o.cid);
+            }
+        }
+        std::vector<uint8_t> data_blob;
+        std::vector<uint64_t> offsets;
+        for (const auto& o : objs) {
+            while ((data_blob.size() % 8u) != 0u) data_blob.push_back(0u);
+            offsets.push_back(data_blob.size());
+            data_blob.insert(data_blob.end(), o.payload.begin(), o.payload.end());
+        }
+        std::vector<uint8_t> meta;
+        pcstr(meta, "6000.0.48f1");
+        pi32(meta, 19); pu8(meta, 0);
+        pu32(meta, static_cast<uint32_t>(type_cids.size()));
+        for (int32_t cid : type_cids) {
+            pi32(meta, cid); pu8(meta, 0); pu16(meta, 0xFFFFu);
+            pzeros(meta, 16u);
+        }
+        pu32(meta, static_cast<uint32_t>(objs.size()));
+        while ((meta.size() % 4u) != 0u) pu8(meta, 0);
+        for (size_t i = 0; i < objs.size(); ++i) {
+            pi64(meta, objs[i].pid); pu64(meta, offsets[i]);
+            pu32(meta, static_cast<uint32_t>(objs[i].payload.size()));
+            pi32(meta, cid_to_tidx[objs[i].cid]);
+        }
+        pu32(meta, 0u); pu32(meta, 0u);
+        const uint64_t data_off = 48u + meta.size();
+        const uint64_t total_sz = data_off + data_blob.size();
+        std::vector<uint8_t> sf_bytes;
+        pbe32(sf_bytes, 0u); pbe32(sf_bytes, 0u); pbe32(sf_bytes, 22u); pbe32(sf_bytes, 0u);
+        pu8(sf_bytes, 0u); pzeros(sf_bytes, 3u);
+        pbe32(sf_bytes, static_cast<uint32_t>(meta.size()));
+        pbe64(sf_bytes, total_sz); pbe64(sf_bytes, data_off); pbe64(sf_bytes, 0u);
+        sf_bytes.insert(sf_bytes.end(), meta.begin(), meta.end());
+        sf_bytes.insert(sf_bytes.end(), data_blob.begin(), data_blob.end());
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "proscenia_test_audio_mixer";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream ofs(tmp_dir / "level0", std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(sf_bytes.data()),
+                      static_cast<std::streamsize>(sf_bytes.size()));
+        }
+
+        proscenia::AssetDatabase assets(tmp_dir.string());
+        proscenia::UnityObjectBridge bridge;
+        float last_notified_gain = -1.0f;
+        int volume_cb_calls = 0;
+        bridge.set_audio_volume_callback([&](const proscenia::NativeAssetObject&, float gain) {
+            last_notified_gain = gain;
+            ++volume_cb_calls;
+        });
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+        PROSCENIA_EXPECT(bridge.materialize_scene(host, "level0") >= 1u);
+
+        const auto* go = bridge.find_go_by_name("BgmPlayer");
+        PROSCENIA_EXPECT(go != nullptr);
+        proscenia::NativeAssetObject* src_nat = nullptr;
+        for (auto* c : go->components) {
+            if (c && c->class_id == 82) src_nat = c;
+        }
+        PROSCENIA_EXPECT(src_nat != nullptr);
+        PROSCENIA_EXPECT(std::fabs(src_nat->audio_volume - 0.8f) < 1e-4f);
+        PROSCENIA_EXPECT(src_nat->audio_output_mixer_group != nullptr);
+        PROSCENIA_EXPECT(src_nat->audio_output_mixer_group->name_utf8 == "BGM");
+        auto* mixer_nat = src_nat->audio_output_mixer_group->audio_mixer_owner;
+        PROSCENIA_EXPECT(mixer_nat != nullptr);
+
+        // Verify AudioMixerGroup::get_audioMixer and AudioSource::get_outputAudioMixerGroup.
+        proscenia_value_t one_ptr{};
+        proscenia_value_t res{};
+        one_ptr.kind = PROSCENIA_VAL_PTR;
+        one_ptr.as.ptr = src_nat->audio_output_mixer_group;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Audio.AudioMixerGroup::get_audioMixer", 1u,
+                             &one_ptr, &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.as.obj != PROSCENIA_VM_HANDLE_NULL);
+
+        one_ptr.as.ptr = src_nat;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioSource::get_outputAudioMixerGroup", 1u,
+                             &one_ptr, &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.as.obj != PROSCENIA_VM_HANDLE_NULL);
+
+        // Verify FindMatchingGroups_Injected with UTF-16 span.
+        struct TestSpan { const void* begin; int32_t length; };
+        const std::u16string bgm_u16 = u"BGM";
+        TestSpan bgm_span{bgm_u16.data(), static_cast<int32_t>(bgm_u16.size())};
+        proscenia_value_t fg_args[2]{};
+        fg_args[0].kind = PROSCENIA_VAL_PTR;
+        fg_args[0].as.ptr = mixer_nat;
+        fg_args[1].kind = PROSCENIA_VAL_PTR;
+        fg_args[1].as.ptr = &bgm_span;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Audio.AudioMixer::FindMatchingGroups_Injected", 2u,
+                             fg_args, &res, nullptr) == PROSCENIA_SCRIPT_OK);
+        auto ait = s_arrays.find(res.as.obj);
+        PROSCENIA_EXPECT(ait != s_arrays.end());
+        PROSCENIA_EXPECT(ait->second.size() == 1u);
+
+        // Set Master Volume = -6 dB and BGM Volume = -6 dB -> combined -12 dB (~0.2512) * 0.8 = ~0.201.
+        auto set_mixer_db = [&](const char* param, float db) -> bool {
+            proscenia_value_t args[3]{};
+            args[0].kind = PROSCENIA_VAL_PTR;
+            args[0].as.ptr = mixer_nat;
+            args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            args[1].as.utf8 = {param, std::strlen(param)};
+            args[2].kind = PROSCENIA_VAL_F32;
+            args[2].as.f32 = db;
+            proscenia_value_t r{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Audio.AudioMixer::SetFloat", 3u, args, &r,
+                                 nullptr) == PROSCENIA_SCRIPT_OK);
+            return r.as.b != 0;
+        };
+        auto get_mixer_db = [&](const char* param, float& out_db) -> bool {
+            proscenia_value_t args[3]{};
+            args[0].kind = PROSCENIA_VAL_PTR;
+            args[0].as.ptr = mixer_nat;
+            args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+            args[1].as.utf8 = {param, std::strlen(param)};
+            args[2].kind = PROSCENIA_VAL_PTR;
+            args[2].as.ptr = &out_db;
+            proscenia_value_t r{};
+            PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                                 host, "UnityEngine.Audio.AudioMixer::GetFloat", 3u, args, &r,
+                                 nullptr) == PROSCENIA_SCRIPT_OK);
+            return r.as.b != 0;
+        };
+
+        PROSCENIA_EXPECT(set_mixer_db("Master Volume", -6.0f));
+        PROSCENIA_EXPECT(volume_cb_calls >= 1);
+        const float expected_6db = 0.8f * std::pow(10.0f, -6.0f / 20.0f);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain - expected_6db) < 1e-3f);
+
+        PROSCENIA_EXPECT(set_mixer_db("BGM Volume", -6.0f));
+        const float expected_12db = 0.8f * std::pow(10.0f, -12.0f / 20.0f);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain - expected_12db) < 1e-3f);
+
+        float read_db = 0.0f;
+        PROSCENIA_EXPECT(get_mixer_db("BGM Volume", read_db));
+        PROSCENIA_EXPECT(std::fabs(read_db - (-6.0f)) < 1e-4f);
+        PROSCENIA_EXPECT(!get_mixer_db("UnknownParam", read_db));
+
+        // -80 dB fully mutes.
+        PROSCENIA_EXPECT(set_mixer_db("BGM Volume", -80.0f));
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain) < 1e-5f);
+
+        // ClearFloat restores BGM to default 0 dB (only Master -6 dB remains).
+        proscenia_value_t cf_args[2]{};
+        cf_args[0].kind = PROSCENIA_VAL_PTR;
+        cf_args[0].as.ptr = mixer_nat;
+        cf_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        cf_args[1].as.utf8 = {"BGM Volume", 10};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Audio.AudioMixer::ClearFloat", 2u, cf_args, &res,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.as.b != 0);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain - expected_6db) < 1e-3f);
+
+        // AudioListener.volume and AudioListener.pause cascade to active sources.
+        proscenia_value_t lv{};
+        lv.kind = PROSCENIA_VAL_F32;
+        lv.as.f32 = 0.5f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioListener::set_volume", 1u, &lv, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain - expected_6db * 0.5f) < 1e-3f);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioListener::get_volume", 0u, nullptr, &res,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(std::fabs(res.as.f32 - 0.5f) < 1e-4f);
+
+        proscenia_value_t lp{};
+        lp.kind = PROSCENIA_VAL_BOOL;
+        lp.as.b = 1;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioListener::set_pause", 1u, &lp, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain) < 1e-5f);
+        lp.as.b = 0;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.AudioListener::set_pause", 1u, &lp, nullptr,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(std::fabs(last_notified_gain - expected_6db * 0.5f) < 1e-3f);
+
+        // Application.isFocused reflects set_app_focused.
+        bridge.set_app_focused(false);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Application::get_isFocused", 0u, nullptr, &res,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.as.b == 0);
+        bridge.set_app_focused(true);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Application::get_isFocused", 0u, nullptr, &res,
+                             nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(res.as.b == 1);
+
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable = orig_vt;
+        host->vtable->destroy(host);
+        std::filesystem::remove_all(tmp_dir, ec);
+    });
 }

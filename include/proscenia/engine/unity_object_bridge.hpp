@@ -87,6 +87,12 @@ struct NativeAssetObject {
     bool audio_paused = false;
     bool audio_mute = false;
     bool audio_is_stream = false;
+    NativeAssetObject* audio_output_mixer_group = nullptr;
+    NativeAssetObject* audio_mixer_owner = nullptr;
+    NativeAssetObject* audio_mixer_parent_group = nullptr;
+    int32_t audio_mixer_group_index = -1;
+    std::array<uint8_t, 16> audio_mixer_group_guid{};
+    bool audio_mixer_group_has_guid = false;
     mutable proscenia_vm_gc_handle_t audio_pcm_buf_gc = PROSCENIA_VM_HANDLE_NULL;
     mutable uint32_t audio_pcm_buf_len = 0;
     bool vp_prepared = false;
@@ -457,6 +463,7 @@ public:
     void set_key(int unity_keycode, bool down) noexcept;
     void release_all_keys() noexcept;
     void pump_native_input(proscenia_script_host_t* host);
+    static double nis_current_time_sec() noexcept;
     void end_input_frame() noexcept;
     [[nodiscard]] bool has_active_input_system_ui_module() const noexcept;
     uint64_t next_ui_layout_gen() noexcept { return ++ui_layout_gen_; }
@@ -554,6 +561,14 @@ public:
     void set_screen_mode_callback(ScreenModeCallback cb) { screen_mode_cb_ = std::move(cb); }
     void set_fullscreen_mode(int32_t mode) noexcept { fullscreen_mode_ = mode; }
     [[nodiscard]] int32_t fullscreen_mode() const noexcept { return fullscreen_mode_; }
+    void set_app_focused(bool focused) noexcept { app_focused_ = focused; }
+    [[nodiscard]] bool app_focused() const noexcept { return app_focused_; }
+    [[nodiscard]] float compute_audio_source_effective_volume(
+        const NativeAssetObject* src, float extra_scale = 1.0f) const noexcept;
+    void notify_audio_source_volume(const NativeAssetObject* src) const;
+    void notify_all_audio_volumes(const NativeAssetObject* filter_mixer = nullptr) const;
+    [[nodiscard]] float audio_listener_volume() const noexcept { return audio_listener_volume_; }
+    [[nodiscard]] bool audio_listener_pause() const noexcept { return audio_listener_pause_; }
     void set_texture_bound_callback(TextureBoundCallback cb) { texture_bound_cb_ = std::move(cb); }
     void set_image_decode_callback(ImageDecodeCallback cb) { image_decode_cb_ = std::move(cb); }
     void set_screen_readback_callback(ScreenReadbackCallback cb) {
@@ -825,6 +840,24 @@ private:
         bool loop = false;
         float volume = 1.0f;
     };
+    struct NativeAudioMixerData {
+        struct GroupEntry {
+            int32_t parent_index = -1;
+            uint32_t volume_index = 0;
+            uint32_t pitch_index = 0;
+            bool mute = false;
+            std::string name;
+            std::array<uint8_t, 16> guid{};
+            NativeAssetObject* group_obj = nullptr;
+        };
+        std::vector<GroupEntry> groups;
+        std::vector<float> default_values;
+        std::unordered_map<uint32_t, uint32_t> exposed_crc_to_param_index;
+        std::unordered_map<uint32_t, float> param_overrides;
+        std::unordered_map<std::string, float> unmapped_overrides;
+        NativeAssetObject* master_group = nullptr;
+        std::vector<NativeAssetObject*> group_objects;
+    };
     struct NativeDirectorRuntime {
         std::unordered_map<const NativeAssetObject*, bool> activation_initial_active;
         std::unordered_map<const NativeAssetObject*, bool> control_initial_active;
@@ -850,6 +883,9 @@ private:
     std::unordered_map<const NativeAssetObject*, NativeAnimPlayableAsset> anim_playable_assets_;
     std::unordered_map<const NativeAssetObject*, NativeControlPlayableAsset> control_playable_assets_;
     std::unordered_map<const NativeAssetObject*, NativeAudioPlayableAsset> audio_playable_assets_;
+    std::unordered_map<const NativeAssetObject*, NativeAudioMixerData> audio_mixers_;
+    float audio_listener_volume_ = 1.0f;
+    bool audio_listener_pause_ = false;
     std::unordered_map<const NativeAssetObject*, NativeDirectorRuntime> pd_runtime_;
     std::unordered_map<uint64_t, CachedAnimField> anim_field_cache_;
     std::unordered_map<const NativeAssetObject*, std::vector<float>> clip_pcm_samples_;
@@ -977,6 +1013,7 @@ private:
     int32_t quit_exit_code_ = 0;
     void* active_rt_ptr_ = nullptr;
     int32_t fullscreen_mode_ = 3; // FullScreenMode.Windowed
+    bool app_focused_ = true;
     struct InputState {
         float mouse_x = 0.0f;
         float mouse_y = 0.0f;

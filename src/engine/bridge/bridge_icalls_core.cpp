@@ -1078,6 +1078,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto app_get_is_focused = [](void* ud, proscenia_script_host_t*, uint32_t,
+                                 const proscenia_value_t*, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = (!self || self->app_focused_) ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto app_get_data_path_str = [](void* ud, proscenia_script_host_t* h, uint32_t,
                                     const proscenia_value_t*, proscenia_value_t* out_res,
                                     proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -3355,10 +3365,6 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    static auto nis_now_sec = []() -> double {
-        static const auto t0 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    };
     auto nis_set_has_dev_cb = [](void* ud, proscenia_script_host_t*, uint32_t argc,
                                  const proscenia_value_t* argv, proscenia_value_t*,
                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -3374,12 +3380,16 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_F64;
-            out_res->as.f64 = nis_now_sec();
+            out_res->as.f64 = UnityObjectBridge::nis_current_time_sec();
         }
         return PROSCENIA_SCRIPT_OK;
     };
     auto nis_update = [](void* ud, proscenia_script_host_t* h, uint32_t, const proscenia_value_t*,
                          proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        static const bool trace_in = (std::getenv("PROSCENIA_TRACE_INPUT") != nullptr);
+        if (trace_in) {
+            std::fprintf(stderr, "[NIS] icall NativeInputSystem::Update called\n");
+        }
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self) self->pump_native_input(h);
         return PROSCENIA_SCRIPT_OK;
@@ -6169,7 +6179,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Application::get_platform", app_get_platform},
         {"UnityEngine.Application::get_systemLanguage", app_get_system_language},
         {"UnityEngine.Application::get_isPlaying", app_get_is_playing},
-        {"UnityEngine.Application::get_isFocused", app_get_is_playing},
+        {"UnityEngine.Application::get_isFocused", app_get_is_focused},
         {"UnityEngine.Application::get_isEditor", app_get_is_editor},
         {"UnityEngine.Application::get_isBatchMode", app_get_is_editor},
         {"UnityEngine.Application::get_runInBackground", app_get_is_playing},
