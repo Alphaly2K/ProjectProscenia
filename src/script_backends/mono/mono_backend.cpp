@@ -20,6 +20,9 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+#if defined(PROSCENIA_HAS_LIBFFI)
+#include <ffi.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -93,10 +96,38 @@ class HandleTable {
     uint64_t next_id_ = 1u;
 };
 
+struct MonoHostImpl;
+
+#if defined(PROSCENIA_HAS_LIBFFI)
+struct IcallClosure {
+    ffi_cif cif{};
+    std::vector<ffi_type*> arg_types;
+    std::vector<int32_t> param_kinds;
+    std::vector<bool> param_byref;
+    std::vector<uint32_t> param_val_size;
+    int32_t ret_kind = PROSCENIA_MONO_TYPE_VOID;
+    uint32_t ret_val_size = 0;
+    bool is_instance = false;
+    ffi_closure* closure = nullptr;
+    void* code_ptr = nullptr;
+    ~IcallClosure() {
+        if (closure) {
+            ffi_closure_free(closure);
+            closure = nullptr;
+        }
+    }
+};
+#endif
+
 struct RegisteredIcall {
     proscenia_script_host_t* host = nullptr;
+    MonoHostImpl* impl = nullptr;
     proscenia_icall_fn fn = nullptr;
     void* user_data = nullptr;
+    std::string signature;
+#if defined(PROSCENIA_HAS_LIBFFI)
+    std::unique_ptr<IcallClosure> ffi;
+#endif
 };
 
 struct FieldEntry {
@@ -116,8 +147,17 @@ struct MonoHostImpl {
     HandleTable<MonoMethod> methods;
     HandleTable<MonoObject> objects;
 
+    std::string managed_dir;
+    std::string bcl_dir;
+
+    std::mutex img_mu;
+    std::vector<MonoImage*> loaded_images;
+
     std::mutex icall_mu;
-    std::unordered_map<std::string, RegisteredIcall> icalls;
+    std::unordered_map<std::string, std::unique_ptr<RegisteredIcall>> icalls;
+#if defined(PROSCENIA_HAS_LIBFFI)
+    std::vector<std::unique_ptr<IcallClosure>> extra_closures;
+#endif
 
     std::mutex gc_mu;
     std::unordered_map<uint64_t, MonoGCHandle> gc_handles;
@@ -161,7 +201,11 @@ bool load_mono_symbols(void* lib, proscenia_mono_api_t& api) {
     auto req = [&](auto& dst, const char* name) -> bool {
         using Fn = std::remove_reference_t<decltype(dst)>;
         dst = reinterpret_cast<Fn>(::dlsym(lib, name));
-        return dst != nullptr;
+        if (!dst) {
+            std::fprintf(stderr, "[mono] missing required symbol: %s\n", name);
+            return false;
+        }
+        return true;
     };
     auto opt = [&](auto& dst, const char* name) {
         using Fn = std::remove_reference_t<decltype(dst)>;
@@ -197,7 +241,6 @@ bool load_mono_symbols(void* lib, proscenia_mono_api_t& api) {
         req(api.field_get_flags, "mono_field_get_flags") &&
         req(api.field_get_value, "mono_field_get_value") &&
         req(api.field_set_value, "mono_field_set_value") &&
-        req(api.field_set_value_object, "mono_field_set_value_object") &&
         req(api.type_get_type, "mono_type_get_type") &&
         req(api.type_size, "mono_type_size") &&
         req(api.reflection_type_get_type, "mono_reflection_type_get_type") &&
@@ -228,6 +271,20 @@ bool load_mono_symbols(void* lib, proscenia_mono_api_t& api) {
     if (!core_ok) {
         return false;
     }
+
+    // Optional signature inspection & runtime dir hooks (used by real Mono + libffi bridge).
+    opt(api.field_set_value_object, "mono_field_set_value_object");
+    opt(api.set_dirs, "mono_set_dirs");
+    opt(api.dllmap_insert, "mono_dllmap_insert");
+    opt(api.class_get_nested_types, "mono_class_get_nested_types");
+    opt(api.class_is_enum, "mono_class_is_enum");
+    opt(api.class_enum_basetype, "mono_class_enum_basetype");
+    opt(api.class_get_methods, "mono_class_get_methods");
+    opt(api.method_get_name, "mono_method_get_name");
+    opt(api.signature_is_instance, "mono_signature_is_instance");
+    opt(api.signature_get_param_count, "mono_signature_get_param_count");
+    opt(api.signature_get_params, "mono_signature_get_params");
+    opt(api.type_is_byref, "mono_type_is_byref");
 
     // Optional Unity-Technologies/mono fork extension hooks.
     opt(api.unity_set_embeddinghostname, "mono_unity_set_embeddinghostname");
@@ -435,13 +492,35 @@ proscenia_script_status_t mono_init(proscenia_script_host_t* host,
         impl->api.unity_set_vprintf_func(mono_log_vprintf);
     }
 
-    std::string asm_path;
-    if (config->bcl_dir_utf8 && config->bcl_dir_utf8[0] != '\0') {
-        asm_path += config->bcl_dir_utf8;
-    }
     if (config->managed_dir_utf8 && config->managed_dir_utf8[0] != '\0') {
+        impl->managed_dir = config->managed_dir_utf8;
+    }
+    if (config->bcl_dir_utf8 && config->bcl_dir_utf8[0] != '\0') {
+        impl->bcl_dir = config->bcl_dir_utf8;
+    }
+
+    // Derive lib/ and etc/ when bcl_dir follows standard Mono layout (.../lib/mono/4.5).
+    if (impl->api.set_dirs && !impl->bcl_dir.empty()) {
+        fs::path p(impl->bcl_dir);
+        std::error_code ec;
+        if (p.filename() == "4.5" && p.parent_path().filename() == "mono") {
+            fs::path lib_dir = p.parent_path().parent_path();
+            fs::path etc_dir = lib_dir.parent_path() / "etc";
+            if (fs::is_directory(lib_dir, ec)) {
+                impl->api.set_dirs(lib_dir.c_str(),
+                                   fs::is_directory(etc_dir, ec) ? etc_dir.c_str()
+                                                                   : lib_dir.c_str());
+            }
+        }
+    }
+
+    std::string asm_path;
+    if (!impl->bcl_dir.empty()) {
+        asm_path += impl->bcl_dir;
+    }
+    if (!impl->managed_dir.empty()) {
         if (!asm_path.empty()) asm_path.push_back(':');
-        asm_path += config->managed_dir_utf8;
+        asm_path += impl->managed_dir;
     }
     if (!asm_path.empty()) {
         impl->api.set_assemblies_path(asm_path.c_str());
@@ -496,9 +575,448 @@ proscenia_script_status_t mono_shutdown(proscenia_script_host_t* host) {
         impl->field_by_id.clear();
         impl->id_by_field.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(impl->icall_mu);
+        impl->icalls.clear();
+#if defined(PROSCENIA_HAS_LIBFFI)
+        impl->extra_closures.clear();
+#endif
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl->img_mu);
+        impl->loaded_images.clear();
+    }
     g_active_api_ready.store(false, std::memory_order_release);
     return PROSCENIA_SCRIPT_OK;
 }
+
+#if defined(PROSCENIA_HAS_LIBFFI)
+ffi_type* get_vec2_ffi_type() {
+    static ffi_type* elems[] = {&ffi_type_float, &ffi_type_float, nullptr};
+    static ffi_type t = {0, 0, FFI_TYPE_STRUCT, elems};
+    return &t;
+}
+ffi_type* get_vec3_ffi_type() {
+    static ffi_type* elems[] = {&ffi_type_float, &ffi_type_float, &ffi_type_float, nullptr};
+    static ffi_type t = {0, 0, FFI_TYPE_STRUCT, elems};
+    return &t;
+}
+ffi_type* get_vec4_ffi_type() {
+    static ffi_type* elems[] = {&ffi_type_float, &ffi_type_float, &ffi_type_float, &ffi_type_float,
+                                nullptr};
+    static ffi_type t = {0, 0, FFI_TYPE_STRUCT, elems};
+    return &t;
+}
+
+int32_t effective_mono_kind(const proscenia_mono_api_t& api, MonoType* type, uint32_t& out_val_sz) {
+    out_val_sz = 0;
+    if (!type) return PROSCENIA_MONO_TYPE_VOID;
+    const int32_t kind = api.type_get_type(type);
+    if (kind == PROSCENIA_MONO_TYPE_VALUETYPE) {
+        MonoClass* k = api.class_from_mono_type(type);
+        if (k && api.class_is_enum && api.class_enum_basetype && api.class_is_enum(k)) {
+            if (MonoType* bt = api.class_enum_basetype(k)) {
+                return api.type_get_type(bt);
+            }
+        }
+        int32_t align = 0;
+        const int32_t sz = api.type_size(type, &align);
+        if (sz > 0) out_val_sz = static_cast<uint32_t>(sz);
+    }
+    return kind;
+}
+
+ffi_type* mono_kind_to_ffi_type(int32_t kind, bool byref, uint32_t val_sz) {
+    if (byref) return &ffi_type_pointer;
+    switch (kind) {
+    case PROSCENIA_MONO_TYPE_VOID:
+        return &ffi_type_void;
+    case PROSCENIA_MONO_TYPE_BOOLEAN:
+    case PROSCENIA_MONO_TYPE_U1:
+        return &ffi_type_uint8;
+    case PROSCENIA_MONO_TYPE_I1:
+        return &ffi_type_sint8;
+    case PROSCENIA_MONO_TYPE_U2:
+    case PROSCENIA_MONO_TYPE_CHAR:
+        return &ffi_type_uint16;
+    case PROSCENIA_MONO_TYPE_I2:
+        return &ffi_type_sint16;
+    case PROSCENIA_MONO_TYPE_I4:
+        return &ffi_type_sint32;
+    case PROSCENIA_MONO_TYPE_U4:
+        return &ffi_type_uint32;
+    case PROSCENIA_MONO_TYPE_I8:
+    case PROSCENIA_MONO_TYPE_I:
+        return &ffi_type_sint64;
+    case PROSCENIA_MONO_TYPE_U8:
+    case PROSCENIA_MONO_TYPE_U:
+        return &ffi_type_uint64;
+    case PROSCENIA_MONO_TYPE_R4:
+        return &ffi_type_float;
+    case PROSCENIA_MONO_TYPE_R8:
+        return &ffi_type_double;
+    case PROSCENIA_MONO_TYPE_VALUETYPE:
+        if (val_sz == 8) return get_vec2_ffi_type();
+        if (val_sz == 12) return get_vec3_ffi_type();
+        if (val_sz == 16) return get_vec4_ffi_type();
+        return nullptr;
+    case PROSCENIA_MONO_TYPE_STRING:
+    case PROSCENIA_MONO_TYPE_PTR:
+    case PROSCENIA_MONO_TYPE_CLASS:
+    case PROSCENIA_MONO_TYPE_OBJECT:
+    case PROSCENIA_MONO_TYPE_GENERICINST:
+    case PROSCENIA_MONO_TYPE_SZARRAY:
+        return &ffi_type_pointer;
+    default:
+        return nullptr;
+    }
+}
+
+void mono_icall_ffi_trampoline(ffi_cif*, void* ret, void** args, void* user_data) {
+    auto* entry = static_cast<RegisteredIcall*>(user_data);
+    if (!entry || !entry->impl || !entry->fn || !entry->ffi) return;
+    MonoHostImpl* impl = entry->impl;
+    const IcallClosure& cl = *entry->ffi;
+
+    const size_t total = cl.param_kinds.size() + (cl.is_instance ? 1u : 0u);
+    std::vector<proscenia_value_t> argv(total);
+    std::vector<char*> temp_utf8;
+    size_t ai = 0;
+
+    if (cl.is_instance) {
+        MonoObject* self_obj = *static_cast<MonoObject**>(args[ai]);
+        argv[ai].kind = PROSCENIA_VAL_OBJECT;
+        argv[ai].as.obj = self_obj ? impl->objects.intern(self_obj) : PROSCENIA_VM_HANDLE_NULL;
+        ++ai;
+    }
+
+    for (size_t p = 0; p < cl.param_kinds.size(); ++p, ++ai) {
+        const int32_t kind = cl.param_kinds[p];
+        const bool byref = cl.param_byref[p];
+        if (byref) {
+            argv[ai].kind = PROSCENIA_VAL_PTR;
+            argv[ai].as.ptr = *static_cast<void**>(args[ai]);
+            continue;
+        }
+        switch (kind) {
+        case PROSCENIA_MONO_TYPE_BOOLEAN:
+            argv[ai].kind = PROSCENIA_VAL_BOOL;
+            argv[ai].as.b = (*static_cast<uint8_t*>(args[ai]) != 0) ? 1 : 0;
+            break;
+        case PROSCENIA_MONO_TYPE_I1:
+            argv[ai].kind = PROSCENIA_VAL_I32;
+            argv[ai].as.i32 = *static_cast<int8_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_U1:
+            argv[ai].kind = PROSCENIA_VAL_U32;
+            argv[ai].as.u32 = *static_cast<uint8_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_I2:
+            argv[ai].kind = PROSCENIA_VAL_I32;
+            argv[ai].as.i32 = *static_cast<int16_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_U2:
+        case PROSCENIA_MONO_TYPE_CHAR:
+            argv[ai].kind = PROSCENIA_VAL_U32;
+            argv[ai].as.u32 = *static_cast<uint16_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_I4:
+            argv[ai].kind = PROSCENIA_VAL_I32;
+            argv[ai].as.i32 = *static_cast<int32_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_U4:
+            argv[ai].kind = PROSCENIA_VAL_U32;
+            argv[ai].as.u32 = *static_cast<uint32_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_I8:
+        case PROSCENIA_MONO_TYPE_I:
+            argv[ai].kind = PROSCENIA_VAL_I64;
+            argv[ai].as.i64 = *static_cast<int64_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_U8:
+        case PROSCENIA_MONO_TYPE_U:
+            argv[ai].kind = PROSCENIA_VAL_U64;
+            argv[ai].as.u64 = *static_cast<uint64_t*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_R4:
+            argv[ai].kind = PROSCENIA_VAL_F32;
+            argv[ai].as.f32 = *static_cast<float*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_R8:
+            argv[ai].kind = PROSCENIA_VAL_F64;
+            argv[ai].as.f64 = *static_cast<double*>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_VALUETYPE: {
+            const uint32_t sz = cl.param_val_size[p];
+            if (sz == 8) {
+                argv[ai].kind = PROSCENIA_VAL_VEC2;
+                std::memcpy(&argv[ai].as.v2, args[ai], 8);
+            } else if (sz == 12) {
+                argv[ai].kind = PROSCENIA_VAL_VEC3;
+                std::memcpy(&argv[ai].as.v3, args[ai], 12);
+            } else if (sz == 16) {
+                argv[ai].kind = PROSCENIA_VAL_VEC4;
+                std::memcpy(&argv[ai].as.v4, args[ai], 16);
+            } else {
+                argv[ai].kind = PROSCENIA_VAL_PTR;
+                argv[ai].as.ptr = args[ai];
+            }
+            break;
+        }
+        case PROSCENIA_MONO_TYPE_PTR:
+            argv[ai].kind = PROSCENIA_VAL_PTR;
+            argv[ai].as.ptr = *static_cast<void**>(args[ai]);
+            break;
+        case PROSCENIA_MONO_TYPE_STRING: {
+            MonoString* ms = *static_cast<MonoString**>(args[ai]);
+            char* utf8 = ms ? impl->api.string_to_utf8(ms) : nullptr;
+            if (utf8) temp_utf8.push_back(utf8);
+            argv[ai].kind = PROSCENIA_VAL_UTF8_VIEW;
+            argv[ai].as.utf8.data = utf8 ? utf8 : "";
+            argv[ai].as.utf8.length = utf8 ? std::strlen(utf8) : 0u;
+            break;
+        }
+        default: {
+            MonoObject* mo = *static_cast<MonoObject**>(args[ai]);
+            argv[ai].kind = PROSCENIA_VAL_OBJECT;
+            argv[ai].as.obj = mo ? impl->objects.intern(mo) : PROSCENIA_VM_HANDLE_NULL;
+            break;
+        }
+        }
+    }
+
+    proscenia_value_t result{};
+    result.kind = PROSCENIA_VAL_VOID;
+    char err_buf[256] = {};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+    impl->icall_invokes.fetch_add(1, std::memory_order_relaxed);
+    (void)entry->fn(entry->user_data, entry->host, static_cast<uint32_t>(total),
+                    total ? argv.data() : nullptr, &result, &err);
+
+    for (char* s : temp_utf8) {
+        impl->api.g_free(s);
+    }
+
+    if (!ret || cl.ret_kind == PROSCENIA_MONO_TYPE_VOID) return;
+    switch (cl.ret_kind) {
+    case PROSCENIA_MONO_TYPE_BOOLEAN:
+        *static_cast<ffi_arg*>(ret) = static_cast<ffi_arg>(result.as.b != 0 ? 1u : 0u);
+        break;
+    case PROSCENIA_MONO_TYPE_I1:
+    case PROSCENIA_MONO_TYPE_I2:
+    case PROSCENIA_MONO_TYPE_I4:
+        *static_cast<ffi_sarg*>(ret) = static_cast<ffi_sarg>(result.as.i32);
+        break;
+    case PROSCENIA_MONO_TYPE_U1:
+    case PROSCENIA_MONO_TYPE_U2:
+    case PROSCENIA_MONO_TYPE_CHAR:
+    case PROSCENIA_MONO_TYPE_U4:
+        *static_cast<ffi_arg*>(ret) = static_cast<ffi_arg>(result.as.u32);
+        break;
+    case PROSCENIA_MONO_TYPE_I8:
+    case PROSCENIA_MONO_TYPE_I:
+        *static_cast<ffi_sarg*>(ret) = static_cast<ffi_sarg>(result.as.i64);
+        break;
+    case PROSCENIA_MONO_TYPE_U8:
+    case PROSCENIA_MONO_TYPE_U:
+        *static_cast<ffi_arg*>(ret) = static_cast<ffi_arg>(result.as.u64);
+        break;
+    case PROSCENIA_MONO_TYPE_R4:
+        *static_cast<float*>(ret) = result.as.f32;
+        break;
+    case PROSCENIA_MONO_TYPE_R8:
+        *static_cast<double*>(ret) = result.as.f64;
+        break;
+    case PROSCENIA_MONO_TYPE_VALUETYPE:
+        if (cl.ret_val_size == 8) {
+            std::memcpy(ret, &result.as.v2, 8);
+        } else if (cl.ret_val_size == 12) {
+            std::memcpy(ret, &result.as.v3, 12);
+        } else if (cl.ret_val_size == 16) {
+            std::memcpy(ret, &result.as.v4, 16);
+        }
+        break;
+    case PROSCENIA_MONO_TYPE_PTR:
+        *static_cast<void**>(ret) = result.as.ptr;
+        break;
+    case PROSCENIA_MONO_TYPE_STRING: {
+        std::string s(result.as.utf8.data ? result.as.utf8.data : "", result.as.utf8.length);
+        MonoString* ms =
+            (result.kind == PROSCENIA_VAL_OBJECT)
+                ? reinterpret_cast<MonoString*>(impl->objects.get(result.as.obj))
+                : impl->api.string_new(impl->domain, s.c_str());
+        *static_cast<MonoObject**>(ret) = reinterpret_cast<MonoObject*>(ms);
+        break;
+    }
+    default:
+        *static_cast<MonoObject**>(ret) =
+            (result.kind == PROSCENIA_VAL_OBJECT) ? impl->objects.get(result.as.obj) : nullptr;
+        break;
+    }
+}
+
+MonoClass* find_class_with_nesting(const proscenia_mono_api_t& api, MonoImage* img,
+                                   const std::string& ns, const std::string& cls_name) {
+    if (!img || cls_name.empty()) return nullptr;
+    size_t sep = cls_name.find_first_of("+/");
+    if (sep == std::string::npos) {
+        return api.class_from_name(img, ns.c_str(), cls_name.c_str());
+    }
+    std::string outer = cls_name.substr(0, sep);
+    MonoClass* cur = api.class_from_name(img, ns.c_str(), outer.c_str());
+    while (cur && sep != std::string::npos && api.class_get_nested_types) {
+        size_t next = cls_name.find_first_of("+/", sep + 1);
+        std::string part = (next == std::string::npos) ? cls_name.substr(sep + 1)
+                                                       : cls_name.substr(sep + 1, next - sep - 1);
+        MonoClass* found = nullptr;
+        void* iter = nullptr;
+        while (MonoClass* nt = api.class_get_nested_types(cur, &iter)) {
+            const char* nn = api.class_get_name(nt);
+            if (nn && part == nn) {
+                found = nt;
+                break;
+            }
+        }
+        cur = found;
+        sep = next;
+    }
+    return cur;
+}
+
+bool parse_icall_sig(const std::string& sig, std::string& out_ns, std::string& out_cls,
+                     std::string& out_method) {
+    const size_t sep = sig.find("::");
+    if (sep == std::string::npos || sep == 0) return false;
+    const std::string full_type = sig.substr(0, sep);
+    std::string m = sig.substr(sep + 2);
+    const size_t paren = m.find('(');
+    if (paren != std::string::npos) m.resize(paren);
+    if (m.empty()) return false;
+    const size_t dot = full_type.rfind('.');
+    if (dot == std::string::npos) {
+        out_ns.clear();
+        out_cls = full_type;
+    } else {
+        out_ns = full_type.substr(0, dot);
+        out_cls = full_type.substr(dot + 1);
+    }
+    out_method = m;
+    return true;
+}
+
+bool bind_icall_to_mono_locked(MonoHostImpl* impl, RegisteredIcall* entry,
+                               MonoImage* only_image = nullptr) {
+    if (!impl || !impl->initialized || !entry || entry->ffi) return false;
+    if (!impl->api.signature_is_instance || !impl->api.signature_get_param_count ||
+        !impl->api.signature_get_params || !impl->api.type_is_byref ||
+        !impl->api.add_internal_call) {
+        return false;
+    }
+    std::string ns, cls_name, method_name;
+    if (!parse_icall_sig(entry->signature, ns, cls_name, method_name)) return false;
+
+    MonoClass* found_cls = nullptr;
+    auto search_img = [&](MonoImage* img) {
+        if (!img || found_cls) return;
+        MonoClass* k = find_class_with_nesting(impl->api, img, ns, cls_name);
+        if (!k) return;
+        if (impl->api.class_get_method_from_name(k, method_name.c_str(), -1)) {
+            found_cls = k;
+        }
+    };
+    if (only_image) {
+        search_img(only_image);
+    } else {
+        std::lock_guard<std::mutex> lock(impl->img_mu);
+        for (MonoImage* img : impl->loaded_images) {
+            search_img(img);
+            if (found_cls) break;
+        }
+    }
+    if (!found_cls) return false;
+
+    std::vector<MonoMethod*> matches;
+    if (impl->api.class_get_methods && impl->api.method_get_name) {
+        void* iter = nullptr;
+        while (MonoMethod* mm = impl->api.class_get_methods(found_cls, &iter)) {
+            const char* mn = impl->api.method_get_name(mm);
+            if (mn && method_name == mn) {
+                matches.push_back(mm);
+            }
+        }
+    } else if (MonoMethod* mm =
+                   impl->api.class_get_method_from_name(found_cls, method_name.c_str(), -1)) {
+        matches.push_back(mm);
+    }
+    if (matches.empty()) return false;
+
+    bool bound_any = false;
+    for (MonoMethod* method : matches) {
+        MonoMethodSignature* sig = impl->api.method_signature(method);
+        if (!sig) continue;
+        auto cl = std::make_unique<IcallClosure>();
+        cl->is_instance = (impl->api.signature_is_instance(sig) != 0);
+        MonoType* ret_type = impl->api.signature_get_return_type(sig);
+        cl->ret_kind = effective_mono_kind(impl->api, ret_type, cl->ret_val_size);
+        ffi_type* ret_ffi = mono_kind_to_ffi_type(cl->ret_kind, false, cl->ret_val_size);
+        if (!ret_ffi) continue;
+
+        if (cl->is_instance) {
+            cl->arg_types.push_back(&ffi_type_pointer);
+        }
+        bool ok = true;
+        void* iter = nullptr;
+        while (MonoType* pt = impl->api.signature_get_params(sig, &iter)) {
+            const bool byref = (impl->api.type_is_byref(pt) != 0);
+            uint32_t vsz = 0;
+            const int32_t kind = effective_mono_kind(impl->api, pt, vsz);
+            ffi_type* ft = mono_kind_to_ffi_type(kind, byref, vsz);
+            if (!ft) {
+                ok = false;
+                break;
+            }
+            cl->param_kinds.push_back(kind);
+            cl->param_byref.push_back(byref);
+            cl->param_val_size.push_back(vsz);
+            cl->arg_types.push_back(ft);
+        }
+        if (!ok) continue;
+
+        if (ffi_prep_cif(&cl->cif, FFI_DEFAULT_ABI,
+                         static_cast<unsigned int>(cl->arg_types.size()), ret_ffi,
+                         cl->arg_types.empty() ? nullptr : cl->arg_types.data()) != FFI_OK) {
+            continue;
+        }
+        void* code_ptr = nullptr;
+        cl->closure = static_cast<ffi_closure*>(ffi_closure_alloc(sizeof(ffi_closure), &code_ptr));
+        if (!cl->closure || !code_ptr) continue;
+        cl->code_ptr = code_ptr;
+        if (ffi_prep_closure_loc(cl->closure, &cl->cif, mono_icall_ffi_trampoline, entry,
+                                 code_ptr) != FFI_OK) {
+            continue;
+        }
+        impl->api.add_internal_call(entry->signature.c_str(), code_ptr);
+        if (!entry->ffi) {
+            entry->ffi = std::move(cl);
+        } else {
+            impl->extra_closures.push_back(std::move(cl));
+        }
+        bound_any = true;
+        break; // Mono keys internal calls by exact string name; bind first valid match cleanly.
+    }
+    return bound_any;
+}
+
+void bind_pending_icalls(MonoHostImpl* impl, MonoImage* new_image) {
+    if (!impl || !new_image) return;
+    std::lock_guard<std::mutex> lock(impl->icall_mu);
+    for (auto& kv : impl->icalls) {
+        if (kv.second && !kv.second->ffi) {
+            (void)bind_icall_to_mono_locked(impl, kv.second.get(), new_image);
+        }
+    }
+}
+#endif
 
 proscenia_script_status_t mono_register_icall(proscenia_script_host_t* host,
                                               const char* signature_utf8, proscenia_icall_fn fn,
@@ -506,7 +1024,26 @@ proscenia_script_status_t mono_register_icall(proscenia_script_host_t* host,
     auto* impl = as_impl(host);
     if (!impl || !signature_utf8 || !fn) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lock(impl->icall_mu);
-    impl->icalls[signature_utf8] = RegisteredIcall{host, fn, user_data};
+    auto it = impl->icalls.find(signature_utf8);
+    if (it != impl->icalls.end()) {
+        it->second->host = host;
+        it->second->fn = fn;
+        it->second->user_data = user_data;
+        return PROSCENIA_SCRIPT_OK;
+    }
+    auto entry = std::make_unique<RegisteredIcall>();
+    entry->host = host;
+    entry->impl = impl;
+    entry->fn = fn;
+    entry->user_data = user_data;
+    entry->signature = signature_utf8;
+    RegisteredIcall* ptr = entry.get();
+    impl->icalls.emplace(signature_utf8, std::move(entry));
+#if defined(PROSCENIA_HAS_LIBFFI)
+    (void)bind_icall_to_mono_locked(impl, ptr);
+#else
+    (void)ptr;
+#endif
     return PROSCENIA_SCRIPT_OK;
 }
 
@@ -517,18 +1054,22 @@ proscenia_script_status_t mono_invoke_icall(proscenia_script_host_t* host,
                                             proscenia_error_buf_t* out_err) {
     auto* impl = as_impl(host);
     if (!impl || !signature_utf8) return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
-    RegisteredIcall entry{};
+    proscenia_icall_fn fn = nullptr;
+    void* user_data = nullptr;
+    proscenia_script_host_t* cb_host = nullptr;
     {
         std::lock_guard<std::mutex> lock(impl->icall_mu);
         auto it = impl->icalls.find(signature_utf8);
-        if (it == impl->icalls.end()) {
+        if (it == impl->icalls.end() || !it->second) {
             set_err(out_err, "icall not registered");
             return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
         }
-        entry = it->second;
+        fn = it->second->fn;
+        user_data = it->second->user_data;
+        cb_host = it->second->host;
     }
     impl->icall_invokes.fetch_add(1, std::memory_order_relaxed);
-    return entry.fn(entry.user_data, entry.host, argc, argv, out_result, out_err);
+    return fn(user_data, cb_host, argc, argv, out_result, out_err);
 }
 
 proscenia_script_status_t mono_load_assembly_bytes(proscenia_script_host_t* host,
@@ -541,13 +1082,45 @@ proscenia_script_status_t mono_load_assembly_bytes(proscenia_script_host_t* host
         return PROSCENIA_SCRIPT_ERR_INVALID_ARG;
     }
     if (!bytes || size == 0) {
-        MonoAssembly* a = impl->api.domain_assembly_open(impl->domain, assembly_name_utf8);
+        std::string resolved = assembly_name_utf8;
+        auto try_path = [&](const fs::path& cand) -> bool {
+            std::error_code ec;
+            if (fs::is_regular_file(cand, ec)) {
+                resolved = cand.string();
+                return true;
+            }
+            return false;
+        };
+        const fs::path name_p(assembly_name_utf8);
+        if (!name_p.is_absolute()) {
+            const bool has_dll = (name_p.extension() == ".dll");
+            const std::string with_ext =
+                has_dll ? std::string(assembly_name_utf8) : (std::string(assembly_name_utf8) + ".dll");
+            if (!impl->managed_dir.empty()) {
+                (void)(try_path(fs::path(impl->managed_dir) / with_ext) ||
+                       try_path(fs::path(impl->managed_dir) / assembly_name_utf8));
+            }
+            if (resolved == assembly_name_utf8 && !impl->bcl_dir.empty()) {
+                (void)(try_path(fs::path(impl->bcl_dir) / with_ext) ||
+                       try_path(fs::path(impl->bcl_dir) / assembly_name_utf8));
+            }
+        }
+        MonoAssembly* a = impl->api.domain_assembly_open(impl->domain, resolved.c_str());
         if (!a) {
             set_err(out_err, "mono_domain_assembly_open failed");
             return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
         }
         *out_assembly = impl->assemblies.intern(a);
         impl->loaded_assemblies.fetch_add(1, std::memory_order_relaxed);
+        if (MonoImage* loaded_img = impl->api.assembly_get_image(a)) {
+            {
+                std::lock_guard<std::mutex> lock(impl->img_mu);
+                impl->loaded_images.push_back(loaded_img);
+            }
+#if defined(PROSCENIA_HAS_LIBFFI)
+            bind_pending_icalls(impl, loaded_img);
+#endif
+        }
         return PROSCENIA_SCRIPT_OK;
     }
     MonoImageOpenStatus status = PROSCENIA_MONO_IMAGE_OK;
@@ -566,6 +1139,15 @@ proscenia_script_status_t mono_load_assembly_bytes(proscenia_script_host_t* host
     }
     *out_assembly = impl->assemblies.intern(a);
     impl->loaded_assemblies.fetch_add(1, std::memory_order_relaxed);
+    if (MonoImage* loaded_img = impl->api.assembly_get_image(a)) {
+        {
+            std::lock_guard<std::mutex> lock(impl->img_mu);
+            impl->loaded_images.push_back(loaded_img);
+        }
+#if defined(PROSCENIA_HAS_LIBFFI)
+        bind_pending_icalls(impl, loaded_img);
+#endif
+    }
     return PROSCENIA_SCRIPT_OK;
 }
 
@@ -584,6 +1166,15 @@ proscenia_script_status_t mono_load_assembly_file(proscenia_script_host_t* host,
     }
     *out_assembly = impl->assemblies.intern(a);
     impl->loaded_assemblies.fetch_add(1, std::memory_order_relaxed);
+    if (MonoImage* loaded_img = impl->api.assembly_get_image(a)) {
+        {
+            std::lock_guard<std::mutex> lock(impl->img_mu);
+            impl->loaded_images.push_back(loaded_img);
+        }
+#if defined(PROSCENIA_HAS_LIBFFI)
+        bind_pending_icalls(impl, loaded_img);
+#endif
+    }
     return PROSCENIA_SCRIPT_OK;
 }
 
@@ -624,6 +1215,16 @@ proscenia_script_status_t mono_find_method(proscenia_script_host_t* host,
     return PROSCENIA_SCRIPT_OK;
 }
 
+inline void safe_init_object(const MonoHostImpl* impl, MonoClass* k, MonoObject* obj) {
+    if (!k || !obj) return;
+    if (MonoMethod* ctor = impl->api.class_get_method_from_name(k, ".ctor", 0)) {
+        // Avoid mono_runtime_object_init's hard assertion when a class (e.g.
+        // UnityEngine.Material) lacks a zero-arg constructor; invoke only if found.
+        MonoObject* exc = nullptr;
+        (void)impl->api.runtime_invoke(ctor, obj, nullptr, &exc);
+    }
+}
+
 proscenia_script_status_t mono_create_object(proscenia_script_host_t* host,
                                              proscenia_vm_class_t klass,
                                              proscenia_vm_object_t* out_object,
@@ -637,7 +1238,7 @@ proscenia_script_status_t mono_create_object(proscenia_script_host_t* host,
         set_err(out_err, "mono_object_new failed");
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
-    impl->api.runtime_object_init(obj);
+    safe_init_object(impl, k, obj);
     *out_object = impl->objects.intern(obj);
     return PROSCENIA_SCRIPT_OK;
 }
@@ -910,9 +1511,18 @@ proscenia_script_status_t mono_create_object_from_type(proscenia_script_host_t* 
         set_err(out_err, "mono_object_new failed");
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
-    impl->api.runtime_object_init(obj);
+    safe_init_object(impl, k, obj);
     *out_object = impl->objects.intern(obj);
     return PROSCENIA_SCRIPT_OK;
+}
+
+inline void set_field_ref_object(const MonoHostImpl* impl, MonoObject* obj, MonoClassField* f,
+                                 MonoObject* val) {
+    if (impl->api.field_set_value_object) {
+        impl->api.field_set_value_object(impl->domain, obj, f, val);
+    } else {
+        impl->api.field_set_value(obj, f, val);
+    }
 }
 
 proscenia_script_status_t mono_set_field_object(proscenia_script_host_t* host,
@@ -927,7 +1537,7 @@ proscenia_script_status_t mono_set_field_object(proscenia_script_host_t* host,
     MonoClassField* f = k ? impl->api.class_get_field_from_name(k, field_name_utf8) : nullptr;
     if (!f) return PROSCENIA_SCRIPT_ERR_NOT_FOUND;
     MonoObject* val = value_obj ? impl->objects.get(value_obj) : nullptr;
-    impl->api.field_set_value_object(impl->domain, obj, f, val);
+    set_field_ref_object(impl, obj, f, val);
     return PROSCENIA_SCRIPT_OK;
 }
 
@@ -1062,7 +1672,7 @@ proscenia_script_status_t mono_set_field_data(proscenia_script_host_t* host,
     if (kind == PROSCENIA_FIELD_STRING) {
         std::string s(static_cast<const char*>(data_ptr), data_size);
         MonoString* ms = impl->api.string_new(impl->domain, s.c_str());
-        impl->api.field_set_value_object(impl->domain, obj, f, reinterpret_cast<MonoObject*>(ms));
+        set_field_ref_object(impl, obj, f, reinterpret_cast<MonoObject*>(ms));
         return PROSCENIA_SCRIPT_OK;
     }
     if (kind == PROSCENIA_FIELD_UNITY_OBJECT || kind == PROSCENIA_FIELD_SERIALIZABLE_CLASS ||
@@ -1070,7 +1680,7 @@ proscenia_script_status_t mono_set_field_data(proscenia_script_host_t* host,
         proscenia_vm_object_t vh = PROSCENIA_VM_HANDLE_NULL;
         if (data_size >= sizeof(vh)) std::memcpy(&vh, data_ptr, sizeof(vh));
         MonoObject* vo = vh ? impl->objects.get(vh) : nullptr;
-        impl->api.field_set_value_object(impl->domain, obj, f, vo);
+        set_field_ref_object(impl, obj, f, vo);
         return PROSCENIA_SCRIPT_OK;
     }
     impl->api.field_set_value(obj, f, const_cast<void*>(data_ptr));

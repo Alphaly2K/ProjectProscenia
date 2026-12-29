@@ -66,10 +66,13 @@ enum {
 
 typedef struct proscenia_mono_api {
     /* Core runtime lifecycle */
+    void (*set_dirs)(const char *assembly_dir, const char *config_dir);
     void (*set_assemblies_path)(const char *path);
     MonoDomain *(*jit_init_version)(const char *root_domain_name, const char *runtime_version);
     void (*jit_cleanup)(MonoDomain *domain);
     MonoDomain *(*domain_get)(void);
+    void (*dllmap_insert)(MonoImage *assembly, const char *dll, const char *func, const char *tdll,
+                          const char *tfunc);
 
     /* Assemblies & images */
     MonoImage *(*image_open_from_data_with_name)(char *data, uint32_t data_len, int32_t need_copy,
@@ -84,8 +87,11 @@ typedef struct proscenia_mono_api {
     MonoClass *(*class_from_name)(MonoImage *image, const char *name_space, const char *name);
     MonoClass *(*class_from_mono_type)(MonoType *type);
     MonoClass *(*class_get_parent)(MonoClass *klass);
+    MonoClass *(*class_get_nested_types)(MonoClass *klass, void **iter);
     const char *(*class_get_name)(MonoClass *klass);
     int32_t (*class_is_valuetype)(MonoClass *klass);
+    int32_t (*class_is_enum)(MonoClass *klass);
+    MonoType *(*class_enum_basetype)(MonoClass *klass);
     int32_t (*class_is_subclass_of)(MonoClass *klass, MonoClass *klassc, int32_t check_interfaces);
     MonoClass *(*get_object_class)(void);
     MonoClass *(*get_byte_class)(void);
@@ -93,8 +99,14 @@ typedef struct proscenia_mono_api {
     MonoClass *(*get_string_class)(void);
     MonoMethod *(*class_get_method_from_name)(MonoClass *klass, const char *name,
                                               int32_t param_count);
+    MonoMethod *(*class_get_methods)(MonoClass *klass, void **iter);
+    const char *(*method_get_name)(MonoMethod *method);
     MonoMethodSignature *(*method_signature)(MonoMethod *method);
     MonoType *(*signature_get_return_type)(MonoMethodSignature *sig);
+    int32_t (*signature_is_instance)(MonoMethodSignature *sig);
+    uint32_t (*signature_get_param_count)(MonoMethodSignature *sig);
+    MonoType *(*signature_get_params)(MonoMethodSignature *sig, void **iter);
+    int32_t (*type_is_byref)(MonoType *type);
     MonoClassField *(*class_get_field_from_name)(MonoClass *klass, const char *name);
     MonoClassField *(*class_get_fields)(MonoClass *klass, void **iter);
     const char *(*field_get_name)(MonoClassField *field);

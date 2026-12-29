@@ -1,8 +1,21 @@
 # Proscenia Progress Report
 
-Date: 2026-12-21
+Date: 2026-12-21 (updated 2026-12-29)
 
-## Summary
+## Update (2026-12-29)
+
+Post-2026-12-21 major milestones (see [script_backend_poc_results.md](script_backend_poc_results.md) and [player_and_paths.md](player_and_paths.md) for current details and benchmarks):
+
+- **Unified SDL3 Platform Architecture (`a8bdeaa`)**: Consolidated desktop rendering and audio onto `SdlGpuRenderBackend` + `SdlAudioBackend` (removing Apple-only `MetalRenderBackend`, `AVAudioEngineBackend`, `main.mm`, and Apple smoke tools). Cross-platform libraries (FreeType, `stb_image`/`stb_image_write`, `libwebp`, `libopus`, `stb_vorbis`, SDL3) are preferred over OS-specific frameworks.
+- **Target-Default JIT Policy (`a8bdeaa`)**: Kept `forbid_jit = 1` as the strict pure-C11 ABI default, while `proscenia_player` enables JIT by default on W^X-capable targets via `proscenia::target_allows_jit()` (overridable via `--jit` / `--no-jit`; iOS strictly enforces No-JIT).
+- **ProsceniaWIRE AArch64 Dynarec JIT (`ProsceniaWIRE` `d88bf98`)**: Added optional AArch64 dynamic recompiler with direct `B rel26` block linking, hardware `ADDS`/`SUBS` flags, 8/16-bit shifts, NEON 128-bit SSE/AVX/FMA3, cooperative `LOCK` ops, and `wire_dllhost_set_jit_enabled` C ABI. Verified on equal-work 400-frame `manosaba` runs: **2.62x** `boot_splash` `script_max`, **2.48x** `loading` `script_max`, **1.94x** total 400f CPU speedup.
+- **LeanCLR Dynamic `LeanAOT` Loader (`ddd9016`)**: Added `--leanclr-aot-lib` support, CTest coverage (`leanclr_aot_dynamic_forbid` / `leanclr_aot_dynamic_allow`), and [`tools/proscenia_leanaot_build.sh`](../tools/proscenia_leanaot_build.sh).
+- **Unity-Mono / MonoJIT Backend (`6fe195e` + uncommitted `libffi` & Aokana fixes)**: Added `dlopen`-based `proscenia_backend_mono` prioritizing open-source `Unity-Technologies/mono` (`libmonobdwgc-2.0`) with upstream `libmonosgen-2.0` fallback and `libffi` icall closures. Trialed live against `Aokana` (Unity `2018.2.19f1`) using Homebrew `mono 6.14.1` (reached frame 0 viewport setup before hitting an unconditional `mono_object_unbox` assert on reference returns plus `UnityEngine.AssetBundleModule.dll` BCL mismatch warning), alongside a 120-frame LeanCLR baseline (`cpu_mean=4.24 ms/f`, `method_invokes=43,350`, `icall_invokes=69,412`).
+- **Multi-Version Compatibility, Audio & UI Fixes**: Eliminated major memory leaks and Unity `2018.2` (`Aokana`) / Unity `6000.x` (`manosaba`) issues, added `AudioMixer`/`AudioListener` volume control, SDL3 focus lifecycle fixes, and `Canvas` raycast depth / click-through fixes.
+
+---
+
+## Summary (2026-12-21 Historical Baseline)
 
 All five core pillars of the clean-interface, no-JIT-first Unity `6000.3.11f1` Win64 Mono player runtime are proven end-to-end on macOS ARM64 against the local test game (zero game assets or Unity binaries committed) — **and the unified macOS `proscenia_player` is now fully generic (zero game-specific code in `tools/proscenia_player/main.mm`)**: it boots directly from `RuntimeInitializeOnLoads.json` (`100/116` entries across `16` assemblies, `continue_on_error = true`) + `level0` scene materialization, renders a compliant `app.info` + `"Powered by Proscenia"` boot splash (zero `unity default resources` touched), executes authentic Unity `Instantiate` `Awake`→`OnEnable` ordering, runs `Horizontal`/`Vertical`/`Grid` `LayoutGroup` positioning, renders UTF-8 Latin/CJK text via CoreText, rotates 2D/UI quads (`LoadingIcon` / `sunadokei`), forwards legacy `UnityEngine.Input` + AppKit mouse hit-testing to `Button.onClick.Invoke()`, plays live `1_title` BGM via `AVAudioEngineBackend`, and presents upright `title` (`2048x1152 DXT1`) on a Retina `CAMetalLayer` with **0 async exceptions, 0 `Awake`/`Start` warnings, and 30/30 passing tests**!
 

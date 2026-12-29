@@ -4,14 +4,14 @@ This document reflects the current unified player architecture and `UnityEngine.
 
 ## Unified Player (`tools/proscenia_player/`)
 
-Proscenia maintains a single desktop player executable target: **`proscenia_player`**, built on **SDL3** (`SDL_INIT_VIDEO | SDL_INIT_EVENTS`, `SdlGpuRenderBackend`, and `SdlAudioBackend`). The legacy AppKit/Metal-only `main.mm` player and separate `proscenia_player_sdl` target have been removed.
+Proscenia maintains a single desktop player executable target: **`proscenia_player`**, built on **SDL3** (`SdlGpuRenderBackend` and `SdlAudioBackend`). Legacy Apple-only `MetalRenderBackend`, `AVAudioEngineBackend`, `main.mm`, and separate Apple smoke tools have been removed in favor of unified cross-platform SDL3 paths.
 
-`RenderBackend` and `AudioBackend` remain abstract interfaces so `SdlGpuRenderBackend`, `MetalRenderBackend`, `EglGlesRenderBackend`, `NullRenderBackend`, `SdlAudioBackend`, `AVAudioEngineBackend`, and `AAudioBackend` remain decoupled and independently testable.
+`RenderBackend` and `AudioBackend` remain abstract interfaces so `SdlGpuRenderBackend`, `EglGlesRenderBackend`, `NullRenderBackend`, `SdlAudioBackend`, `AAudioBackend`, and `NullAudioBackend` remain decoupled and independently testable.
 
 ### Usage
 
 ```bash
-./build-mac/proscenia_player <unity-game-dir> <bcl_dir> [options]
+./build-mac/proscenia_player <unity-game-dir> [<bcl_dir>] [options]
 ```
 
 Common options:
@@ -19,15 +19,22 @@ Common options:
 - `--frames=N` — exit after `N` frames (`0` runs until the window closes).
 - `--width=W` / `--height=H` — initial logical canvas/window size (default `1280x720`; aspect ratio is locked across windowed and fullscreen modes with centered letterboxing/pillarboxing when the display aspect differs).
 - `--fullscreen` — start in fullscreen mode (`Alt+Enter` or `F11` toggles fullscreen interactively).
-- `--renderer=sdl_gpu|metal` — renderer backend selection (default `sdl_gpu`).
+- `--renderer=sdl_gpu` — renderer backend selection (default `sdl_gpu`).
+- `--backend=auto|leanclr|mono|il2cpp|il2cpp-wire` — scripting backend selection.
+- `--jit` / `--no-jit` — override target-default JIT policy (`proscenia::target_allows_jit()`; desktop/Android default to JIT allowed, iOS strictly enforces No-JIT).
+- `--mono-lib=<dylib>` — explicit path to `libmonobdwgc-2.0.{dylib,so}` (open-source `Unity-Technologies/mono`) or `libmonosgen-2.0.{dylib,so}` for `--backend=mono`.
+- `--leanclr-aot-lib=<dylib>` — optional dynamic LeanAOT native module for `--backend=leanclr`.
 - `--silent` — mute audio output while keeping audio streams active.
 - `--skip-splash` / `--min-loading-ms=N` — skip or configure the boot splash duration.
+- `--ignore-quit` — ignore `Application.Quit()` requests during automated runs.
 - `--persistent-dir=<dir>` — override `Application.persistentDataPath`.
 - `--cache-dir=<dir>` — override `Application.temporaryCachePath`.
 - `--log-path=<file>` — override `Application.consoleLogPath`.
 - `--vorbis-headers=<dir>` — optional FSB5 Vorbis setup header directory.
-- `--wire-dllhost=<dylib>` / `--wire-dll-dir=<dir>` / `--wire-map=<key>:<dll>:<export>:<sig>` — optional native DLL host integration.
-- `--diag-ui` / `--diag-go=FRAME:NAME` / `--invoke-beh=Type:Method` / `--click-norm=FRAME:NX,NY` / `--dump-frame=N:<path.png>` — diagnostic and automation helpers.
+- `--wire-lib=<dylib>` / `--wire-dllhost=<dylib>` / `--wire-dll-dir=<dir>` / `--wire-map=<key>:<dll>:<export>:<sig>` — ProsceniaWIRE DLL host integration.
+- `--perf-phases` / `--mem-stats` — emit per-phase CPU/script/render timing and memory diagnostics.
+- `--diag-ui` / `--diag-go=FRAME:NAME` / `--invoke-beh=Type:Method` / `--dump-frame=N:<path.png>` — diagnostic and automation helpers.
+- `--click-norm=FRAME:NX,NY` / `--move-norm=FRAME:NX,NY` / `--tap-norm=FRAME:NX,NY` / `--hold-norm=FRAME:HOLD_FRAMES:NX,NY` / `--drag-norm=FRAME:HOLD_FRAMES:NX1,NY1:NX2,NY2` — scripted input helpers.
 
 At startup, the player logs the resolved directories:
 
@@ -72,4 +79,4 @@ If required environment variables are unset or empty, paths fall back to `<temp_
 
 - **`SdlGpuRenderBackend`** (desktop SDL3): dedicated RGBA8 `offscreen_target` + transfer readback.
 - **`EglGlesRenderBackend`** (Android): dedicated `GL_RGBA8` texture + FBO + `glReadPixels` flipped top-down to match `SdlGpuRenderBackend`, wired via `obj_bridge->set_camera_render_callback(...)` in `tools/proscenia_tyranor_module` (`src/compat/tyranor/tyranor_jni.cpp`).
-- **`MetalRenderBackend` / `NullRenderBackend`**: default no-op (`return false`).
+- **`NullRenderBackend`**: default no-op (`return false`).

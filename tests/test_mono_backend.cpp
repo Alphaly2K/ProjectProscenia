@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 
 namespace {
 
@@ -186,18 +187,30 @@ int main(int argc, char** argv) {
               fcount == 2,
           "get_serializable_fields");
 
-    // Managed & native icall registration
-    check(host->vtable->register_icall(host, "Test::Triple", test_icall_fn, nullptr) ==
+    // Managed & native icall registration (including real libffi closure dispatch).
+    check(host->vtable->register_icall(host, "TestNs.Widget::Triple", test_icall_fn, nullptr) ==
               PROSCENIA_SCRIPT_OK,
           "register_icall");
     proscenia_value_t ic_arg{};
     ic_arg.kind = PROSCENIA_VAL_I32;
     ic_arg.as.i32 = 14;
     proscenia_value_t ic_res{};
-    check(host->vtable->invoke_icall(host, "Test::Triple", 1, &ic_arg, &ic_res, &err) ==
+    check(host->vtable->invoke_icall(host, "TestNs.Widget::Triple", 1, &ic_arg, &ic_res, &err) ==
                   PROSCENIA_SCRIPT_OK &&
               ic_res.as.i32 == 42,
           "invoke_icall");
+    int expected_icall_invokes = 1;
+#if defined(PROSCENIA_HAS_LIBFFI)
+    void* stub_dl = ::dlopen(stub_path, RTLD_NOW | RTLD_LOCAL);
+    check(stub_dl != nullptr, "dlopen stub for ffi callback verify");
+    using CallIcallFn = int32_t (*)(const char*, int32_t);
+    auto call_fn =
+        reinterpret_cast<CallIcallFn>(::dlsym(stub_dl, "proscenia_mono_stub_call_icall_i32"));
+    check(call_fn != nullptr, "dlsym proscenia_mono_stub_call_icall_i32");
+    check(call_fn("TestNs.Widget::Triple", 14) == 42, "libffi closure icall Triple(14)==42");
+    ::dlclose(stub_dl);
+    expected_icall_invokes = 2;
+#endif
     check(proscenia_mono_register_native_icall("Test::Native",
                                                reinterpret_cast<const void*>(&dummy_native_icall)) ==
               0,
@@ -206,7 +219,8 @@ int main(int argc, char** argv) {
     check(host->vtable->collect_garbage(host, 1) == PROSCENIA_SCRIPT_OK, "collect_garbage");
     proscenia_script_stats_t stats{};
     check(host->vtable->get_stats(host, &stats) == PROSCENIA_SCRIPT_OK &&
-              stats.method_invokes == 1 && stats.icall_invokes == 1 &&
+              stats.method_invokes == 1 &&
+              stats.icall_invokes == static_cast<uint64_t>(expected_icall_invokes) &&
               stats.gc_collections == 1 && stats.loaded_assemblies == 1 &&
               stats.managed_heap_bytes == 4096,
           "get_stats");

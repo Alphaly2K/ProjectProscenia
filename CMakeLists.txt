@@ -275,6 +275,19 @@ if(NOT WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/mono
     )
     target_link_libraries(proscenia_backend_mono PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
+    if(NOT IOS AND NOT EMSCRIPTEN AND NOT ANDROID)
+        find_path(PROSCENIA_FFI_INCLUDE_DIR ffi.h
+            HINTS /opt/homebrew/opt/libffi/include /usr/local/opt/libffi/include)
+        find_library(PROSCENIA_FFI_LIBRARY ffi
+            HINTS /opt/homebrew/opt/libffi/lib /usr/local/opt/libffi/lib)
+        if(PROSCENIA_FFI_INCLUDE_DIR AND PROSCENIA_FFI_LIBRARY)
+            target_include_directories(proscenia_backend_mono SYSTEM PRIVATE
+                ${PROSCENIA_FFI_INCLUDE_DIR})
+            target_link_libraries(proscenia_backend_mono PRIVATE ${PROSCENIA_FFI_LIBRARY})
+            target_compile_definitions(proscenia_backend_mono PRIVATE PROSCENIA_HAS_LIBFFI=1)
+            message(STATUS "Proscenia: enabling libffi icall bridge for mono backend (${PROSCENIA_FFI_LIBRARY})")
+        endif()
+    endif()
     proscenia_apply_warnings(proscenia_backend_mono)
 endif()
 
@@ -546,6 +559,9 @@ if(PROSCENIA_BUILD_TESTS)
         add_executable(test_mono_backend tests/test_mono_backend.cpp)
         target_link_libraries(test_mono_backend PRIVATE
             proscenia_backend_mono proscenia_script_abi ${CMAKE_DL_LIBS})
+        if(PROSCENIA_FFI_INCLUDE_DIR AND PROSCENIA_FFI_LIBRARY)
+            target_compile_definitions(test_mono_backend PRIVATE PROSCENIA_HAS_LIBFFI=1)
+        endif()
         proscenia_apply_warnings(test_mono_backend)
         add_test(NAME mono_backend
             COMMAND test_mono_backend $<TARGET_FILE:mono_stub>)

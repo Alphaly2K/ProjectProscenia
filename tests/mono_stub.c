@@ -30,6 +30,9 @@ struct MonoClassField {
 };
 struct MonoMethodSignature {
     MonoType ret;
+    int32_t is_instance;
+    uint32_t param_count;
+    MonoType params[2];
 };
 struct MonoMethod {
     const char *name;
@@ -43,7 +46,7 @@ struct MonoClass {
     int32_t is_valuetype;
     int32_t elem_size;
     MonoClassField fields[2];
-    MonoMethod methods[2];
+    MonoMethod methods[3];
 };
 struct MonoObject {
     MonoClass *klass;
@@ -116,6 +119,12 @@ static void init_classes(void) {
     g_test_cls.methods[1].name = "GetTitle";
     g_test_cls.methods[1].params = 0;
     g_test_cls.methods[1].sig.ret.kind = PROSCENIA_MONO_TYPE_STRING;
+    g_test_cls.methods[2].name = "Triple";
+    g_test_cls.methods[2].params = 1;
+    g_test_cls.methods[2].sig.is_instance = 0;
+    g_test_cls.methods[2].sig.param_count = 1;
+    g_test_cls.methods[2].sig.params[0].kind = PROSCENIA_MONO_TYPE_I4;
+    g_test_cls.methods[2].sig.ret.kind = PROSCENIA_MONO_TYPE_I4;
 }
 
 void mono_set_assemblies_path(const char *path) { (void)path; }
@@ -213,9 +222,9 @@ MonoClass *mono_get_string_class(void) { return &g_string_cls; }
 MonoMethod *mono_class_get_method_from_name(MonoClass *klass, const char *name,
                                             int32_t param_count) {
     if (!klass || !name) return NULL;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (klass->methods[i].name && strcmp(klass->methods[i].name, name) == 0 &&
-            klass->methods[i].params == param_count) {
+            (param_count < 0 || klass->methods[i].params == param_count)) {
             return &klass->methods[i];
         }
     }
@@ -228,6 +237,27 @@ MonoMethodSignature *mono_method_signature(MonoMethod *method) {
 
 MonoType *mono_signature_get_return_type(MonoMethodSignature *sig) {
     return sig ? &sig->ret : NULL;
+}
+
+int32_t mono_signature_is_instance(MonoMethodSignature *sig) {
+    return sig ? sig->is_instance : 0;
+}
+
+uint32_t mono_signature_get_param_count(MonoMethodSignature *sig) {
+    return sig ? sig->param_count : 0u;
+}
+
+MonoType *mono_signature_get_params(MonoMethodSignature *sig, void **iter) {
+    if (!sig || !iter) return NULL;
+    uintptr_t idx = (uintptr_t)(*iter);
+    if (idx >= sig->param_count || idx >= 2) return NULL;
+    *iter = (void *)(idx + 1);
+    return &sig->params[idx];
+}
+
+int32_t mono_type_is_byref(MonoType *type) {
+    (void)type;
+    return 0;
 }
 
 MonoClassField *mono_class_get_field_from_name(MonoClass *klass, const char *name) {
@@ -329,9 +359,18 @@ MonoObject *mono_value_box(MonoDomain *domain, MonoClass *klass, void *val) {
     return o;
 }
 
+static const char *g_icall_names[8];
+static const void *g_icall_fns[8];
+static int g_icall_count = 0;
+
 void mono_add_internal_call(const char *name, const void *method) {
     g_last_icall_name = name;
     g_last_icall_fn = method;
+    if (g_icall_count < 8) {
+        g_icall_names[g_icall_count] = name;
+        g_icall_fns[g_icall_count] = method;
+        ++g_icall_count;
+    }
 }
 
 MonoString *mono_string_new(MonoDomain *domain, const char *text) {
@@ -429,4 +468,15 @@ int proscenia_mono_stub_verify_icall(const char *expected_name) {
             g_last_icall_fn != NULL)
                ? 1
                : 0;
+}
+
+int32_t proscenia_mono_stub_call_icall_i32(const char *name, int32_t arg) {
+    for (int i = 0; i < g_icall_count; ++i) {
+        if (g_icall_names[i] && name && strcmp(g_icall_names[i], name) == 0 && g_icall_fns[i]) {
+            typedef int32_t (*Fn)(int32_t);
+            Fn fn = (Fn)(g_icall_fns[i]);
+            return fn(arg);
+        }
+    }
+    return -999999;
 }
