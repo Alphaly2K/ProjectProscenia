@@ -7,6 +7,9 @@
 #if defined(PROSCENIA_HAS_IL2CPP_WIRE)
 #include "il2cpp_wire_backend.h"
 #endif
+#if defined(PROSCENIA_HAS_MONO)
+#include "mono_backend.h"
+#endif
 #include "steamworks_dylib_provider.hpp"
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/binary_reader.hpp"
@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
     bool start_fullscreen = false;
     std::string renderer_choice = "sdl_gpu";
     std::string leanclr_aot_lib;
+    std::string mono_lib;
     bool forbid_jit = !proscenia::target_allows_jit();
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::tuple<int, float, float>> auto_moves;
@@ -352,6 +356,8 @@ int main(int argc, char** argv) {
             forbid_jit = !proscenia::target_allows_jit();
         } else if (arg.starts_with("--leanclr-aot-lib=")) {
             leanclr_aot_lib = parse_str_flag(arg, "--leanclr-aot-lib=");
+        } else if (arg.starts_with("--mono-lib=")) {
+            mono_lib = parse_str_flag(arg, "--mono-lib=");
         }
     }
     if (skip_splash && !explicit_min_loading) {
@@ -375,10 +381,13 @@ int main(int argc, char** argv) {
          probe_r.value().game_assembly_path.ends_with(".dll"));
     bool use_il2cpp_native = false;
     bool use_il2cpp_wire = false;
+    bool use_mono = false;
     if (backend_choice == "il2cpp-wire") {
         use_il2cpp_wire = true;
     } else if (backend_choice == "il2cpp") {
         use_il2cpp_native = true;
+    } else if (backend_choice == "mono") {
+        use_mono = true;
     } else if (backend_choice == "leanclr") {
         // Explicit Mono/LeanCLR backend.
     } else {
@@ -391,14 +400,14 @@ int main(int argc, char** argv) {
         }
     }
     const bool use_il2cpp = use_il2cpp_native || use_il2cpp_wire;
-    if (!use_il2cpp && bcl_dir.empty()) {
-        std::fprintf(stderr, "error: Mono backend requires <bcl_dir> argument\n");
+    if (!use_il2cpp && !use_mono && bcl_dir.empty()) {
+        std::fprintf(stderr, "error: Mono/LeanCLR backend requires <bcl_dir> argument\n");
         return 2;
     }
 
-    // 1. Initialize optional Steamworks provider + script host (strict no-JIT).
+    // 1. Initialize optional Steamworks provider + script host.
     proscenia::SteamworksDylibProvider steam_provider;
-    if (!use_il2cpp) {
+    if (!use_il2cpp && !use_mono) {
         (void)steam_provider.try_load_from_env();
         proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
     }
@@ -410,7 +419,7 @@ int main(int argc, char** argv) {
                 proscenia_leanclr_shutdown_wire_dllhost();
             }
         }
-    } steam_detach_guard{!use_il2cpp};
+    } steam_detach_guard{!use_il2cpp && !use_mono};
 
     proscenia_script_host_t* host = nullptr;
     char err_buf[2048] = {};
@@ -437,6 +446,17 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: IL2CPP backend not compiled into this build\n");
         return 1;
 #endif
+    } else if (use_mono) {
+#if defined(PROSCENIA_HAS_MONO)
+        if (!mono_lib.empty()) {
+            proscenia_mono_set_library_path(mono_lib.c_str());
+        }
+        desc = proscenia_mono_backend_descriptor();
+        std::printf("[BACKEND] Selected %s\n", desc->backend_name);
+#else
+        std::fprintf(stderr, "error: mono-jit backend not compiled into this build\n");
+        return 1;
+#endif
     } else {
         if (!leanclr_aot_lib.empty()) {
             proscenia_leanclr_set_aot_module_path(leanclr_aot_lib.c_str());
@@ -460,7 +480,7 @@ int main(int argc, char** argv) {
     }
     std::printf("[JIT] forbid_jit=%d (target_allows_jit=%d)\n", forbid_jit ? 1 : 0,
                 proscenia::target_allows_jit() ? 1 : 0);
-    if (!use_il2cpp && !wire_dylib.empty()) {
+    if (!use_il2cpp && !use_mono && !wire_dylib.empty()) {
         const std::string eff_dir = wire_dll_dir.empty()
                                         ? (fs::path(data_dir) / "Plugins" / "x86_64").string()
                                         : wire_dll_dir;

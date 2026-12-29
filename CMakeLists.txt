@@ -267,6 +267,15 @@ if(NOT WIN32)
     )
     target_link_libraries(proscenia_backend_il2cpp_wire PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
     proscenia_apply_warnings(proscenia_backend_il2cpp_wire)
+
+    add_library(proscenia_backend_mono STATIC
+        src/script_backends/mono/mono_backend.cpp
+    )
+    target_include_directories(proscenia_backend_mono PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/mono
+    )
+    target_link_libraries(proscenia_backend_mono PRIVATE proscenia_script_abi ${CMAKE_DL_LIBS})
+    proscenia_apply_warnings(proscenia_backend_mono)
 endif()
 
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
@@ -407,6 +416,10 @@ if(PROSCENIA_BUILD_TOOLS)
             target_link_libraries(proscenia_player PRIVATE proscenia_backend_il2cpp_wire)
             target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP_WIRE=1)
         endif()
+        if(TARGET proscenia_backend_mono)
+            target_link_libraries(proscenia_player PRIVATE proscenia_backend_mono)
+            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_MONO=1)
+        endif()
         target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_SDL_GPU=1)
         if(PROSCENIA_STB_DIR)
             target_include_directories(proscenia_player SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
@@ -522,6 +535,20 @@ if(PROSCENIA_BUILD_TESTS)
         proscenia_apply_warnings(test_wire_dllhost_provider)
         add_test(NAME wire_dllhost_provider
             COMMAND test_wire_dllhost_provider "${PROSCENIA_WIRE_DLLHOST_LIB}" "${PROSCENIA_WIRE_TEST_DLL}")
+    endif()
+
+    if(TARGET proscenia_backend_mono)
+        add_library(mono_stub SHARED tests/mono_stub.c)
+        target_include_directories(mono_stub PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/script_backends/mono)
+        proscenia_apply_warnings(mono_stub)
+
+        add_executable(test_mono_backend tests/test_mono_backend.cpp)
+        target_link_libraries(test_mono_backend PRIVATE
+            proscenia_backend_mono proscenia_script_abi ${CMAKE_DL_LIBS})
+        proscenia_apply_warnings(test_mono_backend)
+        add_test(NAME mono_backend
+            COMMAND test_mono_backend $<TARGET_FILE:mono_stub>)
     endif()
 
     if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR AND NOT IOS AND NOT EMSCRIPTEN AND NOT WIN32)

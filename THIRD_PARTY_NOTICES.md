@@ -77,6 +77,13 @@ SOFTWARE.
 
 ## Optional External Build Inputs (Not Vendored in Repository)
 
+### Unity-Technologies/mono (Optional Dynamically Loaded Runtime via `dlopen`)
+
+- **Upstream URL**: `https://github.com/Unity-Technologies/mono` (branch `unity-2022.3-mbe`, builds `libmonobdwgc-2.0.{dylib,so}`; also compatible with upstream Mono `libmonosgen-2.0.{dylib,so}`)
+- **SPDX License**: `MIT` (runtime / class libraries) and `LGPL-2.1-only` (legacy libmono components where applicable)
+- **Integration**: `proscenia_backend_mono` declares only a minimal pure-C embedding ABI table (`src/script_backends/mono/mono_c_abi.h`) and loads the library dynamically via `dlopen` when `--backend=mono` is requested on JIT-capable targets (`forbid_jit == 0`). No Mono source code or proprietary Unity binaries are vendored in this repository.
+- **Note**: Upstream Mono/Unity-Mono runtime distributions retain their own MIT/LGPL-2.1 license terms and copyright notices.
+
 The default build has zero external dependencies. When explicitly configured with `-DPROSCENIA_LEANCLR_DIR=... -DPROSCENIA_LEANCLR_BUILD_DIR=...`, `proscenia_backend_leanclr` links against an external checkout of **LeanCLR** (`mono-full`), whose license and bundled runtime dependency notices are recorded below:
 
 ### LeanCLR (`mono-full`)
