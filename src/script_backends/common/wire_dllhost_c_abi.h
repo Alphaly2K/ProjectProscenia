@@ -79,6 +79,9 @@ typedef struct proscenia_wire_dllhost_api {
     /* Optional additive exports for guest-to-host No-JIT callback trampolines (may be NULL) */
     uint64_t (*register_callback)(WireDllHost *host, wire_dllhost_callback_fn cb, void *user_data);
     int32_t (*unregister_callback)(WireDllHost *host, uint64_t guest_addr);
+
+    /* Optional additive export to enable/disable Wire's native JIT on JIT-capable targets */
+    int32_t (*set_jit_enabled)(WireDllHost *host, int32_t enabled);
 } proscenia_wire_dllhost_api_t;
 
 #ifdef __cplusplus

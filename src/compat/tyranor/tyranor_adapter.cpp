@@ -1095,6 +1095,8 @@ TyranorSettings parse_settings_json(std::string_view json, std::vector<std::stri
     (void)read_bool_setting(*values, "skip_splash", defaults.skip_splash, warnings);
     (void)read_bool_setting(*values, "silent", defaults.silent, warnings);
     (void)read_bool_setting(*values, "debug_trace", defaults.debug_trace, warnings);
+    (void)read_bool_setting(*values, "forbid_jit", defaults.forbid_jit, warnings);
+    if (!target_allows_jit()) defaults.forbid_jit = true;
     (void)read_folder_setting(*values, "bcl_dir", defaults.bcl_dir, warnings);
     return defaults;
 }
@@ -1269,7 +1271,7 @@ RuntimeConfig build_runtime_config(const TyranorSettings& settings,
     RuntimeConfig cfg{};
     cfg.width = static_cast<uint32_t>(std::clamp(settings.width, 320, 3840));
     cfg.height = static_cast<uint32_t>(std::clamp(settings.height, 240, 2160));
-    cfg.forbid_jit = true; // Non-negotiable hard constraint (no-JIT first).
+    cfg.forbid_jit = !target_allows_jit() || settings.forbid_jit;
     cfg.enable_debug_trace = settings.debug_trace;
     cfg.game_data_dir = probe.data_dir_path;
     if (!probe.data_dir_path.empty()) {

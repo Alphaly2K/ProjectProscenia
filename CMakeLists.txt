@@ -11,9 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PROSCENIA_BUILD_TESTS "Build Proscenia unit and ABI tests" ON)
 option(PROSCENIA_BUILD_TOOLS "Build Proscenia CLI tools" ON)
-option(PROSCENIA_ENABLE_METAL "Build Metal rendering backend on Apple platforms" OFF)
 option(PROSCENIA_ENABLE_GLES "Build EGL/OpenGL ES 3.0 rendering backend on Android" ON)
-option(PROSCENIA_ENABLE_AVAUDIO "Build AVAudioEngine audio backend on Apple platforms" OFF)
 option(PROSCENIA_ENABLE_AAUDIO "Build AAudio audio backend on Android (API 26+)" ON)
 option(PROSCENIA_ENABLE_OPUS "Build optional Ogg Opus decoder when libopus is found" ON)
 option(PROSCENIA_ENABLE_WEBP "Build optional WebP decoder when libwebpdecoder/libwebp is found" ON)
@@ -60,6 +58,7 @@ target_include_directories(proscenia_script_abi INTERFACE
 add_library(proscenia_core STATIC
     src/core/log.cpp
     src/core/math.cpp
+    src/core/memory.cpp
 )
 target_include_directories(proscenia_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 proscenia_apply_warnings(proscenia_core)
@@ -270,30 +269,6 @@ if(NOT WIN32)
     proscenia_apply_warnings(proscenia_backend_il2cpp_wire)
 endif()
 
-if(APPLE AND PROSCENIA_ENABLE_METAL)
-    enable_language(OBJCXX)
-    add_library(proscenia_render_metal STATIC
-        src/render/metal/metal_render_backend.mm
-    )
-    target_include_directories(proscenia_render_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(proscenia_render_metal PUBLIC proscenia_core
-        "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
-    target_compile_options(proscenia_render_metal PRIVATE -fobjc-arc)
-    proscenia_apply_warnings(proscenia_render_metal)
-endif()
-
-if(APPLE AND PROSCENIA_ENABLE_AVAUDIO)
-    enable_language(OBJCXX)
-    add_library(proscenia_audio_av STATIC
-        src/audio/apple/av_audio_backend.mm
-    )
-    target_include_directories(proscenia_audio_av PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(proscenia_audio_av PUBLIC proscenia_core
-        "-framework AVFoundation" "-framework Foundation")
-    target_compile_options(proscenia_audio_av PRIVATE -fobjc-arc)
-    proscenia_apply_warnings(proscenia_audio_av)
-endif()
-
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
     add_library(proscenia_render_gles STATIC
         src/render/gles/gles_render_backend.cpp
@@ -384,39 +359,10 @@ if(PROSCENIA_BUILD_TOOLS)
     target_link_libraries(proscenia_probe PRIVATE proscenia_engine proscenia_assets proscenia_core)
     proscenia_apply_warnings(proscenia_probe)
 
-    if(APPLE AND PROSCENIA_ENABLE_METAL)
-        add_executable(proscenia_render_smoke tools/proscenia_render_smoke/main.cpp)
-        target_link_libraries(proscenia_render_smoke PRIVATE proscenia_render_metal proscenia_assets proscenia_core)
-        proscenia_apply_warnings(proscenia_render_smoke)
-
-        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-            add_executable(proscenia_window_smoke tools/proscenia_window_smoke/main.mm)
-            target_link_libraries(proscenia_window_smoke PRIVATE
-                proscenia_render_metal proscenia_assets proscenia_core
-                "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
-            target_compile_options(proscenia_window_smoke PRIVATE -fobjc-arc)
-            proscenia_apply_warnings(proscenia_window_smoke)
-        endif()
-    endif()
-
     if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
         add_executable(proscenia_leanclr_poc tools/proscenia_leanclr_poc/main.cpp)
         target_link_libraries(proscenia_leanclr_poc PRIVATE proscenia_engine proscenia_backend_leanclr)
         proscenia_apply_warnings(proscenia_leanclr_poc)
-    endif()
-
-    if(APPLE AND PROSCENIA_ENABLE_METAL AND PROSCENIA_HLSLCC_DIR AND PROSCENIA_HLSLCC_BUILD_DIR)
-        add_executable(proscenia_shader_smoke tools/proscenia_shader_smoke/main.mm)
-        target_include_directories(proscenia_shader_smoke SYSTEM PRIVATE
-            ${PROSCENIA_HLSLCC_DIR}/include
-        )
-        target_link_libraries(proscenia_shader_smoke PRIVATE
-            proscenia_assets proscenia_core
-            ${PROSCENIA_HLSLCC_BUILD_DIR}/libhlslcc.a
-            "-framework Metal" "-framework Foundation"
-        )
-        target_compile_options(proscenia_shader_smoke PRIVATE -fobjc-arc)
-        proscenia_apply_warnings(proscenia_shader_smoke)
     endif()
 
     if(PROSCENIA_STB_DIR)
@@ -426,9 +372,6 @@ if(PROSCENIA_BUILD_TOOLS)
         if(TARGET proscenia_audio_sdl)
             target_link_libraries(proscenia_audio_smoke PRIVATE proscenia_audio_sdl)
             target_compile_definitions(proscenia_audio_smoke PRIVATE PROSCENIA_HAS_SDL_AUDIO=1)
-        elseif(APPLE AND PROSCENIA_ENABLE_AVAUDIO)
-            target_link_libraries(proscenia_audio_smoke PRIVATE proscenia_audio_av)
-            target_compile_definitions(proscenia_audio_smoke PRIVATE PROSCENIA_HAS_AVAUDIO=1)
         endif()
         proscenia_apply_warnings(proscenia_audio_smoke)
     endif()
@@ -451,25 +394,6 @@ if(PROSCENIA_BUILD_TOOLS)
             target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP_WIRE=1)
         endif()
         target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_SDL_GPU=1)
-        if(APPLE AND PROSCENIA_ENABLE_METAL)
-            target_link_libraries(proscenia_player PRIVATE proscenia_render_metal)
-            target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_METAL=1)
-            if(NOT PROSCENIA_USING_FREETYPE)
-                target_sources(proscenia_player PRIVATE
-                    tools/proscenia_player/apple_platform_media.mm)
-                target_link_libraries(proscenia_player PRIVATE
-                    "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics"
-                    "-framework CoreText" "-framework ImageIO" "-framework Foundation")
-                if(PROSCENIA_WEBP_INCLUDE_DIR AND PROSCENIA_WEBP_LIBRARY)
-                    target_include_directories(proscenia_player SYSTEM PRIVATE ${PROSCENIA_WEBP_INCLUDE_DIR})
-                    target_link_libraries(proscenia_player PRIVATE ${PROSCENIA_WEBP_LIBRARY})
-                    target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_WEBP=1)
-                endif()
-                set_source_files_properties(
-                    tools/proscenia_player/apple_platform_media.mm
-                    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-            endif()
-        endif()
         if(PROSCENIA_STB_DIR)
             target_include_directories(proscenia_player SYSTEM PRIVATE ${PROSCENIA_STB_DIR})
             target_link_libraries(proscenia_player PRIVATE proscenia_stb_vorbis)
@@ -518,16 +442,6 @@ if(PROSCENIA_BUILD_TESTS)
         target_sources(proscenia_tests PRIVATE tests/test_tyranor_compat.cpp)
     else()
         target_link_libraries(proscenia_tests PRIVATE proscenia_engine)
-    endif()
-    if(APPLE AND PROSCENIA_ENABLE_METAL)
-        target_link_libraries(proscenia_tests PRIVATE proscenia_render_metal)
-        target_compile_definitions(proscenia_tests PRIVATE PROSCENIA_HAS_METAL=1)
-        target_sources(proscenia_tests PRIVATE tests/test_metal.cpp)
-    endif()
-    if(APPLE AND PROSCENIA_ENABLE_AVAUDIO)
-        target_link_libraries(proscenia_tests PRIVATE proscenia_audio_av)
-        target_compile_definitions(proscenia_tests PRIVATE PROSCENIA_HAS_AVAUDIO=1)
-        target_sources(proscenia_tests PRIVATE tests/test_audio.cpp)
     endif()
     proscenia_apply_warnings(proscenia_tests)
     add_test(NAME proscenia_tests COMMAND proscenia_tests)

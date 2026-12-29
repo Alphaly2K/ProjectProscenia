@@ -7,10 +7,6 @@
 #include <fstream>
 #include <string_view>
 
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
-
 namespace proscenia {
 
 using namespace bridge_detail;

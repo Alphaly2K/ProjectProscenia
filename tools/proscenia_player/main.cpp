@@ -1,7 +1,4 @@
 #include <SDL3/SDL.h>
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-#include <SDL3/SDL_metal.h>
-#endif
 
 #include "leanclr_backend.h"
 #if defined(PROSCENIA_HAS_IL2CPP)
@@ -19,6 +16,7 @@
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/assets/player_probe.hpp"
 #include "proscenia/audio/sdl_audio_backend.hpp"
+#include "proscenia/core/memory.hpp"
 #include "proscenia/engine/image_codec.hpp"
 #include "proscenia/engine/player_frame_renderer.hpp"
 #include "proscenia/engine/runtime.hpp"
@@ -31,13 +29,6 @@
 
 #if defined(PROSCENIA_HAS_FREETYPE)
 #include "proscenia/engine/freetype_text_rasterizer.hpp"
-#endif
-
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-#if !defined(PROSCENIA_HAS_FREETYPE)
-#include "apple_platform_media.hpp"
-#endif
-#include "proscenia/render/metal_render_backend.hpp"
 #endif
 
 #if defined(PROSCENIA_HAS_OPUS)
@@ -180,8 +171,8 @@ int main(int argc, char** argv) {
                      "[--frames=N] [--silent] [--skip-splash] [--min-loading-ms=N] "
                      "[--vorbis-headers=<dir>] [--persistent-dir=<dir>] [--cache-dir=<dir>] "
                      "[--log-path=<file>] [--width=1280] [--height=720] [--fullscreen] "
-                     "[--renderer=sdl_gpu|metal] [--backend=auto|leanclr|il2cpp|il2cpp-wire] "
-                     "[--diag-ui] [--diag-go=FRAME:NAME] "
+                     "[--renderer=sdl_gpu] [--backend=auto|leanclr|il2cpp|il2cpp-wire] "
+                     "[--jit|--no-jit] [--diag-ui] [--diag-go=FRAME:NAME] "
                      "[--invoke-beh=Type:Method] [--wire-lib=<dylib>] [--wire-dllhost=<dylib>] "
                      "[--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
@@ -228,6 +219,7 @@ int main(int argc, char** argv) {
     uint32_t win_h = 720u;
     bool start_fullscreen = false;
     std::string renderer_choice = "sdl_gpu";
+    bool forbid_jit = !proscenia::target_allows_jit();
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::tuple<int, float, float>> auto_moves;
     std::vector<std::tuple<int, float, float>> auto_taps;
@@ -349,6 +341,14 @@ int main(int argc, char** argv) {
             start_fullscreen = true;
         } else if (arg.starts_with("--renderer=")) {
             renderer_choice = parse_str_flag(arg, "--renderer=");
+            if (renderer_choice != "sdl_gpu") {
+                std::printf("[SDL3] --renderer=%s ignored; unified SDL_gpu backend is used\n",
+                            renderer_choice.c_str());
+            }
+        } else if (arg == "--no-jit") {
+            forbid_jit = true;
+        } else if (arg == "--jit") {
+            forbid_jit = !proscenia::target_allows_jit();
         }
     }
     if (skip_splash && !explicit_min_loading) {
@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
     }
     proscenia::Runtime runtime(host);
     proscenia::RuntimeConfig cfg{};
-    cfg.forbid_jit = true;
+    cfg.forbid_jit = forbid_jit;
     cfg.managed_dir = managed_dir;
     cfg.bcl_dir = use_il2cpp ? probe_r.value().game_assembly_path : bcl_dir;
     cfg.game_data_dir = data_dir;
@@ -452,6 +452,8 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
+    std::printf("[JIT] forbid_jit=%d (target_allows_jit=%d)\n", forbid_jit ? 1 : 0,
+                proscenia::target_allows_jit() ? 1 : 0);
     if (!use_il2cpp && !wire_dylib.empty()) {
         const std::string eff_dir = wire_dll_dir.empty()
                                         ? (fs::path(data_dir) / "Plugins" / "x86_64").string()
@@ -515,12 +517,9 @@ int main(int argc, char** argv) {
                 obj_bridge.console_log_path_utf8().c_str());
 
     // 3. Initialize SDL3 window, input subsystem, and cross-platform RenderBackend.
-#if defined(__APPLE__)
-    // SDL3 on macOS with Spaces enabled conflicts with non-resizable windows: creating the window
-    // unfocused and ignoring programmatic SDL_SetWindowFullscreen(true). Disabling Spaces keeps
-    // focus consistent across windowed/fullscreen transitions without force-stealing focus.
+    // On macOS, Spaces conflicts with non-resizable windows (unfocused creation and ignored
+    // programmatic fullscreen); SDL3 safely ignores this hint on other platforms.
     (void)SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
-#endif
     (void)SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
@@ -529,15 +528,11 @@ int main(int argc, char** argv) {
         host->vtable->destroy(host);
         return 1;
     }
-    const bool want_metal = (renderer_choice == "metal");
     // Keep the window non-resizable so user drag-resizing cannot alter the viewport
     // aspect ratio or break Unity CanvasScaler / anchored UI layouts.
     // Start hidden until boot completes so the OS never sees an unresponsive visible window
     // during blocking GPU/Audio/Font/Scene initialization.
-    SDL_WindowFlags win_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    if (want_metal) win_flags |= SDL_WINDOW_METAL;
-#endif
+    const SDL_WindowFlags win_flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
     const std::string title_str = app_info.product + " — Proscenia SDL3";
     SDL_Window* window =
         SDL_CreateWindow(title_str.c_str(), static_cast<int>(win_w), static_cast<int>(win_h),
@@ -645,22 +640,12 @@ int main(int argc, char** argv) {
     proscenia::TextureHandle game_rt = proscenia::kNullTextureHandle;
     uint32_t game_rt_w = 0u;
     uint32_t game_rt_h = 0u;
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    SDL_MetalView metal_view = nullptr;
-    proscenia::MetalRenderBackend* metal_ptr = nullptr;
-#endif
     auto cleanup_window = [&]() {
         if (renderer_owner && game_rt != proscenia::kNullTextureHandle) {
             renderer_owner->destroy_texture(game_rt);
             game_rt = proscenia::kNullTextureHandle;
         }
         renderer_owner.reset();
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-        if (metal_view) {
-            SDL_Metal_DestroyView(metal_view);
-            metal_view = nullptr;
-        }
-#endif
         SDL_DestroyWindow(window);
         SDL_Quit();
         obj_bridge.release_all(host);
@@ -669,7 +654,7 @@ int main(int argc, char** argv) {
     };
 
 #if defined(PROSCENIA_HAS_SDL_GPU)
-    if (!want_metal) {
+    {
         auto gpu = std::make_unique<proscenia::SdlGpuRenderBackend>();
         if (auto r = gpu->initialize(fb_w, fb_h); !r) {
             std::fprintf(stderr, "error: SDL_gpu init failed: %s\n", r.error().message.c_str());
@@ -684,30 +669,6 @@ int main(int argc, char** argv) {
         }
         sdl_gpu_ptr = gpu.get();
         renderer_owner = std::move(gpu);
-    }
-#endif
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    if (!renderer_owner && want_metal) {
-        metal_view = SDL_Metal_CreateView(window);
-        if (!metal_view) {
-            std::fprintf(stderr, "error: SDL_Metal_CreateView failed: %s\n", SDL_GetError());
-            cleanup_window();
-            return 1;
-        }
-        auto metal = std::make_unique<proscenia::MetalRenderBackend>();
-        if (auto r = metal->initialize(fb_w, fb_h); !r) {
-            std::fprintf(stderr, "error: Metal init failed: %s\n", r.error().message.c_str());
-            cleanup_window();
-            return 1;
-        }
-        if (auto r = metal->attach_native_layer(SDL_Metal_GetLayer(metal_view)); !r) {
-            std::fprintf(stderr, "error: attach_native_layer failed: %s\n",
-                         r.error().message.c_str());
-            cleanup_window();
-            return 1;
-        }
-        metal_ptr = metal.get();
-        renderer_owner = std::move(metal);
     }
 #endif
     if (!renderer_owner) {
@@ -767,12 +728,6 @@ int main(int argc, char** argv) {
                 font_count, ft_rasterizer.registered_font_key_count(),
                 ft_rasterizer.fallback_font_count());
     text_ops = ft_rasterizer.make_text_ops();
-#elif defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    proscenia::PlatformMediaAdapter platform_media;
-    const size_t font_count = platform_media.load_embedded_fonts(assets);
-    std::printf("[FONT] registered %zu embedded font descriptors (%zu keys)\n", font_count,
-                platform_media.registered_font_key_count());
-    text_ops = platform_media.make_text_ops();
 #endif
 
     proscenia::PlayerFrameRenderer frame_renderer(assets, obj_bridge, render_cfg,
@@ -1895,11 +1850,8 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        if (capture_this_frame) {
-            if (sdl_gpu_ptr) sdl_gpu_ptr->request_frame_capture();
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-            else if (metal_ptr) metal_ptr->request_frame_capture();
-#endif
+        if (capture_this_frame && sdl_gpu_ptr) {
+            sdl_gpu_ptr->request_frame_capture();
         }
         renderer.begin_frame(proscenia::FrameClearParams{{0.0f, 0.0f, 0.0f, 1.0f}, true, true});
 
@@ -2044,11 +1996,6 @@ int main(int argc, char** argv) {
     if (sdl_gpu_ptr) {
         drawables = sdl_gpu_ptr->presented_frames();
     }
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    else if (metal_ptr) {
-        drawables = metal_ptr->presented_drawables();
-    }
-#endif
     std::printf("player_summary backend=sdl3 renderer=%s product=\"%s\" init_invoked=%zu frames=%d "
                 "drawables=%llu ui_quads=%zu ui_texts=%zu buttons=%zu clicks=%llu "
                 "tex_bound=%llu tex_uploaded=%llu active_bg=\"%s\" "
@@ -2147,9 +2094,6 @@ int main(int argc, char** argv) {
     frame_renderer.destroy_gpu_resources(renderer);
     renderer.shutdown();
     renderer_owner.reset();
-#if defined(__APPLE__) && defined(PROSCENIA_HAS_METAL)
-    if (metal_view) SDL_Metal_DestroyView(metal_view);
-#endif
     SDL_DestroyWindow(window);
     if (audio_ready) {
         audio.stop_all();

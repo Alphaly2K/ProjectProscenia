@@ -16,10 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <malloc/malloc.h>
-#endif
+#include "proscenia/core/memory.hpp"
 
 namespace proscenia {
 
@@ -3277,9 +3274,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (h && h->vtable && h->vtable->collect_garbage) {
             (void)h->vtable->collect_garbage(h, 1);
         }
-#ifdef __APPLE__
-        malloc_zone_pressure_relief(nullptr, 0);
-#endif
+        release_allocator_memory();
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_OBJECT;
             out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
@@ -3309,9 +3304,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (h && h->vtable && h->vtable->collect_garbage) {
             (void)h->vtable->collect_garbage(h, 1);
         }
-#ifdef __APPLE__
-        malloc_zone_pressure_relief(nullptr, 0);
-#endif
+        release_allocator_memory();
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_PTR;
             out_res->as.ptr =

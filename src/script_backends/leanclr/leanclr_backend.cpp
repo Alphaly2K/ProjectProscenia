@@ -1571,6 +1571,8 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
         return PROSCENIA_SCRIPT_ERR_ABI_MISMATCH;
     }
 
+    proscenia::wire_dllhost_set_forbid_jit(config->forbid_jit != 0u);
+
     impl->search_dirs.clear();
     // Prioritize LeanCLR's matching Mono BCL dir before game Managed/ so BCL internal-call
     // signatures (e.g. GCHandle::GetTargetHandle Int32 vs Unity 6.3 IntPtr) match the VM.

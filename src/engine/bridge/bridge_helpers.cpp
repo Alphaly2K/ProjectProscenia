@@ -16,9 +16,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
 
 namespace proscenia {
 

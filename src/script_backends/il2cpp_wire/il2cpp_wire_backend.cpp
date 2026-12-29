@@ -2713,9 +2713,10 @@ bool load_wire_dllhost_library(Il2CppWireImpl* impl, proscenia_error_buf_t* out_
         load_dl_sym(lib, "wire_dllhost_call_ex", api.call_ex) &&
         load_dl_sym(lib, "wire_dllhost_retired_instructions", api.retired_instructions);
 
-    // Additive optional callback symbols (v1+).
+    // Additive optional callback & JIT control symbols (v1+).
     (void)load_dl_sym(lib, "wire_dllhost_register_callback", api.register_callback);
     (void)load_dl_sym(lib, "wire_dllhost_unregister_callback", api.unregister_callback);
+    (void)load_dl_sym(lib, "wire_dllhost_set_jit_enabled", api.set_jit_enabled);
 
     if (!req_ok) {
         ::dlclose(lib);
@@ -3275,6 +3276,11 @@ proscenia_script_status_t il2w_init(proscenia_script_host_t* host,
                              (load_err[0] ? load_err : "unknown error"));
         cleanup_wire_host(impl);
         return PROSCENIA_SCRIPT_ERR_IO;
+    }
+    if (impl->wire.set_jit_enabled) {
+        const int32_t want_jit = (config->forbid_jit == 0u) ? 1 : 0;
+        const int32_t active = impl->wire.set_jit_enabled(impl->wh, want_jit);
+        std::fprintf(stderr, "[il2cpp-wire] JIT requested=%d active=%d\n", want_jit, active);
     }
 
     if (!resolve_il2cpp_exports(impl, out_err)) {

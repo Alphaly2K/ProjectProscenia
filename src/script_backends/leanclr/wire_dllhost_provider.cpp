@@ -51,6 +51,7 @@ struct WireHostState {
     std::mutex mu;
     void* dylib = nullptr;
     proscenia_wire_dllhost_api_t api{};
+    bool forbid_jit = true;
     std::string dll_dir;
     std::unordered_map<std::string, std::unique_ptr<LoadedDll>> loaded;
     std::unordered_map<std::string, size_t> slot_by_key;
@@ -110,6 +111,9 @@ LoadedDll* get_or_load_dll_locked(WireHostState& st, const std::string& dll_name
         return nullptr;
     }
     auto entry = std::make_unique<LoadedDll>();
+    if (st.api.set_jit_enabled) {
+        (void)st.api.set_jit_enabled(raw, st.forbid_jit ? 0 : 1);
+    }
     entry->host = raw;
     entry->api = &st.api;
     LoadedDll* ptr = entry.get();
@@ -387,6 +391,7 @@ int wire_dllhost_enable(const char* dylib_path, const char* dll_dir) {
                     sym(api.read_mem, "wire_dllhost_read") &&
                     sym(api.call_ex, "wire_dllhost_call_ex") &&
                     sym(api.retired_instructions, "wire_dllhost_retired_instructions");
+    (void)sym(api.set_jit_enabled, "wire_dllhost_set_jit_enabled");
     if (!ok || api.abi_version() != PROSCENIA_WIRE_DLLHOST_ABI_VERSION) {
         ::dlclose(lib);
         return -3;
@@ -396,6 +401,19 @@ int wire_dllhost_enable(const char* dylib_path, const char* dll_dir) {
     st.dll_dir = dll_dir;
     return 0;
 #endif
+}
+
+void wire_dllhost_set_forbid_jit(bool forbid) {
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.forbid_jit = forbid;
+    if (st.api.set_jit_enabled) {
+        for (auto& kv : st.loaded) {
+            if (kv.second && kv.second->host) {
+                (void)st.api.set_jit_enabled(kv.second->host, forbid ? 0 : 1);
+            }
+        }
+    }
 }
 
 void wire_dllhost_shutdown() {

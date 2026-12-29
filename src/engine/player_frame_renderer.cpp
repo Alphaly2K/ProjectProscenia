@@ -7,13 +7,11 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#endif
 
 #include "proscenia/assets/asset_database.hpp"
 #include "proscenia/assets/object_decoders.hpp"
 #include "proscenia/core/log.hpp"
+#include "proscenia/core/memory.hpp"
 #include "proscenia/engine/tmp_sdf_font.hpp"
 #include "proscenia/engine/ui_layout.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
@@ -38,16 +36,12 @@ bool release_runtime_rgba_if_non_readable(const UnityObjectBridge& bridge,
     const size_t freed = tex_nat->runtime_rgba.capacity();
     std::vector<uint8_t>().swap(tex_nat->runtime_rgba);
     bridge_detail::clear_runtime_texture_non_readable(&bridge, tex_nat->instance_id);
-#if defined(__APPLE__)
     static size_t s_pending_relief_bytes = 0u;
     s_pending_relief_bytes += freed;
     if (freed >= 4u * 1024u * 1024u || s_pending_relief_bytes >= 16u * 1024u * 1024u) {
         s_pending_relief_bytes = 0u;
-        malloc_zone_pressure_relief(nullptr, 0);
+        release_allocator_memory();
     }
-#else
-    (void)freed;
-#endif
     return true;
 }
 

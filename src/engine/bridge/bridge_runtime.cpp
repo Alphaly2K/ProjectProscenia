@@ -17,10 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#include <malloc/malloc.h>
-#endif
+#include "proscenia/core/memory.hpp"
 
 namespace proscenia {
 
@@ -1760,11 +1757,9 @@ void UnityObjectBridge::unload_asset_bundle(proscenia_script_host_t* host,
         if (bundle_unloaded_cb_) {
             bundle_unloaded_cb_(file_key, unload_all);
         }
-#if defined(__APPLE__)
         if (unload_all) {
-            malloc_zone_pressure_relief(nullptr, 0);
+            release_allocator_memory();
         }
-#endif
     }
     ab_nat->is_prefab_template = false;
     destroy_native_object(host, ab_nat);

@@ -957,7 +957,9 @@ void NativePlatformHost::run_loop() {
         auto boot_step = [&](const std::string& label) {
             write_breadcrumb(label);
             __android_log_print(ANDROID_LOG_INFO, kLogTag, "BOOT step: %s", label.c_str());
-            std::string s = "Booting LeanCLR (no-JIT)...\n" + plan.probe.summary;
+            std::string s = std::string("Booting LeanCLR (") +
+                            (plan.runtime_config.forbid_jit ? "no-JIT" : "JIT-allowed") +
+                            ")...\n" + plan.probe.summary;
             if (!prev_crash_step.empty()) {
                 s += "\nPrev crash step: " + prev_crash_step;
             }
@@ -986,7 +988,7 @@ void NativePlatformHost::run_loop() {
             }
             rcfg.width = cur_w;
             rcfg.height = cur_h;
-            rcfg.forbid_jit = true; // Hard no-JIT invariant.
+            rcfg.forbid_jit = plan.runtime_config.forbid_jit;
             boot_step("runtime.initialize");
             if (auto ir = runtime->initialize(rcfg); !ir) {
                 vm_status = "runtime init failed: " + ir.error().message;
@@ -1459,7 +1461,9 @@ void NativePlatformHost::run_loop() {
                     obj_bridge->awaken_instantiated_behaviours(script_host);
 
                     game_booted = true;
-                    vm_status = "LeanCLR (no-JIT) running";
+                    vm_status = std::string("LeanCLR (") +
+                                (plan.runtime_config.forbid_jit ? "no-JIT" : "JIT-allowed") +
+                                ") running";
                     boot_step("loop:entered");
                 }
             }

@@ -6,12 +6,6 @@ int main() {
     register_asset_tests();
     register_engine_tests();
     register_script_abi_tests();
-#ifdef PROSCENIA_HAS_METAL
-    register_metal_tests();
-#endif
-#ifdef PROSCENIA_HAS_AVAUDIO
-    register_audio_tests();
-#endif
 #ifdef PROSCENIA_HAS_TYRANOR_COMPAT
     register_tyranor_compat_tests();
 #endif

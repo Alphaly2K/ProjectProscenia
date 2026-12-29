@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proscenia/assets/player_probe.hpp"
+#include "proscenia/core/memory.hpp"
 #include "proscenia/core/result.hpp"
 #include "proscenia/engine/runtime.hpp"
 
@@ -44,6 +45,7 @@ struct TyranorSettings {
     bool skip_splash = false;
     bool silent = false;
     bool debug_trace = false;
+    bool forbid_jit = !target_allows_jit();
     std::string bcl_dir;
 };
 
@@ -103,7 +105,7 @@ struct PlaytimeRecord {
 [[nodiscard]] Result<void> validate_manifest_json(std::string_view json);
 
 // Maps validated Tyranor settings and a directory probe into a Proscenia RuntimeConfig.
-// Always enforces forbid_jit = true regardless of external inputs.
+// Enforces forbid_jit = true on non-JIT targets (e.g. iOS/WASM) and respects explicit opt-out.
 [[nodiscard]] RuntimeConfig build_runtime_config(const TyranorSettings& settings,
                                                  const PlayerProbeReport& probe);
 

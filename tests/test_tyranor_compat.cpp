@@ -183,13 +183,13 @@ void register_tyranor_compat_tests() {
         bad.folder_path = (root / "does_not_exist").string();
         PROSCENIA_EXPECT(!ty::prepare_launch(bad).has_value());
 
-        // Valid Win64 Mono folder succeeds and forces forbid_jit = true even if JSON requests false.
+        // Valid Win64 Mono folder succeeds and respects target JIT capability + explicit opt-out.
         ty::TyranorLaunchIntent ok{};
         ok.folder_path = root.string();
         ok.game_title = "Sample Game";
         ok.protocol_version = 1;
         ok.settings_json =
-            R"({"version":1,"values":{"width":1600,"height":900,"forbid_jit":false,"bcl_dir":"/opt/bcl"}})";
+            R"({"version":1,"values":{"width":1600,"height":900,"forbid_jit":true,"bcl_dir":"/opt/bcl"}})";
         auto plan_r = ty::prepare_launch(ok);
         PROSCENIA_EXPECT(plan_r.has_value());
         if (plan_r) {
@@ -204,6 +204,17 @@ void register_tyranor_compat_tests() {
             const std::string summary = ty::format_launch_summary(plan);
             PROSCENIA_EXPECT(summary.find("forbid_jit=true") != std::string::npos);
             PROSCENIA_EXPECT(summary.find("Sample Game") != std::string::npos);
+        }
+
+        // Omitting forbid_jit follows target_allows_jit().
+        ty::TyranorLaunchIntent def_jit{};
+        def_jit.folder_path = root.string();
+        def_jit.protocol_version = 1;
+        auto def_r = ty::prepare_launch(def_jit);
+        PROSCENIA_EXPECT(def_r.has_value());
+        if (def_r) {
+            PROSCENIA_EXPECT(def_r.value().runtime_config.forbid_jit ==
+                             !proscenia::target_allows_jit());
         }
 
         // IL2CPP folder still prepares plan with UnsupportedScriptingBackend reported honestly.

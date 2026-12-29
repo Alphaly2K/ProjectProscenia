@@ -3,8 +3,6 @@
 #include "proscenia/assets/fsb5_vorbis_ogg.hpp"
 #if defined(PROSCENIA_HAS_SDL_AUDIO)
 #include "proscenia/audio/sdl_audio_backend.hpp"
-#elif defined(PROSCENIA_HAS_AVAUDIO)
-#include "proscenia/audio/av_audio_backend.hpp"
 #endif
 
 #define STB_VORBIS_HEADER_ONLY
@@ -149,31 +147,6 @@ int main(int argc, char** argv) {
                             audio.shutdown();
                         } else {
                             std::printf("sdl_audio_play: init_failed=%s\n",
-                                        ir.error().message.c_str());
-                            ++fail;
-                        }
-                    }
-#elif defined(PROSCENIA_HAS_AVAUDIO)
-                    if (play_ms > 0u) {
-                        proscenia::AVAudioEngineBackend av;
-                        if (auto ir = av.initialize(); ir) {
-                            proscenia::PcmAudioBuffer buf_desc{};
-                            buf_desc.sample_rate = static_cast<uint32_t>(rate);
-                            buf_desc.channels = static_cast<uint32_t>(ch);
-                            buf_desc.samples =
-                                std::span<const int16_t>(pcm, static_cast<size_t>(n));
-                            buf_desc.gain = 0.0f; // Silent gain for CI/automated verification.
-                            auto vr = av.play_pcm_s16(buf_desc);
-                            std::this_thread::sleep_for(std::chrono::milliseconds(play_ms));
-                            av.update(static_cast<float>(play_ms) / 1000.0f);
-                            std::printf("avaudio_play: ok=%d voice=%llu active=%u rate=%d ch=%d frames=%d\n",
-                                        vr.has_value() ? 1 : 0,
-                                        static_cast<unsigned long long>(vr ? vr.value() : 0u),
-                                        av.active_voice_count(), rate, ch, frames);
-                            av.stop_all();
-                            av.shutdown();
-                        } else {
-                            std::printf("avaudio_play: init_failed=%s\n",
                                         ir.error().message.c_str());
                             ++fail;
                         }
