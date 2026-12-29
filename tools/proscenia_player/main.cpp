@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
     uint32_t win_h = 720u;
     bool start_fullscreen = false;
     std::string renderer_choice = "sdl_gpu";
+    std::string leanclr_aot_lib;
     bool forbid_jit = !proscenia::target_allows_jit();
     std::vector<std::tuple<int, float, float>> auto_clicks;
     std::vector<std::tuple<int, float, float>> auto_moves;
@@ -349,6 +350,8 @@ int main(int argc, char** argv) {
             forbid_jit = true;
         } else if (arg == "--jit") {
             forbid_jit = !proscenia::target_allows_jit();
+        } else if (arg.starts_with("--leanclr-aot-lib=")) {
+            leanclr_aot_lib = parse_str_flag(arg, "--leanclr-aot-lib=");
         }
     }
     if (skip_splash && !explicit_min_loading) {
@@ -435,6 +438,9 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     } else {
+        if (!leanclr_aot_lib.empty()) {
+            proscenia_leanclr_set_aot_module_path(leanclr_aot_lib.c_str());
+        }
         desc = proscenia_leanclr_backend_descriptor();
     }
     if (desc->create_host(&host, &err) != PROSCENIA_SCRIPT_OK) {

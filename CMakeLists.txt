@@ -362,6 +362,9 @@ if(PROSCENIA_BUILD_TOOLS)
     if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR)
         add_executable(proscenia_leanclr_poc tools/proscenia_leanclr_poc/main.cpp)
         target_link_libraries(proscenia_leanclr_poc PRIVATE proscenia_engine proscenia_backend_leanclr)
+        if(NOT IOS AND NOT EMSCRIPTEN AND NOT WIN32)
+            set_target_properties(proscenia_leanclr_poc PROPERTIES ENABLE_EXPORTS ON)
+        endif()
         proscenia_apply_warnings(proscenia_leanclr_poc)
     endif()
 
@@ -385,6 +388,17 @@ if(PROSCENIA_BUILD_TOOLS)
         target_link_libraries(proscenia_player PRIVATE
             proscenia_engine proscenia_backend_leanclr proscenia_audio_sdl
             proscenia_render_sdl_gpu SDL3::SDL3)
+        if(NOT IOS AND NOT EMSCRIPTEN AND NOT WIN32)
+            set_target_properties(proscenia_player PROPERTIES ENABLE_EXPORTS ON)
+            if(APPLE)
+                target_link_options(proscenia_player PRIVATE
+                    "-Wl,-force_load,${PROSCENIA_LEANCLR_BUILD_DIR}/libleanclr.a")
+            else()
+                target_link_options(proscenia_player PRIVATE
+                    "-Wl,--whole-archive" "${PROSCENIA_LEANCLR_BUILD_DIR}/libleanclr.a"
+                    "-Wl,--no-whole-archive")
+            endif()
+        endif()
         if(TARGET proscenia_backend_il2cpp)
             target_link_libraries(proscenia_player PRIVATE proscenia_backend_il2cpp)
             target_compile_definitions(proscenia_player PRIVATE PROSCENIA_HAS_IL2CPP=1)
@@ -508,5 +522,37 @@ if(PROSCENIA_BUILD_TESTS)
         proscenia_apply_warnings(test_wire_dllhost_provider)
         add_test(NAME wire_dllhost_provider
             COMMAND test_wire_dllhost_provider "${PROSCENIA_WIRE_DLLHOST_LIB}" "${PROSCENIA_WIRE_TEST_DLL}")
+    endif()
+
+    if(PROSCENIA_LEANCLR_DIR AND PROSCENIA_LEANCLR_BUILD_DIR AND NOT IOS AND NOT EMSCRIPTEN AND NOT WIN32)
+        add_library(test_leanclr_aot_fixture MODULE tests/test_leanclr_aot_fixture.cpp)
+        target_include_directories(test_leanclr_aot_fixture SYSTEM PRIVATE
+            ${PROSCENIA_LEANCLR_DIR}/src/runtime)
+        target_compile_definitions(test_leanclr_aot_fixture PRIVATE LEANCLR_STATIC)
+        if(APPLE)
+            target_link_options(test_leanclr_aot_fixture PRIVATE "-undefined" "dynamic_lookup")
+        else()
+            target_link_options(test_leanclr_aot_fixture PRIVATE "-Wl,--allow-shlib-undefined")
+        endif()
+        proscenia_apply_warnings(test_leanclr_aot_fixture)
+
+        add_executable(test_leanclr_aot_dynamic tests/test_leanclr_aot_dynamic.cpp)
+        target_link_libraries(test_leanclr_aot_dynamic PRIVATE
+            proscenia_backend_leanclr proscenia_script_abi ${CMAKE_DL_LIBS})
+        set_target_properties(test_leanclr_aot_dynamic PROPERTIES ENABLE_EXPORTS ON)
+        if(APPLE)
+            target_link_options(test_leanclr_aot_dynamic PRIVATE
+                "-Wl,-force_load,${PROSCENIA_LEANCLR_BUILD_DIR}/libleanclr.a")
+        else()
+            target_link_options(test_leanclr_aot_dynamic PRIVATE
+                "-Wl,--whole-archive" "${PROSCENIA_LEANCLR_BUILD_DIR}/libleanclr.a"
+                "-Wl,--no-whole-archive")
+        endif()
+        proscenia_apply_warnings(test_leanclr_aot_dynamic)
+
+        add_test(NAME leanclr_aot_dynamic_forbid
+            COMMAND test_leanclr_aot_dynamic $<TARGET_FILE:test_leanclr_aot_fixture> forbid)
+        add_test(NAME leanclr_aot_dynamic_allow
+            COMMAND test_leanclr_aot_dynamic $<TARGET_FILE:test_leanclr_aot_fixture> allow)
     endif()
 endif()

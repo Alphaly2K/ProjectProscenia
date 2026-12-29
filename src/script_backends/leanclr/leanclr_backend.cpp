@@ -20,12 +20,18 @@
 #include "vm/rt_array.h"
 #include "vm/rt_exception.h"
 #include "vm/rt_string.h"
+#include "vm/settings.h"
+#include "metadata/aot_module.h"
 #if !defined(_WIN32)
 #include "metadata/module_def.h"
 #include "vm/assembly.h"
 #include "vm/marshal.h"
 #include "vmutils/safehandle.h"
 #include <cerrno>
+#include <dlfcn.h>
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
 #endif
 
 #include <atomic>
@@ -1017,6 +1023,96 @@ void posix_kernel32_create_directory(LeanclrMethodPointer, const LeanclrMethodIn
 static proscenia_image_decode_fn g_host_image_decoder = nullptr;
 static proscenia_opus_decoder_ops_t g_host_opus_ops{};
 static proscenia_steamworks_provider_t g_steam_provider{};
+static std::mutex g_leanaot_mutex;
+static std::string g_leanaot_dylib_path;
+static void* g_leanaot_handle = nullptr;
+static bool g_leanaot_loaded = false;
+
+static bool leanaot_platform_allows_dlopen() {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    return false;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    return false;
+#else
+    return true;
+#endif
+}
+
+static void try_load_leanaot_before_init(const proscenia_script_host_config_t* config) {
+#if defined(_WIN32)
+    (void)config;
+#else
+    std::lock_guard<std::mutex> lock(g_leanaot_mutex);
+    if (g_leanaot_loaded) {
+        return;
+    }
+    std::string candidate = g_leanaot_dylib_path;
+    if (candidate.empty()) {
+        if (const char* env_path = std::getenv("PROSCENIA_LEANAOT_LIB"); env_path && env_path[0]) {
+            candidate = env_path;
+        }
+    }
+    if (candidate.empty() && config && config->managed_dir_utf8 && config->managed_dir_utf8[0]) {
+#if defined(__APPLE__)
+        const char* kDefaultName = "proscenia_leanaot.dylib";
+#else
+        const char* kDefaultName = "proscenia_leanaot.so";
+#endif
+        fs::path auto_path = fs::path(config->managed_dir_utf8) / kDefaultName;
+        std::error_code ec;
+        if (fs::is_regular_file(auto_path, ec)) {
+            candidate = auto_path.string();
+        }
+    }
+    if (candidate.empty()) {
+        return;
+    }
+    if (!config || config->forbid_jit != 0u || !leanaot_platform_allows_dlopen()) {
+        std::fprintf(stderr, "[LeanCLR] LeanAOT module skipped (forbid_jit=%u): %s\n",
+                     config ? config->forbid_jit : 1u, candidate.c_str());
+        return;
+    }
+    void* handle = ::dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        std::fprintf(stderr, "[LeanCLR] warning: LeanAOT dlopen('%s') failed: %s\n",
+                     candidate.c_str(), ::dlerror());
+        return;
+    }
+    using GetModulesFn = const leanclr::metadata::RtAotModulesData* (*)(void);
+    const leanclr::metadata::RtAotModulesData* data = nullptr;
+    if (auto fn = reinterpret_cast<GetModulesFn>(
+            ::dlsym(handle, "proscenia_leanaot_get_modules_data"))) {
+        data = fn();
+    } else if (auto sym = reinterpret_cast<const leanclr::metadata::RtAotModulesData*>(
+                   ::dlsym(handle, "g_aot_modules_data"))) {
+        data = sym;
+    }
+    if (!data) {
+        std::fprintf(stderr,
+                     "[LeanCLR] warning: LeanAOT '%s' missing proscenia_leanaot_get_modules_data "
+                     "or g_aot_modules_data\n",
+                     candidate.c_str());
+        ::dlclose(handle);
+        return;
+    }
+    leanclr::vm::Settings::set_aot_modules_data(data);
+    g_leanaot_handle = handle;
+    g_leanaot_loaded = true;
+    std::fprintf(stderr, "[LeanCLR] LeanAOT loaded '%s' (modules=%u, generic_methods=%u)\n",
+                 candidate.c_str(), data->module_count, data->generic_method_entry_count);
+#endif
+}
+
+extern "C" int proscenia_leanclr_set_aot_module_path(const char* dylib_path) {
+    std::lock_guard<std::mutex> lock(g_leanaot_mutex);
+    g_leanaot_dylib_path = (dylib_path && dylib_path[0]) ? dylib_path : "";
+    return 0;
+}
+
+extern "C" int proscenia_leanclr_is_aot_loaded(void) {
+    std::lock_guard<std::mutex> lock(g_leanaot_mutex);
+    return g_leanaot_loaded ? 1 : 0;
+}
 
 extern "C" void proscenia_leanclr_set_image_decoder(proscenia_image_decode_fn fn) {
     g_host_image_decoder = fn;
@@ -1603,6 +1699,7 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
         }
     };
     (void)leanclr::host::Services::configure(host_cb);
+    try_load_leanaot_before_init(config);
     const int32_t rc = leanclr_initialize_runtime();
     if (rc != 0) {
         char msg[128];

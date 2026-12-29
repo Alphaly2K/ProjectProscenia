@@ -58,6 +58,13 @@ int proscenia_leanclr_register_wire_dll_export(const char *pinvoke_key, const ch
                                                const char *export_name, const char *sig_desc);
 void proscenia_leanclr_shutdown_wire_dllhost(void);
 
+/* Optional dynamic LeanAOT module loader (active only when forbid_jit == 0 on platforms
+ * allowing dynamic code loading; skipped strictly when forbid_jit == 1 / iOS / Emscripten).
+ * Pass NULL or "" to clear an explicit override and revert to auto-discovery of
+ * `<managed_dir>/proscenia_leanaot.{dylib,so}`. */
+int proscenia_leanclr_set_aot_module_path(const char *dylib_path);
+int proscenia_leanclr_is_aot_loaded(void);
+
 #ifdef __cplusplus
 }
 #endif
