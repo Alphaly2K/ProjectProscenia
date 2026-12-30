@@ -923,6 +923,36 @@ const GpuTextureEntry* PlayerFrameRenderer::ensure_gpu_texture_obj(RenderBackend
             }
             return &it->second;
         }
+        if (!tex_nat->runtime_rgba.empty() && tex_nat->rt_width > 0 && tex_nat->rt_height > 0 &&
+            it->second.width == static_cast<uint32_t>(tex_nat->rt_width) &&
+            it->second.height == static_cast<uint32_t>(tex_nat->rt_height) &&
+            it->second.handle != kNullTextureHandle) {
+            std::vector<uint8_t> flipped;
+            std::span<const uint8_t> upload_pixels = tex_nat->runtime_rgba;
+            if (tex_nat->runtime_rgba_bottom_up) {
+                const size_t w = static_cast<size_t>(tex_nat->rt_width);
+                const size_t h = static_cast<size_t>(tex_nat->rt_height);
+                const size_t rb = w * 4u;
+                if (tex_nat->runtime_rgba.size() >= rb * h) {
+                    flipped.resize(rb * h);
+                    for (size_t y = 0; y < h; ++y) {
+                        std::memcpy(flipped.data() + (h - 1u - y) * rb,
+                                    tex_nat->runtime_rgba.data() + y * rb, rb);
+                    }
+                    upload_pixels = flipped;
+                }
+            }
+            if (backend.update_texture_rgba8(it->second.handle, it->second.width, it->second.height,
+                                             upload_pixels)) {
+                it->second.last_frame = frame_idx;
+                runtime_tex_gens_[rt_key] = tex_nat->runtime_tex_gen;
+                if (release_runtime_rgba_if_non_readable(bridge_,
+                                                         const_cast<NativeAssetObject*>(tex_nat))) {
+                    it->second.evictable = false;
+                }
+                return &it->second;
+            }
+        }
         if (it->second.handle != kNullTextureHandle) {
             backend.destroy_texture(it->second.handle);
         }
@@ -3267,6 +3297,72 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
         on_begin_scene_pass();
     }
 
+    auto draw_camera_plane_videos = [&](int32_t target_render_mode) {
+        for (const auto& up : bridge_.objects()) {
+            const auto* vp = up.get();
+            if (!vp || vp->class_id != 328 || vp->destroyed || !vp->enabled ||
+                vp->vp_render_mode != target_render_mode || vp->vp_target_camera_alpha <= 0.002f) {
+                continue;
+            }
+            if (!vp->vp_playing && !vp->vp_paused && !vp->vp_prepared) continue;
+            if (vp->owner_go && !is_hierarchy_active(vp->owner_go)) continue;
+            const auto* vtex = bridge_.get_video_player_output_texture(vp);
+            if (!vtex || vtex->rt_width <= 0 || vtex->rt_height <= 0) continue;
+            const auto* te = ensure_gpu_texture_obj(backend, vtex, -1, frame_idx);
+            if (!te || te->width == 0u || te->height == 0u) continue;
+            const float sw = static_cast<float>(te->width);
+            const float sh = static_cast<float>(te->height);
+            float qw = vw, qh = vh, qx = 0.0f, qy = 0.0f;
+            switch (vp->vp_aspect_ratio) {
+                case 0: // NoScaling
+                    qw = sw;
+                    qh = sh;
+                    qx = (vw - qw) * 0.5f;
+                    qy = (vh - qh) * 0.5f;
+                    break;
+                case 1: // FitVertically
+                    qh = vh;
+                    qw = vh * (sw / sh);
+                    qx = (vw - qw) * 0.5f;
+                    break;
+                case 2: // FitHorizontally
+                    qw = vw;
+                    qh = vw * (sh / sw);
+                    qy = (vh - qh) * 0.5f;
+                    break;
+                case 3: // FitInside
+                    if (sw / sh > vw / vh) {
+                        qw = vw;
+                        qh = vw * (sh / sw);
+                        qy = (vh - qh) * 0.5f;
+                    } else {
+                        qh = vh;
+                        qw = vh * (sw / sh);
+                        qx = (vw - qw) * 0.5f;
+                    }
+                    break;
+                case 4: // FitOutside
+                    if (sw / sh < vw / vh) {
+                        qw = vw;
+                        qh = vw * (sh / sw);
+                        qy = (vh - qh) * 0.5f;
+                    } else {
+                        qh = vh;
+                        qw = vh * (sw / sh);
+                        qx = (vw - qw) * 0.5f;
+                    }
+                    break;
+                case 5: // Stretch
+                default:
+                    break;
+            }
+            backend.draw_quad(QuadDrawCmd{te->handle, Rect{qx, qy, qw, qh},
+                                          Rect{0.0f, 0.0f, 1.0f, 1.0f},
+                                          Color{1.0f, 1.0f, 1.0f, vp->vp_target_camera_alpha}});
+        }
+    };
+    draw_camera_plane_videos(0); // VideoRenderMode.CameraFarPlane
+
     // 5. Background material / transition cross-fade.
     auto draw_bg_tex = [&](const GpuTextureEntry& tex, const Color& col) {
         if (col.a <= 0.002f || tex.width == 0u || tex.height == 0u) return;
@@ -3646,6 +3742,7 @@ PlayerFrameStats PlayerFrameRenderer::render_frame(RenderBackend& backend,
     };
     render_ui_canvases(backend, host, vw, vh, rt_w, rt_h, frame_idx, root_canvases,
                        draw_world_items_before_canvas, &out_ui_hits, stats, diag);
+    draw_camera_plane_videos(1); // VideoRenderMode.CameraNearPlane
 
     // Byte-budgeted LRU eviction for file-backed GPU textures and idle RenderTextures.
     evict_cam_rts_if_needed(backend, frame_idx);
@@ -4883,7 +4980,8 @@ void PlayerFrameRenderer::render_ui_canvases(
                                 tex_w = te->width;
                                 tex_h = te->height;
                                 uv = bridge_.read_live_ui_uv_rect(host, *comp);
-                                if (live_tex->class_id == 84 && config_.flip_rt_v) {
+                                if (live_tex->class_id == 84 && config_.flip_rt_v &&
+                                    cam_rt_gpu_.contains(live_tex)) {
                                     uv.y = uv.y + uv.height;
                                     uv.height = -uv.height;
                                 }

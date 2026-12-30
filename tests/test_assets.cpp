@@ -2195,4 +2195,248 @@ void register_asset_tests() {
             PROSCENIA_EXPECT(bs.value().scenes[2] == "Assets/Scenes/Loading.unity");
         }
     });
+
+    proscenia::test::register_test("assets.video_clip_and_player_decoders", [] {
+        auto push_u16_le = [](std::vector<uint8_t>& out, uint16_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto push_u64_le = [](std::vector<uint8_t>& out, uint64_t v) {
+            for (int i = 0; i < 8; ++i) {
+                out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            }
+        };
+        auto push_f32_le = [&](std::vector<uint8_t>& out, float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            push_u32_le(out, bits);
+        };
+        auto push_f64_le = [&](std::vector<uint8_t>& out, double v) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            push_u64_le(out, bits);
+        };
+        auto push_align4 = [](std::vector<uint8_t>& out) {
+            while ((out.size() & 3u) != 0u) out.push_back(0u);
+        };
+        auto push_pptr_le = [&](std::vector<uint8_t>& out, int32_t fid, int64_t pid) {
+            push_u32_le(out, static_cast<uint32_t>(fid));
+            push_u64_le(out, static_cast<uint64_t>(pid));
+        };
+
+        // 1) Unity 2018.2 VideoClip (no m_VideoShaders / m_sRGB)
+        {
+            std::vector<uint8_t> buf;
+            push_aligned_str(buf, "intro_op");
+            push_aligned_str(buf, "Assets/video/intro_op.mp4");
+            push_u32_le(buf, 1280u);
+            push_u32_le(buf, 720u);
+            push_u32_le(buf, 1280u);
+            push_u32_le(buf, 720u);
+            push_u32_le(buf, 1u);
+            push_u32_le(buf, 1u);
+            push_f64_le(buf, 30.0);
+            push_u64_le(buf, 300u);
+            push_u32_le(buf, 0u);
+            push_u32_le(buf, 1u);
+            push_u16_le(buf, 2u);
+            push_align4(buf);
+            push_u32_le(buf, 1u);
+            push_u32_le(buf, 48000u);
+            push_u32_le(buf, 1u);
+            push_aligned_str(buf, "en");
+            push_aligned_str(buf, "archive:/CAB-test/CAB-test.resource");
+            push_u64_le(buf, 128u);
+            push_u64_le(buf, 4096u);
+            buf.push_back(0u); // m_HasSplitAlpha
+
+            auto ver = proscenia::UnityVersion::parse("2018.2.19f1").value();
+            auto vc_r = proscenia::decode_video_clip(buf, ver, false);
+            PROSCENIA_EXPECT(vc_r.has_value());
+            if (vc_r) {
+                const auto& vc = vc_r.value();
+                PROSCENIA_EXPECT(vc.name == "intro_op");
+                PROSCENIA_EXPECT(vc.width == 1280u && vc.height == 720u);
+                PROSCENIA_EXPECT(vc.frame_count == 300u);
+                PROSCENIA_EXPECT(vc.frame_rate == 30.0);
+                PROSCENIA_EXPECT(vc.audio_channel_counts.size() == 1u &&
+                                 vc.audio_channel_counts[0] == 2u);
+                PROSCENIA_EXPECT(vc.audio_sample_rates.size() == 1u &&
+                                 vc.audio_sample_rates[0] == 48000u);
+                PROSCENIA_EXPECT(vc.resource_source == "archive:/CAB-test/CAB-test.resource");
+                PROSCENIA_EXPECT(vc.resource_offset == 128u && vc.resource_size == 4096u);
+            }
+        }
+
+        // 2) Unity 6000.0 VideoClip (with m_VideoShaders + m_sRGB)
+        {
+            std::vector<uint8_t> buf;
+            push_aligned_str(buf, "act01");
+            push_aligned_str(buf, "Assets/Movies/act01.m4v");
+            push_u32_le(buf, 1920u);
+            push_u32_le(buf, 1080u);
+            push_u32_le(buf, 1920u);
+            push_u32_le(buf, 1080u);
+            push_u32_le(buf, 1u);
+            push_u32_le(buf, 1u);
+            push_f64_le(buf, 24.0);
+            push_u64_le(buf, 2462u);
+            push_u32_le(buf, 0u);
+            push_u32_le(buf, 1u);
+            push_u16_le(buf, 2u);
+            push_align4(buf);
+            push_u32_le(buf, 1u);
+            push_u32_le(buf, 48000u);
+            push_u32_le(buf, 1u);
+            push_aligned_str(buf, "ja");
+            push_u32_le(buf, 0u); // m_VideoShaders count
+            push_aligned_str(buf, "archive:/CAB-6000/CAB-6000.resource");
+            push_u64_le(buf, 0u);
+            push_u64_le(buf, 9999u);
+            buf.push_back(0u); // m_HasSplitAlpha
+            buf.push_back(1u); // m_sRGB
+
+            auto ver = proscenia::UnityVersion::parse("6000.0.48f1").value();
+            auto vc_r = proscenia::decode_video_clip(buf, ver, false);
+            PROSCENIA_EXPECT(vc_r.has_value());
+            if (vc_r) {
+                const auto& vc = vc_r.value();
+                PROSCENIA_EXPECT(vc.name == "act01");
+                PROSCENIA_EXPECT(vc.width == 1920u && vc.height == 1080u);
+                PROSCENIA_EXPECT(vc.frame_count == 2462u);
+                PROSCENIA_EXPECT(vc.srgb);
+                PROSCENIA_EXPECT(vc.resource_source == "archive:/CAB-6000/CAB-6000.resource");
+                PROSCENIA_EXPECT(vc.resource_size == 9999u);
+            }
+        }
+
+        // 3) Unity 6000.0 VideoPlayer
+        {
+            std::vector<uint8_t> buf;
+            push_pptr_le(buf, 0, 101);
+            buf.push_back(1u);
+            push_align4(buf);
+            push_pptr_le(buf, 1, 202); // m_VideoClip
+            push_f32_le(buf, 0.75f);
+            push_u32_le(buf, 0u);
+            push_pptr_le(buf, 0, 303); // m_TargetCamera
+            push_pptr_le(buf, 0, 404); // m_TargetTexture
+            push_pptr_le(buf, 0, 505); // m_TargetMaterialRenderer
+            push_aligned_str(buf, "_BaseMap");
+            push_u32_le(buf, 2u); // RenderTexture
+            push_u32_le(buf, 3u); // FitInside
+            push_u32_le(buf, 0u); // VideoClip
+            push_u32_le(buf, 2u); // m_TimeUpdateMode (2022.2+)
+            push_f32_le(buf, 1.5f);
+            push_u32_le(buf, 2u); // Direct
+            push_u32_le(buf, 0u); // m_TargetAudioSources
+            push_u32_le(buf, 1u); // m_DirectAudioVolumes
+            push_f32_le(buf, 0.6f);
+            push_aligned_str(buf, "movies/test.mp4");
+            push_u32_le(buf, 1u);
+            buf.push_back(1u);
+            push_align4(buf);
+            push_u32_le(buf, 1u);
+            buf.push_back(0u);
+            push_align4(buf);
+            push_u16_le(buf, 1u);
+            push_align4(buf);
+            buf.push_back(1u); // playOnAwake
+            buf.push_back(1u); // skipOnDrop
+            buf.push_back(1u); // looping
+            buf.push_back(0u); // waitForFirstFrame
+
+            auto ver = proscenia::UnityVersion::parse("6000.0.48f1").value();
+            auto vp_r = proscenia::decode_video_player(buf, ver, false);
+            PROSCENIA_EXPECT(vp_r.has_value());
+            if (vp_r) {
+                const auto& vp = vp_r.value();
+                PROSCENIA_EXPECT(vp.game_object.path_id == 101);
+                PROSCENIA_EXPECT(vp.video_clip.path_id == 202);
+                PROSCENIA_EXPECT(vp.target_texture.path_id == 404);
+                PROSCENIA_EXPECT(vp.target_material_property == "_BaseMap");
+                PROSCENIA_EXPECT(vp.render_mode == 2);
+                PROSCENIA_EXPECT(vp.aspect_ratio == 3);
+                PROSCENIA_EXPECT(vp.url == "movies/test.mp4");
+                PROSCENIA_EXPECT(vp.play_on_awake && vp.looping && !vp.wait_for_first_frame);
+            }
+        }
+    });
+
+    proscenia::test::register_test("assets.bundle_extract_node_range_uncompressed", [] {
+        // Synthetic UnityFS v6 with one uncompressed 256-byte node containing ascending bytes.
+        std::vector<uint8_t> payload(256u);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>((i * 3u + 7u) & 0xFFu);
+        }
+        auto push_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_be64 = [&](std::vector<uint8_t>& out, uint64_t v) {
+            push_be32(out, static_cast<uint32_t>(v >> 32u));
+            push_be32(out, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+        };
+        auto push_be16 = [](std::vector<uint8_t>& out, uint16_t v) {
+            out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto push_cstr = [](std::vector<uint8_t>& out, const std::string& s) {
+            out.insert(out.end(), s.begin(), s.end());
+            out.push_back(0u);
+        };
+
+        std::vector<uint8_t> info;
+        info.resize(16u, 0u); // uncompressedDataHash
+        push_be32(info, 1u);
+        push_be32(info, static_cast<uint32_t>(payload.size()));
+        push_be32(info, static_cast<uint32_t>(payload.size()));
+        push_be16(info, 0x0040u); // uncompressed block
+        push_be32(info, 1u);
+        push_be64(info, 0u);
+        push_be64(info, static_cast<uint64_t>(payload.size()));
+        push_be32(info, 0u);
+        push_cstr(info, "CAB-vid.resource");
+
+        std::vector<uint8_t> bundle;
+        push_cstr(bundle, "UnityFS");
+        push_be32(bundle, 6u);
+        push_cstr(bundle, "5.x.x");
+        push_cstr(bundle, "2018.2.19f1");
+        const size_t total_sz_off = bundle.size();
+        push_be64(bundle, 0u); // placeholder
+        push_be32(bundle, static_cast<uint32_t>(info.size()));
+        push_be32(bundle, static_cast<uint32_t>(info.size()));
+        push_be32(bundle, 0x0040u); // uncompressed inline blocksInfo
+        bundle.insert(bundle.end(), info.begin(), info.end());
+        bundle.insert(bundle.end(), payload.begin(), payload.end());
+        const uint64_t total_sz = static_cast<uint64_t>(bundle.size());
+        for (int i = 0; i < 8; ++i) {
+            bundle[total_sz_off + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((total_sz >> ((7 - i) * 8)) & 0xFFu);
+        }
+
+        auto dir_r = proscenia::AssetBundleDirectory::parse(bundle);
+        PROSCENIA_EXPECT(dir_r.has_value());
+        if (dir_r) {
+            auto s1 = dir_r.value().extract_node_range(bundle, "CAB-vid.resource", 37u, 64u);
+            PROSCENIA_EXPECT(s1.has_value());
+            if (s1) {
+                PROSCENIA_EXPECT(s1.value().size() == 64u);
+                for (size_t i = 0; i < 64u; ++i) {
+                    PROSCENIA_EXPECT(s1.value()[i] == payload[37u + i]);
+                }
+            }
+            auto s2 = dir_r.value().extract_node_range(bundle, "CAB-vid.resource", 200u, 56u);
+            PROSCENIA_EXPECT(s2.has_value());
+            if (s2) {
+                PROSCENIA_EXPECT(s2.value().size() == 56u);
+                for (size_t i = 0; i < 56u; ++i) {
+                    PROSCENIA_EXPECT(s2.value()[i] == payload[200u + i]);
+                }
+            }
+        }
+    });
 }

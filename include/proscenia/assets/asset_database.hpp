@@ -30,6 +30,14 @@ struct ResolvedAssetRef {
     std::span<const uint8_t> payload;
 };
 
+// Seekable streaming reader for sidecar files and UnityFS stream nodes (*.resS / *.resource).
+class StreamReader {
+public:
+    virtual ~StreamReader() = default;
+    [[nodiscard]] virtual uint64_t size() const noexcept = 0;
+    [[nodiscard]] virtual size_t read_at(uint64_t offset, uint8_t* dst, size_t len) = 0;
+};
+
 // Manages lazy loading, PPtr resolution, MonoScript lookup, ResourceManager index,
 // and bounded streaming reads from *.resS / *.resource sidecars inside a *_Data folder.
 class AssetDatabase {
@@ -95,6 +103,12 @@ public:
     [[nodiscard]] Result<std::vector<uint8_t>> read_stream_slice(const std::string& stream_path,
                                                                  uint64_t offset,
                                                                  uint64_t size) const;
+
+    // Opens a seekable streaming reader over a sidecar file or UnityFS stream node without
+    // buffering the full uncompressed node in memory.
+    [[nodiscard]] Result<std::unique_ptr<StreamReader>> open_stream_reader(
+        const std::string& stream_path, uint64_t base_offset = 0,
+        uint64_t byte_length = 0) const;
 
     // Extracts raw GPU-ready compressed blocks (BC1=10, BC3=12, BC7=25, including Crunch
     // 28/29 transcoded directly to BC1/BC3) in Unity bottom-up row order without RGBA8 decode.

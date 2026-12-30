@@ -747,6 +747,9 @@ int main(int argc, char** argv) {
     } else {
         std::printf("[AUDIO] init skipped: %s\n", ar.error().message.c_str());
     }
+    if (audio_ready && !silent) {
+        obj_bridge.set_audio_backend(&audio);
+    }
 #if defined(PROSCENIA_HAS_STB_VORBIS)
     const auto setup_headers = load_vorbis_headers(vorbis_dir);
     std::printf("[AUDIO] vorbis setup headers: builtin=%zu override=%zu\n",
@@ -1848,6 +1851,7 @@ int main(int argc, char** argv) {
         obj_bridge.awaken_instantiated_behaviours(host);
         obj_bridge.tick_behaviour_update(host);
         obj_bridge.tick_coroutines(host, dt);
+        obj_bridge.tick_video_players(host, dt);
         if (m_aw_upd != 0) {
             err_buf[0] = '\0';
             if (host->vtable->invoke_method(host, m_aw_upd, PROSCENIA_VM_HANDLE_NULL, 0u, nullptr,
@@ -2170,6 +2174,7 @@ int main(int argc, char** argv) {
         std::printf("\n");
     }
 
+    obj_bridge.set_audio_backend(nullptr);
     obj_bridge.set_camera_render_callback(nullptr);
     obj_bridge.set_texture_destroyed_callback(nullptr);
     obj_bridge.set_bundle_unloaded_callback(nullptr);

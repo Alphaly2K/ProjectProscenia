@@ -2,12 +2,17 @@
 
 #include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/binary_reader.hpp"
+#include "proscenia/assets/lz4_block.hpp"
+#include "proscenia/assets/lzma_block.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -491,6 +496,240 @@ Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string&
         }
     }
     return Result<std::vector<uint8_t>>::ok(std::move(buf));
+}
+
+namespace {
+
+class FileStreamReader final : public StreamReader {
+public:
+    FileStreamReader(std::ifstream ifs, uint64_t base_offset, uint64_t length)
+        : ifs_(std::move(ifs)), base_offset_(base_offset), length_(length) {}
+
+    [[nodiscard]] uint64_t size() const noexcept override { return length_; }
+
+    [[nodiscard]] size_t read_at(uint64_t offset, uint8_t* dst, size_t len) override {
+        if (!dst || len == 0u || offset >= length_) return 0u;
+        const uint64_t avail = length_ - offset;
+        const size_t to_read =
+            (static_cast<uint64_t>(len) > avail) ? static_cast<size_t>(avail) : len;
+        std::lock_guard<std::mutex> lock(mu_);
+        ifs_.clear();
+        ifs_.seekg(static_cast<std::streamoff>(base_offset_ + offset), std::ios::beg);
+        if (!ifs_) return 0u;
+        ifs_.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(to_read));
+        const auto got = ifs_.gcount();
+        return got > 0 ? static_cast<size_t>(got) : 0u;
+    }
+
+private:
+    std::mutex mu_;
+    std::ifstream ifs_;
+    uint64_t base_offset_ = 0;
+    uint64_t length_ = 0;
+};
+
+class UnityFsStreamReader final : public StreamReader {
+public:
+    struct BlockSpan {
+        uint64_t uncomp_start = 0;
+        uint64_t uncomp_end = 0;
+        uint64_t comp_offset = 0;
+        uint32_t comp_size = 0;
+        uint32_t uncomp_size = 0;
+        BundleCompressionKind compression = BundleCompressionKind::None;
+    };
+
+    UnityFsStreamReader(std::ifstream ifs, uint64_t archive_size,
+                        const AssetBundleDirectory& dir, uint64_t node_offset,
+                        uint64_t base_offset, uint64_t length)
+        : ifs_(std::move(ifs)),
+          archive_size_(archive_size),
+          node_offset_(node_offset),
+          base_offset_(base_offset),
+          length_(length) {
+        blocks_.reserve(dir.blocks.size());
+        uint64_t cc = dir.data_offset;
+        uint64_t uc = 0;
+        for (const auto& blk : dir.blocks) {
+            BlockSpan bs{};
+            bs.uncomp_start = uc;
+            bs.uncomp_end = uc + blk.uncompressed_size;
+            bs.comp_offset = cc;
+            bs.comp_size = blk.compressed_size;
+            bs.uncomp_size = blk.uncompressed_size;
+            bs.compression = blk.compression();
+            blocks_.push_back(bs);
+            cc += blk.compressed_size;
+            uc = bs.uncomp_end;
+        }
+    }
+
+    [[nodiscard]] uint64_t size() const noexcept override { return length_; }
+
+    [[nodiscard]] size_t read_at(uint64_t offset, uint8_t* dst, size_t len) override {
+        if (!dst || len == 0u || offset >= length_ || blocks_.empty()) return 0u;
+        const uint64_t avail = length_ - offset;
+        const size_t to_read =
+            (static_cast<uint64_t>(len) > avail) ? static_cast<size_t>(avail) : len;
+        const uint64_t want_start = node_offset_ + base_offset_ + offset;
+        const uint64_t want_end = want_start + static_cast<uint64_t>(to_read);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        // Binary search for the first block whose uncomp_end > want_start.
+        auto it = std::upper_bound(
+            blocks_.begin(), blocks_.end(), want_start,
+            [](uint64_t pos, const BlockSpan& b) { return pos < b.uncomp_end; });
+        if (it == blocks_.end()) return 0u;
+
+        size_t total_copied = 0u;
+        for (; it != blocks_.end() && it->uncomp_start < want_end; ++it) {
+            const uint64_t copy_start = std::max(it->uncomp_start, want_start);
+            const uint64_t copy_end = std::min(it->uncomp_end, want_end);
+            const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
+            if (copy_len == 0u) continue;
+            if (it->comp_offset > archive_size_ ||
+                it->comp_size > archive_size_ - it->comp_offset) {
+                break;
+            }
+            if (it->compression == BundleCompressionKind::None) {
+                const uint64_t rel_off = copy_start - it->uncomp_start;
+                ifs_.clear();
+                ifs_.seekg(static_cast<std::streamoff>(it->comp_offset + rel_off), std::ios::beg);
+                if (!ifs_) break;
+                ifs_.read(reinterpret_cast<char*>(dst + total_copied),
+                          static_cast<std::streamsize>(copy_len));
+                const auto got = ifs_.gcount();
+                if (got <= 0) break;
+                total_copied += static_cast<size_t>(got);
+                if (static_cast<size_t>(got) < copy_len) break;
+            } else {
+                const size_t blk_idx = static_cast<size_t>(it - blocks_.begin());
+                if (cached_blk_idx_ != blk_idx) {
+                    comp_scratch_.resize(it->comp_size);
+                    ifs_.clear();
+                    ifs_.seekg(static_cast<std::streamoff>(it->comp_offset), std::ios::beg);
+                    if (!ifs_) break;
+                    if (!comp_scratch_.empty()) {
+                        ifs_.read(reinterpret_cast<char*>(comp_scratch_.data()),
+                                  static_cast<std::streamsize>(comp_scratch_.size()));
+                        if (!ifs_) break;
+                    }
+                    Result<std::vector<uint8_t>> dec_r =
+                        (it->compression == BundleCompressionKind::Lz4 ||
+                         it->compression == BundleCompressionKind::Lz4Hc)
+                            ? decompress_lz4_block(comp_scratch_, it->uncomp_size)
+                            : ((it->compression == BundleCompressionKind::Lzma)
+                                   ? decompress_lzma_block(comp_scratch_, it->uncomp_size)
+                                   : Result<std::vector<uint8_t>>::fail(
+                                         ErrorCode::Unsupported,
+                                         "Unsupported UnityFS block compression"));
+                    if (!dec_r || dec_r.value().size() < it->uncomp_size) break;
+                    cached_blk_bytes_ = std::move(dec_r.value());
+                    cached_blk_idx_ = blk_idx;
+                }
+                const size_t rel_off = static_cast<size_t>(copy_start - it->uncomp_start);
+                if (rel_off + copy_len > cached_blk_bytes_.size()) break;
+                std::memcpy(dst + total_copied, cached_blk_bytes_.data() + rel_off, copy_len);
+                total_copied += copy_len;
+            }
+        }
+        return total_copied;
+    }
+
+private:
+    std::mutex mu_;
+    std::ifstream ifs_;
+    uint64_t archive_size_ = 0;
+    uint64_t node_offset_ = 0;
+    uint64_t base_offset_ = 0;
+    uint64_t length_ = 0;
+    std::vector<BlockSpan> blocks_;
+    std::vector<uint8_t> comp_scratch_;
+    size_t cached_blk_idx_ = std::numeric_limits<size_t>::max();
+    std::vector<uint8_t> cached_blk_bytes_;
+};
+
+} // namespace
+
+Result<std::unique_ptr<StreamReader>> AssetDatabase::open_stream_reader(
+    const std::string& stream_path, uint64_t base_offset, uint64_t byte_length) const {
+    const std::string full = resolve_disk_path(stream_path);
+    if (!full.empty()) {
+        std::ifstream ifs(full, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::IoError, "Failed to open stream file: " + full);
+        }
+        const auto end_pos = ifs.tellg();
+        if (end_pos < 0) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::IoError, "Failed to stat stream file: " + full);
+        }
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        if (base_offset > file_size) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::FormatError, "Stream base offset out of bounds: " + stream_path);
+        }
+        const uint64_t avail = file_size - base_offset;
+        const uint64_t len = (byte_length == 0u || byte_length > avail) ? avail : byte_length;
+        return Result<std::unique_ptr<StreamReader>>::ok(
+            std::make_unique<FileStreamReader>(std::move(ifs), base_offset, len));
+    }
+
+    const std::string base_lower = to_lower_ascii(basename_of(stream_path));
+    if (is_builtin_unity_resource(base_lower)) {
+        return Result<std::unique_ptr<StreamReader>>::fail(
+            ErrorCode::Unsupported,
+            "Built-in Unity resource file intentionally not bundled: " + stream_path);
+    }
+
+    auto open_from_mount = [&](const MountedUnityFs* mount)
+        -> Result<std::unique_ptr<StreamReader>> {
+        if (!mount) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::NotFound, "Stream mount missing: " + stream_path);
+        }
+        const AssetBundleNodeInfo* node = mount->find_node(stream_path);
+        if (!node) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::NotFound, "Stream node not found: " + stream_path);
+        }
+        std::ifstream ifs(mount->archive_path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::IoError, "Failed to open UnityFS archive: " + mount->archive_path);
+        }
+        const auto end_pos = ifs.tellg();
+        if (end_pos < 0) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::IoError, "Failed to stat UnityFS archive: " + mount->archive_path);
+        }
+        if (base_offset > node->size) {
+            return Result<std::unique_ptr<StreamReader>>::fail(
+                ErrorCode::FormatError, "UnityFS stream base offset out of bounds: " + stream_path);
+        }
+        const uint64_t avail = node->size - base_offset;
+        const uint64_t len = (byte_length == 0u || byte_length > avail) ? avail : byte_length;
+        return Result<std::unique_ptr<StreamReader>>::ok(std::make_unique<UnityFsStreamReader>(
+            std::move(ifs), static_cast<uint64_t>(end_pos), mount->directory, node->offset,
+            base_offset, len));
+    };
+
+    ensure_unity3d_mounted();
+    if (unity3d_ && unity3d_->find_node(stream_path)) {
+        return open_from_mount(unity3d_.get());
+    }
+    const std::string norm_path = normalize_lower_path(stream_path);
+    if (auto it = bundle_stream_by_path_.find(norm_path);
+        it != bundle_stream_by_path_.end() && it->second) {
+        return open_from_mount(it->second);
+    }
+    if (auto it = bundle_stream_by_base_.find(base_lower);
+        it != bundle_stream_by_base_.end() && it->second) {
+        return open_from_mount(it->second);
+    }
+    return Result<std::unique_ptr<StreamReader>>::fail(
+        ErrorCode::NotFound, "Stream file not found: " + stream_path);
 }
 
 namespace {

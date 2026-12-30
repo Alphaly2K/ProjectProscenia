@@ -22,6 +22,8 @@ public:
 
     [[nodiscard]] Result<TextureHandle> create_texture_rgba8(
         uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) override;
+    [[nodiscard]] bool update_texture_rgba8(TextureHandle handle, uint32_t width, uint32_t height,
+                                            std::span<const uint8_t> rgba_pixels) override;
     [[nodiscard]] bool supports_compressed_texture(
         CompressedTextureFormat format) const noexcept override;
     [[nodiscard]] Result<TextureHandle> create_texture_compressed(

@@ -763,6 +763,30 @@ ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 ```
 
+### FFmpeg (optional cross-platform video decoder backend)
+
+- **Version tested**: `9.0.2` (Homebrew formula `ffmpeg 9.1` metadata; pkg-config library versions: `libavformat 63.1.102`, `libavcodec 63.1.102`, `libavutil 61.1.102`, `libswscale 10.1.102`, `libswresample 7.1.102`)
+- **Upstream URL**: `https://ffmpeg.org/`
+- **Integration**: Optional external dynamic link controlled by `PROSCENIA_ENABLE_FFMPEG` / `PROSCENIA_FFMPEG_DIR` (zero FFmpeg source code or binaries are vendored in this repository).
+- **SPDX License**: `LGPL-2.1-or-later` (default FFmpeg build) or `GPL-2.0-or-later` / `GPL-3.0-or-later` (when the user/system-provided FFmpeg build was configured with `--enable-gpl` / `--enable-version3`, such as Homebrew `ffmpeg`).
+
+```text
+FFmpeg is free software; you can redistribute it and/or modify it under the
+terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 2.1 of the License, or (at your option)
+any later version.
+
+When linked against a GPL-enabled FFmpeg build (e.g., Homebrew ffmpeg built
+with --enable-gpl --enable-version3), the resulting combined binary is subject
+to the GNU General Public License version 3 (or later) as published by the
+Free Software Foundation. See https://ffmpeg.org/legal.html and the LICENSE /
+COPYING.* files shipped with the installed FFmpeg distribution for full terms.
+
+FFmpeg is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+```
+
 ## Candidate Dependencies (Not Yet Integrated)
 
 | Component | Purpose | Expected License | Notes |

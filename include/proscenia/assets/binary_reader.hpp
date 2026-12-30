@@ -31,6 +31,7 @@ public:
     [[nodiscard]] Result<void> align(size_t alignment) noexcept;
 
     [[nodiscard]] Result<float> read_f32() noexcept;
+    [[nodiscard]] Result<double> read_f64() noexcept;
     [[nodiscard]] Result<uint8_t> read_u8() noexcept;
     [[nodiscard]] Result<int32_t> read_i32() noexcept;
     [[nodiscard]] Result<uint32_t> read_u32() noexcept;

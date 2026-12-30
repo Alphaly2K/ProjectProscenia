@@ -2338,6 +2338,92 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                 if (r.remaining() >= 1u) {
                     if (auto mr = r.read_u8(); mr) nat->audio_mute = (mr.value() != 0u);
                 }
+            } else if (cid == 329) {
+                if (auto vc_r = decode_video_clip(ref.payload, ref.file->file.unity_version, be);
+                    vc_r) {
+                    const auto& vc = vc_r.value();
+                    nat->name_utf8 = vc.name;
+                    nat->name_utf16 = utf8_to_utf16_basic(vc.name);
+                    nat->vc_original_path = vc.original_path;
+                    nat->vc_original_path_utf16 = utf8_to_utf16_basic(vc.original_path);
+                    nat->vc_source_file_key = ref.file->key;
+                    nat->vc_resource_source = vc.resource_source;
+                    nat->vc_resource_offset = vc.resource_offset;
+                    nat->vc_resource_size = vc.resource_size;
+                    nat->vc_width = vc.width;
+                    nat->vc_height = vc.height;
+                    nat->vc_pixel_aspect_num = vc.pixel_aspect_ratio_num;
+                    nat->vc_pixel_aspect_den = vc.pixel_aspect_ratio_den;
+                    nat->vc_frame_rate = vc.frame_rate;
+                    nat->vc_frame_count = vc.frame_count;
+                    nat->vc_srgb = vc.srgb;
+                    nat->vc_audio_channels = vc.audio_channel_counts;
+                    nat->vc_audio_sample_rates = vc.audio_sample_rates;
+                }
+            } else if (cid == 328) {
+                if (auto vp_r = decode_video_player(ref.payload, ref.file->file.unity_version, be);
+                    vp_r) {
+                    const auto& vp = vp_r.value();
+                    auto resolve_pptr_nat = [&](const PPtr& pp) -> NativeAssetObject* {
+                        if (pp.path_id == 0) return nullptr;
+                        if (auto pr = assets_->resolve_pptr(*ref.file, pp); pr) {
+                            if (auto pnat = materialize_object(host, pr.value(), out_err,
+                                                               depth + 1, clone_cache);
+                                pnat && pnat.value()) {
+                                return pnat.value();
+                            }
+                        }
+                        return nullptr;
+                    };
+                    if (auto* go = resolve_pptr_nat(vp.game_object)) nat->owner_go = go;
+                    nat->enabled = vp.enabled;
+                    nat->vp_clip = resolve_pptr_nat(vp.video_clip);
+                    nat->vp_target_camera_alpha = vp.target_camera_alpha;
+                    nat->vp_target_camera = resolve_pptr_nat(vp.target_camera);
+                    nat->vp_target_texture = resolve_pptr_nat(vp.target_texture);
+                    nat->vp_target_material_renderer = resolve_pptr_nat(vp.target_material_renderer);
+                    nat->vp_target_material_property = vp.target_material_property.empty()
+                                                           ? std::string("_MainTex")
+                                                           : vp.target_material_property;
+                    nat->vp_target_material_property_utf16 =
+                        utf8_to_utf16_basic(nat->vp_target_material_property);
+                    nat->vp_render_mode = vp.render_mode;
+                    nat->vp_aspect_ratio = vp.aspect_ratio;
+                    nat->vp_data_source = vp.data_source;
+                    nat->vp_playback_speed = vp.playback_speed;
+                    nat->vp_audio_output_mode = vp.audio_output_mode;
+                    if (!vp.target_audio_sources.empty()) {
+                        nat->vp_target_audio_source = resolve_pptr_nat(vp.target_audio_sources[0]);
+                    }
+                    if (!vp.direct_audio_volumes.empty()) {
+                        nat->vp_direct_volume = vp.direct_audio_volumes[0];
+                    }
+                    nat->vp_url = vp.url;
+                    nat->vp_url_utf16 = utf8_to_utf16_basic(vp.url);
+                    if (!vp.enabled_audio_tracks.empty()) {
+                        nat->vp_audio_track_enabled = (vp.enabled_audio_tracks[0] != 0u);
+                    }
+                    if (!vp.direct_audio_mutes.empty()) {
+                        nat->vp_direct_mute = (vp.direct_audio_mutes[0] != 0u);
+                    }
+                    nat->vp_controlled_audio_track_count = vp.controlled_audio_track_count;
+                    nat->vp_play_on_awake = vp.play_on_awake;
+                    nat->vp_skip_on_drop = vp.skip_on_drop;
+                    nat->vp_loop = vp.looping;
+                    nat->vp_wait_for_first_frame = vp.wait_for_first_frame;
+                    if (nat->vp_clip) {
+                        nat->vp_width = nat->vp_clip->vc_width;
+                        nat->vp_height = nat->vp_clip->vc_height;
+                        nat->vp_frame_count = nat->vp_clip->vc_frame_count;
+                        nat->vp_frame_rate = static_cast<float>(nat->vp_clip->vc_frame_rate);
+                        nat->vp_length = (nat->vp_clip->vc_frame_rate > 0.0)
+                                             ? (static_cast<double>(nat->vp_clip->vc_frame_count) /
+                                                nat->vp_clip->vc_frame_rate)
+                                             : 0.0;
+                        nat->vp_audio_track_count =
+                            static_cast<uint16_t>(nat->vp_clip->vc_audio_channels.size());
+                    }
+                }
             } else if (cid == 83) {
                 if (auto am_r = decode_audio_clip_meta(ref.payload, be); am_r) {
                     const auto& am = am_r.value();
@@ -4535,7 +4621,7 @@ proscenia_vm_object_t UnityObjectBridge::load_asset_from_bundle_by_id(
                 } else if (o.class_id == 1 || o.class_id == 21 || o.class_id == 28 ||
                            o.class_id == 43 || o.class_id == 48 || o.class_id == 74 ||
                            o.class_id == 83 || o.class_id == 91 || o.class_id == 128 ||
-                           o.class_id == 213 || o.class_id == 687078895) {
+                           o.class_id == 213 || o.class_id == 329 || o.class_id == 687078895) {
                     ResolvedAssetRef ref{&sf_ref, &o, pl};
                     if (auto mat_r = materialize_object(h, ref, out_err);
                         mat_r && mat_r.value() &&

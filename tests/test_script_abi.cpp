@@ -8824,4 +8824,229 @@ void register_script_abi_tests() {
             host->vtable = orig_vt;
             host->vtable->destroy(host);
         });
+
+    proscenia::test::register_test("script_abi.video_player_lifecycle", [] {
+        const auto* desc = proscenia_mock_backend_descriptor();
+        PROSCENIA_EXPECT(desc != nullptr);
+        proscenia_script_host_t* host = nullptr;
+        PROSCENIA_EXPECT(desc->create_host(&host, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::Runtime runtime(host);
+        proscenia::RuntimeConfig cfg{};
+        cfg.forbid_jit = true;
+        PROSCENIA_EXPECT(runtime.initialize(cfg).has_value());
+        proscenia_vm_assembly_t asm_core = PROSCENIA_VM_HANDLE_NULL;
+        PROSCENIA_EXPECT(host->vtable->load_assembly_bytes(host, "UnityEngine.CoreModule", nullptr,
+                                                           0, &asm_core,
+                                                           nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia::AssetDatabase assets(std::filesystem::temp_directory_path().string());
+        proscenia::UnityObjectBridge bridge;
+        PROSCENIA_EXPECT(bridge.register_icalls(host, &assets, asm_core).has_value());
+
+        proscenia_value_t go_name{};
+        go_name.kind = PROSCENIA_VAL_UTF8_VIEW;
+        go_name.as.utf8 = {"VideoGO", 7};
+        proscenia_value_t go_val{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.GameObject::Internal_CreateGameObject", 1u,
+                             &go_name, &go_val, nullptr) == PROSCENIA_SCRIPT_OK);
+
+        // Attach a VideoPlayer native directly to the mock object handle.
+        auto* vp = bridge.attach_native(host, go_val.as.obj, 328, "TestVideoPlayer");
+        PROSCENIA_EXPECT(vp != nullptr);
+        proscenia_value_t vp_arg{};
+        vp_arg.kind = PROSCENIA_VAL_PTR;
+        vp_arg.as.ptr = vp;
+
+        // Loop + volume + audio track flags.
+        proscenia_value_t loop_args[2]{};
+        loop_args[0] = vp_arg;
+        loop_args[1].kind = PROSCENIA_VAL_BOOL;
+        loop_args[1].as.b = 1;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::set_isLooping", 2u, loop_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t bool_out{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::get_isLooping", 1u, &vp_arg,
+                             &bool_out, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(bool_out.as.b == 1);
+
+        proscenia_value_t vol_args[3]{};
+        vol_args[0] = vp_arg;
+        vol_args[1].kind = PROSCENIA_VAL_U32;
+        vol_args[1].as.u32 = 0u;
+        vol_args[2].kind = PROSCENIA_VAL_F32;
+        vol_args[2].as.f32 = 0.4f;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::SetDirectAudioVolume", 3u,
+                             vol_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        proscenia_value_t vol_out{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::GetDirectAudioVolume", 2u,
+                             vol_args, &vol_out, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(vol_out.as.f32 > 0.39f && vol_out.as.f32 < 0.41f);
+
+        // Create a temporary synthetic AVI file and verify end-to-end Play -> targetTexture update.
+        auto write_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto write_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto write_tag = [](std::vector<uint8_t>& b, const char tag[4]) {
+            b.insert(b.end(), tag, tag + 4);
+        };
+        auto begin_chunk = [&](std::vector<uint8_t>& b, const char tag[4]) -> size_t {
+            write_tag(b, tag);
+            const size_t sz_pos = b.size();
+            write_u32(b, 0u);
+            return sz_pos;
+        };
+        auto end_chunk = [](std::vector<uint8_t>& b, size_t sz_pos) {
+            const uint32_t sz = static_cast<uint32_t>(b.size() - (sz_pos + 4u));
+            for (int i = 0; i < 4; ++i) {
+                b[sz_pos + static_cast<size_t>(i)] = static_cast<uint8_t>((sz >> (i * 8)) & 0xFFu);
+            }
+            if ((sz & 1u) != 0u) b.push_back(0u);
+        };
+        constexpr uint32_t kW = 16u, kH = 16u, kFps = 10u;
+        const uint32_t frame_bytes = kW * kH * 3u;
+        std::vector<uint8_t> avi;
+        const size_t rsz = begin_chunk(avi, "RIFF");
+        write_tag(avi, "AVI ");
+        const size_t hsz = begin_chunk(avi, "LIST");
+        write_tag(avi, "hdrl");
+        const size_t asz = begin_chunk(avi, "avih");
+        write_u32(avi, 100000u);
+        write_u32(avi, frame_bytes * kFps);
+        write_u32(avi, 0u);
+        write_u32(avi, 0u);
+        write_u32(avi, 2u);
+        write_u32(avi, 0u);
+        write_u32(avi, 1u);
+        write_u32(avi, frame_bytes);
+        write_u32(avi, kW);
+        write_u32(avi, kH);
+        for (int i = 0; i < 4; ++i) write_u32(avi, 0u);
+        end_chunk(avi, asz);
+        const size_t lsz = begin_chunk(avi, "LIST");
+        write_tag(avi, "strl");
+        const size_t shsz = begin_chunk(avi, "strh");
+        write_tag(avi, "vids");
+        write_tag(avi, "DIB ");
+        write_u32(avi, 0u);
+        write_u32(avi, 0u);
+        write_u32(avi, 0u);
+        write_u32(avi, 1u);
+        write_u32(avi, kFps);
+        write_u32(avi, 0u);
+        write_u32(avi, 2u);
+        write_u32(avi, frame_bytes);
+        write_u32(avi, 0u);
+        write_u32(avi, 0u);
+        write_u16(avi, 0u);
+        write_u16(avi, 0u);
+        write_u16(avi, static_cast<uint16_t>(kW));
+        write_u16(avi, static_cast<uint16_t>(kH));
+        end_chunk(avi, shsz);
+        const size_t sfsz = begin_chunk(avi, "strf");
+        write_u32(avi, 40u);
+        write_u32(avi, kW);
+        write_u32(avi, kH);
+        write_u16(avi, 1u);
+        write_u16(avi, 24u);
+        write_u32(avi, 0u);
+        write_u32(avi, frame_bytes);
+        for (int i = 0; i < 4; ++i) write_u32(avi, 0u);
+        end_chunk(avi, sfsz);
+        end_chunk(avi, lsz);
+        end_chunk(avi, hsz);
+        const size_t msz = begin_chunk(avi, "LIST");
+        write_tag(avi, "movi");
+        for (int fi = 0; fi < 2; ++fi) {
+            const size_t csz = begin_chunk(avi, "00db");
+            for (uint32_t px = 0; px < kW * kH; ++px) {
+                avi.push_back(fi == 0 ? 0u : 255u);
+                avi.push_back(0u);
+                avi.push_back(fi == 0 ? 255u : 0u);
+            }
+            end_chunk(avi, csz);
+        }
+        end_chunk(avi, msz);
+        end_chunk(avi, rsz);
+
+        const auto tmp_avi = std::filesystem::temp_directory_path() / "proscenia_vp_test.avi";
+        {
+            std::ofstream ofs(tmp_avi, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(avi.data()),
+                      static_cast<std::streamsize>(avi.size()));
+        }
+        const std::string avi_path = tmp_avi.string();
+
+        // Bind a target RenderTexture native.
+        auto* rt = bridge.attach_native(host, go_val.as.obj, 84, "VideoTargetRT");
+        vp->vp_target_texture = rt;
+
+        proscenia_value_t url_args[2]{};
+        url_args[0] = vp_arg;
+        url_args[1].kind = PROSCENIA_VAL_UTF8_VIEW;
+        url_args[1].as.utf8 = {avi_path.c_str(), avi_path.size()};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::set_url", 2u, url_args,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::Prepare", 1u, &vp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(vp->vp_prepared && !vp->vp_playing);
+#if defined(PROSCENIA_HAS_FFMPEG)
+        const uint32_t prep_gen = rt->runtime_tex_gen;
+        PROSCENIA_EXPECT(vp->vp_has_real_decoder && rt->rt_width == static_cast<int32_t>(kW));
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::Play", 1u, &vp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        // Play() after Prepare() reuses the prepared decoder without re-decoding frame 0.
+        PROSCENIA_EXPECT(rt->runtime_tex_gen == prep_gen);
+#else
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::Play", 1u, &vp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+#endif
+
+#if defined(PROSCENIA_HAS_FFMPEG)
+        PROSCENIA_EXPECT(vp->vp_has_real_decoder);
+        PROSCENIA_EXPECT(vp->vp_prepared && vp->vp_playing);
+        PROSCENIA_EXPECT(rt->rt_width == static_cast<int32_t>(kW) &&
+                         rt->rt_height == static_cast<int32_t>(kH));
+        PROSCENIA_EXPECT(rt->runtime_rgba.size() >= static_cast<size_t>(kW) * kH * 4u);
+        if (rt->runtime_rgba.size() >= 4u) {
+            PROSCENIA_EXPECT(rt->runtime_rgba[0] > 230u && rt->runtime_rgba[2] < 25u);
+        }
+        const uint32_t gen0 = rt->runtime_tex_gen;
+        bridge.tick_video_players(host, 0.12f);
+        PROSCENIA_EXPECT(rt->runtime_tex_gen > gen0);
+        // Frame 1 is Blue.
+        if (rt->runtime_rgba.size() >= 4u) {
+            PROSCENIA_EXPECT(rt->runtime_rgba[0] < 25u && rt->runtime_rgba[2] > 230u);
+        }
+#else
+        PROSCENIA_EXPECT(!vp->vp_has_real_decoder);
+        PROSCENIA_EXPECT(vp->vp_prepared && vp->vp_playing);
+#endif
+
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::Pause", 1u, &vp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(vp->vp_paused && !vp->vp_playing);
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Video.VideoPlayer::Stop", 1u, &vp_arg,
+                             nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(!vp->vp_paused && !vp->vp_playing);
+
+        std::error_code ec;
+        std::filesystem::remove(tmp_avi, ec);
+        bridge.release_all(host);
+        runtime.shutdown();
+        host->vtable->destroy(host);
+    });
 }

@@ -192,46 +192,64 @@ Result<std::vector<uint8_t>> extract_node_range_impl(const AssetBundleDirectory&
                                                       "UnityFS block data out of bounds");
         }
         if (blk_end > want_start && uncomp_cursor < want_end) {
-            auto src_r = read_block(comp_cursor, blk.compressed_size, comp_buf);
-            if (!src_r) {
-                return Result<std::vector<uint8_t>>::fail(src_r.error().code,
-                                                          src_r.error().message);
-            }
-            const auto src = src_r.value();
-            std::vector<uint8_t> decoded;
-            std::span<const uint8_t> blk_span = src;
-            if (blk.compression() == BundleCompressionKind::Lz4 ||
-                blk.compression() == BundleCompressionKind::Lz4Hc) {
-                auto dec_r = decompress_lz4_block(src, blk.uncompressed_size);
-                if (!dec_r) {
-                    return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
-                                                              dec_r.error().message);
-                }
-                decoded = std::move(dec_r.value());
-                blk_span = decoded;
-            } else if (blk.compression() == BundleCompressionKind::Lzma) {
-                auto dec_r = decompress_lzma_block(src, blk.uncompressed_size);
-                if (!dec_r) {
-                    return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
-                                                              dec_r.error().message);
-                }
-                decoded = std::move(dec_r.value());
-                blk_span = decoded;
-            } else if (blk.compression() != BundleCompressionKind::None) {
-                return Result<std::vector<uint8_t>>::fail(
-                    ErrorCode::Unsupported, "Unsupported UnityFS block compression");
-            }
-            if (blk_span.size() < blk.uncompressed_size) {
-                return Result<std::vector<uint8_t>>::fail(ErrorCode::FormatError,
-                                                          "UnityFS uncompressed block too small");
-            }
             const uint64_t copy_start = uncomp_cursor > want_start ? uncomp_cursor : want_start;
             const uint64_t copy_end = blk_end < want_end ? blk_end : want_end;
             const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
-            std::memcpy(out.data() + static_cast<size_t>(copy_start - want_start),
-                        blk_span.data() + static_cast<size_t>(copy_start - uncomp_cursor),
-                        copy_len);
-            copied += static_cast<uint64_t>(copy_len);
+            if (blk.compression() == BundleCompressionKind::None) {
+                const uint64_t rel_off = copy_start - uncomp_cursor;
+                auto src_r = read_block(comp_cursor + rel_off, static_cast<uint32_t>(copy_len),
+                                        comp_buf);
+                if (!src_r) {
+                    return Result<std::vector<uint8_t>>::fail(src_r.error().code,
+                                                              src_r.error().message);
+                }
+                const auto src = src_r.value();
+                if (src.size() < copy_len) {
+                    return Result<std::vector<uint8_t>>::fail(
+                        ErrorCode::FormatError, "UnityFS uncompressed block too small");
+                }
+                std::memcpy(out.data() + static_cast<size_t>(copy_start - want_start),
+                            src.data(), copy_len);
+                copied += static_cast<uint64_t>(copy_len);
+            } else {
+                auto src_r = read_block(comp_cursor, blk.compressed_size, comp_buf);
+                if (!src_r) {
+                    return Result<std::vector<uint8_t>>::fail(src_r.error().code,
+                                                              src_r.error().message);
+                }
+                const auto src = src_r.value();
+                std::vector<uint8_t> decoded;
+                std::span<const uint8_t> blk_span = src;
+                if (blk.compression() == BundleCompressionKind::Lz4 ||
+                    blk.compression() == BundleCompressionKind::Lz4Hc) {
+                    auto dec_r = decompress_lz4_block(src, blk.uncompressed_size);
+                    if (!dec_r) {
+                        return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
+                                                                  dec_r.error().message);
+                    }
+                    decoded = std::move(dec_r.value());
+                    blk_span = decoded;
+                } else if (blk.compression() == BundleCompressionKind::Lzma) {
+                    auto dec_r = decompress_lzma_block(src, blk.uncompressed_size);
+                    if (!dec_r) {
+                        return Result<std::vector<uint8_t>>::fail(dec_r.error().code,
+                                                                  dec_r.error().message);
+                    }
+                    decoded = std::move(dec_r.value());
+                    blk_span = decoded;
+                } else {
+                    return Result<std::vector<uint8_t>>::fail(
+                        ErrorCode::Unsupported, "Unsupported UnityFS block compression");
+                }
+                if (blk_span.size() < blk.uncompressed_size) {
+                    return Result<std::vector<uint8_t>>::fail(
+                        ErrorCode::FormatError, "UnityFS uncompressed block too small");
+                }
+                std::memcpy(out.data() + static_cast<size_t>(copy_start - want_start),
+                            blk_span.data() + static_cast<size_t>(copy_start - uncomp_cursor),
+                            copy_len);
+                copied += static_cast<uint64_t>(copy_len);
+            }
         }
         comp_cursor += blk.compressed_size;
         uncomp_cursor = blk_end;

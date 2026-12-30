@@ -15,12 +15,14 @@ option(PROSCENIA_ENABLE_GLES "Build EGL/OpenGL ES 3.0 rendering backend on Andro
 option(PROSCENIA_ENABLE_AAUDIO "Build AAudio audio backend on Android (API 26+)" ON)
 option(PROSCENIA_ENABLE_OPUS "Build optional Ogg Opus decoder when libopus is found" ON)
 option(PROSCENIA_ENABLE_WEBP "Build optional WebP decoder when libwebpdecoder/libwebp is found" ON)
+option(PROSCENIA_ENABLE_FFMPEG "Build optional FFmpeg cross-platform video decoder when FFmpeg is found" ON)
 option(PROSCENIA_ENABLE_FREETYPE "Build cross-platform FreeType text rasterizer when freetype2 is found" ON)
 option(PROSCENIA_ENABLE_HARFBUZZ "Use HarfBuzz shaping with FreeType text rasterizer when harfbuzz is found" ON)
 option(PROSCENIA_ENABLE_SDL3 "Build optional SDL3 audio backend and unified SDL3 player when SDL3 is found" ON)
 option(PROSCENIA_ENABLE_TYRANOR_COMPAT "Build Tyranor-Next runtime module compatibility layer" ON)
 set(PROSCENIA_OPUS_DIR "" CACHE PATH "Optional prefix containing include/opus/opus.h and lib/libopus")
 set(PROSCENIA_WEBP_DIR "" CACHE PATH "Optional prefix containing include/webp/decode.h and lib/libwebpdecoder")
+set(PROSCENIA_FFMPEG_DIR "" CACHE PATH "Optional prefix containing FFmpeg include/libavformat/avformat.h and lib/")
 set(PROSCENIA_FREETYPE_DIR "" CACHE PATH "Optional prefix containing include/freetype2/ft2build.h and lib/libfreetype")
 set(PROSCENIA_HARFBUZZ_DIR "" CACHE PATH "Optional prefix containing include/harfbuzz/hb.h and lib/libharfbuzz")
 set(PROSCENIA_LEANCLR_DIR "" CACHE PATH "Path to LeanCLR (mono-full) source root")
@@ -184,6 +186,53 @@ if(PROSCENIA_ENABLE_FREETYPE)
     else()
         message(STATUS "Proscenia: FreeType not found; skipping cross-platform FreeType text rasterizer")
     endif()
+endif()
+set(PROSCENIA_USING_FFMPEG OFF)
+if(PROSCENIA_ENABLE_FFMPEG)
+    set(_PROSCENIA_FFMPEG_INC_HINTS "${PROSCENIA_FFMPEG_DIR}/include")
+    set(_PROSCENIA_FFMPEG_LIB_HINTS "${PROSCENIA_FFMPEG_DIR}/lib")
+    if(NOT ANDROID AND NOT IOS)
+        list(APPEND _PROSCENIA_FFMPEG_INC_HINTS
+            /opt/homebrew/opt/ffmpeg/include
+            /opt/homebrew/include
+            /usr/local/opt/ffmpeg/include
+            /usr/local/include
+            /usr/include)
+        list(APPEND _PROSCENIA_FFMPEG_LIB_HINTS
+            /opt/homebrew/opt/ffmpeg/lib
+            /opt/homebrew/lib
+            /usr/local/opt/ffmpeg/lib
+            /usr/local/lib)
+    endif()
+    find_path(PROSCENIA_FFMPEG_INCLUDE_DIR libavformat/avformat.h
+        HINTS ${_PROSCENIA_FFMPEG_INC_HINTS}
+        NO_DEFAULT_PATH)
+    if(NOT PROSCENIA_FFMPEG_INCLUDE_DIR AND NOT ANDROID AND NOT IOS)
+        find_path(PROSCENIA_FFMPEG_INCLUDE_DIR libavformat/avformat.h)
+    endif()
+    find_library(PROSCENIA_FFMPEG_AVFORMAT NAMES avformat HINTS ${_PROSCENIA_FFMPEG_LIB_HINTS})
+    find_library(PROSCENIA_FFMPEG_AVCODEC NAMES avcodec HINTS ${_PROSCENIA_FFMPEG_LIB_HINTS})
+    find_library(PROSCENIA_FFMPEG_AVUTIL NAMES avutil HINTS ${_PROSCENIA_FFMPEG_LIB_HINTS})
+    find_library(PROSCENIA_FFMPEG_SWSCALE NAMES swscale HINTS ${_PROSCENIA_FFMPEG_LIB_HINTS})
+    find_library(PROSCENIA_FFMPEG_SWRESAMPLE NAMES swresample HINTS ${_PROSCENIA_FFMPEG_LIB_HINTS})
+    if(PROSCENIA_FFMPEG_INCLUDE_DIR AND PROSCENIA_FFMPEG_AVFORMAT AND PROSCENIA_FFMPEG_AVCODEC
+       AND PROSCENIA_FFMPEG_AVUTIL AND PROSCENIA_FFMPEG_SWSCALE AND PROSCENIA_FFMPEG_SWRESAMPLE)
+        set(PROSCENIA_USING_FFMPEG ON)
+        target_sources(proscenia_engine PRIVATE src/video/video_decoder_ffmpeg.cpp)
+        target_include_directories(proscenia_engine SYSTEM PRIVATE ${PROSCENIA_FFMPEG_INCLUDE_DIR})
+        target_link_libraries(proscenia_engine PRIVATE
+            ${PROSCENIA_FFMPEG_AVFORMAT}
+            ${PROSCENIA_FFMPEG_AVCODEC}
+            ${PROSCENIA_FFMPEG_AVUTIL}
+            ${PROSCENIA_FFMPEG_SWSCALE}
+            ${PROSCENIA_FFMPEG_SWRESAMPLE})
+        target_compile_definitions(proscenia_engine PUBLIC PROSCENIA_HAS_FFMPEG=1)
+        message(STATUS "Proscenia: enabling optional FFmpeg video decoder (${PROSCENIA_FFMPEG_AVFORMAT})")
+    endif()
+endif()
+if(NOT PROSCENIA_USING_FFMPEG)
+    target_sources(proscenia_engine PRIVATE src/video/video_decoder_stub.cpp)
+    message(STATUS "Proscenia: FFmpeg not found or disabled; using VideoDecoder null stub")
 endif()
 if(ANDROID AND PROSCENIA_ENABLE_GLES)
     target_compile_definitions(proscenia_engine PRIVATE PROSCENIA_HAS_GLES=1)

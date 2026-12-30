@@ -1019,6 +1019,22 @@ Result<TextureHandle> SdlGpuRenderBackend::create_texture_rgba8(
     return Result<TextureHandle>::ok(h);
 }
 
+bool SdlGpuRenderBackend::update_texture_rgba8(TextureHandle handle, uint32_t width,
+                                               uint32_t height,
+                                               std::span<const uint8_t> rgba_pixels) {
+    if (!impl_ || !impl_->device || handle == kNullTextureHandle) return false;
+    auto it = impl_->textures.find(handle);
+    if (it == impl_->textures.end()) return false;
+    auto& entry = it->second;
+    if (!entry.tex || entry.is_rt || entry.width != width || entry.height != height ||
+        entry.format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM) {
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (width == 0u || height == 0u || rgba_pixels.size() < expected) return false;
+    return impl_->upload_texture_immediate(entry.tex, width, height, rgba_pixels);
+}
+
 bool SdlGpuRenderBackend::supports_compressed_texture(
     CompressedTextureFormat format) const noexcept {
     if (!impl_ || !impl_->device) return false;

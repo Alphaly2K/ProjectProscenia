@@ -1056,6 +1056,11 @@ void NativePlatformHost::run_loop() {
                 const auto asm_mscorlib = load_asm("mscorlib");
 
                 obj_bridge = std::make_unique<proscenia::UnityObjectBridge>();
+#if defined(PROSCENIA_HAS_AAUDIO)
+                if (audio_ready) {
+                    obj_bridge->set_audio_backend(&audio);
+                }
+#endif
                 obj_bridge->set_screen_size(static_cast<int32_t>(game_w),
                                             static_cast<int32_t>(game_h));
                 obj_bridge->set_screen_mode_callback(
@@ -1885,6 +1890,7 @@ void NativePlatformHost::run_loop() {
             obj_bridge->awaken_instantiated_behaviours(script_host);
             obj_bridge->tick_behaviour_update(script_host);
             obj_bridge->tick_coroutines(script_host, dt);
+            obj_bridge->tick_video_players(script_host, dt);
 
             auto pump_void = [&](proscenia_vm_method_t m, const char* tag) {
                 if (m == PROSCENIA_VM_HANDLE_NULL) return;
@@ -2098,6 +2104,9 @@ void NativePlatformHost::run_loop() {
         close_active_stream(st);
     }
     active_streams.clear();
+    if (obj_bridge) {
+        obj_bridge->set_audio_backend(nullptr);
+    }
     if (audio_ready) {
         audio.shutdown();
     }

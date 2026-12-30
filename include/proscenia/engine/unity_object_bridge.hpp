@@ -19,6 +19,9 @@
 
 namespace proscenia {
 
+class AudioBackend;
+class VideoDecoder;
+
 // Stable native header pointed to by UnityEngine.Object.m_CachedPtr.
 // Offset 8 holds int32_t instance_id so managed unsafe pointer reads match
 // GetOffsetOfInstanceIDInCPlusPlusObject() == 8.
@@ -100,9 +103,58 @@ struct NativeAssetObject {
     bool vp_playing = false;
     bool vp_paused = false;
     bool vp_loop = false;
+    bool vp_play_on_awake = false;
+    bool vp_wait_for_first_frame = true;
+    bool vp_skip_on_drop = true;
+    bool vp_send_frame_ready_events = false;
+    bool vp_direct_mute = false;
+    bool vp_audio_track_enabled = true;
+    bool vp_has_real_decoder = false;
+    bool vp_awoke_auto_play = false;
+    int32_t vp_render_mode = 1;      // 0=CameraFarPlane, 1=CameraNearPlane, 2=RenderTexture, 3=MaterialOverride, 4=APIOnly
+    int32_t vp_aspect_ratio = 2;     // 0=NoScaling, 1=FitVertically, 2=FitHorizontally, 3=FitInside, 4=FitOutside, 5=Stretch
+    int32_t vp_data_source = 0;      // 0=VideoClip, 1=Url
+    int32_t vp_audio_output_mode = 2; // 0=None, 1=AudioSource, 2=Direct, 3=APIOnly
+    float vp_playback_speed = 1.0f;
+    float vp_target_camera_alpha = 1.0f;
+    float vp_direct_volume = 1.0f;
     double vp_time = 0.0;
+    double vp_length = 0.0;
+    int64_t vp_frame = -1;
+    uint64_t vp_frame_count = 0;
+    float vp_frame_rate = 0.0f;
+    uint32_t vp_width = 0;
+    uint32_t vp_height = 0;
+    uint16_t vp_audio_track_count = 0;
+    uint16_t vp_controlled_audio_track_count = 1;
     uint32_t vp_generation = 0;
+    std::string vp_url;
+    std::u16string vp_url_utf16;
+    std::string vp_target_material_property = "_MainTex";
+    std::u16string vp_target_material_property_utf16 = u"_MainTex";
     NativeAssetObject* vp_clip = nullptr;
+    NativeAssetObject* vp_target_texture = nullptr;
+    NativeAssetObject* vp_internal_texture = nullptr;
+    NativeAssetObject* vp_target_camera = nullptr;
+    NativeAssetObject* vp_target_material_renderer = nullptr;
+    NativeAssetObject* vp_target_audio_source = nullptr;
+
+    // VideoClip metadata (class_id == 329).
+    std::string vc_original_path;
+    std::u16string vc_original_path_utf16;
+    std::string vc_source_file_key;
+    std::string vc_resource_source;
+    uint64_t vc_resource_offset = 0;
+    uint64_t vc_resource_size = 0;
+    uint32_t vc_width = 0;
+    uint32_t vc_height = 0;
+    uint32_t vc_pixel_aspect_num = 1;
+    uint32_t vc_pixel_aspect_den = 1;
+    double vc_frame_rate = 0.0;
+    uint64_t vc_frame_count = 0;
+    bool vc_srgb = true;
+    std::vector<uint16_t> vc_audio_channels;
+    std::vector<uint32_t> vc_audio_sample_rates;
 
     // Light state (class_id == 108).
     Color light_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -305,7 +357,7 @@ struct IcallBindingList;
 // ResourcesAPIInternal::Load across the pure C11 ABI.
 class UnityObjectBridge {
 public:
-    UnityObjectBridge() = default;
+    UnityObjectBridge();
     ~UnityObjectBridge();
 
     UnityObjectBridge(const UnityObjectBridge&) = delete;
@@ -580,6 +632,19 @@ public:
     void set_audio_sample_read_callback(AudioSampleReadCallback cb) {
         audio_sample_cb_ = std::move(cb);
     }
+    void set_audio_backend(AudioBackend* audio) noexcept { audio_backend_ = audio; }
+    void tick_video_players(proscenia_script_host_t* host, float dt_seconds);
+    bool prepare_video_player(proscenia_script_host_t* host, NativeAssetObject* vp);
+    void play_video_player(proscenia_script_host_t* host, NativeAssetObject* vp);
+    void pause_video_player(NativeAssetObject* vp);
+    void stop_video_player(NativeAssetObject* vp);
+    void seek_video_player(proscenia_script_host_t* host, NativeAssetObject* vp, double time_sec);
+    void step_video_player_forward(proscenia_script_host_t* host, NativeAssetObject* vp);
+    void release_video_player_runtime(NativeAssetObject* vp);
+    [[nodiscard]] NativeAssetObject* get_video_player_output_texture(
+        const NativeAssetObject* vp) const noexcept;
+    [[nodiscard]] NativeAssetObject* ensure_video_player_internal_texture(
+        proscenia_script_host_t* host, NativeAssetObject* vp);
     void set_screen_mode_callback(ScreenModeCallback cb) { screen_mode_cb_ = std::move(cb); }
     void set_fullscreen_mode(int32_t mode) noexcept { fullscreen_mode_ = mode; }
     [[nodiscard]] int32_t fullscreen_mode() const noexcept { return fullscreen_mode_; }
@@ -603,6 +668,8 @@ public:
     void set_bundle_unloaded_callback(BundleUnloadedCallback cb) {
         bundle_unloaded_cb_ = std::move(cb);
     }
+    NativeAssetObject* attach_native(proscenia_script_host_t* host, proscenia_vm_object_t vm_obj,
+                                     int32_t class_id, std::string name);
 
 private:
     struct RectTransformHelper;
@@ -624,8 +691,6 @@ private:
     static void append_icalls_2d_core(IcallBindingList& out);
     static void append_icalls_2d_vfx(IcallBindingList& out);
 
-    NativeAssetObject* attach_native(proscenia_script_host_t* host, proscenia_vm_object_t vm_obj,
-                                     int32_t class_id, std::string name);
     proscenia_vm_assembly_t resolve_assembly(proscenia_script_host_t* host, const std::string& name);
     proscenia_vm_class_t resolve_class(proscenia_script_host_t* host, const std::string& asm_name,
                                     const std::string& ns, const std::string& cls_name);
@@ -1051,14 +1116,23 @@ private:
     void invoke_scene_unloaded_callback(proscenia_script_host_t* host, int32_t unloaded_handle);
     [[nodiscard]] const LoadedSceneEntry* find_loaded_scene(int32_t handle) const noexcept;
     [[nodiscard]] static std::string scene_stem_from_path(std::string_view path);
-    enum class VideoEventKind : uint8_t { PrepareCompleted, Started, LoopPointReached };
+    enum class VideoEventKind : uint8_t {
+        PrepareCompleted,
+        Started,
+        LoopPointReached,
+        FrameReady
+    };
     struct PendingVideoEvent {
         NativeAssetObject* native = nullptr;
         VideoEventKind kind = VideoEventKind::PrepareCompleted;
         uint32_t generation = 0;
         int32_t delay_ticks = 0;
+        int64_t frame_index = -1;
     };
     std::vector<PendingVideoEvent> pending_video_events_;
+    struct VideoPlayerRuntime;
+    std::unordered_map<NativeAssetObject*, std::unique_ptr<VideoPlayerRuntime>> video_players_;
+    AudioBackend* audio_backend_ = nullptr;
     struct ActiveCoroutine {
         NativeAssetObject* owner = nullptr;
         std::string method_name;

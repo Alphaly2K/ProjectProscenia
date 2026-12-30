@@ -5,7 +5,9 @@
 #include "proscenia/assets/asset_bundle.hpp"
 #include "proscenia/assets/binary_reader.hpp"
 #include "proscenia/assets/object_decoders.hpp"
+#include "proscenia/audio/audio_backend.hpp"
 #include "proscenia/core/log.hpp"
+#include "proscenia/video/video_decoder.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -23,7 +25,65 @@ namespace proscenia {
 
 using namespace bridge_detail;
 
+struct UnityObjectBridge::VideoPlayerRuntime {
+    std::unique_ptr<VideoDecoder> decoder;
+    uint64_t audio_voice_id = 0;
+    uint32_t audio_sr = 0;
+    uint32_t audio_ch = 0;
+    std::vector<uint8_t> rgba_scratch;
+    std::vector<float> pcm_scratch;
+    bool eof_fired = false;
+};
+
+namespace {
+
+bool is_vp_go_active(const NativeAssetObject* go) noexcept {
+    const NativeAssetObject* cur = go;
+    int guard = 0;
+    while (cur && guard++ < 128) {
+        if (!cur->active_self) return false;
+        const auto* tr = cur->transform;
+        if (!tr || !tr->parent) break;
+        cur = tr->parent->owner_go;
+    }
+    return true;
+}
+
+std::string resolve_video_url_path(const UnityObjectBridge& bridge, std::string_view raw_url) {
+    if (raw_url.empty()) return {};
+    std::string cleaned;
+    if (auto dec = uwr_decode_url_path(raw_url); dec && !dec->empty()) {
+        cleaned = *dec;
+    } else {
+        cleaned.assign(raw_url);
+    }
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(cleaned, ec)) {
+        return cleaned;
+    }
+    if (!bridge.streaming_assets_path_utf8().empty()) {
+        const auto p = std::filesystem::path(bridge.streaming_assets_path_utf8()) / cleaned;
+        if (std::filesystem::is_regular_file(p, ec)) return p.string();
+    }
+    if (!bridge.data_path_utf8().empty()) {
+        const auto p = std::filesystem::path(bridge.data_path_utf8()) / cleaned;
+        if (std::filesystem::is_regular_file(p, ec)) return p.string();
+    }
+    return {};
+}
+
+} // namespace
+
+UnityObjectBridge::UnityObjectBridge() = default;
+
 UnityObjectBridge::~UnityObjectBridge() {
+    for (auto& [vp, rt] : video_players_) {
+        (void)vp;
+        if (rt && rt->audio_voice_id != 0u && audio_backend_) {
+            audio_backend_->stop_voice(rt->audio_voice_id);
+        }
+    }
+    video_players_.clear();
     clear_immediate_gfx_state(this);
     clear_2d_core_state(this);
     clear_2d_vfx_state(this);
@@ -34,6 +94,500 @@ UnityObjectBridge::~UnityObjectBridge() {
     by_asset_key_.clear();
     assemblies_.clear();
     classes_.clear();
+}
+
+NativeAssetObject* UnityObjectBridge::get_video_player_output_texture(
+    const NativeAssetObject* vp) const noexcept {
+    if (!vp) return nullptr;
+    if (vp->vp_target_texture && is_object_alive(vp->vp_target_texture)) {
+        return vp->vp_target_texture;
+    }
+    if (vp->vp_internal_texture && is_object_alive(vp->vp_internal_texture)) {
+        return vp->vp_internal_texture;
+    }
+    return nullptr;
+}
+
+NativeAssetObject* UnityObjectBridge::ensure_video_player_internal_texture(
+    proscenia_script_host_t* host, NativeAssetObject* vp) {
+    if (!vp) return nullptr;
+    if (vp->vp_internal_texture && is_object_alive(vp->vp_internal_texture)) {
+        return vp->vp_internal_texture;
+    }
+    auto obj = std::make_unique<NativeAssetObject>();
+    obj->instance_id = next_instance_id_++;
+    obj->class_id = 28; // Texture2D
+    obj->name_utf8 = vp->name_utf8.empty() ? "VideoPlayerTexture" : (vp->name_utf8 + "_VideoTex");
+    obj->name_utf16 = utf8_to_utf16_basic(obj->name_utf8);
+    obj->rt_width = static_cast<int32_t>(vp->vp_width);
+    obj->rt_height = static_cast<int32_t>(vp->vp_height);
+    obj->runtime_rgba_bottom_up = false;
+    NativeAssetObject* raw = obj.get();
+    by_ptr_.emplace(raw, raw);
+    if (host && host->vtable && host->vtable->create_object && cls_texture2d_ != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_vm_object_t managed = PROSCENIA_VM_HANDLE_NULL;
+        char eb[128] = {};
+        proscenia_error_buf_t e{eb, sizeof(eb)};
+        if (host->vtable->create_object(host, cls_texture2d_, &managed, &e) == PROSCENIA_SCRIPT_OK &&
+            managed != PROSCENIA_VM_HANDLE_NULL) {
+            if (host->vtable->set_field_ptr) {
+                (void)host->vtable->set_field_ptr(host, managed, "m_CachedPtr", raw);
+            }
+            if (host->vtable->retain_handle) {
+                proscenia_vm_gc_handle_t gh = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->retain_handle(host, managed, 0, &gh) == PROSCENIA_SCRIPT_OK) {
+                    raw->gc_handle = gh;
+                }
+            }
+        }
+    }
+    objects_.push_back(std::move(obj));
+    vp->vp_internal_texture = raw;
+    return raw;
+}
+
+void UnityObjectBridge::release_video_player_runtime(NativeAssetObject* vp) {
+    if (!vp) return;
+    auto it = video_players_.find(vp);
+    if (it != video_players_.end()) {
+        if (it->second && it->second->audio_voice_id != 0u && audio_backend_) {
+            audio_backend_->stop_voice(it->second->audio_voice_id);
+        }
+        video_players_.erase(it);
+    }
+    vp->vp_has_real_decoder = false;
+}
+
+bool UnityObjectBridge::prepare_video_player(proscenia_script_host_t* host,
+                                             NativeAssetObject* vp) {
+    if (!vp) return false;
+    release_video_player_runtime(vp);
+    vp->vp_prepared = false;
+    vp->vp_frame = -1;
+    vp->vp_time = 0.0;
+
+    auto apply_frame_to_target = [&](uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba) {
+        if (w == 0u || h == 0u || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+            return;
+        }
+        NativeAssetObject* dst = (vp->vp_target_texture && is_object_alive(vp->vp_target_texture))
+                                     ? vp->vp_target_texture
+                                     : ensure_video_player_internal_texture(host, vp);
+        if (!dst) return;
+        dst->rt_width = static_cast<int32_t>(w);
+        dst->rt_height = static_cast<int32_t>(h);
+        dst->runtime_rgba = rgba;
+        dst->runtime_rgba_bottom_up = false;
+        dst->runtime_rgb24 = false;
+        ++dst->runtime_tex_gen;
+        if (vp->vp_render_mode == 3 && vp->vp_target_material_renderer &&
+            is_object_alive(vp->vp_target_material_renderer)) {
+            if (auto* mat = const_cast<NativeAssetObject*>(
+                    get_renderer_material(vp->vp_target_material_renderer))) {
+                const std::string& prop = vp->vp_target_material_property.empty()
+                                              ? std::string("_MainTex")
+                                              : vp->vp_target_material_property;
+                const int32_t prop_id = intern_shader_prop_id(prop);
+                auto& slots = material_textures_[mat];
+                bool updated = false;
+                for (auto& [pid, ptex] : slots) {
+                    if (pid == prop_id) {
+                        ptex = dst;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) slots.emplace_back(prop_id, dst);
+                if (texture_bound_cb_) {
+                    texture_bound_cb_(*mat, prop_id, *dst);
+                }
+            }
+        }
+    };
+
+    if (VideoDecoder::is_available()) {
+        auto decoder = VideoDecoder::create();
+        Result<VideoStreamInfo> open_r =
+            Result<VideoStreamInfo>::fail(ErrorCode::NotFound, "No video source");
+        std::string source_label;
+        const bool prefer_url = (vp->vp_data_source == 1 || !vp->vp_clip) && !vp->vp_url.empty();
+        if (prefer_url) {
+            const std::string resolved = resolve_video_url_path(*this, vp->vp_url);
+            if (!resolved.empty()) {
+                source_label = resolved;
+                open_r = decoder->open_file(resolved);
+            }
+        } else if (vp->vp_clip && is_object_alive(vp->vp_clip)) {
+            const auto* clip = vp->vp_clip;
+            if (assets_ && !clip->vc_resource_source.empty()) {
+                auto sr_r = assets_->open_stream_reader(clip->vc_resource_source,
+                                                        clip->vc_resource_offset,
+                                                        clip->vc_resource_size);
+                if (sr_r && sr_r.value()) {
+                    std::shared_ptr<StreamReader> shared_sr(std::move(sr_r.value()));
+                    VideoByteSource src{};
+                    src.total_size = shared_sr->size();
+                    src.read_at = [shared_sr](uint64_t off, uint8_t* dst, size_t len) -> size_t {
+                        return shared_sr->read_at(off, dst, len);
+                    };
+                    source_label = clip->name_utf8.empty() ? clip->vc_resource_source : clip->name_utf8;
+                    std::string hint = clip->vc_original_path.empty() ? clip->vc_resource_source
+                                                                      : clip->vc_original_path;
+                    open_r = decoder->open_stream(std::move(src), hint);
+                }
+            }
+            if (!open_r && !clip->vc_original_path.empty()) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(clip->vc_original_path, ec)) {
+                    source_label = clip->vc_original_path;
+                    open_r = decoder->open_file(clip->vc_original_path);
+                }
+            }
+        }
+
+        if (open_r) {
+            const auto& info = open_r.value();
+            auto rt = std::make_unique<VideoPlayerRuntime>();
+            rt->decoder = std::move(decoder);
+            vp->vp_width = info.width;
+            vp->vp_height = info.height;
+            vp->vp_frame_rate = static_cast<float>(info.fps);
+            vp->vp_length = info.duration_sec;
+            vp->vp_frame_count = info.frame_count;
+            vp->vp_audio_track_count = info.has_audio ? 1u : 0u;
+            vp->vp_has_real_decoder = true;
+            uint32_t fw = 0, fh = 0;
+            int64_t fidx = 0;
+            if (rt->decoder->decode_first_frame(rt->rgba_scratch, fw, fh, fidx)) {
+                vp->vp_frame = fidx;
+                apply_frame_to_target(fw, fh, rt->rgba_scratch);
+                if (vp->vp_send_frame_ready_events) {
+                    pending_video_events_.push_back(
+                        {vp, VideoEventKind::FrameReady, vp->vp_generation, 0, fidx});
+                }
+            }
+            video_players_[vp] = std::move(rt);
+            vp->vp_prepared = true;
+            pending_video_events_.push_back(
+                {vp, VideoEventKind::PrepareCompleted, vp->vp_generation, 0, -1});
+            log_message(LogLevel::Info, "[VIDEO] Prepared \"" + source_label + "\" (" +
+                                            std::to_string(info.width) + "x" +
+                                            std::to_string(info.height) + ", " +
+                                            std::to_string(info.fps) + " fps, audio=" +
+                                            (info.has_audio ? "yes" : "no") + ")");
+            return true;
+        }
+        log_message(LogLevel::Warning,
+                    "[VIDEO] Failed to open video \"" +
+                        (source_label.empty() ? vp->name_utf8 : source_label) + "\": " +
+                        open_r.error().message + " (using auto-complete fallback)");
+    }
+
+    // Graceful fallback when FFmpeg is disabled/absent or source failed to open.
+    vp->vp_has_real_decoder = false;
+    vp->vp_prepared = true;
+    pending_video_events_.push_back(
+        {vp, VideoEventKind::PrepareCompleted, vp->vp_generation, 0, -1});
+    return false;
+}
+
+void UnityObjectBridge::play_video_player(proscenia_script_host_t* host, NativeAssetObject* vp) {
+    if (!vp) return;
+    if ((vp->vp_paused || vp->vp_prepared) && vp->vp_has_real_decoder &&
+        video_players_.contains(vp)) {
+        vp->vp_paused = false;
+        vp->vp_playing = true;
+        ++vp->vp_generation;
+        pending_video_events_.push_back(
+            {vp, VideoEventKind::Started, vp->vp_generation, 0, vp->vp_frame});
+        return;
+    }
+    if (vp->vp_prepared && !vp->vp_has_real_decoder) {
+        vp->vp_playing = true;
+        vp->vp_paused = false;
+        vp->vp_time = 0.0;
+        ++vp->vp_generation;
+        pending_video_events_.push_back(
+            {vp, VideoEventKind::Started, vp->vp_generation, 1, vp->vp_frame});
+        return;
+    }
+    ++vp->vp_generation;
+    const bool had_real = prepare_video_player(host, vp);
+    vp->vp_playing = true;
+    vp->vp_paused = false;
+    vp->vp_time = 0.0;
+    pending_video_events_.push_back(
+        {vp, VideoEventKind::Started, vp->vp_generation, had_real ? 0 : 1, vp->vp_frame});
+    if (!had_real) {
+        log_message(LogLevel::Info, "[VIDEO] Play \"" + vp->name_utf8 +
+                                        "\" (no decoder backend; auto-completing)");
+    }
+}
+
+void UnityObjectBridge::pause_video_player(NativeAssetObject* vp) {
+    if (!vp) return;
+    vp->vp_playing = false;
+    vp->vp_paused = true;
+    ++vp->vp_generation;
+    if (auto it = video_players_.find(vp);
+        it != video_players_.end() && it->second && it->second->audio_voice_id != 0u &&
+        audio_backend_) {
+        audio_backend_->set_voice_gain(it->second->audio_voice_id, 0.0f);
+    }
+}
+
+void UnityObjectBridge::stop_video_player(NativeAssetObject* vp) {
+    if (!vp) return;
+    vp->vp_playing = false;
+    vp->vp_paused = false;
+    vp->vp_time = 0.0;
+    vp->vp_frame = -1;
+    ++vp->vp_generation;
+    if (auto it = video_players_.find(vp); it != video_players_.end() && it->second) {
+        if (it->second->audio_voice_id != 0u && audio_backend_) {
+            audio_backend_->stop_voice(it->second->audio_voice_id);
+            it->second->audio_voice_id = 0u;
+        }
+        if (it->second->decoder) {
+            (void)it->second->decoder->seek(0.0);
+        }
+    }
+}
+
+void UnityObjectBridge::seek_video_player(proscenia_script_host_t* host, NativeAssetObject* vp,
+                                          double time_sec) {
+    if (!vp) return;
+    if (time_sec < 0.0) time_sec = 0.0;
+    if (vp->vp_length > 0.0 && time_sec > vp->vp_length) time_sec = vp->vp_length;
+    vp->vp_time = time_sec;
+    auto it = video_players_.find(vp);
+    if (it == video_players_.end() || !it->second || !it->second->decoder) return;
+    auto& rt = *it->second;
+    if (rt.decoder->seek(time_sec)) {
+        if (rt.audio_voice_id != 0u && audio_backend_) {
+            audio_backend_->stop_voice(rt.audio_voice_id);
+            rt.audio_voice_id = 0u;
+        }
+        uint32_t fw = 0, fh = 0;
+        int64_t fidx = 0;
+        bool eof = false;
+        if (rt.decoder->step_to_time(time_sec, rt.rgba_scratch, fw, fh, fidx, eof)) {
+            vp->vp_frame = fidx;
+            NativeAssetObject* dst = (vp->vp_target_texture && is_object_alive(vp->vp_target_texture))
+                                         ? vp->vp_target_texture
+                                         : ensure_video_player_internal_texture(host, vp);
+            if (dst) {
+                dst->rt_width = static_cast<int32_t>(fw);
+                dst->rt_height = static_cast<int32_t>(fh);
+                dst->runtime_rgba = rt.rgba_scratch;
+                dst->runtime_rgba_bottom_up = false;
+                dst->runtime_rgb24 = false;
+                ++dst->runtime_tex_gen;
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::step_video_player_forward(proscenia_script_host_t* host,
+                                                  NativeAssetObject* vp) {
+    if (!vp) return;
+    auto it = video_players_.find(vp);
+    if (it == video_players_.end() || !it->second || !it->second->decoder) return;
+    auto& rt = *it->second;
+    uint32_t fw = 0, fh = 0;
+    int64_t fidx = 0;
+    double pts = 0.0;
+    bool eof = false;
+    if (rt.decoder->step_one_frame(rt.rgba_scratch, fw, fh, fidx, pts, eof)) {
+        vp->vp_frame = fidx;
+        vp->vp_time = pts;
+        NativeAssetObject* dst = (vp->vp_target_texture && is_object_alive(vp->vp_target_texture))
+                                     ? vp->vp_target_texture
+                                     : ensure_video_player_internal_texture(host, vp);
+        if (dst) {
+            dst->rt_width = static_cast<int32_t>(fw);
+            dst->rt_height = static_cast<int32_t>(fh);
+            dst->runtime_rgba = rt.rgba_scratch;
+            dst->runtime_rgba_bottom_up = false;
+            dst->runtime_rgb24 = false;
+            ++dst->runtime_tex_gen;
+            if (vp->vp_render_mode == 3 && vp->vp_target_material_renderer &&
+                is_object_alive(vp->vp_target_material_renderer)) {
+                if (auto* mat = const_cast<NativeAssetObject*>(
+                        get_renderer_material(vp->vp_target_material_renderer))) {
+                    const std::string& prop = vp->vp_target_material_property.empty()
+                                                  ? std::string("_MainTex")
+                                                  : vp->vp_target_material_property;
+                    const int32_t prop_id = intern_shader_prop_id(prop);
+                    auto& slots = material_textures_[mat];
+                    bool updated = false;
+                    for (auto& [pid, ptex] : slots) {
+                        if (pid == prop_id) {
+                            ptex = dst;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) slots.emplace_back(prop_id, dst);
+                    if (texture_bound_cb_) {
+                        texture_bound_cb_(*mat, prop_id, *dst);
+                    }
+                }
+            }
+        }
+        if (vp->vp_send_frame_ready_events) {
+            pending_video_events_.push_back(
+                {vp, VideoEventKind::FrameReady, vp->vp_generation, 0, fidx});
+        }
+    } else if (eof) {
+        pending_video_events_.push_back(
+            {vp, VideoEventKind::LoopPointReached, vp->vp_generation, 0, vp->vp_frame});
+    }
+}
+
+void UnityObjectBridge::tick_video_players(proscenia_script_host_t* host, float dt_seconds) {
+    if (dt_seconds < 0.0f) dt_seconds = 0.0f;
+    // Trigger playOnAwake once per active VideoPlayer.
+    std::vector<NativeAssetObject*> to_autoplay;
+    for (const auto& up : objects_) {
+        auto* vp = up.get();
+        if (!vp || vp->class_id != 328 || vp->destroyed) continue;
+        if (vp->vp_play_on_awake && !vp->vp_awoke_auto_play && vp->enabled &&
+            is_vp_go_active(vp->owner_go) && (vp->vp_clip || !vp->vp_url.empty())) {
+            vp->vp_awoke_auto_play = true;
+            to_autoplay.push_back(vp);
+        }
+    }
+    for (auto* vp : to_autoplay) {
+        if (!vp->vp_playing && !vp->vp_paused) {
+            play_video_player(host, vp);
+        }
+    }
+
+    if (video_players_.empty()) return;
+    std::vector<NativeAssetObject*> vps;
+    vps.reserve(video_players_.size());
+    for (const auto& [vp, rt] : video_players_) {
+        (void)rt;
+        if (vp) vps.push_back(vp);
+    }
+    for (auto* vp : vps) {
+        if (!is_object_alive(vp)) continue;
+        auto it = video_players_.find(vp);
+        if (it == video_players_.end() || !it->second || !it->second->decoder) continue;
+        auto& rt = *it->second;
+        if (!vp->vp_playing || !vp->vp_has_real_decoder) continue;
+        if (!vp->enabled || (vp->owner_go && !is_vp_go_active(vp->owner_go))) {
+            if (rt.audio_voice_id != 0u && audio_backend_) {
+                audio_backend_->set_voice_gain(rt.audio_voice_id, 0.0f);
+            }
+            continue;
+        }
+        const double speed = static_cast<double>(std::max(0.0f, vp->vp_playback_speed));
+        vp->vp_time += static_cast<double>(dt_seconds) * speed;
+
+        uint32_t fw = 0, fh = 0;
+        int64_t fidx = 0;
+        bool eof = false;
+        const bool got_frame =
+            rt.decoder->step_to_time(vp->vp_time, rt.rgba_scratch, fw, fh, fidx, eof);
+        if (got_frame) {
+            vp->vp_frame = fidx;
+            NativeAssetObject* dst = (vp->vp_target_texture && is_object_alive(vp->vp_target_texture))
+                                         ? vp->vp_target_texture
+                                         : ensure_video_player_internal_texture(host, vp);
+            if (dst) {
+                dst->rt_width = static_cast<int32_t>(fw);
+                dst->rt_height = static_cast<int32_t>(fh);
+                dst->runtime_rgba = rt.rgba_scratch;
+                dst->runtime_rgba_bottom_up = false;
+                dst->runtime_rgb24 = false;
+                ++dst->runtime_tex_gen;
+                if (vp->vp_render_mode == 3 && vp->vp_target_material_renderer &&
+                    is_object_alive(vp->vp_target_material_renderer)) {
+                    if (auto* mat = const_cast<NativeAssetObject*>(
+                            get_renderer_material(vp->vp_target_material_renderer))) {
+                        const std::string& prop = vp->vp_target_material_property.empty()
+                                                      ? std::string("_MainTex")
+                                                      : vp->vp_target_material_property;
+                        const int32_t prop_id = intern_shader_prop_id(prop);
+                        auto& slots = material_textures_[mat];
+                        bool updated = false;
+                        for (auto& [pid, ptex] : slots) {
+                            if (pid == prop_id) {
+                                ptex = dst;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) slots.emplace_back(prop_id, dst);
+                        if (texture_bound_cb_) {
+                            texture_bound_cb_(*mat, prop_id, *dst);
+                        }
+                    }
+                }
+            }
+            if (vp->vp_send_frame_ready_events) {
+                pending_video_events_.push_back(
+                    {vp, VideoEventKind::FrameReady, vp->vp_generation, 0, fidx});
+            }
+        }
+
+        // Stream resampled audio PCM when enabled.
+        const auto& info = rt.decoder->info();
+        if (audio_backend_ && info.has_audio && vp->vp_audio_output_mode != 0 &&
+            vp->vp_audio_track_enabled) {
+            float gain = 0.0f;
+            if (!audio_listener_pause_) {
+                if (vp->vp_audio_output_mode == 1 && vp->vp_target_audio_source &&
+                    is_object_alive(vp->vp_target_audio_source)) {
+                    gain = compute_audio_source_effective_volume(vp->vp_target_audio_source);
+                } else {
+                    gain = vp->vp_direct_mute
+                               ? 0.0f
+                               : std::clamp(vp->vp_direct_volume * audio_listener_volume_, 0.0f,
+                                            1.0f);
+                }
+            }
+            if (rt.audio_voice_id == 0u) {
+                auto vr = audio_backend_->create_pcm_stream(info.audio_sample_rate,
+                                                            info.audio_channels, gain);
+                if (vr && vr.value() != 0u) {
+                    rt.audio_voice_id = vr.value();
+                    rt.audio_sr = info.audio_sample_rate;
+                    rt.audio_ch = info.audio_channels;
+                }
+            }
+            if (rt.audio_voice_id != 0u) {
+                audio_backend_->set_voice_gain(rt.audio_voice_id, gain);
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t free_f = audio_backend_->stream_free_frames(rt.audio_voice_id);
+                    if (free_f < 1024u) break;
+                    const size_t popped = rt.decoder->pop_audio_f32(rt.pcm_scratch, free_f);
+                    if (popped == 0u) break;
+                    audio_backend_->push_pcm_stream_f32(rt.audio_voice_id, rt.pcm_scratch);
+                }
+            }
+        } else {
+            rt.decoder->clear_audio_queue();
+        }
+
+        if (eof) {
+            pending_video_events_.push_back(
+                {vp, VideoEventKind::LoopPointReached, vp->vp_generation, 0, vp->vp_frame});
+            if (vp->vp_loop) {
+                (void)rt.decoder->seek(0.0);
+                vp->vp_time = 0.0;
+                vp->vp_frame = 0;
+            } else {
+                vp->vp_playing = false;
+                if (rt.audio_voice_id != 0u && audio_backend_) {
+                    audio_backend_->stop_voice(rt.audio_voice_id);
+                    rt.audio_voice_id = 0u;
+                }
+            }
+        }
+    }
 }
 
 const NativeAssetObject* UnityObjectBridge::find_native(const void* cached_ptr) const noexcept {
@@ -178,6 +732,13 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     layer_names_utf8_.clear();
     layer_names_utf16_.clear();
     pending_video_events_.clear();
+    for (auto& [vp, rt] : video_players_) {
+        (void)vp;
+        if (rt && rt->audio_voice_id != 0u && audio_backend_) {
+            audio_backend_->stop_voice(rt->audio_voice_id);
+        }
+    }
+    video_players_.clear();
     ab_request_assets_.clear();
     asset_bundle_manifests_.clear();
     asset_bundles_.clear();
@@ -810,17 +1371,23 @@ void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
                 next_vbatch.push_back(ev);
                 continue;
             }
-            if (ev.kind == VideoEventKind::Started) {
-                ev.native->vp_time = 0.05;
-            } else if (ev.kind == VideoEventKind::LoopPointReached && !ev.native->vp_loop) {
-                ev.native->vp_time = 0.25;
-                ev.native->vp_playing = false;
+            if (!ev.native->vp_has_real_decoder) {
+                if (ev.kind == VideoEventKind::Started) {
+                    ev.native->vp_time = 0.05;
+                } else if (ev.kind == VideoEventKind::LoopPointReached && !ev.native->vp_loop) {
+                    ev.native->vp_time = 0.25;
+                    ev.native->vp_playing = false;
+                }
             }
             const char* cb_name = nullptr;
+            uint32_t cb_argc = 1u;
             if (ev.kind == VideoEventKind::PrepareCompleted) {
                 cb_name = "InvokePrepareCompletedCallback_Internal";
             } else if (ev.kind == VideoEventKind::Started) {
                 cb_name = "InvokeStartedCallback_Internal";
+            } else if (ev.kind == VideoEventKind::FrameReady) {
+                cb_name = "InvokeFrameReadyCallback_Internal";
+                cb_argc = 2u;
             } else {
                 cb_name = "InvokeLoopPointReachedCallback_Internal";
             }
@@ -832,16 +1399,18 @@ void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
                         PROSCENIA_SCRIPT_OK &&
                     vp_obj != PROSCENIA_VM_HANDLE_NULL &&
                     host->vtable->get_object_class(host, vp_obj, &vp_cls) == PROSCENIA_SCRIPT_OK &&
-                    host->vtable->find_method(host, vp_cls, cb_name, 1u, &m_cb) ==
+                    host->vtable->find_method(host, vp_cls, cb_name, cb_argc, &m_cb) ==
                         PROSCENIA_SCRIPT_OK &&
                     m_cb != PROSCENIA_VM_HANDLE_NULL) {
-                    proscenia_value_t arg{};
-                    arg.kind = PROSCENIA_VAL_OBJECT;
-                    arg.as.obj = vp_obj;
+                    proscenia_value_t args[2]{};
+                    args[0].kind = PROSCENIA_VAL_OBJECT;
+                    args[0].as.obj = vp_obj;
+                    args[1].kind = PROSCENIA_VAL_I64;
+                    args[1].as.i64 = ev.frame_index;
                     char err_buf[512] = {};
                     proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
                     const auto st = host->vtable->invoke_method(host, m_cb, PROSCENIA_VM_HANDLE_NULL,
-                                                                1u, &arg, nullptr, &err);
+                                                                cb_argc, args, nullptr, &err);
                     if (st != PROSCENIA_SCRIPT_OK) {
                         log_message(LogLevel::Warning,
                                     std::string("VideoPlayer callback ") + cb_name +
@@ -855,16 +1424,19 @@ void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
                 log_message(LogLevel::Warning,
                             std::string("VideoPlayer missing gc_handle for ") + cb_name);
             }
-            if (ev.kind == VideoEventKind::Started && ev.native->vp_playing &&
-                !ev.native->vp_loop) {
-                // Keep vp_playing true through several frames so scripts polling isPlaying
-                // reliably observe true -> false before LoopPointReached fires.
-                next_vbatch.push_back(
-                    {ev.native, VideoEventKind::LoopPointReached, ev.generation, 8});
-            }
-            if (ev.kind == VideoEventKind::PrepareCompleted && ev.native->vp_playing &&
-                !ev.native->vp_loop) {
-                next_vbatch.push_back({ev.native, VideoEventKind::Started, ev.generation, 2});
+            if (!ev.native->vp_has_real_decoder) {
+                if (ev.kind == VideoEventKind::Started && ev.native->vp_playing &&
+                    !ev.native->vp_loop) {
+                    // Keep vp_playing true through several frames so scripts polling isPlaying
+                    // reliably observe true -> false before LoopPointReached fires.
+                    next_vbatch.push_back(
+                        {ev.native, VideoEventKind::LoopPointReached, ev.generation, 8, -1});
+                }
+                if (ev.kind == VideoEventKind::PrepareCompleted && ev.native->vp_playing &&
+                    !ev.native->vp_loop) {
+                    next_vbatch.push_back(
+                        {ev.native, VideoEventKind::Started, ev.generation, 2, -1});
+                }
             }
         }
         for (const auto& nv : next_vbatch) {
@@ -2068,6 +2640,9 @@ void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
             std::remove_if(pending_video_events_.begin(), pending_video_events_.end(),
                            [target](const PendingVideoEvent& ev) { return ev.native == target; }),
             pending_video_events_.end());
+        if (target->class_id == 328) {
+            release_video_player_runtime(target);
+        }
 
         std::vector<uint8_t>().swap(target->runtime_rgba);
         std::vector<uint8_t>().swap(target->text_bytes);

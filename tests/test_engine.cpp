@@ -15,6 +15,7 @@
 #include "proscenia/engine/ui_scene_utils.hpp"
 #include "proscenia/engine/unity_object_bridge.hpp"
 #include "proscenia/render/render_backend.hpp"
+#include "proscenia/video/video_decoder.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -4203,4 +4204,227 @@ void register_engine_tests() {
             PROSCENIA_EXPECT(roots.size() == 1u);
             PROSCENIA_EXPECT(roots[0].go == root_go);
         });
+
+#if defined(PROSCENIA_HAS_FFMPEG)
+    proscenia::test::register_test("engine.video_decoder_stream_and_audio", [] {
+        auto write_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto write_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto write_tag = [](std::vector<uint8_t>& b, const char tag[4]) {
+            b.insert(b.end(), tag, tag + 4);
+        };
+        auto begin_chunk = [&](std::vector<uint8_t>& b, const char tag[4]) -> size_t {
+            write_tag(b, tag);
+            const size_t sz_pos = b.size();
+            write_u32(b, 0u);
+            return sz_pos;
+        };
+        auto end_chunk = [](std::vector<uint8_t>& b, size_t sz_pos) {
+            const uint32_t sz = static_cast<uint32_t>(b.size() - (sz_pos + 4u));
+            for (int i = 0; i < 4; ++i) {
+                b[sz_pos + static_cast<size_t>(i)] = static_cast<uint8_t>((sz >> (i * 8)) & 0xFFu);
+            }
+            if ((sz & 1u) != 0u) b.push_back(0u);
+        };
+
+        // Synthetic RIFF AVI: 4 uncompressed 32x32 BGR24 frames (R, G, B, W) at 10 fps + PCM audio.
+        constexpr uint32_t kW = 32u, kH = 32u, kFps = 10u, kFrames = 4u;
+        constexpr uint32_t kSr = 44100u, kAudioSamples = kSr * kFrames / kFps;
+        const uint32_t frame_bytes = kW * kH * 3u;
+
+        std::vector<uint8_t> avi;
+        const size_t riff_sz = begin_chunk(avi, "RIFF");
+        write_tag(avi, "AVI ");
+        {
+            const size_t hdrl_sz = begin_chunk(avi, "LIST");
+            write_tag(avi, "hdrl");
+            {
+                const size_t avih_sz = begin_chunk(avi, "avih");
+                write_u32(avi, 1000000u / kFps);
+                write_u32(avi, frame_bytes * kFps + kSr * 2u);
+                write_u32(avi, 0u);
+                write_u32(avi, 0u);
+                write_u32(avi, kFrames);
+                write_u32(avi, 0u);
+                write_u32(avi, 2u); // 2 streams (video + audio)
+                write_u32(avi, frame_bytes);
+                write_u32(avi, kW);
+                write_u32(avi, kH);
+                for (int i = 0; i < 4; ++i) write_u32(avi, 0u);
+                end_chunk(avi, avih_sz);
+            }
+            {
+                const size_t strl_sz = begin_chunk(avi, "LIST");
+                write_tag(avi, "strl");
+                {
+                    const size_t strh_sz = begin_chunk(avi, "strh");
+                    write_tag(avi, "vids");
+                    write_tag(avi, "DIB ");
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 1u);
+                    write_u32(avi, kFps);
+                    write_u32(avi, 0u);
+                    write_u32(avi, kFrames);
+                    write_u32(avi, frame_bytes);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u16(avi, 0u);
+                    write_u16(avi, 0u);
+                    write_u16(avi, static_cast<uint16_t>(kW));
+                    write_u16(avi, static_cast<uint16_t>(kH));
+                    end_chunk(avi, strh_sz);
+                }
+                {
+                    const size_t strf_sz = begin_chunk(avi, "strf");
+                    write_u32(avi, 40u); // BITMAPINFOHEADER
+                    write_u32(avi, kW);
+                    write_u32(avi, kH);
+                    write_u16(avi, 1u);
+                    write_u16(avi, 24u);
+                    write_u32(avi, 0u); // BI_RGB
+                    write_u32(avi, frame_bytes);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    end_chunk(avi, strf_sz);
+                }
+                end_chunk(avi, strl_sz);
+            }
+            {
+                const size_t strl_sz = begin_chunk(avi, "LIST");
+                write_tag(avi, "strl");
+                {
+                    const size_t strh_sz = begin_chunk(avi, "strh");
+                    write_tag(avi, "auds");
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 1u);
+                    write_u32(avi, kSr);
+                    write_u32(avi, 0u);
+                    write_u32(avi, kAudioSamples);
+                    write_u32(avi, kAudioSamples * 2u);
+                    write_u32(avi, 0u);
+                    write_u32(avi, 2u);
+                    write_u16(avi, 0u);
+                    write_u16(avi, 0u);
+                    write_u16(avi, 0u);
+                    write_u16(avi, 0u);
+                    end_chunk(avi, strh_sz);
+                }
+                {
+                    const size_t strf_sz = begin_chunk(avi, "strf");
+                    write_u16(avi, 1u);     // WAVE_FORMAT_PCM
+                    write_u16(avi, 1u);     // mono
+                    write_u32(avi, kSr);    // sample rate
+                    write_u32(avi, kSr * 2u);
+                    write_u16(avi, 2u);     // block align
+                    write_u16(avi, 16u);    // bits per sample
+                    write_u16(avi, 0u);     // cbSize
+                    end_chunk(avi, strf_sz);
+                }
+                end_chunk(avi, strl_sz);
+            }
+            end_chunk(avi, hdrl_sz);
+        }
+        {
+            const size_t movi_sz = begin_chunk(avi, "LIST");
+            write_tag(avi, "movi");
+            const uint8_t bgr_colors[4][3] = {
+                {0u, 0u, 255u},   // Red
+                {0u, 255u, 0u},   // Green
+                {255u, 0u, 0u},   // Blue
+                {255u, 255u, 255u}, // White
+            };
+            const uint32_t spf = kAudioSamples / kFrames;
+            for (uint32_t fi = 0; fi < kFrames; ++fi) {
+                const size_t v_sz = begin_chunk(avi, "00db");
+                for (uint32_t px = 0; px < kW * kH; ++px) {
+                    avi.push_back(bgr_colors[fi][0]);
+                    avi.push_back(bgr_colors[fi][1]);
+                    avi.push_back(bgr_colors[fi][2]);
+                }
+                end_chunk(avi, v_sz);
+
+                const size_t a_sz = begin_chunk(avi, "01wb");
+                for (uint32_t si = 0; si < spf; ++si) {
+                    const double t =
+                        static_cast<double>(fi * spf + si) / static_cast<double>(kSr);
+                    const int16_t s =
+                        static_cast<int16_t>(16000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * t));
+                    write_u16(avi, static_cast<uint16_t>(s));
+                }
+                end_chunk(avi, a_sz);
+            }
+            end_chunk(avi, movi_sz);
+        }
+        end_chunk(avi, riff_sz);
+
+        size_t read_calls = 0;
+        proscenia::VideoByteSource src{};
+        src.total_size = avi.size();
+        src.read_at = [&](uint64_t off, uint8_t* dst, size_t len) -> size_t {
+            ++read_calls;
+            if (off >= avi.size()) return 0u;
+            const size_t n = std::min(len, avi.size() - static_cast<size_t>(off));
+            std::memcpy(dst, avi.data() + static_cast<size_t>(off), n);
+            return n;
+        };
+
+        PROSCENIA_EXPECT(proscenia::VideoDecoder::is_available());
+        auto dec = proscenia::VideoDecoder::create();
+        PROSCENIA_EXPECT(dec != nullptr);
+        auto open_r = dec->open_stream(std::move(src), "synthetic.avi");
+        PROSCENIA_EXPECT(open_r.has_value());
+        PROSCENIA_EXPECT(read_calls > 0u);
+        if (open_r) {
+            const auto& info = open_r.value();
+            PROSCENIA_EXPECT(info.width == kW && info.height == kH);
+            PROSCENIA_EXPECT(info.has_audio);
+            PROSCENIA_EXPECT(info.audio_sample_rate == kSr);
+        }
+
+        std::vector<uint8_t> rgba;
+        uint32_t fw = 0, fh = 0;
+        int64_t fidx = -1;
+        PROSCENIA_EXPECT(dec->decode_first_frame(rgba, fw, fh, fidx));
+        PROSCENIA_EXPECT(fw == kW && fh == kH && fidx == 0);
+        // Frame 0: Red
+        PROSCENIA_EXPECT(rgba[0] > 230u && rgba[1] < 25u && rgba[2] < 25u);
+
+        bool eof = false;
+        PROSCENIA_EXPECT(dec->step_to_time(0.11, rgba, fw, fh, fidx, eof));
+        PROSCENIA_EXPECT(!eof);
+        // Frame 1: Green
+        PROSCENIA_EXPECT(rgba[0] < 25u && rgba[1] > 230u && rgba[2] < 25u);
+
+        PROSCENIA_EXPECT(dec->step_to_time(0.21, rgba, fw, fh, fidx, eof));
+        // Frame 2: Blue
+        PROSCENIA_EXPECT(rgba[0] < 25u && rgba[1] < 25u && rgba[2] > 230u);
+
+        PROSCENIA_EXPECT(dec->step_to_time(0.31, rgba, fw, fh, fidx, eof));
+        // Frame 3: White
+        PROSCENIA_EXPECT(rgba[0] > 230u && rgba[1] > 230u && rgba[2] > 230u);
+
+        std::vector<float> pcm;
+        const size_t popped = dec->pop_audio_f32(pcm, 4096u);
+        PROSCENIA_EXPECT(popped > 0u && !pcm.empty());
+        float peak = 0.0f;
+        for (float s : pcm) peak = std::max(peak, std::fabs(s));
+        PROSCENIA_EXPECT(peak > 0.2f);
+
+        // Seek back to start and verify frame 0 is red again.
+        PROSCENIA_EXPECT(dec->seek(0.0).has_value());
+        PROSCENIA_EXPECT(dec->decode_first_frame(rgba, fw, fh, fidx));
+        PROSCENIA_EXPECT(rgba[0] > 230u && rgba[1] < 25u && rgba[2] < 25u);
+    });
+#endif
 }

@@ -618,6 +618,27 @@ Result<TextureHandle> EglGlesRenderBackend::create_texture_rgba8(
     return Result<TextureHandle>::ok(handle);
 }
 
+bool EglGlesRenderBackend::update_texture_rgba8(TextureHandle handle, uint32_t width,
+                                                uint32_t height,
+                                                std::span<const uint8_t> rgba_pixels) {
+    if (!impl_ || impl_->context == EGL_NO_CONTEXT || handle == kNullTextureHandle) return false;
+    auto it = impl_->textures.find(handle);
+    if (it == impl_->textures.end()) return false;
+    auto& entry = it->second;
+    if (entry.id == 0 || entry.is_render_target || entry.width != width || entry.height != height) {
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (width == 0u || height == 0u || rgba_pixels.size() < expected) return false;
+    if (!impl_->make_current(impl_->active_surface)) return false;
+    glBindTexture(GL_TEXTURE_2D, entry.id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width),
+                    static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, rgba_pixels.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
+}
+
 Result<TextureHandle> EglGlesRenderBackend::create_render_target(uint32_t width, uint32_t height,
                                                                  bool single_channel) {
     if (impl_->context == EGL_NO_CONTEXT) {

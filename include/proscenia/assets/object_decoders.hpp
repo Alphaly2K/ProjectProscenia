@@ -84,6 +84,56 @@ struct AudioClipMeta {
     int32_t compression_format = 0;
 };
 
+struct VideoClipAsset {
+    std::string name;
+    std::string original_path;
+    uint32_t proxy_width = 0;
+    uint32_t proxy_height = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pixel_aspect_ratio_num = 1;
+    uint32_t pixel_aspect_ratio_den = 1;
+    double frame_rate = 0.0;
+    uint64_t frame_count = 0;
+    int32_t format = 0;
+    std::vector<uint16_t> audio_channel_counts;
+    std::vector<uint32_t> audio_sample_rates;
+    std::vector<std::string> audio_languages;
+    std::string resource_source;
+    uint64_t resource_offset = 0;
+    uint64_t resource_size = 0;
+    bool has_split_alpha = false;
+    bool srgb = true;
+};
+
+struct VideoPlayerAsset {
+    PPtr game_object;
+    bool enabled = true;
+    PPtr video_clip;
+    float target_camera_alpha = 1.0f;
+    int32_t target_camera_3d_layout = 0;
+    PPtr target_camera;
+    PPtr target_texture;
+    PPtr target_material_renderer;
+    std::string target_material_property;
+    int32_t render_mode = 1;
+    int32_t aspect_ratio = 2;
+    int32_t data_source = 0;
+    int32_t time_update_mode = 2;
+    float playback_speed = 1.0f;
+    int32_t audio_output_mode = 2;
+    std::vector<PPtr> target_audio_sources;
+    std::vector<float> direct_audio_volumes;
+    std::string url;
+    std::vector<uint8_t> enabled_audio_tracks;
+    std::vector<uint8_t> direct_audio_mutes;
+    uint16_t controlled_audio_track_count = 1;
+    bool play_on_awake = false;
+    bool skip_on_drop = true;
+    bool looping = false;
+    bool wait_for_first_frame = true;
+};
+
 struct RectTransformAsset {
     TransformAsset transform;
     Vec2 anchor_min;
@@ -329,6 +379,12 @@ void unpack_mesh_asset_geometry(
                                                           const UnityVersion& version,
                                                           bool big_endian = false);
 [[nodiscard]] Result<AudioClipMeta> decode_audio_clip_meta(std::span<const uint8_t> payload,
+                                                           bool big_endian = false);
+[[nodiscard]] Result<VideoClipAsset> decode_video_clip(std::span<const uint8_t> payload,
+                                                       const UnityVersion& version,
+                                                       bool big_endian = false);
+[[nodiscard]] Result<VideoPlayerAsset> decode_video_player(std::span<const uint8_t> payload,
+                                                           const UnityVersion& version,
                                                            bool big_endian = false);
 
 [[nodiscard]] const char* texture_format_name(int32_t fmt) noexcept;

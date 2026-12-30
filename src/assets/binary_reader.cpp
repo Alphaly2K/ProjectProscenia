@@ -47,6 +47,17 @@ Result<float> BinaryReader::read_f32() noexcept {
     return Result<float>::ok(out);
 }
 
+Result<double> BinaryReader::read_f64() noexcept {
+    auto r = read_u64();
+    if (!r) {
+        return Result<double>::fail(r.error().code, r.error().message);
+    }
+    double out = 0.0;
+    const uint64_t raw = r.value();
+    std::memcpy(&out, &raw, sizeof(out));
+    return Result<double>::ok(out);
+}
+
 Result<uint8_t> BinaryReader::read_u8() noexcept {
     if (remaining() < 1) {
         return Result<uint8_t>::fail(ErrorCode::FormatError, "Unexpected EOF reading u8");

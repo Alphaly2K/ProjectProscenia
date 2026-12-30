@@ -72,6 +72,17 @@ public:
 
     [[nodiscard]] virtual Result<TextureHandle> create_texture_rgba8(
         uint32_t width, uint32_t height, std::span<const uint8_t> rgba_pixels) = 0;
+    // Optional in-place RGBA8 upload for dynamic/streaming textures (e.g. VideoPlayer).
+    // Returns false if unsupported or dimensions do not match (caller falls back to recreate).
+    [[nodiscard]] virtual bool update_texture_rgba8(TextureHandle handle, uint32_t width,
+                                                    uint32_t height,
+                                                    std::span<const uint8_t> rgba_pixels) {
+        (void)handle;
+        (void)width;
+        (void)height;
+        (void)rgba_pixels;
+        return false;
+    }
     [[nodiscard]] virtual bool supports_compressed_texture(
         CompressedTextureFormat format) const noexcept {
         (void)format;

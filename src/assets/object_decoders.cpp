@@ -1730,4 +1730,291 @@ const char* audio_compression_name(int32_t fmt) noexcept {
     }
 }
 
+Result<VideoClipAsset> decode_video_clip(std::span<const uint8_t> payload,
+                                         const UnityVersion& version, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    VideoClipAsset out{};
+
+    auto name_r = r.read_aligned_string();
+    auto orig_r = r.read_aligned_string();
+    auto pw_r = r.read_u32();
+    auto ph_r = r.read_u32();
+    auto w_r = r.read_u32();
+    auto h_r = r.read_u32();
+    auto par_n_r = r.read_u32();
+    auto par_d_r = r.read_u32();
+    auto fps_r = r.read_f64();
+    auto fc_r = r.read_u64();
+    auto fmt_r = r.read_i32();
+    if (!name_r || !orig_r || !pw_r || !ph_r || !w_r || !h_r || !par_n_r || !par_d_r || !fps_r ||
+        !fc_r || !fmt_r) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError, "Truncated VideoClip header");
+    }
+    out.name = std::move(name_r.value());
+    out.original_path = std::move(orig_r.value());
+    out.proxy_width = pw_r.value();
+    out.proxy_height = ph_r.value();
+    out.width = w_r.value();
+    out.height = h_r.value();
+    out.pixel_aspect_ratio_num = par_n_r.value() != 0u ? par_n_r.value() : 1u;
+    out.pixel_aspect_ratio_den = par_d_r.value() != 0u ? par_d_r.value() : 1u;
+    out.frame_rate = fps_r.value();
+    out.frame_count = fc_r.value();
+    out.format = fmt_r.value();
+
+    auto ch_cnt_r = r.read_u32();
+    if (!ch_cnt_r || ch_cnt_r.value() > 1024u) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                            "Invalid VideoClip audio channel count");
+    }
+    out.audio_channel_counts.reserve(ch_cnt_r.value());
+    for (uint32_t i = 0; i < ch_cnt_r.value(); ++i) {
+        auto c = read_u16(r);
+        if (!c) {
+            return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                                "Truncated VideoClip audio channel entry");
+        }
+        out.audio_channel_counts.push_back(c.value());
+    }
+    if (auto a = r.align(4u); !a) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                            "Truncated VideoClip audio channel padding");
+    }
+
+    auto sr_cnt_r = r.read_u32();
+    if (!sr_cnt_r || sr_cnt_r.value() > 1024u) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                            "Invalid VideoClip audio sample rate count");
+    }
+    out.audio_sample_rates.reserve(sr_cnt_r.value());
+    for (uint32_t i = 0; i < sr_cnt_r.value(); ++i) {
+        auto sr = r.read_u32();
+        if (!sr) {
+            return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                                "Truncated VideoClip audio sample rate entry");
+        }
+        out.audio_sample_rates.push_back(sr.value());
+    }
+
+    auto lang_cnt_r = r.read_u32();
+    if (!lang_cnt_r || lang_cnt_r.value() > 1024u) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                            "Invalid VideoClip audio language count");
+    }
+    out.audio_languages.reserve(lang_cnt_r.value());
+    for (uint32_t i = 0; i < lang_cnt_r.value(); ++i) {
+        auto lang = r.read_aligned_string();
+        if (!lang) {
+            return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                                "Truncated VideoClip audio language entry");
+        }
+        out.audio_languages.push_back(std::move(lang.value()));
+    }
+
+    // Unity 2020.1+ inserted m_VideoShaders (vector<PPtr<Shader>>) before m_ExternalResources.
+    bool has_video_shaders =
+        (version.major > 2020u) || (version.major == 2020u && version.minor >= 1u);
+    if (!has_video_shaders && version.major == 0 && r.remaining() >= 12u) {
+        const size_t saved = r.position();
+        auto maybe_cnt = r.read_u32();
+        auto maybe_slen = r.read_u32();
+        bool looks_like_empty_shaders = false;
+        if (maybe_cnt && maybe_cnt.value() == 0u && maybe_slen && maybe_slen.value() >= 1u &&
+            maybe_slen.value() <= 1024u && r.remaining() >= maybe_slen.value()) {
+            const auto preview = payload.subspan(r.position(), maybe_slen.value());
+            looks_like_empty_shaders = true;
+            for (uint8_t b : preview) {
+                if (b < 0x20u || b > 0x7Eu) {
+                    looks_like_empty_shaders = false;
+                    break;
+                }
+            }
+        }
+        (void)r.seek(saved);
+        has_video_shaders = looks_like_empty_shaders;
+    }
+    if (has_video_shaders) {
+        auto sh_cnt_r = r.read_u32();
+        if (!sh_cnt_r || sh_cnt_r.value() > 1024u) {
+            return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                                "Invalid VideoClip m_VideoShaders count");
+        }
+        if (auto sk = r.skip(static_cast<size_t>(sh_cnt_r.value()) * 12u); !sk) {
+            return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                                "Truncated VideoClip m_VideoShaders");
+        }
+    }
+
+    auto src_r = r.read_aligned_string();
+    auto off_r = r.read_u64();
+    auto sz_r = r.read_u64();
+    if (!src_r || !off_r || !sz_r) {
+        return Result<VideoClipAsset>::fail(ErrorCode::FormatError,
+                                            "Truncated VideoClip m_ExternalResources");
+    }
+    out.resource_source = std::move(src_r.value());
+    out.resource_offset = off_r.value();
+    out.resource_size = sz_r.value();
+
+    if (r.remaining() >= 1u) {
+        if (auto sa = read_bool(r); sa) out.has_split_alpha = sa.value();
+    }
+    if (r.remaining() >= 1u) {
+        if (auto sr = read_bool(r); sr) out.srgb = sr.value();
+    }
+    return Result<VideoClipAsset>::ok(std::move(out));
+}
+
+Result<VideoPlayerAsset> decode_video_player(std::span<const uint8_t> payload,
+                                             const UnityVersion& version, bool big_endian) {
+    BinaryReader r(payload, big_endian ? ByteOrder::Big : ByteOrder::Little);
+    VideoPlayerAsset out{};
+
+    auto go_r = read_pptr(r);
+    auto en_r = read_bool(r);
+    if (!go_r || !en_r || !r.align(4u)) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer Behaviour header");
+    }
+    out.game_object = go_r.value();
+    out.enabled = en_r.value();
+
+    auto clip_r = read_pptr(r);
+    auto cam_alpha_r = r.read_f32();
+    auto cam_3d_r = r.read_i32();
+    auto cam_r = read_pptr(r);
+    auto rt_r = read_pptr(r);
+    auto mr_r = read_pptr(r);
+    auto prop_r = r.read_aligned_string();
+    auto rmode_r = r.read_i32();
+    auto ar_r = r.read_i32();
+    auto ds_r = r.read_i32();
+    if (!clip_r || !cam_alpha_r || !cam_3d_r || !cam_r || !rt_r || !mr_r || !prop_r || !rmode_r ||
+        !ar_r || !ds_r) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer properties");
+    }
+    out.video_clip = clip_r.value();
+    out.target_camera_alpha = cam_alpha_r.value();
+    out.target_camera_3d_layout = cam_3d_r.value();
+    out.target_camera = cam_r.value();
+    out.target_texture = rt_r.value();
+    out.target_material_renderer = mr_r.value();
+    out.target_material_property = std::move(prop_r.value());
+    out.render_mode = rmode_r.value();
+    out.aspect_ratio = ar_r.value();
+    out.data_source = ds_r.value();
+
+    if ((version.major > 2022u) || (version.major == 2022u && version.minor >= 2u)) {
+        auto tum_r = r.read_i32();
+        if (!tum_r) {
+            return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated VideoPlayer m_TimeUpdateMode");
+        }
+        out.time_update_mode = tum_r.value();
+    }
+
+    auto speed_r = r.read_f32();
+    auto aom_r = r.read_i32();
+    if (!speed_r || !aom_r) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer playback fields");
+    }
+    out.playback_speed = speed_r.value();
+    out.audio_output_mode = aom_r.value();
+
+    auto tas_cnt_r = r.read_u32();
+    if (!tas_cnt_r || tas_cnt_r.value() > 1024u) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid VideoPlayer m_TargetAudioSources count");
+    }
+    out.target_audio_sources.reserve(tas_cnt_r.value());
+    for (uint32_t i = 0; i < tas_cnt_r.value(); ++i) {
+        auto pp = read_pptr(r);
+        if (!pp) {
+            return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated VideoPlayer m_TargetAudioSources");
+        }
+        out.target_audio_sources.push_back(pp.value());
+    }
+
+    auto vol_cnt_r = r.read_u32();
+    if (!vol_cnt_r || vol_cnt_r.value() > 1024u) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid VideoPlayer m_DirectAudioVolumes count");
+    }
+    out.direct_audio_volumes.reserve(vol_cnt_r.value());
+    for (uint32_t i = 0; i < vol_cnt_r.value(); ++i) {
+        auto v = r.read_f32();
+        if (!v) {
+            return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated VideoPlayer m_DirectAudioVolumes");
+        }
+        out.direct_audio_volumes.push_back(v.value());
+    }
+
+    auto url_r = r.read_aligned_string();
+    if (!url_r) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer m_Url");
+    }
+    out.url = std::move(url_r.value());
+
+    auto eat_cnt_r = r.read_u32();
+    if (!eat_cnt_r || eat_cnt_r.value() > 1024u) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid VideoPlayer m_EnabledAudioTracks count");
+    }
+    out.enabled_audio_tracks.reserve(eat_cnt_r.value());
+    for (uint32_t i = 0; i < eat_cnt_r.value(); ++i) {
+        auto b = r.read_u8();
+        if (!b) {
+            return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated VideoPlayer m_EnabledAudioTracks");
+        }
+        out.enabled_audio_tracks.push_back(b.value());
+    }
+    if (!r.align(4u)) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer m_EnabledAudioTracks padding");
+    }
+
+    auto dam_cnt_r = r.read_u32();
+    if (!dam_cnt_r || dam_cnt_r.value() > 1024u) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Invalid VideoPlayer m_DirectAudioMutes count");
+    }
+    out.direct_audio_mutes.reserve(dam_cnt_r.value());
+    for (uint32_t i = 0; i < dam_cnt_r.value(); ++i) {
+        auto b = r.read_u8();
+        if (!b) {
+            return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                                  "Truncated VideoPlayer m_DirectAudioMutes");
+        }
+        out.direct_audio_mutes.push_back(b.value());
+    }
+    if (!r.align(4u)) {
+        return Result<VideoPlayerAsset>::fail(ErrorCode::FormatError,
+                                              "Truncated VideoPlayer m_DirectAudioMutes padding");
+    }
+
+    if (r.remaining() >= 4u) {
+        if (auto c = read_u16(r); c) out.controlled_audio_track_count = c.value();
+        (void)r.align(4u);
+    }
+    if (r.remaining() >= 1u) {
+        if (auto b = read_bool(r); b) out.play_on_awake = b.value();
+    }
+    if (r.remaining() >= 1u) {
+        if (auto b = read_bool(r); b) out.skip_on_drop = b.value();
+    }
+    if (r.remaining() >= 1u) {
+        if (auto b = read_bool(r); b) out.looping = b.value();
+    }
+    if (r.remaining() >= 1u) {
+        if (auto b = read_bool(r); b) out.wait_for_first_frame = b.value();
+    }
+    return Result<VideoPlayerAsset>::ok(std::move(out));
+}
+
 } // namespace proscenia
