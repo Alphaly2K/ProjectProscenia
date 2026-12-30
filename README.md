@@ -10,7 +10,7 @@ See [AGENTS.md](AGENTS.md) and [CONSTRAINTS.md](CONSTRAINTS.md). In short:
 
 - **Swappable scripting boundary**: Pure C11 ABI (`include/proscenia/script_abi/proscenia_script_host.h`). `proscenia_engine` never includes VM headers or links concrete scripting backends; backends link only `proscenia_script_abi` (plus their own runtime/loader deps).
 - **No-JIT-first ABI contract**: `proscenia_script_host_config_t::forbid_jit` defaults to `1`. Backends that cannot run without runtime code generation return `PROSCENIA_SCRIPT_ERR_JIT_FORBIDDEN` when `forbid_jit != 0`.
-- **Target-default JIT in `proscenia_player`**: On W^X-capable targets (macOS, Linux, Android), `proscenia_player` defaults to enabling JIT via `proscenia::target_allows_jit()` (overridable with `--jit` / `--no-jit`). On iOS, No-JIT is enforced unconditionally.
+- **Target-default JIT in `proscenia_player`**: On W+X-capable targets (macOS, Linux, Android), `proscenia_player` defaults to enabling JIT via `proscenia::target_allows_jit()` (overridable with `--jit` / `--no-jit`). On iOS, No-JIT is enforced unconditionally.
 - **Wine-style traceability**: No Unity proprietary binaries or `UnityCsReference` code; all third-party libraries and licenses are tracked in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Versioned assets**: Format/version-driven parsers live under `src/assets/` (`UnityVersion`, `SerializedFile` format version, TypeTree metadata).
 
