@@ -6157,6 +6157,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.ImageConversion::EncodeToPNG_Injected", image_conversion_encode_png},
         {"UnityEngine.ImageConversion::EncodeToJPG", image_conversion_encode_png},
         {"UnityEngine.ImageConversion::EncodeToJPG_Injected", image_conversion_encode_png},
+        {"UnityEngine.DebugLogHandler::Internal_Log", debug_internal_log},
         {"UnityEngine.DebugLogHandler::Internal_Log_Injected", debug_internal_log},
         {"UnityEngine.DebugLogHandler::Internal_LogException", debug_internal_log_exception},
         {"UnityEngine.DebugLogHandler::Internal_LogException_Injected",

@@ -22,7 +22,7 @@ Common options:
 - `--renderer=sdl_gpu` — renderer backend selection (default `sdl_gpu`).
 - `--backend=auto|leanclr|mono|il2cpp|il2cpp-wire` — scripting backend selection.
 - `--jit` / `--no-jit` — override target-default JIT policy (`proscenia::target_allows_jit()`; desktop/Android default to JIT allowed, iOS strictly enforces No-JIT).
-- `--mono-lib=<dylib>` — explicit path to `libmonobdwgc-2.0.{dylib,so}` (open-source `Unity-Technologies/mono`) or `libmonosgen-2.0.{dylib,so}` for `--backend=mono`.
+- `--mono-lib=<dylib>` — explicit path to `libmonobdwgc-2.0.{dylib,so}` (open-source `Unity-Technologies/mono` Boehm runtime) for `--backend=mono`.
 - `--leanclr-aot-lib=<dylib>` — optional dynamic LeanAOT native module for `--backend=leanclr`.
 - `--silent` — mute audio output while keeping audio streams active.
 - `--skip-splash` / `--min-loading-ms=N` — skip or configure the boot splash duration.

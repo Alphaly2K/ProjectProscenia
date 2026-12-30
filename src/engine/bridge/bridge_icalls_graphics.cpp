@@ -7399,6 +7399,17 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Mesh::set_subMeshCount_Injected", tr_noop},
         {"UnityEngine.Mesh::SetSubMesh", mesh_set_submesh},
         {"UnityEngine.Mesh::SetSubMesh_Injected", mesh_set_submesh},
+        {"UnityEngine.Mesh::PrintErrorCantAccessChannel", tr_noop},
+        {"UnityEngine.SortingLayer::GetLayerValueFromID",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 =
+                     (argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Mesh::RecalculateBoundsImpl_Injected", tr_noop},
         {"UnityEngine.Mesh::set_bounds_Injected", tr_noop},
         {"UnityEngine.Mesh::get_bounds_Injected",

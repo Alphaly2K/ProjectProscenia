@@ -65,6 +65,7 @@ bool SteamworksDylibProvider::try_load(const char* dylib_path, const char* app_i
         std::fprintf(stderr, "[STEAM] dlopen failed for %s: %s\n", dylib_path, dlerror());
         return false;
     }
+    dylib_path_ = dylib_path;
 
     fn_init_ = load_sym<InitFn>(dylib_, "SteamAPI_Init");
     fn_init_flat_ = load_sym<InitFlatFn>(dylib_, "SteamAPI_InitFlat");
@@ -144,6 +145,7 @@ void SteamworksDylibProvider::close() {
 #else
     dylib_ = nullptr;
 #endif
+    dylib_path_.clear();
     fn_init_ = nullptr;
     fn_init_flat_ = nullptr;
     fn_init_safe_ = nullptr;

@@ -24,6 +24,7 @@ public:
     void close();
 
     [[nodiscard]] bool is_loaded() const noexcept { return dylib_ != nullptr; }
+    [[nodiscard]] const std::string& dylib_path() const noexcept { return dylib_path_; }
     [[nodiscard]] const proscenia_steamworks_provider_t* provider() const noexcept {
         return dylib_ ? &provider_ : nullptr;
     }
@@ -57,6 +58,7 @@ private:
     static int32_t cb_has_client_interface(void* ctx, const char* getter_name_utf8);
 
     void* dylib_ = nullptr;
+    std::string dylib_path_;
     InitFn fn_init_ = nullptr;
     InitFlatFn fn_init_flat_ = nullptr;
     InitFn fn_init_safe_ = nullptr;

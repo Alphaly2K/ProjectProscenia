@@ -405,6 +405,7 @@ if(PROSCENIA_BUILD_TOOLS)
         add_executable(proscenia_player
             tools/proscenia_player/main.cpp
             tools/proscenia_player/steamworks_dylib_provider.cpp)
+        set_target_properties(proscenia_player PROPERTIES ENABLE_EXPORTS ON)
         target_include_directories(proscenia_player PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/proscenia_player)
         target_link_libraries(proscenia_player PRIVATE

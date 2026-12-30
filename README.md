@@ -20,7 +20,7 @@ See [AGENTS.md](AGENTS.md) and [CONSTRAINTS.md](CONSTRAINTS.md). In short:
 | --- | --- | --- | --- | --- |
 | `mock` | `src/script_backends/mock/` | Pure C-ABI stub | Yes | Zero-dependency decoupling & ABI contract test backend |
 | `leanclr` | `src/script_backends/leanclr/` | ECMA-335 interpreter + optional dynamic `LeanAOT` native module (`--leanclr-aot-lib`) | Yes (interpreter) / optional AOT | Helper script: [tools/proscenia_leanaot_build.sh](tools/proscenia_leanaot_build.sh) |
-| `mono` | `src/script_backends/mono/` | `dlopen`-based MonoJIT + `libffi` icall closures | No (returns `JIT_FORBIDDEN`) | Prioritizes open-source `Unity-Technologies/mono` (`libmonobdwgc-2.0`), falls back to upstream `libmonosgen-2.0`; helper: [tools/proscenia_unity_mono_build.sh](tools/proscenia_unity_mono_build.sh) |
+| `mono` | `src/script_backends/mono/` | `dlopen`-based MonoJIT + `libffi` icall closures | No (returns `JIT_FORBIDDEN`) | Targets open-source `Unity-Technologies/mono` Boehm runtime (`libmonobdwgc-2.0`) exclusively; helper: [tools/proscenia_unity_mono_build.sh](tools/proscenia_unity_mono_build.sh) |
 | `il2cpp-wire` | `src/script_backends/il2cpp_wire/` | Primary Win64 IL2CPP backend powered by [ProsceniaWIRE](https://github.com/Alphaly2K/ProsceniaWIRE) | Yes (interpreter) | Supports optional AArch64 Dynarec JIT (`wire_dllhost_set_jit_enabled`) |
 | `il2cpp` | `src/script_backends/il2cpp/` | Optional native host IL2CPP bridge | Host-dependent | Local dev/testing only |
 

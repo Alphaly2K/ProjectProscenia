@@ -29,10 +29,13 @@ typedef struct MonoArray MonoArray;
 typedef struct MonoThread MonoThread;
 typedef struct MonoReflectionType MonoReflectionType;
 typedef struct MonoException MonoException;
+typedef struct MonoCustomAttrInfo MonoCustomAttrInfo;
 
 typedef int32_t MonoImageOpenStatus;
 typedef uint32_t MonoGCHandle;
 typedef void (*MonoVPrintfFunc)(const char *string, va_list args);
+typedef void (*MonoAssemblyLoadFunc)(MonoAssembly *assembly, void *user_data);
+typedef void (*mono_install_assembly_load_hook_fn)(MonoAssemblyLoadFunc func, void *user_data);
 
 enum {
     PROSCENIA_MONO_IMAGE_OK = 0,
@@ -59,9 +62,13 @@ enum {
     PROSCENIA_MONO_TYPE_OBJECT = 0x1c,
     PROSCENIA_MONO_TYPE_SZARRAY = 0x1d,
     PROSCENIA_MONO_FIELD_ATTR_STATIC = 0x0010,
+    PROSCENIA_MONO_FIELD_ATTR_INIT_ONLY = 0x0020,
     PROSCENIA_MONO_FIELD_ATTR_LITERAL = 0x0040,
+    PROSCENIA_MONO_FIELD_ATTR_NOT_SERIALIZED = 0x0080,
     PROSCENIA_MONO_FIELD_ATTR_PUBLIC = 0x0006,
-    PROSCENIA_MONO_FIELD_ATTR_ACCESS_MASK = 0x0007
+    PROSCENIA_MONO_FIELD_ATTR_ACCESS_MASK = 0x0007,
+    PROSCENIA_MONO_TYPE_ATTR_SERIALIZABLE = 0x2000,
+    PROSCENIA_MONO_METHOD_IMPL_INTERNAL_CALL = 0x1000
 };
 
 typedef struct proscenia_mono_api {
@@ -89,18 +96,41 @@ typedef struct proscenia_mono_api {
     MonoClass *(*class_get_parent)(MonoClass *klass);
     MonoClass *(*class_get_nested_types)(MonoClass *klass, void **iter);
     const char *(*class_get_name)(MonoClass *klass);
+    const char *(*class_get_namespace)(MonoClass *klass);
+    MonoClass *(*class_get_element_class)(MonoClass *klass);
+    uint32_t (*class_get_flags)(MonoClass *klass);
     int32_t (*class_is_valuetype)(MonoClass *klass);
     int32_t (*class_is_enum)(MonoClass *klass);
+    int32_t (*class_is_delegate)(MonoClass *klass);
     MonoType *(*class_enum_basetype)(MonoClass *klass);
     int32_t (*class_is_subclass_of)(MonoClass *klass, MonoClass *klassc, int32_t check_interfaces);
+    int32_t (*class_array_element_size)(MonoClass *klass);
+    MonoCustomAttrInfo *(*custom_attrs_from_field)(MonoClass *klass, MonoClassField *field);
+    int32_t (*custom_attrs_has_attr)(MonoCustomAttrInfo *ainfo, MonoClass *attr_klass);
+    void (*custom_attrs_free)(MonoCustomAttrInfo *ainfo);
+    int32_t (*unity_class_is_interface)(MonoClass *klass);
+    MonoClass *(*unity_class_get_generic_type_definition)(MonoClass *klass);
+    uint32_t (*unity_class_get_generic_argument_count)(MonoClass *klass);
+    MonoClass *(*unity_class_get_generic_argument_at)(MonoClass *klass, uint32_t index);
     MonoClass *(*get_object_class)(void);
+    MonoClass *(*get_boolean_class)(void);
+    MonoClass *(*get_sbyte_class)(void);
     MonoClass *(*get_byte_class)(void);
+    MonoClass *(*get_int16_class)(void);
+    MonoClass *(*get_uint16_class)(void);
+    MonoClass *(*get_char_class)(void);
+    MonoClass *(*get_int32_class)(void);
+    MonoClass *(*get_uint32_class)(void);
+    MonoClass *(*get_int64_class)(void);
+    MonoClass *(*get_uint64_class)(void);
     MonoClass *(*get_single_class)(void);
+    MonoClass *(*get_double_class)(void);
     MonoClass *(*get_string_class)(void);
     MonoMethod *(*class_get_method_from_name)(MonoClass *klass, const char *name,
                                               int32_t param_count);
     MonoMethod *(*class_get_methods)(MonoClass *klass, void **iter);
     const char *(*method_get_name)(MonoMethod *method);
+    uint32_t (*method_get_flags)(MonoMethod *method, uint32_t *iflags);
     MonoMethodSignature *(*method_signature)(MonoMethod *method);
     MonoType *(*signature_get_return_type)(MonoMethodSignature *sig);
     int32_t (*signature_is_instance)(MonoMethodSignature *sig);
@@ -125,6 +155,7 @@ typedef struct proscenia_mono_api {
     MonoClass *(*object_get_class)(MonoObject *obj);
     void (*runtime_object_init)(MonoObject *this_obj);
     MonoObject *(*runtime_invoke)(MonoMethod *method, void *obj, void **params, MonoObject **exc);
+    MonoString *(*object_to_string)(MonoObject *obj, MonoObject **exc);
     void *(*object_unbox)(MonoObject *obj);
     MonoObject *(*value_box)(MonoDomain *domain, MonoClass *klass, void *val);
     void (*add_internal_call)(const char *name, const void *method);
@@ -152,6 +183,9 @@ typedef struct proscenia_mono_api {
     /* Threading */
     MonoThread *(*thread_attach)(MonoDomain *domain);
     void (*thread_detach)(MonoThread *thread);
+
+    /* Assembly load hook (binds icalls for transitively/lazily loaded assemblies). */
+    mono_install_assembly_load_hook_fn install_assembly_load_hook;
 
     /* Optional Unity-Technologies/mono fork extension hooks (loaded via dlsym). */
     void (*unity_set_embeddinghostname)(const char *name);

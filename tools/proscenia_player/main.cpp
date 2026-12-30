@@ -408,19 +408,33 @@ int main(int argc, char** argv) {
 
     // 1. Initialize optional Steamworks provider + script host.
     proscenia::SteamworksDylibProvider steam_provider;
-    if (!use_il2cpp && !use_mono) {
+    if (!use_il2cpp) {
         (void)steam_provider.try_load_from_env();
-        proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
+        if (use_mono) {
+#if defined(PROSCENIA_HAS_MONO)
+            proscenia_mono_set_steamworks_provider(
+                steam_provider.provider(),
+                steam_provider.is_loaded() ? steam_provider.dylib_path().c_str() : nullptr);
+#endif
+        } else {
+            proscenia_leanclr_set_steamworks_provider(steam_provider.provider());
+        }
     }
     struct SteamProviderDetachGuard {
+        bool is_mono = false;
         bool active = false;
         ~SteamProviderDetachGuard() {
-            if (active) {
+            if (!active) return;
+            if (is_mono) {
+#if defined(PROSCENIA_HAS_MONO)
+                proscenia_mono_set_steamworks_provider(nullptr, nullptr);
+#endif
+            } else {
                 proscenia_leanclr_set_steamworks_provider(nullptr);
                 proscenia_leanclr_shutdown_wire_dllhost();
             }
         }
-    } steam_detach_guard{!use_il2cpp && !use_mono};
+    } steam_detach_guard{use_mono, !use_il2cpp};
 
     proscenia_script_host_t* host = nullptr;
     char err_buf[2048] = {};
@@ -733,6 +747,16 @@ int main(int argc, char** argv) {
         proscenia::ogg_opus_free,
     };
     proscenia_leanclr_set_opus_decoder(&opus_ops);
+#if defined(PROSCENIA_HAS_MONO)
+    const proscenia_mono_opus_ops_t mono_opus_ops{
+        proscenia::ogg_opus_load,
+        proscenia::ogg_opus_info,
+        proscenia::ogg_opus_read,
+        proscenia::ogg_opus_seek,
+        proscenia::ogg_opus_free,
+    };
+    proscenia_mono_set_opus_decoder(&mono_opus_ops);
+#endif
     std::printf("[AUDIO] Ogg Opus decoder enabled\n");
 #endif
 
@@ -745,6 +769,9 @@ int main(int argc, char** argv) {
 
     // Use cross-platform stb_image + optional libwebp unconditionally for all image decoding.
     proscenia_leanclr_set_image_decoder(proscenia::decode_image_rgba8_strided);
+#if defined(PROSCENIA_HAS_MONO)
+    proscenia_mono_set_image_decoder(proscenia::decode_image_rgba8_strided);
+#endif
     obj_bridge.set_image_decode_callback(proscenia::decode_image_rgba8);
 
     proscenia::TextRasterizerOps text_ops{};
