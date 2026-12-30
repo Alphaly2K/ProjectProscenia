@@ -1697,6 +1697,174 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
             }
             return PROSCENIA_SCRIPT_OK;
         }
+        static uint32_t param_hash_from_arg(proscenia_script_host_t* h,
+                                            const proscenia_value_t& v) {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) {
+                return static_cast<uint32_t>(v.as.i32);
+            }
+            std::string nm;
+            if (v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                nm = read_managed_string_utf8(h, v.as.obj, 256u);
+            } else {
+                nm = uwr_read_span_or_str(v);
+            }
+            return nm.empty() ? 0u : unity_crc32(nm);
+        }
+        static bool arg_to_bool(const proscenia_value_t& v) noexcept {
+            if (v.kind == PROSCENIA_VAL_BOOL) return v.as.b != 0;
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32 != 0;
+            return false;
+        }
+        static float arg_to_f32(const proscenia_value_t& v) noexcept {
+            if (v.kind == PROSCENIA_VAL_F32) return v.as.f32;
+            if (v.kind == PROSCENIA_VAL_F64) return static_cast<float>(v.as.f64);
+            if (v.kind == PROSCENIA_VAL_I32) return static_cast<float>(v.as.i32);
+            return 0.0f;
+        }
+        static int32_t arg_to_i32(const proscenia_value_t& v) noexcept {
+            if (v.kind == PROSCENIA_VAL_I32 || v.kind == PROSCENIA_VAL_U32) return v.as.i32;
+            if (v.kind == PROSCENIA_VAL_BOOL) return v.as.b != 0 ? 1 : 0;
+            return 0;
+        }
+        static proscenia_script_status_t set_bool(void* ud, proscenia_script_host_t* h,
+                                                  uint32_t argc, const proscenia_value_t* argv,
+                                                  proscenia_value_t*, proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 3) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        it->second.param_bools[param_hash_from_arg(h, argv[1])] =
+                            arg_to_bool(argv[2]);
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_bool(void* ud, proscenia_script_host_t* h,
+                                                  uint32_t argc, const proscenia_value_t* argv,
+                                                  proscenia_value_t* out_res,
+                                                  proscenia_error_buf_t*) {
+            bool val = false;
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        const uint32_t id = param_hash_from_arg(h, argv[1]);
+                        if (auto pit = it->second.param_bools.find(id);
+                            pit != it->second.param_bools.end()) {
+                            val = pit->second;
+                        }
+                    }
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = val ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t set_float(void* ud, proscenia_script_host_t* h,
+                                                   uint32_t argc, const proscenia_value_t* argv,
+                                                   proscenia_value_t*, proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 3) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        const float fv = arg_to_f32(argv[2]);
+                        if (std::isfinite(fv)) {
+                            it->second.param_floats[param_hash_from_arg(h, argv[1])] = fv;
+                        }
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_float(void* ud, proscenia_script_host_t* h,
+                                                   uint32_t argc, const proscenia_value_t* argv,
+                                                   proscenia_value_t* out_res,
+                                                   proscenia_error_buf_t*) {
+            float val = 0.0f;
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        const uint32_t id = param_hash_from_arg(h, argv[1]);
+                        if (auto pit = it->second.param_floats.find(id);
+                            pit != it->second.param_floats.end()) {
+                            val = pit->second;
+                        }
+                    }
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_F32;
+                out_res->as.f32 = val;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t set_int(void* ud, proscenia_script_host_t* h,
+                                                 uint32_t argc, const proscenia_value_t* argv,
+                                                 proscenia_value_t*, proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 3) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        it->second.param_ints[param_hash_from_arg(h, argv[1])] =
+                            arg_to_i32(argv[2]);
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_int(void* ud, proscenia_script_host_t* h,
+                                                 uint32_t argc, const proscenia_value_t* argv,
+                                                 proscenia_value_t* out_res,
+                                                 proscenia_error_buf_t*) {
+            int32_t val = 0;
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        const uint32_t id = param_hash_from_arg(h, argv[1]);
+                        if (auto pit = it->second.param_ints.find(id);
+                            pit != it->second.param_ints.end()) {
+                            val = pit->second;
+                        }
+                    }
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = val;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t set_trigger(void* ud, proscenia_script_host_t* h,
+                                                     uint32_t argc, const proscenia_value_t* argv,
+                                                     proscenia_value_t*, proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        it->second.param_triggers.insert(param_hash_from_arg(h, argv[1]));
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t reset_trigger(void* ud, proscenia_script_host_t* h,
+                                                       uint32_t argc, const proscenia_value_t* argv,
+                                                       proscenia_value_t*, proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                    if (auto it = self->animators_.find(nat); it != self->animators_.end()) {
+                        it->second.param_triggers.erase(param_hash_from_arg(h, argv[1]));
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
     };
     struct AudioSampleOps {
         static bool read_clip_channel(UnityObjectBridge* self, const NativeAssetObject* clip,
@@ -2291,7 +2459,9 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.AudioSource::set_pitch", audio_set_pitch},
         {"UnityEngine.AudioSource::set_pitch_Injected", audio_set_pitch},
         {"UnityEngine.AudioSource::get_pitch", audio_get_pitch},
+        {"UnityEngine.AudioSource::SetPitch", audio_set_pitch},
         {"UnityEngine.AudioSource::SetPitch_Injected", audio_set_pitch},
+        {"UnityEngine.AudioSource::GetPitch", audio_get_pitch},
         {"UnityEngine.AudioSource::GetPitch_Injected", audio_get_pitch},
         {"UnityEngine.AudioSource::set_time", audio_set_time},
         {"UnityEngine.AudioSource::set_time_Injected", audio_set_time},
@@ -2447,38 +2617,42 @@ void UnityObjectBridge::append_icalls_media(IcallBindingList& out) {
         {"UnityEngine.Animator::HasState_Injected", rt_true},
         {"UnityEngine.Animator::IsInTransition", rt_false},
         {"UnityEngine.Animator::IsInTransition_Injected", rt_false},
-        {"UnityEngine.Animator::SetBoolString", tr_noop},
-        {"UnityEngine.Animator::SetBoolString_Injected", tr_noop},
-        {"UnityEngine.Animator::SetBoolID", tr_noop},
-        {"UnityEngine.Animator::SetBoolID_Injected", tr_noop},
-        {"UnityEngine.Animator::GetBoolString", rt_false},
-        {"UnityEngine.Animator::GetBoolString_Injected", rt_false},
-        {"UnityEngine.Animator::GetBoolID", rt_false},
-        {"UnityEngine.Animator::GetBoolID_Injected", rt_false},
-        {"UnityEngine.Animator::SetFloatString", tr_noop},
-        {"UnityEngine.Animator::SetFloatString_Injected", tr_noop},
-        {"UnityEngine.Animator::SetFloatID", tr_noop},
-        {"UnityEngine.Animator::SetFloatID_Injected", tr_noop},
-        {"UnityEngine.Animator::GetFloatString", shader_zero_f32},
-        {"UnityEngine.Animator::GetFloatString_Injected", shader_zero_f32},
-        {"UnityEngine.Animator::GetFloatID", shader_zero_f32},
-        {"UnityEngine.Animator::GetFloatID_Injected", shader_zero_f32},
-        {"UnityEngine.Animator::SetIntegerString", tr_noop},
-        {"UnityEngine.Animator::SetIntegerString_Injected", tr_noop},
-        {"UnityEngine.Animator::SetIntegerID", tr_noop},
-        {"UnityEngine.Animator::SetIntegerID_Injected", tr_noop},
-        {"UnityEngine.Animator::GetIntegerString", cam_zero_i32},
-        {"UnityEngine.Animator::GetIntegerString_Injected", cam_zero_i32},
-        {"UnityEngine.Animator::GetIntegerID", cam_zero_i32},
-        {"UnityEngine.Animator::GetIntegerID_Injected", cam_zero_i32},
-        {"UnityEngine.Animator::SetTriggerString", tr_noop},
-        {"UnityEngine.Animator::SetTriggerString_Injected", tr_noop},
-        {"UnityEngine.Animator::SetTriggerID", tr_noop},
-        {"UnityEngine.Animator::SetTriggerID_Injected", tr_noop},
-        {"UnityEngine.Animator::ResetTriggerString", tr_noop},
-        {"UnityEngine.Animator::ResetTriggerString_Injected", tr_noop},
-        {"UnityEngine.Animator::ResetTriggerID", tr_noop},
-        {"UnityEngine.Animator::ResetTriggerID_Injected", tr_noop},
+        {"UnityEngine.Animator::SetBoolString", &AnimStateOps::set_bool},
+        {"UnityEngine.Animator::SetBoolString_Injected", &AnimStateOps::set_bool},
+        {"UnityEngine.Animator::SetBoolID", &AnimStateOps::set_bool},
+        {"UnityEngine.Animator::SetBoolID_Injected", &AnimStateOps::set_bool},
+        {"UnityEngine.Animator::GetBoolString", &AnimStateOps::get_bool},
+        {"UnityEngine.Animator::GetBoolString_Injected", &AnimStateOps::get_bool},
+        {"UnityEngine.Animator::GetBoolID", &AnimStateOps::get_bool},
+        {"UnityEngine.Animator::GetBoolID_Injected", &AnimStateOps::get_bool},
+        {"UnityEngine.Animator::SetFloatString", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatString_Injected", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatStringDamp", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatStringDamp_Injected", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatID", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatID_Injected", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatIDDamp", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::SetFloatIDDamp_Injected", &AnimStateOps::set_float},
+        {"UnityEngine.Animator::GetFloatString", &AnimStateOps::get_float},
+        {"UnityEngine.Animator::GetFloatString_Injected", &AnimStateOps::get_float},
+        {"UnityEngine.Animator::GetFloatID", &AnimStateOps::get_float},
+        {"UnityEngine.Animator::GetFloatID_Injected", &AnimStateOps::get_float},
+        {"UnityEngine.Animator::SetIntegerString", &AnimStateOps::set_int},
+        {"UnityEngine.Animator::SetIntegerString_Injected", &AnimStateOps::set_int},
+        {"UnityEngine.Animator::SetIntegerID", &AnimStateOps::set_int},
+        {"UnityEngine.Animator::SetIntegerID_Injected", &AnimStateOps::set_int},
+        {"UnityEngine.Animator::GetIntegerString", &AnimStateOps::get_int},
+        {"UnityEngine.Animator::GetIntegerString_Injected", &AnimStateOps::get_int},
+        {"UnityEngine.Animator::GetIntegerID", &AnimStateOps::get_int},
+        {"UnityEngine.Animator::GetIntegerID_Injected", &AnimStateOps::get_int},
+        {"UnityEngine.Animator::SetTriggerString", &AnimStateOps::set_trigger},
+        {"UnityEngine.Animator::SetTriggerString_Injected", &AnimStateOps::set_trigger},
+        {"UnityEngine.Animator::SetTriggerID", &AnimStateOps::set_trigger},
+        {"UnityEngine.Animator::SetTriggerID_Injected", &AnimStateOps::set_trigger},
+        {"UnityEngine.Animator::ResetTriggerString", &AnimStateOps::reset_trigger},
+        {"UnityEngine.Animator::ResetTriggerString_Injected", &AnimStateOps::reset_trigger},
+        {"UnityEngine.Animator::ResetTriggerID", &AnimStateOps::reset_trigger},
+        {"UnityEngine.Animator::ResetTriggerID_Injected", &AnimStateOps::reset_trigger},
         {"UnityEngine.Animator::Play", &AnimStateOps::play_norm},
         {"UnityEngine.Animator::Play_Injected", &AnimStateOps::play_norm},
         {"UnityEngine.Animator::PlayInFixedTime", &AnimStateOps::play_fixed},

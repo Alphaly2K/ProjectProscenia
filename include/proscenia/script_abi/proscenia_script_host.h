@@ -71,7 +71,8 @@ typedef enum proscenia_value_kind {
     PROSCENIA_VAL_VEC2 = 11,
     PROSCENIA_VAL_VEC3 = 12,
     PROSCENIA_VAL_VEC4 = 13,
-    PROSCENIA_VAL_QUAT = 14
+    PROSCENIA_VAL_QUAT = 14,
+    PROSCENIA_VAL_BYTES = 15
 } proscenia_value_kind_t;
 
 typedef struct proscenia_utf8_view {
@@ -129,6 +130,11 @@ typedef struct proscenia_abi_vec4 {
     float w;
 } proscenia_abi_vec4_t;
 
+typedef struct proscenia_abi_bytes {
+    uint8_t data[64];
+    uint32_t size;
+} proscenia_abi_bytes_t;
+
 typedef struct proscenia_value {
     proscenia_value_kind_t kind;
     union {
@@ -145,6 +151,7 @@ typedef struct proscenia_value {
         proscenia_abi_vec2_t v2;
         proscenia_abi_vec3_t v3;
         proscenia_abi_vec4_t v4;
+        proscenia_abi_bytes_t bytes;
     } as;
 } proscenia_value_t;
 

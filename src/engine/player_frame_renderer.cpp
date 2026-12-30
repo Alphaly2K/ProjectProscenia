@@ -4322,6 +4322,27 @@ void PlayerFrameRenderer::render_ui_canvases(
                 eff_sy *= std::fabs(tr->local_scale.y);
             }
         }
+        const float local_rot = quat_to_screen_rotation_rad(tr->local_rotation);
+        const float signed_local_rot = (parent_flip_x != parent_flip_y) ? -local_rot : local_rot;
+        // Rotate around this RectTransform's own pivot first so asymmetric-pivot elements
+        // (e.g. NodeMap PathLines with pivot=(0, 0.5)) swing around their anchor endpoint
+        // rather than their geometric center.
+        if (depth > 0 && std::fabs(signed_local_rot) > 1e-4f) {
+            const float piv_x = eff_flip_x ? (1.0f - tr->pivot.x) : tr->pivot.x;
+            const float piv_y = eff_flip_y ? tr->pivot.y : (1.0f - tr->pivot.y);
+            if (std::fabs(piv_x - 0.5f) > 1e-4f || std::fabs(piv_y - 0.5f) > 1e-4f) {
+                const float px = rect.x + rect.width * piv_x;
+                const float py = rect.y + rect.height * piv_y;
+                const float cx = rect.x + rect.width * 0.5f;
+                const float cy = rect.y + rect.height * 0.5f;
+                const float dx = cx - px;
+                const float dy = cy - py;
+                const float c = std::cos(signed_local_rot);
+                const float s = std::sin(signed_local_rot);
+                rect.x = (px + dx * c - dy * s) - rect.width * 0.5f;
+                rect.y = (py + dx * s + dy * c) - rect.height * 0.5f;
+            }
+        }
         // When an ancestor RectTransform is rotated (e.g. tilted Smartphone pause menu), rotate
         // this child's position around its parent's pivot so corner buttons (e.g. top-right X)
         // stay anchored to the rotated bezel.
@@ -4343,9 +4364,7 @@ void PlayerFrameRenderer::render_ui_canvases(
             rect.x = rx - rect.width * 0.5f;
             rect.y = ry - rect.height * 0.5f;
         }
-        const float local_rot = quat_to_screen_rotation_rad(tr->local_rotation);
-        const float eff_rot =
-            accum_rot + ((parent_flip_x != parent_flip_y) ? -local_rot : local_rot);
+        const float eff_rot = accum_rot + signed_local_rot;
 
         if (ui_gen != 0u && !dump_tree && !masks_only) {
             if (go_enabled_canvas) {

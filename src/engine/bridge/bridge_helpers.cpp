@@ -57,7 +57,7 @@ void mark_hierarchy_prefab(NativeAssetObject* node, bool is_template,
     if (!visited.insert(go).second && node != go) return;
     go->is_prefab_template = is_template;
     for (auto* c : go->components) {
-        if (c) c->is_prefab_template = is_template;
+        if (c && (!c->owner_go || c->owner_go == go)) c->is_prefab_template = is_template;
     }
     if (go->transform) {
         go->transform->is_prefab_template = is_template;

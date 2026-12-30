@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -248,7 +249,7 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
     const uint32_t param_cnt = rt_m ? static_cast<uint32_t>(rt_m->parameter_count) : 0u;
     const uint32_t total_argc = param_cnt + (is_static ? 0u : 1u);
     std::vector<proscenia_value_t> argv(total_argc);
-    std::vector<std::string> temp_strings;
+    std::deque<std::string> temp_strings;
     std::vector<std::vector<uint8_t>> temp_structs;
 
     size_t offset = 0;
@@ -502,6 +503,15 @@ void leanclr_icall_trampoline(LeanclrMethodPointer /*method_ptr*/, const Leanclr
                                  static_cast<size_t>(rt_m->ret_stack_object_size) *
                                      LEANCLR_STACK_OBJECT_SIZE) {
                     leanclr_set_return_value(ret, &result.as.v4, sizeof(result.as.v4));
+                }
+                break;
+            case PROSCENIA_VAL_BYTES:
+                if (result.as.bytes.size > 0u &&
+                    result.as.bytes.size <= sizeof(result.as.bytes.data) &&
+                    (!rt_m || result.as.bytes.size <=
+                                  static_cast<size_t>(rt_m->ret_stack_object_size) *
+                                      LEANCLR_STACK_OBJECT_SIZE)) {
+                    leanclr_set_return_value(ret, result.as.bytes.data, result.as.bytes.size);
                 }
                 break;
             default: break;
@@ -1716,6 +1726,19 @@ proscenia_script_status_t lc_init(proscenia_script_host_t* host,
 #if defined(PROSCENIA_HAS_PURISM)
     proscenia_leanclr_register_purism_pinvokes();
 #endif
+    if (host && host->vtable && host->vtable->register_icall) {
+        (void)host->vtable->register_icall(
+            host, "System.Diagnostics.StackFrame::get_frame_info",
+            [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+               proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+                if (out_res) {
+                    out_res->kind = PROSCENIA_VAL_BOOL;
+                    out_res->as.b = 0;
+                }
+                return PROSCENIA_SCRIPT_OK;
+            },
+            nullptr);
+    }
     impl->initialized = true;
     return PROSCENIA_SCRIPT_OK;
 }

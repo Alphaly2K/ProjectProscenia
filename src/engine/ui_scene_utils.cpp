@@ -498,7 +498,8 @@ std::string normalize_font_key(std::string_view s) {
     out.reserve(s.size());
     for (char ch : s) {
         if (ch == ' ' || ch == '-' || ch == '_' || ch == '.') continue;
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        const unsigned char u = static_cast<unsigned char>(ch);
+        out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + 32u) : ch);
     }
     if (out.size() > 3u && out.ends_with("sdf")) out.resize(out.size() - 3u);
     return out;

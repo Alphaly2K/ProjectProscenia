@@ -253,40 +253,123 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         };
 
         if (auto it = self->by_resource_key_.find(key); it != self->by_resource_key_.end()) {
-            if (out_res) {
-                out_res->as.obj = match_object(it->second);
+            const proscenia_vm_object_t hit = match_object(it->second);
+            if (hit != PROSCENIA_VM_HANDLE_NULL) {
+                if (out_res) out_res->as.obj = hit;
+                return PROSCENIA_SCRIPT_OK;
             }
-            return PROSCENIA_SCRIPT_OK;
         }
 
-        auto ref_r = self->assets_->load_resource(key);
-        if (!ref_r) {
+        auto refs = self->assets_->load_resources(key);
+        if (refs.empty()) {
             log_message(LogLevel::Warning, "Resources.Load miss: " + key);
             return PROSCENIA_SCRIPT_OK;
         }
-        const auto& ref = ref_r.value();
-        auto mat_r = self->materialize_object(h, ref, out_err, 0);
-        if (!mat_r || !mat_r.value()) {
-            log_message(LogLevel::Warning,
-                        "Resources.Load unmaterialized class_id=" +
-                            std::to_string(ref.object->class_id) + " key=" + key +
-                            (mat_r ? "" : (" (" + mat_r.error().message + ")")));
+        for (const auto& ref : refs) {
+            auto mat_r = self->materialize_object(h, ref, out_err, 0);
+            if (!mat_r || !mat_r.value()) {
+                log_message(LogLevel::Warning,
+                            "Resources.Load unmaterialized class_id=" +
+                                std::to_string(ref.object->class_id) + " key=" + key +
+                                (mat_r ? "" : (" (" + mat_r.error().message + ")")));
+                continue;
+            }
+            NativeAssetObject* nat = mat_r.value();
+            if (refs.size() == 1u) {
+                self->by_resource_key_.emplace(key, nat);
+            }
+            const proscenia_vm_object_t matched = match_object(nat);
+            if (matched != PROSCENIA_VM_HANDLE_NULL) {
+                log_message(LogLevel::Info,
+                            "Resources.Load ok: " + key +
+                                " class_id=" + std::to_string(nat->class_id) +
+                                " name=" + nat->name_utf8 +
+                                (nat->class_id == 49
+                                     ? (" (" + std::to_string(nat->text_bytes.size()) + " bytes)")
+                                     : nat->class_id == 1
+                                           ? (" (comps=" + std::to_string(nat->components.size()) +
+                                              ", matched=1)")
+                                           : ""));
+                if (out_res) {
+                    out_res->as.obj = matched;
+                }
+                return PROSCENIA_SCRIPT_OK;
+            }
+        }
+        if (out_res) {
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto resources_load_all = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        if (!self || !self->assets_ || !h || !h->vtable->create_object_array) {
             return PROSCENIA_SCRIPT_OK;
         }
-        NativeAssetObject* nat = mat_r.value();
-        self->by_resource_key_.emplace(key, nat);
-        const proscenia_vm_object_t matched = match_object(nat);
-        log_message(LogLevel::Info,
-                    "Resources.Load ok: " + key + " class_id=" + std::to_string(nat->class_id) +
-                        " name=" + nat->name_utf8 +
-                        (nat->class_id == 49
-                             ? (" (" + std::to_string(nat->text_bytes.size()) + " bytes)")
-                             : nat->class_id == 1
-                                   ? (" (comps=" + std::to_string(nat->components.size()) +
-                                      ", matched=" + (matched ? "1" : "0") + ")")
-                                   : ""));
-        if (out_res) {
-            out_res->as.obj = matched;
+        std::string raw_path;
+        if (argc >= 1) {
+            if (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW && argv[0].as.utf8.data) {
+                raw_path.assign(argv[0].as.utf8.data, argv[0].as.utf8.length);
+            } else if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                raw_path = uwr_read_span_or_str(argv[0]);
+            } else if (argv[0].kind == PROSCENIA_VAL_OBJECT &&
+                       argv[0].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                raw_path = read_managed_string_utf8(h, argv[0].as.obj, 1024u);
+            }
+        }
+        const proscenia_vm_object_t req_type =
+            (argc >= 2 && argv[1].kind == PROSCENIA_VAL_OBJECT) ? argv[1].as.obj
+                                                                : PROSCENIA_VM_HANDLE_NULL;
+        auto refs = self->assets_->load_resources_prefix(raw_path);
+        std::vector<proscenia_vm_object_t> matched;
+        std::unordered_set<NativeAssetObject*> seen;
+        matched.reserve(refs.size());
+        auto try_add = [&](NativeAssetObject* cand) {
+            if (!cand || !seen.insert(cand).second || cand->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+                !h->vtable->resolve_handle) {
+                return;
+            }
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, cand->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                obj == PROSCENIA_VM_HANDLE_NULL) {
+                return;
+            }
+            if (req_type != PROSCENIA_VM_HANDLE_NULL && h->vtable->is_instance_of_type) {
+                int32_t ok = 0;
+                if (h->vtable->is_instance_of_type(h, obj, req_type, &ok) != PROSCENIA_SCRIPT_OK ||
+                    !ok) {
+                    return;
+                }
+            }
+            matched.push_back(obj);
+        };
+        for (const auto& ref : refs) {
+            auto mat_r = self->materialize_object(h, ref, out_err, 0);
+            if (!mat_r || !mat_r.value()) continue;
+            NativeAssetObject* nat = mat_r.value();
+            try_add(nat);
+            if (nat->class_id == 1) {
+                for (auto* comp : nat->components) {
+                    try_add(comp);
+                }
+            }
+        }
+        const proscenia_vm_class_t elem_cls =
+            self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "Object");
+        if (elem_cls != PROSCENIA_VM_HANDLE_NULL && out_res) {
+            proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_object_array(h, elem_cls,
+                                               matched.empty() ? nullptr : matched.data(),
+                                               matched.size(), &arr, out_err) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = arr;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -1272,6 +1355,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             }
         }
         NativeAssetObject* go_nat = self->attach_native(h, argv[0].as.obj, 1, name);
+        go_nat->scene_handle = self->active_scene_handle_ > 0 ? self->active_scene_handle_ : 1;
         if (self->cls_transform_ != PROSCENIA_VM_HANDLE_NULL && h->vtable->create_object) {
             proscenia_vm_object_t tr_obj = PROSCENIA_VM_HANDLE_NULL;
             if (h->vtable->create_object(h, self->cls_transform_, &tr_obj, out_err) ==
@@ -1279,6 +1363,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 tr_obj != PROSCENIA_VM_HANDLE_NULL) {
                 NativeAssetObject* tr_nat = self->attach_native(h, tr_obj, 4, name);
                 tr_nat->owner_go = go_nat;
+                tr_nat->scene_handle = go_nat->scene_handle;
                 go_nat->transform = tr_nat;
                 go_nat->components.push_back(tr_nat);
             }
@@ -1362,6 +1447,10 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                            has_m("get_spatialBlend", 0u)) {
                     comp_nat->class_id = 82;
                     self->cls_audio_source_ = actual_cls;
+                } else if (has_m("MovePosition", 1u)) {
+                    comp_nat->class_id = 50;
+                } else if (has_m("get_isTrigger", 0u) && has_m("get_attachedRigidbody", 0u)) {
+                    comp_nat->class_id = 61;
                 }
                 if (has_m("get_onClick", 0u)) {
                     comp_nat->is_button = true;
@@ -1437,24 +1526,70 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                 }
             }
         }
+        auto promote_transform_to_rect = [&](NativeAssetObject* rt_nat) {
+            NativeAssetObject* old_tr = go_nat->transform;
+            if (!old_tr || old_tr == rt_nat) {
+                go_nat->transform = rt_nat;
+                return;
+            }
+            rt_nat->local_position = old_tr->local_position;
+            rt_nat->local_rotation = old_tr->local_rotation;
+            rt_nat->local_scale = old_tr->local_scale;
+            rt_nat->parent = old_tr->parent;
+            if (old_tr->parent) {
+                for (auto*& ch : old_tr->parent->children) {
+                    if (ch == old_tr) ch = rt_nat;
+                }
+            }
+            rt_nat->children = old_tr->children;
+            for (auto* ch : rt_nat->children) {
+                if (ch) ch->parent = rt_nat;
+            }
+            old_tr->parent = nullptr;
+            old_tr->children.clear();
+            go_nat->components.erase(
+                std::remove(go_nat->components.begin(), go_nat->components.end(), old_tr),
+                go_nat->components.end());
+            go_nat->transform = rt_nat;
+        };
         if (comp_nat->class_id == 224 && go_nat->transform && go_nat->transform != comp_nat) {
             // Unity replaces a GameObject's Transform with RectTransform when added at runtime
             // (e.g. TMP_Dropdown creating Blocker via new GameObject("Blocker")).
-            NativeAssetObject* old_tr = go_nat->transform;
-            comp_nat->parent = old_tr->parent;
-            if (old_tr->parent) {
-                for (auto*& ch : old_tr->parent->children) {
-                    if (ch == old_tr) ch = comp_nat;
-                }
-            }
-            comp_nat->children = old_tr->children;
-            for (auto* ch : comp_nat->children) {
-                if (ch) ch->parent = comp_nat;
-            }
-            go_nat->transform = comp_nat;
+            promote_transform_to_rect(comp_nat);
         }
         comp_nat->owner_go = go_nat;
+        comp_nat->scene_handle = go_nat->scene_handle;
+        comp_nat->dont_destroy_on_load = go_nat->dont_destroy_on_load;
         go_nat->components.push_back(comp_nat);
+        // Unity UGUI components require RectTransform on their GameObject. When a script calls
+        // go.AddComponent<Image>() / AddComponent<Canvas>() / AddComponent<CanvasRenderer>() on a
+        // fresh `new GameObject()`, promote the plain Transform (class_id == 4) to RectTransform
+        // so subsequent `go.GetComponent<RectTransform>()` / `(RectTransform)go.transform` succeeds.
+        const bool needs_rect_tr =
+            (comp_nat->ui_has_graphic || comp_nat->ui_has_text || comp_nat->class_id == 222 ||
+             comp_nat->class_id == 223 || comp_nat->class_id == 225);
+        if (needs_rect_tr && (!go_nat->transform || go_nat->transform->class_id == 4)) {
+            if (self->cls_rect_transform_ == PROSCENIA_VM_HANDLE_NULL) {
+                self->cls_rect_transform_ = self->resolve_class(
+                    h, "UnityEngine.CoreModule", "UnityEngine", "RectTransform");
+            }
+            if (self->cls_rect_transform_ != PROSCENIA_VM_HANDLE_NULL && h->vtable->create_object) {
+                proscenia_vm_object_t rt_obj = PROSCENIA_VM_HANDLE_NULL;
+                char rt_err_buf[128] = {};
+                proscenia_error_buf_t rt_err{rt_err_buf, sizeof(rt_err_buf)};
+                if (h->vtable->create_object(h, self->cls_rect_transform_, &rt_obj, &rt_err) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    rt_obj != PROSCENIA_VM_HANDLE_NULL) {
+                    NativeAssetObject* rt_nat =
+                        self->attach_native(h, rt_obj, 224, go_nat->name_utf8);
+                    rt_nat->owner_go = go_nat;
+                    rt_nat->scene_handle = go_nat->scene_handle;
+                    rt_nat->dont_destroy_on_load = go_nat->dont_destroy_on_load;
+                    promote_transform_to_rect(rt_nat);
+                    go_nat->components.insert(go_nat->components.begin(), rt_nat);
+                }
+            }
+        }
         // Unity UGUI Graphic subclasses carry [RequireComponent(typeof(CanvasRenderer))].
         // Native AddComponent creates CanvasRenderer implicitly when missing so Graphic.canvasRenderer
         // (and Toggle/CrossFadeAlpha/SetColor) works on dynamically constructed UI hierarchies.
@@ -1572,9 +1707,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto obj_dont_destroy_on_load = [](void*, proscenia_script_host_t*, uint32_t,
-                                       const proscenia_value_t*, proscenia_value_t*,
+    auto obj_dont_destroy_on_load = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t*,
                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+        if (auto* nat = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+            self->mark_dont_destroy_on_load(nat);
+        }
         return PROSCENIA_SCRIPT_OK;
     };
     auto sysinfo_compatible_fmt = [](void*, proscenia_script_host_t*, uint32_t argc,
@@ -3228,12 +3368,89 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
-    auto async_op_is_done = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
-                               proscenia_value_t* out_res,
+    auto async_op_is_done = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        bool done = true;
+        if (self && h && argc >= 1) {
+            if (const auto* nat = self->find_native(uwr_extract_ptr(h, argv[0]))) {
+                done = nat->async_op_done;
+            }
+        }
         if (out_res) {
             out_res->kind = PROSCENIA_VAL_BOOL;
-            out_res->as.b = 1;
+            out_res->as.b = done ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto async_op_progress = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        float progress = 1.0f;
+        if (self && h && argc >= 1) {
+            if (const auto* nat = self->find_native(uwr_extract_ptr(h, argv[0]))) {
+                progress = nat->async_op_progress;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_F32;
+            out_res->as.f32 = progress;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto async_op_get_allow_act = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        bool allow = true;
+        if (self && h && argc >= 1) {
+            if (const auto* nat = self->find_native(uwr_extract_ptr(h, argv[0]))) {
+                allow = nat->async_op_allow_activation;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = allow ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto async_op_set_allow_act = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t*,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 2) {
+            if (auto* nat = self->find_native_mut(uwr_extract_ptr(h, argv[0]))) {
+                nat->async_op_allow_activation = (argv[1].as.b != 0);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto async_op_get_priority = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t prio = 0;
+        if (self && h && argc >= 1) {
+            if (const auto* nat = self->find_native(uwr_extract_ptr(h, argv[0]))) {
+                prio = nat->async_op_priority;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = prio;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto async_op_set_priority = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t*,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && h && argc >= 2) {
+            if (auto* nat = self->find_native_mut(uwr_extract_ptr(h, argv[0]))) {
+                nat->async_op_priority = argv[1].as.i32;
+            }
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -3579,8 +3796,526 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (h->vtable->retain_handle &&
             h->vtable->retain_handle(h, op_obj, 0, &gh) == PROSCENIA_SCRIPT_OK &&
             gh != PROSCENIA_VM_HANDLE_NULL) {
+            for (auto& sl : self->pending_scene_loads_) {
+                if (sl.op_native == op_nat && sl.op_gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                    sl.op_gc_handle = gh;
+                    return PROSCENIA_SCRIPT_OK;
+                }
+            }
             self->pending_async_ops_.push_back({op_nat, gh});
         }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    struct SceneIcallHelpers {
+        static std::string read_arg_utf8(proscenia_script_host_t* h, const proscenia_value_t& v) {
+            if (v.kind == PROSCENIA_VAL_UTF8_VIEW) {
+                return std::string(v.as.utf8.data ? v.as.utf8.data : "", v.as.utf8.length);
+            }
+            if (v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                return read_managed_string_utf8(h, v.as.obj, 1024u);
+            }
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                const auto* span = static_cast<const ManagedSpanWrapper*>(v.as.ptr);
+                if (span->begin && span->length > 0) {
+                    const auto* u16 = static_cast<const char16_t*>(span->begin);
+                    std::string out;
+                    out.reserve(static_cast<size_t>(span->length));
+                    for (int32_t i = 0; i < span->length; ++i) {
+                        const uint32_t ch = u16[i];
+                        if (ch < 0x80u) out.push_back(static_cast<char>(ch));
+                        else if (ch < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (ch >> 6u)));
+                            out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0u | (ch >> 12u)));
+                            out.push_back(static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                        }
+                    }
+                    return out;
+                }
+            }
+            return std::string{};
+        }
+        static void make_async_op(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                  NativeAssetObject* op_nat, bool return_ptr,
+                                  proscenia_value_t* out_res, proscenia_error_buf_t* out_err,
+                                  proscenia_vm_gc_handle_t* out_gc) {
+            if (out_gc) *out_gc = PROSCENIA_VM_HANDLE_NULL;
+            if (return_ptr) {
+                if (out_res) {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = op_nat;
+                }
+                return;
+            }
+            if (!out_res) return;
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            if (!self || !h || !h->vtable || !h->vtable->create_object || !op_nat) return;
+            const auto cls_op =
+                self->resolve_class(h, "UnityEngine.CoreModule", "UnityEngine", "AsyncOperation");
+            if (cls_op == PROSCENIA_VM_HANDLE_NULL) return;
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_object(h, cls_op, &obj, out_err) == PROSCENIA_SCRIPT_OK &&
+                obj != PROSCENIA_VM_HANDLE_NULL) {
+                if (h->vtable->set_field_ptr) {
+                    (void)h->vtable->set_field_ptr(h, obj, "m_Ptr", op_nat);
+                }
+                if (out_gc && h->vtable->retain_handle) {
+                    (void)h->vtable->retain_handle(h, obj, 0, out_gc);
+                }
+                out_res->as.obj = obj;
+            }
+        }
+        static void write_handle(uint32_t out_arg_idx, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                 int32_t handle) {
+            if (argc > out_arg_idx && argv[out_arg_idx].kind == PROSCENIA_VAL_PTR &&
+                argv[out_arg_idx].as.ptr) {
+                std::memcpy(argv[out_arg_idx].as.ptr, &handle, sizeof(handle));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = handle;
+            }
+        }
+        static void write_str(proscenia_script_host_t* h, uint32_t span_arg_idx, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              const std::string& utf8, const std::u16string& utf16,
+                              proscenia_error_buf_t* out_err) {
+            if (argc > span_arg_idx && argv[span_arg_idx].kind == PROSCENIA_VAL_PTR &&
+                argv[span_arg_idx].as.ptr) {
+                auto* span = static_cast<ManagedSpanWrapper*>(argv[span_arg_idx].as.ptr);
+                span->begin = utf16.empty() ? nullptr : utf16.data();
+                span->length = static_cast<int32_t>(utf16.size());
+            } else if (out_res) {
+                if (h && h->vtable && h->vtable->create_string) {
+                    proscenia_vm_object_t sobj = PROSCENIA_VM_HANDLE_NULL;
+                    const proscenia_utf8_view_t view{utf8.c_str(), utf8.size()};
+                    if (h->vtable->create_string(h, view, &sobj, out_err) == PROSCENIA_SCRIPT_OK) {
+                        out_res->kind = PROSCENIA_VAL_OBJECT;
+                        out_res->as.obj = sobj;
+                        return;
+                    }
+                }
+                out_res->kind = PROSCENIA_VAL_UTF8_VIEW;
+                out_res->as.utf8.data = utf8.c_str();
+                out_res->as.utf8.length = utf8.size();
+            }
+        }
+    };
+    auto sm_load_async = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const bool return_ptr = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR);
+        if (out_res) {
+            if (return_ptr) {
+                out_res->kind = PROSCENIA_VAL_PTR;
+                out_res->as.ptr = nullptr;
+            } else {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            }
+        }
+        if (!self || !h || argc < 2) return PROSCENIA_SCRIPT_OK;
+        const std::string req_name = SceneIcallHelpers::read_arg_utf8(h, argv[0]);
+        const int32_t req_index = argv[1].as.i32;
+        int32_t load_mode = 0;
+        if (argc >= 3) {
+            if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                std::memcpy(&load_mode, argv[2].as.ptr, sizeof(int32_t));
+            } else if (argv[2].kind == PROSCENIA_VAL_VEC2) {
+                std::memcpy(&load_mode, &argv[2].as.v2.x, sizeof(int32_t));
+            } else if (argv[2].kind == PROSCENIA_VAL_I32 || argv[2].kind == PROSCENIA_VAL_U32) {
+                load_mode = argv[2].as.i32;
+            }
+        }
+        const bool must_complete_next = (argc >= 4 && argv[3].as.b != 0);
+
+        int32_t target_idx = -1;
+        std::string target_name;
+        std::string target_path;
+        std::string target_file;
+        if (!self->resolve_build_scene(req_name, req_index, target_idx, target_name, target_path,
+                                       target_file)) {
+            log_message(LogLevel::Warning,
+                        "[SCENE] LoadSceneAsync scene not found: name='" + req_name +
+                            "' buildIndex=" + std::to_string(req_index));
+            return PROSCENIA_SCRIPT_OK;
+        }
+        NativeAssetObject* op_nat =
+            self->attach_native(h, PROSCENIA_VM_HANDLE_NULL, 0, "LoadSceneOperation");
+        op_nat->async_op_done = false;
+        op_nat->async_op_progress = 0.0f;
+        op_nat->async_op_allow_activation = true;
+        proscenia_vm_gc_handle_t op_gc = PROSCENIA_VM_HANDLE_NULL;
+        SceneIcallHelpers::make_async_op(self, h, op_nat, return_ptr, out_res, out_err, &op_gc);
+        UnityObjectBridge::PendingSceneLoad req{};
+        req.target_build_index = target_idx;
+        req.target_scene_name = std::move(target_name);
+        req.target_scene_path = std::move(target_path);
+        req.target_file_name = std::move(target_file);
+        req.load_mode = load_mode;
+        req.must_complete_next_frame = must_complete_next;
+        req.op_native = op_nat;
+        req.op_gc_handle = op_gc;
+        log_message(LogLevel::Info,
+                    "[SCENE] queued name=" + req.target_scene_name +
+                        " file=" + req.target_file_name +
+                        " build_index=" + std::to_string(req.target_build_index) +
+                        " mode=" + std::to_string(req.load_mode));
+        self->pending_scene_loads_.push_back(std::move(req));
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_unload_async = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const bool return_ptr = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR);
+        if (!self || !h) return PROSCENIA_SCRIPT_OK;
+        const std::string req_name =
+            (argc >= 1) ? SceneIcallHelpers::read_arg_utf8(h, argv[0]) : std::string{};
+        const int32_t req_index = (argc >= 2) ? argv[1].as.i32 : -1;
+        int32_t target_idx = -1;
+        std::string target_name, target_path, target_file;
+        int32_t unload_handle = 0;
+        if (self->resolve_build_scene(req_name, req_index, target_idx, target_name, target_path,
+                                      target_file)) {
+            for (const auto& entry : self->loaded_scenes_) {
+                if (entry.build_index == target_idx ||
+                    (!target_name.empty() && entry.name == target_name)) {
+                    unload_handle = entry.handle;
+                    break;
+                }
+            }
+        }
+        if (unload_handle > 0) {
+            self->unload_scene_by_handle(h, unload_handle);
+        }
+        NativeAssetObject* op_nat =
+            self->attach_native(h, PROSCENIA_VM_HANDLE_NULL, 0, "UnloadSceneOperation");
+        op_nat->async_op_done = true;
+        op_nat->async_op_progress = 1.0f;
+        proscenia_vm_gc_handle_t op_gc = PROSCENIA_VM_HANDLE_NULL;
+        SceneIcallHelpers::make_async_op(self, h, op_nat, return_ptr, out_res, out_err, &op_gc);
+        if (op_gc != PROSCENIA_VM_HANDLE_NULL) {
+            self->pending_async_ops_.push_back({op_nat, op_gc});
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_scene_count = [](void* ud, proscenia_script_host_t*, uint32_t,
+                                 const proscenia_value_t*, proscenia_value_t* out_res,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 =
+                self ? static_cast<int32_t>(self->loaded_scenes_.size()) : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_num_in_build = [](void* ud, proscenia_script_host_t*, uint32_t,
+                                  const proscenia_value_t*, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = (self && self->assets_)
+                                  ? static_cast<int32_t>(self->assets_->build_scenes().size())
+                                  : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_active = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = self ? self->active_scene_handle_ : 0;
+        SceneIcallHelpers::write_handle(0u, argc, argv, out_res, h_id);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_set_active = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
+                            proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        bool ok = false;
+        if (self && argc >= 1) {
+            int32_t target_h = 0;
+            if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(&target_h, argv[0].as.ptr, sizeof(int32_t));
+            } else {
+                target_h = argv[0].as.i32;
+            }
+            if (self->find_loaded_scene(target_h)) {
+                const int32_t prev = self->active_scene_handle_;
+                self->active_scene_handle_ = target_h;
+                ok = true;
+                if (prev != target_h) {
+                    self->invoke_scene_manager_callbacks(h, target_h, 1, prev, target_h);
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = ok ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_scene_at = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t h_id = 0;
+        if (self && argc >= 1) {
+            const int32_t idx = argv[0].as.i32;
+            if (idx >= 0 && static_cast<size_t>(idx) < self->loaded_scenes_.size()) {
+                h_id = self->loaded_scenes_[static_cast<size_t>(idx)].handle;
+            }
+        }
+        SceneIcallHelpers::write_handle(1u, argc, argv, out_res, h_id);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_scene_by_name = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t h_id = 0;
+        if (self && argc >= 1) {
+            const std::string q = to_lower_ascii(SceneIcallHelpers::read_arg_utf8(h, argv[0]));
+            for (const auto& entry : self->loaded_scenes_) {
+                if (to_lower_ascii(entry.name) == q || to_lower_ascii(entry.path) == q ||
+                    to_lower_ascii(entry.file_name) == q) {
+                    h_id = entry.handle;
+                    break;
+                }
+            }
+        }
+        SceneIcallHelpers::write_handle(1u, argc, argv, out_res, h_id);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_get_scene_by_build_idx = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t h_id = 0;
+        if (self && argc >= 1) {
+            const int32_t bidx = argv[0].as.i32;
+            for (const auto& entry : self->loaded_scenes_) {
+                if (entry.build_index == bidx) {
+                    h_id = entry.handle;
+                    break;
+                }
+            }
+        }
+        SceneIcallHelpers::write_handle(1u, argc, argv, out_res, h_id);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto sm_move_go_to_scene = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t*,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || argc < 2) return PROSCENIA_SCRIPT_OK;
+        auto* go = self->find_native_mut(extract_native_ptr(h, argv[0]));
+        int32_t target_h = 0;
+        if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+            std::memcpy(&target_h, argv[1].as.ptr, sizeof(int32_t));
+        } else {
+            target_h = argv[1].as.i32;
+        }
+        if (go && self->find_loaded_scene(target_h)) {
+            std::unordered_set<NativeAssetObject*> visited;
+            auto assign = [&](auto&& fn, NativeAssetObject* cur, int depth) -> void {
+                if (!cur || depth > 32 || !visited.insert(cur).second) return;
+                cur->dont_destroy_on_load = false;
+                cur->scene_handle = target_h;
+                for (auto* c : cur->components) {
+                    if (!c) continue;
+                    c->dont_destroy_on_load = false;
+                    c->scene_handle = target_h;
+                }
+                if (cur->transform) {
+                    for (auto* ch : cur->transform->children) {
+                        if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+                    }
+                }
+            };
+            assign(assign, go, 0);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_is_valid = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                             const proscenia_value_t* argv, proscenia_value_t* out_res,
+                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        const bool valid = (self && self->find_loaded_scene(h_id) != nullptr);
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = valid ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_name = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                             const proscenia_value_t* argv, proscenia_value_t* out_res,
+                             proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        static const std::string kEmpty;
+        static const std::u16string kEmpty16;
+        const auto* entry = self ? self->find_loaded_scene(h_id) : nullptr;
+        SceneIcallHelpers::write_str(h, 1u, argc, argv, out_res, entry ? entry->name : kEmpty,
+                                     entry ? entry->name_utf16 : kEmpty16, out_err);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_path = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                             const proscenia_value_t* argv, proscenia_value_t* out_res,
+                             proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        static const std::string kEmpty;
+        static const std::u16string kEmpty16;
+        const auto* entry = self ? self->find_loaded_scene(h_id) : nullptr;
+        SceneIcallHelpers::write_str(h, 1u, argc, argv, out_res, entry ? entry->path : kEmpty,
+                                     entry ? entry->path_utf16 : kEmpty16, out_err);
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_build_index = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        const auto* entry = self ? self->find_loaded_scene(h_id) : nullptr;
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = entry ? entry->build_index : -1;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_is_loaded = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                  const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                  proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        const auto* entry = self ? self->find_loaded_scene(h_id) : nullptr;
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_BOOL;
+            out_res->as.b = (entry && entry->is_loaded) ? 1 : 0;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_root_count = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t h_id = (argc >= 1) ? argv[0].as.i32 : 0;
+        int32_t count = 0;
+        if (self && h_id > 0) {
+            for (const auto& obj : self->objects_) {
+                if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                    continue;
+                }
+                if (obj->scene_handle == h_id && (!obj->transform || !obj->transform->parent)) {
+                    ++count;
+                }
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = count;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto scene_get_root_gos = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                 const proscenia_value_t* argv, proscenia_value_t*,
+                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (!self || !h || argc < 2 || argv[1].kind != PROSCENIA_VAL_OBJECT ||
+            argv[1].as.obj == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        const int32_t h_id = argv[0].as.i32;
+        if (h_id <= 0 || !h->vtable || !h->vtable->resolve_handle || !h->vtable->find_method ||
+            !h->vtable->get_object_class || !h->vtable->invoke_method) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        proscenia_vm_class_t list_cls = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_clear = PROSCENIA_VM_HANDLE_NULL;
+        proscenia_vm_method_t m_add = PROSCENIA_VM_HANDLE_NULL;
+        if (h->vtable->get_object_class(h, argv[1].as.obj, &list_cls) != PROSCENIA_SCRIPT_OK ||
+            list_cls == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_SCRIPT_OK;
+        }
+        (void)h->vtable->find_method(h, list_cls, "Clear", 0u, &m_clear);
+        (void)h->vtable->find_method(h, list_cls, "Add", 1u, &m_add);
+        if (m_clear != PROSCENIA_VM_HANDLE_NULL) {
+            (void)h->vtable->invoke_method(h, m_clear, argv[1].as.obj, 0u, nullptr, nullptr,
+                                           nullptr);
+        }
+        if (m_add == PROSCENIA_VM_HANDLE_NULL) return PROSCENIA_SCRIPT_OK;
+        for (const auto& obj : self->objects_) {
+            if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) continue;
+            if (obj->scene_handle != h_id) continue;
+            if (obj->transform && obj->transform->parent) continue;
+            if (obj->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+            proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->resolve_handle(h, obj->gc_handle, &go_obj) == PROSCENIA_SCRIPT_OK &&
+                go_obj != PROSCENIA_VM_HANDLE_NULL) {
+                proscenia_value_t arg{};
+                arg.kind = PROSCENIA_VAL_OBJECT;
+                arg.as.obj = go_obj;
+                (void)h->vtable->invoke_method(h, m_add, argv[1].as.obj, 1u, &arg, nullptr,
+                                               nullptr);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto su_get_path_by_index = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        const int32_t idx = (argc >= 1) ? argv[0].as.i32 : -1;
+        std::string path;
+        if (self && self->assets_ && idx >= 0 &&
+            static_cast<size_t>(idx) < self->assets_->build_scenes().size()) {
+            path = self->assets_->build_scenes()[static_cast<size_t>(idx)];
+        }
+        if (self) {
+            self->last_scene_query_utf16_ = utf8_to_utf16_basic(path);
+            SceneIcallHelpers::write_str(h, 1u, argc, argv, out_res, path,
+                                         self->last_scene_query_utf16_, out_err);
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto su_get_index_by_path = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t idx = -1;
+        if (self && argc >= 1) {
+            const std::string q = SceneIcallHelpers::read_arg_utf8(h, argv[0]);
+            std::string nm, pt, fl;
+            if (!self->resolve_build_scene(q, -1, idx, nm, pt, fl)) {
+                idx = -1;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_I32;
+            out_res->as.i32 = idx;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto go_get_scene = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                           const proscenia_value_t* argv, proscenia_value_t* out_res,
+                           proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        int32_t h_id = self && self->active_scene_handle_ > 0 ? self->active_scene_handle_ : 1;
+        if (self && h && argc >= 1) {
+            if (const auto* go = self->find_native(extract_native_ptr(h, argv[0]))) {
+                if (go->scene_handle != 0) h_id = go->scene_handle;
+            }
+        }
+        SceneIcallHelpers::write_handle(1u, argc, argv, out_res, h_id);
         return PROSCENIA_SCRIPT_OK;
     };
     auto beh_set_enabled = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
@@ -3589,7 +4324,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto* self = static_cast<UnityObjectBridge*>(ud);
         if (self && argc >= 2) {
             if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
-                const bool next = (argv[1].as.b != 0);
+                const bool next = (argv[1].kind == PROSCENIA_VAL_BOOL) ? (argv[1].as.b != 0)
+                                                                       : (argv[1].as.i32 != 0);
                 if (n->enabled != next) {
                     n->enabled = next;
                     // Per Unity Behaviour.enabled docs, toggling enabled on a MonoBehaviour whose
@@ -3763,6 +4499,68 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (out_res) { out_res->kind = PROSCENIA_VAL_F32; out_res->as.f32 = val; }
         return PROSCENIA_SCRIPT_OK;
     };
+    auto prefs_set_string = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            const std::string key = uwr_read_span_or_str(argv[0]);
+            const std::string val = uwr_read_span_or_str(argv[1]);
+            if (!key.empty()) self->prefs_str_[key] = val;
+        }
+        if (out_res) { out_res->kind = PROSCENIA_VAL_BOOL; out_res->as.b = 1; }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto prefs_get_string = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t* out_res,
+                               proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        std::string val = (argc >= 2) ? uwr_read_span_or_str(argv[1]) : std::string{};
+        if (self && argc >= 1) {
+            const std::string key = uwr_read_span_or_str(argv[0]);
+            if (auto it = self->prefs_str_.find(key); it != self->prefs_str_.end()) {
+                val = it->second;
+            }
+        }
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            // Unity 6000.x GetString_Injected(ref ManagedSpanWrapper key, ref ManagedSpanWrapper def, out ManagedSpanWrapper ret).
+            static thread_local std::u16string s_prefs_ret_u16;
+            s_prefs_ret_u16 = utf8_to_utf16_basic(val);
+            ManagedSpanWrapper out_span{};
+            out_span.begin = s_prefs_ret_u16.empty() ? nullptr : s_prefs_ret_u16.data();
+            out_span.length = static_cast<int32_t>(s_prefs_ret_u16.size());
+            std::memcpy(argv[2].as.ptr, &out_span, sizeof(out_span));
+            return PROSCENIA_SCRIPT_OK;
+        }
+        if (out_res && h && h->vtable && h->vtable->create_string) {
+            proscenia_vm_object_t sobj = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_string(h, proscenia_utf8_view_t{val.data(), val.size()}, &sobj,
+                                         out_err) == PROSCENIA_SCRIPT_OK) {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = sobj;
+                return PROSCENIA_SCRIPT_OK;
+            }
+        }
+        if (out_res) {
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    auto prefs_delete_key = [](void* ud, proscenia_script_host_t*, uint32_t argc,
+                               const proscenia_value_t* argv, proscenia_value_t*,
+                               proscenia_error_buf_t*) -> proscenia_script_status_t {
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 1) {
+            const std::string key = uwr_read_span_or_str(argv[0]);
+            if (!key.empty()) {
+                self->prefs_int_.erase(key);
+                self->prefs_float_.erase(key);
+                self->prefs_str_.erase(key);
+            }
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
     auto prefs_delete_all = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
                                proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
         auto* self = static_cast<UnityObjectBridge*>(ud);
@@ -3866,6 +4664,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         if (argv[1].kind == PROSCENIA_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
             nat->tag_name.assign(argv[1].as.utf8.data, argv[1].as.utf8.length);
             nat->tag_name_utf16 = utf8_to_utf16_basic(nat->tag_name);
+        } else if (argv[1].kind == PROSCENIA_VAL_OBJECT && argv[1].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+            nat->tag_name = read_managed_string_utf8(h, argv[1].as.obj, 256u);
+            nat->tag_name_utf16 = utf8_to_utf16_basic(nat->tag_name);
         } else if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
             const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
             if (span->begin && span->length > 0) {
@@ -3924,6 +4725,10 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                     (nat->class_id != 1 && nat->owner_go) ? nat->owner_go : nat;
                 if (argv[1].kind == PROSCENIA_VAL_UTF8_VIEW && argv[1].as.utf8.data) {
                     const std::string_view q(argv[1].as.utf8.data, argv[1].as.utf8.length);
+                    match = (src->tag_name == q);
+                } else if (argv[1].kind == PROSCENIA_VAL_OBJECT &&
+                           argv[1].as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                    const std::string q = read_managed_string_utf8(h, argv[1].as.obj, 256u);
                     match = (src->tag_name == q);
                 } else if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
                     const auto* span = static_cast<const ManagedSpanWrapper*>(argv[1].as.ptr);
@@ -4028,8 +4833,12 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                 proscenia_error_buf_t*) -> proscenia_script_status_t {
         // Unity public docs: Euler angles use intrinsic ZXY rotation order (R = Ry * Rx * Rz).
         Quat q{};
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            std::memcpy(&q, argv[0].as.ptr, sizeof(Quat));
+        if (argc >= 1) {
+            if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(&q, argv[0].as.ptr, sizeof(Quat));
+            } else if (argv[0].kind == PROSCENIA_VAL_QUAT || argv[0].kind == PROSCENIA_VAL_VEC4) {
+                q = Quat{argv[0].as.v4.x, argv[0].as.v4.y, argv[0].as.v4.z, argv[0].as.v4.w};
+            }
         }
         const float len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
         if (len_sq > 1e-12f) {
@@ -4072,8 +4881,12 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                                   const proscenia_value_t* argv, proscenia_value_t* out_res,
                                   proscenia_error_buf_t*) -> proscenia_script_status_t {
         Vec3 e = Vec3::zero();
-        if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
-            std::memcpy(&e, argv[0].as.ptr, sizeof(Vec3));
+        if (argc >= 1) {
+            if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(&e, argv[0].as.ptr, sizeof(Vec3));
+            } else if (argv[0].kind == PROSCENIA_VAL_VEC3) {
+                e = Vec3{argv[0].as.v3.x, argv[0].as.v3.y, argv[0].as.v3.z};
+            }
         }
         const float cx = std::cos(e.x * 0.5f);
         const float sx = std::sin(e.x * 0.5f);
@@ -4342,15 +5155,6 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
     };
-    auto input_zero_f32 = [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
-                             proscenia_value_t* out_res,
-                             proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (out_res) {
-            out_res->kind = PROSCENIA_VAL_F32;
-            out_res->as.f32 = 0.0f;
-        }
-        return PROSCENIA_SCRIPT_OK;
-    };
     auto go_get_components_internal = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
                                          proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
@@ -4364,7 +5168,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         const auto* go = nat ? (nat->class_id == 1 ? nat : nat->owner_go) : nullptr;
         const proscenia_vm_object_t type_obj =
             (argv[1].kind == PROSCENIA_VAL_OBJECT) ? argv[1].as.obj : PROSCENIA_VM_HANDLE_NULL;
-        const bool recursive = (argv[3].kind == PROSCENIA_VAL_BOOL) ? (argv[3].as.b != 0) : false;
+        const bool recursive = (argv[3].kind == PROSCENIA_VAL_BOOL) ? (argv[3].as.b != 0)
+                                                                      : (argv[3].as.i32 != 0);
         const bool include_inactive = (argv[4].kind == PROSCENIA_VAL_BOOL)
                                           ? (argv[4].as.b != 0)
                                           : (argv[4].as.i32 != 0);
@@ -4388,7 +5193,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         auto append_go_comps = [&](const NativeAssetObject* cur_go) {
             if (!cur_go) return;
             for (const auto* comp : cur_go->components) {
-                if (!comp || comp->gc_handle == PROSCENIA_VM_HANDLE_NULL || !h->vtable->resolve_handle) {
+                if (!comp || comp->destroyed || comp->gc_handle == PROSCENIA_VM_HANDLE_NULL ||
+                    !h->vtable->resolve_handle) {
                     continue;
                 }
                 proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
@@ -4515,7 +5321,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             return PROSCENIA_SCRIPT_OK;
         }
         for (const auto* c : go->components) {
-            if (!c || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+            if (!c || c->destroyed || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
             proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
             if (h->vtable->resolve_handle(h, c->gc_handle, &cobj) != PROSCENIA_SCRIPT_OK ||
                 cobj == PROSCENIA_VM_HANDLE_NULL) {
@@ -4537,15 +5343,21 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
     };
     struct GoHierarchyLookup {
         static proscenia_script_status_t run(void* ud, proscenia_script_host_t* h, uint32_t argc,
-                                          const proscenia_value_t* argv, proscenia_value_t* out_res,
-                                          int mode) {
+                                             const proscenia_value_t* argv,
+                                             proscenia_value_t* out_res, int mode,
+                                             bool return_obj = false) {
             if (out_res) {
-                out_res->kind = PROSCENIA_VAL_PTR;
-                out_res->as.ptr = nullptr;
+                if (return_obj) {
+                    out_res->kind = PROSCENIA_VAL_OBJECT;
+                    out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+                } else {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = nullptr;
+                }
             }
             auto* self = static_cast<UnityObjectBridge*>(ud);
             if (!self || !h || argc < 2 || !h->vtable->resolve_handle ||
-                !h->vtable->get_gc_handle_intptr) {
+                (!return_obj && !h->vtable->get_gc_handle_intptr)) {
                 return PROSCENIA_SCRIPT_OK;
             }
             const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
@@ -4553,30 +5365,38 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             if (!start_go) return PROSCENIA_SCRIPT_OK;
             const proscenia_vm_object_t req_type =
                 (argv[1].kind == PROSCENIA_VAL_OBJECT) ? argv[1].as.obj : PROSCENIA_VM_HANDLE_NULL;
-            const bool include_inactive = (argc >= 3 && argv[2].kind == PROSCENIA_VAL_BOOL)
-                                              ? (argv[2].as.b != 0)
-                                              : false;
+            const bool include_inactive =
+                (mode == 0)
+                    ? true
+                    : (argc >= 3 &&
+                       ((argv[2].kind == PROSCENIA_VAL_BOOL && argv[2].as.b != 0) ||
+                        (argv[2].kind == PROSCENIA_VAL_I32 && argv[2].as.i32 != 0)));
+
+            auto match_comp = [&](const NativeAssetObject* c) -> bool {
+                if (!c || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) return false;
+                proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, c->gc_handle, &cobj) != PROSCENIA_SCRIPT_OK ||
+                    cobj == PROSCENIA_VM_HANDLE_NULL) {
+                    return false;
+                }
+                if (req_type != PROSCENIA_VM_HANDLE_NULL && h->vtable->is_instance_of_type) {
+                    int32_t ok = 0;
+                    if (h->vtable->is_instance_of_type(h, cobj, req_type, &ok) !=
+                            PROSCENIA_SCRIPT_OK ||
+                        !ok) {
+                        return false;
+                    }
+                }
+                return true;
+            };
 
             auto match_go = [&](const NativeAssetObject* go) -> const NativeAssetObject* {
                 if (!go) return nullptr;
                 if (!include_inactive && !go->active_self) return nullptr;
                 for (const auto* c : go->components) {
-                    if (!c || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
-                    proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
-                    if (h->vtable->resolve_handle(h, c->gc_handle, &cobj) != PROSCENIA_SCRIPT_OK ||
-                        cobj == PROSCENIA_VM_HANDLE_NULL) {
-                        continue;
-                    }
-                    if (req_type != PROSCENIA_VM_HANDLE_NULL && h->vtable->is_instance_of_type) {
-                        int32_t ok = 0;
-                        if (h->vtable->is_instance_of_type(h, cobj, req_type, &ok) !=
-                                PROSCENIA_SCRIPT_OK ||
-                            !ok) {
-                            continue;
-                        }
-                    }
-                    return c;
+                    if (match_comp(c)) return c;
                 }
+                if (go->transform && match_comp(go->transform)) return go->transform;
                 return nullptr;
             };
 
@@ -4608,10 +5428,18 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
             }
 
             if (hit && out_res) {
-                void* gc_ptr = nullptr;
-                if (h->vtable->get_gc_handle_intptr(h, hit->gc_handle, &gc_ptr) ==
-                    PROSCENIA_SCRIPT_OK) {
-                    out_res->as.ptr = gc_ptr;
+                if (return_obj) {
+                    proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, hit->gc_handle, &resolved) ==
+                        PROSCENIA_SCRIPT_OK) {
+                        out_res->as.obj = resolved;
+                    }
+                } else {
+                    void* gc_ptr = nullptr;
+                    if (h->vtable->get_gc_handle_intptr(h, hit->gc_handle, &gc_ptr) ==
+                        PROSCENIA_SCRIPT_OK) {
+                        out_res->as.ptr = gc_ptr;
+                    }
                 }
             }
             return PROSCENIA_SCRIPT_OK;
@@ -4620,67 +5448,109 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
     auto go_get_comp_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                               const proscenia_value_t* argv, proscenia_value_t* out_res,
                               proscenia_error_buf_t*) -> proscenia_script_status_t {
-        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0);
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0, false);
+    };
+    auto go_get_comp_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                              const proscenia_value_t* argv, proscenia_value_t* out_res,
+                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0, true);
     };
     auto go_get_comp_parent_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                      const proscenia_value_t* argv, proscenia_value_t* out_res,
                                      proscenia_error_buf_t*) -> proscenia_script_status_t {
-        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 1);
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 1, false);
+    };
+    auto go_get_comp_parent_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 1, true);
     };
     auto go_get_comp_child_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
-        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 2);
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 2, false);
+    };
+    auto go_get_comp_child_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                    const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                    proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 2, true);
+    };
+    struct CompByNameLookup {
+        static proscenia_script_status_t run(void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                             const proscenia_value_t* argv,
+                                             proscenia_value_t* out_res, bool return_obj) {
+            if (out_res) {
+                if (return_obj) {
+                    out_res->kind = PROSCENIA_VAL_OBJECT;
+                    out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+                } else {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = nullptr;
+                }
+            }
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self || !h || argc < 2 ||
+                (return_obj ? !h->vtable->resolve_handle : !h->vtable->get_gc_handle_intptr)) {
+                return PROSCENIA_SCRIPT_OK;
+            }
+            if (argv[1].kind == PROSCENIA_VAL_OBJECT) {
+                return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0, return_obj);
+            }
+            const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
+            const NativeAssetObject* go =
+                nat ? ((nat->class_id == 1) ? nat : nat->owner_go) : nullptr;
+            if (!go) return PROSCENIA_SCRIPT_OK;
+            const std::string want = uwr_read_span_or_str(argv[1]);
+            if (want.empty()) return PROSCENIA_SCRIPT_OK;
+            auto matches = [&](const NativeAssetObject* c) -> bool {
+                if (!c || c->destroyed || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) return false;
+                if (!c->script_full_name.empty()) {
+                    if (c->script_full_name == want) return true;
+                    const auto dot = c->script_full_name.rfind('.');
+                    if (dot != std::string::npos && c->script_full_name.substr(dot + 1u) == want) {
+                        return true;
+                    }
+                }
+                if (!c->name_utf8.empty() && c->name_utf8 == want) return true;
+                return false;
+            };
+            const NativeAssetObject* hit = nullptr;
+            if (go->transform && matches(go->transform)) hit = go->transform;
+            if (!hit) {
+                for (const auto* c : go->components) {
+                    if (matches(c)) {
+                        hit = c;
+                        break;
+                    }
+                }
+            }
+            if (hit && out_res) {
+                if (return_obj) {
+                    proscenia_vm_object_t resolved = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, hit->gc_handle, &resolved) ==
+                        PROSCENIA_SCRIPT_OK) {
+                        out_res->as.obj = resolved;
+                    }
+                } else {
+                    void* gc_ptr = nullptr;
+                    if (h->vtable->get_gc_handle_intptr(h, hit->gc_handle, &gc_ptr) ==
+                        PROSCENIA_SCRIPT_OK) {
+                        out_res->as.ptr = gc_ptr;
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
     };
     auto comp_get_comp_by_name_inj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                         const proscenia_value_t* argv, proscenia_value_t* out_res,
                                         proscenia_error_buf_t*) -> proscenia_script_status_t {
-        if (out_res) {
-            out_res->kind = PROSCENIA_VAL_PTR;
-            out_res->as.ptr = nullptr;
-        }
-        auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (!self || !h || argc < 2 || !h->vtable->get_gc_handle_intptr) {
-            return PROSCENIA_SCRIPT_OK;
-        }
-        if (argv[1].kind == PROSCENIA_VAL_OBJECT) {
-            return GoHierarchyLookup::run(ud, h, argc, argv, out_res, 0);
-        }
-        const auto* nat = self->find_native(extract_native_ptr(h, argv[0]));
-        const NativeAssetObject* go = nat ? ((nat->class_id == 1) ? nat : nat->owner_go) : nullptr;
-        if (!go) return PROSCENIA_SCRIPT_OK;
-        const std::string want = uwr_read_span_or_str(argv[1]);
-        if (want.empty()) return PROSCENIA_SCRIPT_OK;
-        auto matches = [&](const NativeAssetObject* c) -> bool {
-            if (!c || c->destroyed || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) return false;
-            if (!c->script_full_name.empty()) {
-                if (c->script_full_name == want) return true;
-                const auto dot = c->script_full_name.rfind('.');
-                if (dot != std::string::npos && c->script_full_name.substr(dot + 1u) == want) {
-                    return true;
-                }
-            }
-            if (!c->name_utf8.empty() && c->name_utf8 == want) return true;
-            return false;
-        };
-        const NativeAssetObject* hit = nullptr;
-        if (go->transform && matches(go->transform)) hit = go->transform;
-        if (!hit) {
-            for (const auto* c : go->components) {
-                if (matches(c)) {
-                    hit = c;
-                    break;
-                }
-            }
-        }
-        if (hit && out_res) {
-            void* gc_ptr = nullptr;
-            if (h->vtable->get_gc_handle_intptr(h, hit->gc_handle, &gc_ptr) ==
-                PROSCENIA_SCRIPT_OK) {
-                out_res->as.ptr = gc_ptr;
-            }
-        }
-        return PROSCENIA_SCRIPT_OK;
+        return CompByNameLookup::run(ud, h, argc, argv, out_res, false);
+    };
+    auto comp_get_comp_by_name_obj = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                        const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                        proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return CompByNameLookup::run(ud, h, argc, argv, out_res, true);
     };
     auto go_get_comp_fast_path = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
                                     const proscenia_value_t* argv, proscenia_value_t*,
@@ -4708,7 +5578,7 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         const proscenia_vm_object_t req_type =
             (argv[1].kind == PROSCENIA_VAL_OBJECT) ? argv[1].as.obj : PROSCENIA_VM_HANDLE_NULL;
         for (const auto* c : go->components) {
-            if (!c || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+            if (!c || c->destroyed || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
             proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
             if (h->vtable->resolve_handle(h, c->gc_handle, &cobj) != PROSCENIA_SCRIPT_OK ||
                 cobj == PROSCENIA_VM_HANDLE_NULL) {
@@ -5485,6 +6355,187 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         }
         return PROSCENIA_SCRIPT_OK;
     };
+    struct LegacyInputOps {
+        static std::string read_name(proscenia_script_host_t* h, const proscenia_value_t& v) {
+            if (v.kind == PROSCENIA_VAL_UTF8_VIEW && v.as.utf8.data && v.as.utf8.length > 0u) {
+                return std::string(v.as.utf8.data, v.as.utf8.length);
+            }
+            if (v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL && h) {
+                return read_managed_string_utf8(h, v.as.obj, 128u);
+            }
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                const auto* span = static_cast<const ManagedSpanWrapper*>(v.as.ptr);
+                if (span->begin && span->length > 0 && span->length <= 128) {
+                    const auto* u16 = static_cast<const char16_t*>(span->begin);
+                    std::string out;
+                    out.reserve(static_cast<size_t>(span->length));
+                    for (int32_t i = 0; i < span->length; ++i) {
+                        const char16_t ch = u16[i];
+                        if (ch < 0x80u) out.push_back(static_cast<char>(ch));
+                    }
+                    return out;
+                }
+            }
+            return {};
+        }
+        static int map_key_name(const std::string& raw) {
+            std::string s = to_lower_ascii(raw);
+            if (s.size() == 1u) {
+                const unsigned char ch = static_cast<unsigned char>(s[0]);
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) return static_cast<int>(ch);
+            }
+            if (s == "space") return 32;
+            if (s == "escape") return 27;
+            if (s == "return" || s == "enter") return 13;
+            if (s == "tab") return 9;
+            if (s == "backspace") return 8;
+            if (s == "up") return 273;
+            if (s == "down") return 274;
+            if (s == "right") return 275;
+            if (s == "left") return 276;
+            if (s == "left shift") return 304;
+            if (s == "right shift") return 303;
+            if (s == "left ctrl") return 306;
+            if (s == "right ctrl") return 305;
+            if (s == "left alt") return 308;
+            if (s == "right alt") return 307;
+            return 0;
+        }
+        static bool button_matches(const std::string& name,
+                                   const std::unordered_set<int>& keys,
+                                   const bool mouse[3]) noexcept {
+            if (name == "Submit") {
+                return keys.contains(13) || keys.contains(271) || keys.contains(32);
+            }
+            if (name == "Cancel") return keys.contains(27);
+            if (name == "Jump") return keys.contains(32);
+            if (name == "Fire1") return mouse[0] || keys.contains(306);
+            if (name == "Fire2") return mouse[1] || keys.contains(308);
+            if (name == "Fire3") return mouse[2] || keys.contains(304);
+            if (name == "Horizontal") {
+                return keys.contains(97) || keys.contains(100) || keys.contains(275) ||
+                       keys.contains(276);
+            }
+            if (name == "Vertical") {
+                return keys.contains(119) || keys.contains(115) || keys.contains(273) ||
+                       keys.contains(274);
+            }
+            return false;
+        }
+        static proscenia_script_status_t get_axis(void* ud, proscenia_script_host_t* h,
+                                                  uint32_t argc, const proscenia_value_t* argv,
+                                                  proscenia_value_t* out_res,
+                                                  proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            float val = 0.0f;
+            if (self && argc >= 1) {
+                const std::string name = read_name(h, argv[0]);
+                const auto& k = self->input_.keys_held;
+                if (name == "Horizontal") {
+                    if (k.contains(100) || k.contains(275)) val += 1.0f;
+                    if (k.contains(97) || k.contains(276)) val -= 1.0f;
+                } else if (name == "Vertical") {
+                    if (k.contains(119) || k.contains(273)) val += 1.0f;
+                    if (k.contains(115) || k.contains(274)) val -= 1.0f;
+                } else if (name == "Mouse ScrollWheel") {
+                    val = self->input_.scroll_y;
+                } else if (name == "Fire1") {
+                    val = (self->input_.mouse_held[0] || k.contains(306)) ? 1.0f : 0.0f;
+                } else if (name == "Fire2") {
+                    val = (self->input_.mouse_held[1] || k.contains(308)) ? 1.0f : 0.0f;
+                } else if (name == "Fire3") {
+                    val = (self->input_.mouse_held[2] || k.contains(304)) ? 1.0f : 0.0f;
+                } else if (name == "Jump") {
+                    val = k.contains(32) ? 1.0f : 0.0f;
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_F32;
+                out_res->as.f32 = val;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_button(void* ud, proscenia_script_host_t* h,
+                                                    uint32_t argc, const proscenia_value_t* argv,
+                                                    proscenia_value_t* out_res,
+                                                    proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const bool hit = (self && argc >= 1) &&
+                             button_matches(read_name(h, argv[0]), self->input_.keys_held,
+                                            self->input_.mouse_held);
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = hit ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_button_down(void* ud, proscenia_script_host_t* h,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t* out_res,
+                                                         proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const bool hit = (self && argc >= 1) &&
+                             button_matches(read_name(h, argv[0]), self->input_.keys_down,
+                                            self->input_.mouse_down);
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = hit ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_button_up(void* ud, proscenia_script_host_t* h,
+                                                       uint32_t argc,
+                                                       const proscenia_value_t* argv,
+                                                       proscenia_value_t* out_res,
+                                                       proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const bool hit = (self && argc >= 1) &&
+                             button_matches(read_name(h, argv[0]), self->input_.keys_up,
+                                            self->input_.mouse_up);
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = hit ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t key_str_held(void* ud, proscenia_script_host_t* h,
+                                                      uint32_t argc, const proscenia_value_t* argv,
+                                                      proscenia_value_t* out_res,
+                                                      proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const int kc = (argc >= 1) ? map_key_name(read_name(h, argv[0])) : 0;
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = (self && kc != 0 && self->input_.keys_held.contains(kc)) ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t key_str_down(void* ud, proscenia_script_host_t* h,
+                                                      uint32_t argc, const proscenia_value_t* argv,
+                                                      proscenia_value_t* out_res,
+                                                      proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const int kc = (argc >= 1) ? map_key_name(read_name(h, argv[0])) : 0;
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = (self && kc != 0 && self->input_.keys_down.contains(kc)) ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t key_str_up(void* ud, proscenia_script_host_t* h,
+                                                    uint32_t argc, const proscenia_value_t* argv,
+                                                    proscenia_value_t* out_res,
+                                                    proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            const int kc = (argc >= 1) ? map_key_name(read_name(h, argv[0])) : 0;
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = (self && kc != 0 && self->input_.keys_up.contains(kc)) ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+    };
     auto legacy_any_key = [](void* ud, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
                              proscenia_value_t* out_res,
                              proscenia_error_buf_t*) -> proscenia_script_status_t {
@@ -5717,6 +6768,1346 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         return PROSCENIA_SCRIPT_OK;
     };
 
+    struct Physics2DOps {
+        struct UnityContactFilter2D {
+            uint8_t use_triggers = 0;
+            uint8_t use_layer_mask = 0;
+            uint8_t use_depth = 0;
+            uint8_t use_outside_depth = 0;
+            uint8_t use_normal_angle = 0;
+            uint8_t use_outside_normal_angle = 0;
+            uint8_t pad[2]{0, 0};
+            int32_t layer_mask = -1;
+            float min_depth = -1e30f;
+            float max_depth = 1e30f;
+            float min_normal_angle = 0.0f;
+            float max_normal_angle = 359.9999f;
+        };
+        static Vec2& gravity() noexcept {
+            static Vec2 g{0.0f, -9.81f};
+            return g;
+        }
+        static Vec2 read_vec2(const proscenia_value_t& v) noexcept {
+            Vec2 out{0.0f, 0.0f};
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&out, v.as.ptr, sizeof(Vec2));
+            } else if (v.kind == PROSCENIA_VAL_VEC2) {
+                out = {v.as.v2.x, v.as.v2.y};
+            }
+            return out;
+        }
+        static bool is_collider2d_cid(int32_t cid) noexcept {
+            return cid == 58 || cid == 60 || cid == 61 || cid == 66 || cid == 68 || cid == 70;
+        }
+        static bool is_collider_simulated(const NativeAssetObject* col) noexcept {
+            if (!col || !col->owner_go) return false;
+            int guard = 0;
+            for (const NativeAssetObject* cur = col->owner_go; cur && guard++ < 32;) {
+                for (const auto* c : cur->components) {
+                    if (c && !c->destroyed && c->class_id == 50) {
+                        return c->rb2d_simulated;
+                    }
+                }
+                cur = (cur->transform && cur->transform->parent) ? cur->transform->parent->owner_go
+                                                                 : nullptr;
+            }
+            return true;
+        }
+        static bool filter_allows(const NativeAssetObject* col,
+                                  const UnityContactFilter2D* filter) noexcept {
+            if (!col || !col->owner_go) return false;
+            if (!filter) return true;
+            if (!filter->use_triggers && col->col2d_is_trigger) return false;
+            if (filter->use_layer_mask) {
+                const uint32_t layer = col->owner_go->layer;
+                if (layer < 32u && ((static_cast<uint32_t>(filter->layer_mask) & (1u << layer)) == 0u)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        static void collider_world_geom(UnityObjectBridge* self, const NativeAssetObject* col,
+                                        Vec2& out_center, Vec2& out_half, float& out_radius,
+                                        bool& out_is_circle) noexcept {
+            out_center = col->col2d_offset;
+            float sx = 1.0f, sy = 1.0f;
+            if (col->owner_go && col->owner_go->transform) {
+                TransformWorldOps::Mat4 l2w{};
+                Quat qw = Quat::identity();
+                TransformWorldOps::compute_matrix(self, col->owner_go->transform, l2w, qw);
+                out_center.x = static_cast<float>(l2w.m[12] + col->col2d_offset.x * l2w.m[0] +
+                                                  col->col2d_offset.y * l2w.m[4]);
+                out_center.y = static_cast<float>(l2w.m[13] + col->col2d_offset.x * l2w.m[1] +
+                                                  col->col2d_offset.y * l2w.m[5]);
+                sx = static_cast<float>(
+                    std::sqrt(l2w.m[0] * l2w.m[0] + l2w.m[1] * l2w.m[1] + l2w.m[2] * l2w.m[2]));
+                sy = static_cast<float>(
+                    std::sqrt(l2w.m[4] * l2w.m[4] + l2w.m[5] * l2w.m[5] + l2w.m[6] * l2w.m[6]));
+            }
+            out_is_circle = (col->class_id == 58);
+            if (out_is_circle) {
+                out_radius = col->col2d_radius * std::max(std::fabs(sx), std::fabs(sy));
+                out_half = {out_radius, out_radius};
+            } else {
+                out_half = {col->col2d_size.x * 0.5f * std::fabs(sx),
+                            col->col2d_size.y * 0.5f * std::fabs(sy)};
+                out_radius = std::max(out_half.x, out_half.y);
+            }
+        }
+        static void collect_overlap_circle(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                           Vec2 center, float radius,
+                                           const UnityContactFilter2D* filter,
+                                           std::vector<proscenia_vm_object_t>& out_objs) {
+            if (!self || !h || !h->vtable || !h->vtable->resolve_handle) return;
+            const float r = std::max(0.0f, radius);
+            for (const auto& up : self->objects_) {
+                const NativeAssetObject* col = up.get();
+                if (!col || col->destroyed || col->is_prefab_template || !col->enabled ||
+                    !is_collider2d_cid(col->class_id) || !col->owner_go ||
+                    !is_go_hierarchy_active(col->owner_go) || !is_collider_simulated(col) ||
+                    col->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                    continue;
+                }
+                if (!filter_allows(col, filter)) continue;
+                Vec2 cc{}, ch{};
+                float cr = 0.0f;
+                bool is_circle = false;
+                collider_world_geom(self, col, cc, ch, cr, is_circle);
+                bool hit = false;
+                if (is_circle) {
+                    const float dx = center.x - cc.x;
+                    const float dy = center.y - cc.y;
+                    const float rr = r + cr;
+                    hit = (dx * dx + dy * dy <= rr * rr);
+                } else {
+                    const float cx = std::clamp(center.x, cc.x - ch.x, cc.x + ch.x);
+                    const float cy = std::clamp(center.y, cc.y - ch.y, cc.y + ch.y);
+                    const float dx = center.x - cx;
+                    const float dy = center.y - cy;
+                    hit = (dx * dx + dy * dy <= r * r);
+                }
+                if (!hit) continue;
+                proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, col->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+                    obj != PROSCENIA_VM_HANDLE_NULL) {
+                    out_objs.push_back(obj);
+                }
+            }
+        }
+        static void collect_overlap_box(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                        Vec2 center, Vec2 size, const UnityContactFilter2D* filter,
+                                        std::vector<proscenia_vm_object_t>& out_objs) {
+            if (!self || !h || !h->vtable || !h->vtable->resolve_handle) return;
+            const Vec2 bh{std::fabs(size.x) * 0.5f, std::fabs(size.y) * 0.5f};
+            for (const auto& up : self->objects_) {
+                const NativeAssetObject* col = up.get();
+                if (!col || col->destroyed || col->is_prefab_template || !col->enabled ||
+                    !is_collider2d_cid(col->class_id) || !col->owner_go ||
+                    !is_go_hierarchy_active(col->owner_go) || !is_collider_simulated(col) ||
+                    col->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+                    continue;
+                }
+                if (!filter_allows(col, filter)) continue;
+                Vec2 cc{}, ch{};
+                float cr = 0.0f;
+                bool is_circle = false;
+                collider_world_geom(self, col, cc, ch, cr, is_circle);
+                bool hit = false;
+                if (is_circle) {
+                    const float cx = std::clamp(cc.x, center.x - bh.x, center.x + bh.x);
+                    const float cy = std::clamp(cc.y, center.y - bh.y, center.y + bh.y);
+                    const float dx = cc.x - cx;
+                    const float dy = cc.y - cy;
+                    hit = (dx * dx + dy * dy <= cr * cr);
+                } else {
+                    hit = (std::fabs(center.x - cc.x) <= bh.x + ch.x) &&
+                          (std::fabs(center.y - cc.y) <= bh.y + ch.y);
+                }
+                if (!hit) continue;
+                proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                if (h->vtable->resolve_handle(h, col->gc_handle, &obj) == PROSCENIA_SCRIPT_OK &&
+                    obj != PROSCENIA_VM_HANDLE_NULL) {
+                    out_objs.push_back(obj);
+                }
+            }
+        }
+        static const UnityContactFilter2D* read_filter(const proscenia_value_t& v,
+                                                       UnityContactFilter2D& storage) noexcept {
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&storage, v.as.ptr, sizeof(UnityContactFilter2D));
+                return &storage;
+            }
+            return nullptr;
+        }
+        static void make_collider_array(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                        const std::vector<proscenia_vm_object_t>& items,
+                                        proscenia_value_t* out_res, proscenia_error_buf_t* out_err) {
+            if (!out_res) return;
+            out_res->kind = PROSCENIA_VAL_OBJECT;
+            out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            if (!self || !h || !h->vtable || !h->vtable->create_object_array) return;
+            const proscenia_vm_class_t cls =
+                self->resolve_class(h, "UnityEngine.Physics2DModule", "UnityEngine", "Collider2D");
+            if (cls == PROSCENIA_VM_HANDLE_NULL) return;
+            proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->create_object_array(h, cls, items.empty() ? nullptr : items.data(),
+                                               items.size(), &arr, out_err) ==
+                PROSCENIA_SCRIPT_OK) {
+                out_res->as.obj = arr;
+            }
+        }
+        static int32_t fill_collider_list(proscenia_script_host_t* h,
+                                          proscenia_vm_object_t list_obj,
+                                          const std::vector<proscenia_vm_object_t>& items) {
+            if (!h || list_obj == PROSCENIA_VM_HANDLE_NULL || !h->vtable ||
+                !h->vtable->get_object_class || !h->vtable->find_method ||
+                !h->vtable->invoke_method) {
+                return 0;
+            }
+            proscenia_vm_class_t list_cls = PROSCENIA_VM_HANDLE_NULL;
+            if (h->vtable->get_object_class(h, list_obj, &list_cls) != PROSCENIA_SCRIPT_OK ||
+                list_cls == PROSCENIA_VM_HANDLE_NULL) {
+                return 0;
+            }
+            proscenia_vm_method_t m_clear = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m_add = PROSCENIA_VM_HANDLE_NULL;
+            (void)h->vtable->find_method(h, list_cls, "Clear", 0u, &m_clear);
+            (void)h->vtable->find_method(h, list_cls, "Add", 1u, &m_add);
+            if (m_clear != PROSCENIA_VM_HANDLE_NULL) {
+                (void)h->vtable->invoke_method(h, m_clear, list_obj, 0u, nullptr, nullptr, nullptr);
+            }
+            if (m_add == PROSCENIA_VM_HANDLE_NULL) return 0;
+            int32_t added = 0;
+            for (auto obj : items) {
+                proscenia_value_t arg{};
+                arg.kind = PROSCENIA_VAL_OBJECT;
+                arg.as.obj = obj;
+                if (h->vtable->invoke_method(h, m_add, list_obj, 1u, &arg, nullptr, nullptr) ==
+                    PROSCENIA_SCRIPT_OK) {
+                    ++added;
+                }
+            }
+            return added;
+        }
+        static proscenia_script_status_t get_default_scene(void*, proscenia_script_host_t*,
+                                                           uint32_t argc,
+                                                           const proscenia_value_t* argv,
+                                                           proscenia_value_t* out_res,
+                                                           proscenia_error_buf_t*) {
+            const int32_t handle = 1;
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &handle, sizeof(handle));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = handle;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_gravity(void*, proscenia_script_host_t*, uint32_t argc,
+                                                     const proscenia_value_t* argv,
+                                                     proscenia_value_t* out_res,
+                                                     proscenia_error_buf_t*) {
+            const Vec2 g = gravity();
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &g, sizeof(Vec2));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC2;
+                out_res->as.v2 = {g.x, g.y};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t set_gravity(void*, proscenia_script_host_t*, uint32_t argc,
+                                                     const proscenia_value_t* argv,
+                                                     proscenia_value_t*, proscenia_error_buf_t*) {
+            if (argc >= 1) gravity() = read_vec2(argv[0]);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t create_legacy_filter(void*, proscenia_script_host_t*,
+                                                              uint32_t argc,
+                                                              const proscenia_value_t* argv,
+                                                              proscenia_value_t* out_res,
+                                                              proscenia_error_buf_t*) {
+            UnityContactFilter2D f{};
+            f.use_triggers = 1;
+            f.use_layer_mask = 1;
+            if (argc >= 1) f.layer_mask = argv[0].as.i32;
+            if (argc >= 2) {
+                f.min_depth = argv[1].as.f32;
+                f.use_depth = 1;
+            }
+            if (argc >= 3) {
+                f.max_depth = argv[2].as.f32;
+                f.use_depth = 1;
+            }
+            if (argc >= 4 && argv[3].kind == PROSCENIA_VAL_PTR && argv[3].as.ptr) {
+                std::memcpy(argv[3].as.ptr, &f, sizeof(f));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BYTES;
+                out_res->as.bytes.size = static_cast<uint32_t>(sizeof(f));
+                std::memcpy(out_res->as.bytes.data, &f, sizeof(f));
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t minus_one_i32(void*, proscenia_script_host_t*, uint32_t,
+                                                       const proscenia_value_t*,
+                                                       proscenia_value_t* out_res,
+                                                       proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = -1;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t zero_i32(void*, proscenia_script_host_t*, uint32_t,
+                                                  const proscenia_value_t*,
+                                                  proscenia_value_t* out_res,
+                                                  proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_circle_one(void* ud, proscenia_script_host_t* h,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            }
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+            UnityContactFilter2D storage{};
+            const auto* filter = (argc >= 4) ? read_filter(argv[3], storage) : nullptr;
+            std::vector<proscenia_vm_object_t> items;
+            collect_overlap_circle(self, h, read_vec2(argv[1]), argv[2].as.f32, filter, items);
+            if (!items.empty() && out_res) out_res->as.obj = items.front();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_circle_all(void* ud, proscenia_script_host_t* h,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t* out_err) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            std::vector<proscenia_vm_object_t> items;
+            if (self && argc >= 2) {
+                const int32_t mask = (argc >= 3) ? argv[2].as.i32 : -1;
+                UnityContactFilter2D f{};
+                f.use_triggers = 1;
+                f.use_layer_mask = 1;
+                f.layer_mask = mask;
+                collect_overlap_circle(self, h, read_vec2(argv[0]), argv[1].as.f32, &f, items);
+            }
+            make_collider_array(self, h, items, out_res, out_err);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_circle_list(void* ud, proscenia_script_host_t* h,
+                                                             uint32_t argc,
+                                                             const proscenia_value_t* argv,
+                                                             proscenia_value_t* out_res,
+                                                             proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            int32_t count = 0;
+            if (self && argc >= 5 && argv[4].kind == PROSCENIA_VAL_OBJECT) {
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[3], storage);
+                std::vector<proscenia_vm_object_t> items;
+                collect_overlap_circle(self, h, read_vec2(argv[1]), argv[2].as.f32, filter, items);
+                count = fill_collider_list(h, argv[4].as.obj, items);
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = count;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_box_one(void* ud, proscenia_script_host_t* h,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t* out_res,
+                                                         proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            }
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+            UnityContactFilter2D storage{};
+            const auto* filter = (argc >= 5) ? read_filter(argv[4], storage) : nullptr;
+            std::vector<proscenia_vm_object_t> items;
+            collect_overlap_box(self, h, read_vec2(argv[1]), read_vec2(argv[2]), filter, items);
+            if (!items.empty() && out_res) out_res->as.obj = items.front();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_box_all(void* ud, proscenia_script_host_t* h,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t* out_res,
+                                                         proscenia_error_buf_t* out_err) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            std::vector<proscenia_vm_object_t> items;
+            if (self && argc >= 2) {
+                UnityContactFilter2D f{};
+                f.use_triggers = 1;
+                f.use_layer_mask = 1;
+                f.layer_mask = (argc >= 4) ? argv[3].as.i32 : -1;
+                collect_overlap_box(self, h, read_vec2(argv[0]), read_vec2(argv[1]), &f, items);
+            }
+            make_collider_array(self, h, items, out_res, out_err);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_box_list(void* ud, proscenia_script_host_t* h,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          proscenia_value_t* out_res,
+                                                          proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            int32_t count = 0;
+            if (self && argc >= 6 && argv[5].kind == PROSCENIA_VAL_OBJECT) {
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[4], storage);
+                std::vector<proscenia_vm_object_t> items;
+                collect_overlap_box(self, h, read_vec2(argv[1]), read_vec2(argv[2]), filter, items);
+                count = fill_collider_list(h, argv[5].as.obj, items);
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = count;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_point_one(void* ud, proscenia_script_host_t* h,
+                                                           uint32_t argc,
+                                                           const proscenia_value_t* argv,
+                                                           proscenia_value_t* out_res,
+                                                           proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            }
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self || argc < 2) return PROSCENIA_SCRIPT_OK;
+            UnityContactFilter2D storage{};
+            const auto* filter = (argc >= 3) ? read_filter(argv[2], storage) : nullptr;
+            std::vector<proscenia_vm_object_t> items;
+            collect_overlap_circle(self, h, read_vec2(argv[1]), 0.0f, filter, items);
+            if (!items.empty() && out_res) out_res->as.obj = items.front();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_point_all(void* ud, proscenia_script_host_t* h,
+                                                           uint32_t argc,
+                                                           const proscenia_value_t* argv,
+                                                           proscenia_value_t* out_res,
+                                                           proscenia_error_buf_t* out_err) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            std::vector<proscenia_vm_object_t> items;
+            if (self && argc >= 1) {
+                UnityContactFilter2D f{};
+                f.use_triggers = 1;
+                f.use_layer_mask = 1;
+                f.layer_mask = (argc >= 2) ? argv[1].as.i32 : -1;
+                collect_overlap_circle(self, h, read_vec2(argv[0]), 0.0f, &f, items);
+            }
+            make_collider_array(self, h, items, out_res, out_err);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_point_list(void* ud, proscenia_script_host_t* h,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            int32_t count = 0;
+            if (self && argc >= 4 && argv[3].kind == PROSCENIA_VAL_OBJECT) {
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[2], storage);
+                std::vector<proscenia_vm_object_t> items;
+                collect_overlap_circle(self, h, read_vec2(argv[1]), 0.0f, filter, items);
+                count = fill_collider_list(h, argv[3].as.obj, items);
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = count;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_area_one(void* ud, proscenia_script_host_t* h,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          proscenia_value_t* out_res,
+                                                          proscenia_error_buf_t*) {
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_OBJECT;
+                out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+            }
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+            const Vec2 a = read_vec2(argv[1]);
+            const Vec2 b = read_vec2(argv[2]);
+            const Vec2 center{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+            const Vec2 size{std::fabs(b.x - a.x), std::fabs(b.y - a.y)};
+            UnityContactFilter2D storage{};
+            const auto* filter = (argc >= 4) ? read_filter(argv[3], storage) : nullptr;
+            std::vector<proscenia_vm_object_t> items;
+            collect_overlap_box(self, h, center, size, filter, items);
+            if (!items.empty() && out_res) out_res->as.obj = items.front();
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t overlap_area_all(void* ud, proscenia_script_host_t* h,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          proscenia_value_t* out_res,
+                                                          proscenia_error_buf_t* out_err) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            std::vector<proscenia_vm_object_t> items;
+            if (self && argc >= 2) {
+                const Vec2 a = read_vec2(argv[0]);
+                const Vec2 b = read_vec2(argv[1]);
+                const Vec2 center{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+                const Vec2 size{std::fabs(b.x - a.x), std::fabs(b.y - a.y)};
+                UnityContactFilter2D f{};
+                f.use_triggers = 1;
+                f.use_layer_mask = 1;
+                f.layer_mask = (argc >= 3) ? argv[2].as.i32 : -1;
+                collect_overlap_box(self, h, center, size, &f, items);
+            }
+            make_collider_array(self, h, items, out_res, out_err);
+            return PROSCENIA_SCRIPT_OK;
+        }
+        struct UnityRaycastHit2D {
+            Vec2 centroid{0.0f, 0.0f};
+            Vec2 point{0.0f, 0.0f};
+            Vec2 normal{0.0f, 0.0f};
+            float distance = 0.0f;
+            float fraction = 0.0f;
+            int32_t collider = 0;
+        };
+        static_assert(sizeof(UnityRaycastHit2D) == 36u, "Unity RaycastHit2D layout mismatch");
+        static uint64_t make_col_pair_key(int32_t a, int32_t b) noexcept {
+            const uint32_t ua = static_cast<uint32_t>(a);
+            const uint32_t ub = static_cast<uint32_t>(b);
+            return (ua < ub) ? ((static_cast<uint64_t>(ua) << 32u) | ub)
+                             : ((static_cast<uint64_t>(ub) << 32u) | ua);
+        }
+        static proscenia_script_status_t get_layer_mask(void* ud, proscenia_script_host_t*,
+                                                        uint32_t argc,
+                                                        const proscenia_value_t* argv,
+                                                        proscenia_value_t* out_res,
+                                                        proscenia_error_buf_t*) {
+            int32_t mask = -1;
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 1 && argv[0].kind == PROSCENIA_VAL_I32) {
+                const int32_t layer = argv[0].as.i32;
+                if (layer >= 0 && layer < 32) {
+                    self->load_physics2d_settings();
+                    mask = static_cast<int32_t>(
+                        self->physics2d_layer_matrix_[static_cast<size_t>(layer)]);
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_I32;
+                out_res->as.i32 = mask;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t ignore_layer_collision(void* ud, proscenia_script_host_t*,
+                                                                uint32_t argc,
+                                                                const proscenia_value_t* argv,
+                                                                proscenia_value_t*,
+                                                                proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_I32 &&
+                argv[1].kind == PROSCENIA_VAL_I32) {
+                const int32_t l1 = argv[0].as.i32;
+                const int32_t l2 = argv[1].as.i32;
+                const bool ignore =
+                    (argc < 3) ||
+                    (argv[2].kind == PROSCENIA_VAL_BOOL ? (argv[2].as.b != 0)
+                                                        : (argv[2].as.i32 != 0));
+                if (l1 >= 0 && l1 < 32 && l2 >= 0 && l2 < 32) {
+                    self->load_physics2d_settings();
+                    if (ignore) {
+                        self->physics2d_layer_matrix_[static_cast<size_t>(l1)] &=
+                            ~(1u << static_cast<uint32_t>(l2));
+                        self->physics2d_layer_matrix_[static_cast<size_t>(l2)] &=
+                            ~(1u << static_cast<uint32_t>(l1));
+                    } else {
+                        self->physics2d_layer_matrix_[static_cast<size_t>(l1)] |=
+                            (1u << static_cast<uint32_t>(l2));
+                        self->physics2d_layer_matrix_[static_cast<size_t>(l2)] |=
+                            (1u << static_cast<uint32_t>(l1));
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t get_ignore_layer_collision(void* ud,
+                                                                    proscenia_script_host_t*,
+                                                                    uint32_t argc,
+                                                                    const proscenia_value_t* argv,
+                                                                    proscenia_value_t* out_res,
+                                                                    proscenia_error_buf_t*) {
+            bool ignored = false;
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2 && argv[0].kind == PROSCENIA_VAL_I32 &&
+                argv[1].kind == PROSCENIA_VAL_I32) {
+                const int32_t l1 = argv[0].as.i32;
+                const int32_t l2 = argv[1].as.i32;
+                if (l1 >= 0 && l1 < 32 && l2 >= 0 && l2 < 32) {
+                    self->load_physics2d_settings();
+                    ignored = ((self->physics2d_layer_matrix_[static_cast<size_t>(l1)] &
+                                (1u << static_cast<uint32_t>(l2))) == 0u);
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = ignored ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t ignore_collision(void* ud, proscenia_script_host_t* h,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          proscenia_value_t*,
+                                                          proscenia_error_buf_t*) {
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 2) {
+                const auto* c1 = self->find_native(extract_native_ptr(h, argv[0]));
+                const auto* c2 = self->find_native(extract_native_ptr(h, argv[1]));
+                if (c1 && c2 && c1 != c2) {
+                    const bool ignore =
+                        (argc < 3) ||
+                        (argv[2].kind == PROSCENIA_VAL_BOOL ? (argv[2].as.b != 0)
+                                                            : (argv[2].as.i32 != 0));
+                    const uint64_t key = make_col_pair_key(c1->instance_id, c2->instance_id);
+                    if (ignore) {
+                        self->ignored_collider_pairs_2d_.insert(key);
+                    } else {
+                        self->ignored_collider_pairs_2d_.erase(key);
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static bool ray_vs_circle(Vec2 ro, Vec2 rd, float max_d, Vec2 cc, float r, float& out_t,
+                                  Vec2& out_n) noexcept {
+            const float ox = ro.x - cc.x;
+            const float oy = ro.y - cc.y;
+            const float b = ox * rd.x + oy * rd.y;
+            const float c = ox * ox + oy * oy - r * r;
+            if (c <= 0.0f) {
+                out_t = 0.0f;
+                const float len = std::sqrt(ox * ox + oy * oy);
+                out_n = (len > 1e-6f) ? Vec2{ox / len, oy / len} : Vec2{-rd.x, -rd.y};
+                return true;
+            }
+            if (b > 0.0f) return false;
+            const float disc = b * b - c;
+            if (disc < 0.0f) return false;
+            const float t = -b - std::sqrt(disc);
+            if (t < 0.0f || t > max_d) return false;
+            out_t = t;
+            const float hx = ro.x + rd.x * t - cc.x;
+            const float hy = ro.y + rd.y * t - cc.y;
+            const float len = std::sqrt(hx * hx + hy * hy);
+            out_n = (len > 1e-6f) ? Vec2{hx / len, hy / len} : Vec2{-rd.x, -rd.y};
+            return true;
+        }
+        static bool ray_vs_aabb(Vec2 ro, Vec2 rd, float max_d, Vec2 cc, Vec2 half, float& out_t,
+                                Vec2& out_n) noexcept {
+            float tmin = 0.0f;
+            float tmax = max_d;
+            Vec2 n{0.0f, 0.0f};
+            const float minx = cc.x - half.x, maxx = cc.x + half.x;
+            const float miny = cc.y - half.y, maxy = cc.y + half.y;
+            if (std::fabs(rd.x) < 1e-8f) {
+                if (ro.x < minx || ro.x > maxx) return false;
+            } else {
+                const float inv = 1.0f / rd.x;
+                float t1 = (minx - ro.x) * inv;
+                float t2 = (maxx - ro.x) * inv;
+                float nx = -1.0f;
+                if (t1 > t2) {
+                    std::swap(t1, t2);
+                    nx = 1.0f;
+                }
+                if (t1 > tmin) {
+                    tmin = t1;
+                    n = Vec2{nx, 0.0f};
+                }
+                tmax = std::min(tmax, t2);
+                if (tmin > tmax) return false;
+            }
+            if (std::fabs(rd.y) < 1e-8f) {
+                if (ro.y < miny || ro.y > maxy) return false;
+            } else {
+                const float inv = 1.0f / rd.y;
+                float t1 = (miny - ro.y) * inv;
+                float t2 = (maxy - ro.y) * inv;
+                float ny = -1.0f;
+                if (t1 > t2) {
+                    std::swap(t1, t2);
+                    ny = 1.0f;
+                }
+                if (t1 > tmin) {
+                    tmin = t1;
+                    n = Vec2{0.0f, ny};
+                }
+                tmax = std::min(tmax, t2);
+                if (tmin > tmax) return false;
+            }
+            if (tmin < 0.0f || tmin > max_d) return false;
+            if (n.x == 0.0f && n.y == 0.0f) n = Vec2{-rd.x, -rd.y};
+            out_t = tmin;
+            out_n = n;
+            return true;
+        }
+        static UnityRaycastHit2D sweep_cast(UnityObjectBridge* self, Vec2 origin, Vec2 dir,
+                                            float max_dist, Vec2 expand_half, float expand_radius,
+                                            const UnityContactFilter2D* filter) {
+            UnityRaycastHit2D best{};
+            if (!self || max_dist < 0.0f || !std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+                return best;
+            }
+            const float dlen = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+            if (dlen < 1e-7f) return best;
+            const Vec2 nd{dir.x / dlen, dir.y / dlen};
+            const float clamped_max = std::isfinite(max_dist) ? max_dist : 1e6f;
+            float best_t = clamped_max;
+            bool hit_any = false;
+            for (const auto& up : self->objects_) {
+                const NativeAssetObject* col = up.get();
+                if (!col || col->destroyed || col->is_prefab_template || !col->enabled ||
+                    !is_collider2d_cid(col->class_id) || col->class_id == 60 ||
+                    col->class_id == 66 || !col->owner_go ||
+                    !is_go_hierarchy_active(col->owner_go) || !is_collider_simulated(col)) {
+                    continue;
+                }
+                if (!filter_allows(col, filter)) continue;
+                Vec2 cc{}, ch{};
+                float cr = 0.0f;
+                bool is_circle = false;
+                collider_world_geom(self, col, cc, ch, cr, is_circle);
+                float t = 0.0f;
+                Vec2 n{0.0f, 0.0f};
+                bool hit = false;
+                if (is_circle) {
+                    const float eff_r = cr + expand_radius + std::max(expand_half.x, expand_half.y);
+                    hit = ray_vs_circle(origin, nd, best_t, cc, eff_r, t, n);
+                } else {
+                    const Vec2 eff_h{ch.x + expand_half.x + expand_radius,
+                                     ch.y + expand_half.y + expand_radius};
+                    hit = ray_vs_aabb(origin, nd, best_t, cc, eff_h, t, n);
+                }
+                if (hit && (!hit_any || t < best_t)) {
+                    hit_any = true;
+                    best_t = t;
+                    best.centroid = Vec2{origin.x + nd.x * t, origin.y + nd.y * t};
+                    best.normal = n;
+                    const float offset_r =
+                        expand_radius > 0.0f ? expand_radius
+                                             : (std::fabs(n.x) * expand_half.x +
+                                                std::fabs(n.y) * expand_half.y);
+                    best.point = Vec2{best.centroid.x - n.x * offset_r,
+                                      best.centroid.y - n.y * offset_r};
+                    best.distance = t;
+                    best.fraction = (clamped_max > 1e-6f && std::isfinite(max_dist))
+                                        ? (t / clamped_max)
+                                        : 0.0f;
+                    best.collider = col->instance_id;
+                }
+            }
+            return best;
+        }
+        static proscenia_script_status_t write_hit_result(const UnityRaycastHit2D& hit,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          uint32_t out_idx,
+                                                          proscenia_value_t* out_res) {
+            if (out_idx != UINT32_MAX) {
+                if (argc > out_idx && argv[out_idx].kind == PROSCENIA_VAL_PTR &&
+                    argv[out_idx].as.ptr) {
+                    std::memcpy(argv[out_idx].as.ptr, &hit, sizeof(UnityRaycastHit2D));
+                }
+                return PROSCENIA_SCRIPT_OK;
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BYTES;
+                out_res->as.bytes.size = static_cast<uint32_t>(sizeof(UnityRaycastHit2D));
+                std::memcpy(out_res->as.bytes.data, &hit, sizeof(UnityRaycastHit2D));
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t raycast_one(void* ud, proscenia_script_host_t*,
+                                                     uint32_t argc, const proscenia_value_t* argv,
+                                                     proscenia_value_t* out_res,
+                                                     proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 4) {
+                UnityContactFilter2D storage{};
+                const auto* filter = (argc >= 5) ? read_filter(argv[4], storage) : nullptr;
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[2]), argv[3].as.f32,
+                                 Vec2{0.0f, 0.0f}, 0.0f, filter);
+            }
+            return write_hit_result(hit, argc, argv, UINT32_MAX, out_res);
+        }
+        static proscenia_script_status_t raycast_one_inj(void* ud, proscenia_script_host_t*,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t*,
+                                                         proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 6) {
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[4], storage);
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[2]), argv[3].as.f32,
+                                 Vec2{0.0f, 0.0f}, 0.0f, filter);
+            }
+            return write_hit_result(hit, argc, argv, 5u, nullptr);
+        }
+        static proscenia_script_status_t circlecast_one(void* ud, proscenia_script_host_t*,
+                                                        uint32_t argc,
+                                                        const proscenia_value_t* argv,
+                                                        proscenia_value_t* out_res,
+                                                        proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 5) {
+                UnityContactFilter2D storage{};
+                const auto* filter = (argc >= 6) ? read_filter(argv[5], storage) : nullptr;
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[3]), argv[4].as.f32,
+                                 Vec2{0.0f, 0.0f}, std::max(0.0f, argv[2].as.f32), filter);
+            }
+            return write_hit_result(hit, argc, argv, UINT32_MAX, out_res);
+        }
+        static proscenia_script_status_t circlecast_one_inj(void* ud, proscenia_script_host_t*,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t*,
+                                                            proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 7) {
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[5], storage);
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[3]), argv[4].as.f32,
+                                 Vec2{0.0f, 0.0f}, std::max(0.0f, argv[2].as.f32), filter);
+            }
+            return write_hit_result(hit, argc, argv, 6u, nullptr);
+        }
+        static proscenia_script_status_t boxcast_one(void* ud, proscenia_script_host_t*,
+                                                     uint32_t argc, const proscenia_value_t* argv,
+                                                     proscenia_value_t* out_res,
+                                                     proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 6) {
+                const Vec2 sz = read_vec2(argv[2]);
+                UnityContactFilter2D storage{};
+                const auto* filter = (argc >= 7) ? read_filter(argv[6], storage) : nullptr;
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[4]), argv[5].as.f32,
+                                 Vec2{std::fabs(sz.x) * 0.5f, std::fabs(sz.y) * 0.5f}, 0.0f,
+                                 filter);
+            }
+            return write_hit_result(hit, argc, argv, UINT32_MAX, out_res);
+        }
+        static proscenia_script_status_t boxcast_one_inj(void* ud, proscenia_script_host_t*,
+                                                         uint32_t argc,
+                                                         const proscenia_value_t* argv,
+                                                         proscenia_value_t*,
+                                                         proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 8) {
+                const Vec2 sz = read_vec2(argv[2]);
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[6], storage);
+                hit = sweep_cast(self, read_vec2(argv[1]), read_vec2(argv[4]), argv[5].as.f32,
+                                 Vec2{std::fabs(sz.x) * 0.5f, std::fabs(sz.y) * 0.5f}, 0.0f,
+                                 filter);
+            }
+            return write_hit_result(hit, argc, argv, 7u, nullptr);
+        }
+        static proscenia_script_status_t linecast_one(void* ud, proscenia_script_host_t*,
+                                                      uint32_t argc, const proscenia_value_t* argv,
+                                                      proscenia_value_t* out_res,
+                                                      proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 3) {
+                const Vec2 s = read_vec2(argv[1]);
+                const Vec2 e = read_vec2(argv[2]);
+                const Vec2 d{e.x - s.x, e.y - s.y};
+                const float len = std::sqrt(d.x * d.x + d.y * d.y);
+                UnityContactFilter2D storage{};
+                const auto* filter = (argc >= 4) ? read_filter(argv[3], storage) : nullptr;
+                hit = sweep_cast(self, s, d, len, Vec2{0.0f, 0.0f}, 0.0f, filter);
+            }
+            return write_hit_result(hit, argc, argv, UINT32_MAX, out_res);
+        }
+        static proscenia_script_status_t linecast_one_inj(void* ud, proscenia_script_host_t*,
+                                                          uint32_t argc,
+                                                          const proscenia_value_t* argv,
+                                                          proscenia_value_t*,
+                                                          proscenia_error_buf_t*) {
+            UnityRaycastHit2D hit{};
+            auto* self = static_cast<UnityObjectBridge*>(ud);
+            if (self && argc >= 5) {
+                const Vec2 s = read_vec2(argv[1]);
+                const Vec2 e = read_vec2(argv[2]);
+                const Vec2 d{e.x - s.x, e.y - s.y};
+                const float len = std::sqrt(d.x * d.x + d.y * d.y);
+                UnityContactFilter2D storage{};
+                const auto* filter = read_filter(argv[3], storage);
+                hit = sweep_cast(self, s, d, len, Vec2{0.0f, 0.0f}, 0.0f, filter);
+            }
+            return write_hit_result(hit, argc, argv, 4u, nullptr);
+        }
+    };
+    struct BoundsOps {
+        struct UnityBounds {
+            Vec3 center{0.0f, 0.0f, 0.0f};
+            Vec3 extents{0.0f, 0.0f, 0.0f};
+        };
+        static Vec3 read_vec3(const proscenia_value_t& v) noexcept {
+            Vec3 out{0.0f, 0.0f, 0.0f};
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&out, v.as.ptr, sizeof(Vec3));
+            } else if (v.kind == PROSCENIA_VAL_VEC3) {
+                out = {v.as.v3.x, v.as.v3.y, v.as.v3.z};
+            }
+            return out;
+        }
+        static const void* read_bounds_ptr(const proscenia_value_t& v) noexcept {
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) return v.as.ptr;
+            if (v.kind == PROSCENIA_VAL_OBJECT && v.as.obj != PROSCENIA_VM_HANDLE_NULL) {
+                return reinterpret_cast<const void*>(static_cast<uintptr_t>(v.as.obj));
+            }
+            return nullptr;
+        }
+        static proscenia_script_status_t contains(void*, proscenia_script_host_t*, uint32_t argc,
+                                                  const proscenia_value_t* argv,
+                                                  proscenia_value_t* out_res,
+                                                  proscenia_error_buf_t*) {
+            bool inside = false;
+            if (argc >= 2) {
+                if (const void* bp = read_bounds_ptr(argv[0])) {
+                    UnityBounds b{};
+                    std::memcpy(&b, bp, sizeof(UnityBounds));
+                    const Vec3 p = read_vec3(argv[1]);
+                    inside = (std::fabs(p.x - b.center.x) <= b.extents.x + 1e-5f) &&
+                             (std::fabs(p.y - b.center.y) <= b.extents.y + 1e-5f) &&
+                             (std::fabs(p.z - b.center.z) <= b.extents.z + 1e-5f);
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = inside ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t sqr_distance(void*, proscenia_script_host_t*,
+                                                      uint32_t argc, const proscenia_value_t* argv,
+                                                      proscenia_value_t* out_res,
+                                                      proscenia_error_buf_t*) {
+            float d2 = 0.0f;
+            if (argc >= 2) {
+                if (const void* bp = read_bounds_ptr(argv[0])) {
+                    UnityBounds b{};
+                    std::memcpy(&b, bp, sizeof(UnityBounds));
+                    const Vec3 p = read_vec3(argv[1]);
+                    auto axis_d = [](float val, float c, float e) {
+                        const float lo = c - e;
+                        const float hi = c + e;
+                        if (val < lo) return lo - val;
+                        if (val > hi) return val - hi;
+                        return 0.0f;
+                    };
+                    const float dx = axis_d(p.x, b.center.x, b.extents.x);
+                    const float dy = axis_d(p.y, b.center.y, b.extents.y);
+                    const float dz = axis_d(p.z, b.center.z, b.extents.z);
+                    d2 = dx * dx + dy * dy + dz * dz;
+                }
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_F32;
+                out_res->as.f32 = d2;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t closest_point(void*, proscenia_script_host_t*,
+                                                       uint32_t argc, const proscenia_value_t* argv,
+                                                       proscenia_value_t* out_res,
+                                                       proscenia_error_buf_t*) {
+            Vec3 cp{0.0f, 0.0f, 0.0f};
+            if (argc >= 2) {
+                if (const void* bp = read_bounds_ptr(argv[0])) {
+                    UnityBounds b{};
+                    std::memcpy(&b, bp, sizeof(UnityBounds));
+                    const Vec3 p = read_vec3(argv[1]);
+                    cp.x = std::clamp(p.x, b.center.x - b.extents.x, b.center.x + b.extents.x);
+                    cp.y = std::clamp(p.y, b.center.y - b.extents.y, b.center.y + b.extents.y);
+                    cp.z = std::clamp(p.z, b.center.z - b.extents.z, b.center.z + b.extents.z);
+                }
+            }
+            if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                std::memcpy(argv[2].as.ptr, &cp, sizeof(Vec3));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC3;
+                out_res->as.v3 = {cp.x, cp.y, cp.z};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t intersect_ray_aabb(void*, proscenia_script_host_t*,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t*) {
+            bool hit = false;
+            float t_hit = 0.0f;
+            if (argc >= 2 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr &&
+                argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                Vec3 ray[2]{};
+                std::memcpy(ray, argv[0].as.ptr, sizeof(ray));
+                UnityBounds b{};
+                std::memcpy(&b, argv[1].as.ptr, sizeof(UnityBounds));
+                float tmin = -1e30f;
+                float tmax = 1e30f;
+                const float orig[3] = {ray[0].x, ray[0].y, ray[0].z};
+                const float dir[3] = {ray[1].x, ray[1].y, ray[1].z};
+                const float ctr[3] = {b.center.x, b.center.y, b.center.z};
+                const float ext[3] = {b.extents.x, b.extents.y, b.extents.z};
+                bool ok = true;
+                for (int i = 0; i < 3; ++i) {
+                    const float lo = ctr[i] - ext[i];
+                    const float hi = ctr[i] + ext[i];
+                    if (std::fabs(dir[i]) < 1e-8f) {
+                        if (orig[i] < lo || orig[i] > hi) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        float t1 = (lo - orig[i]) / dir[i];
+                        float t2 = (hi - orig[i]) / dir[i];
+                        if (t1 > t2) std::swap(t1, t2);
+                        tmin = std::max(tmin, t1);
+                        tmax = std::min(tmax, t2);
+                        if (tmin > tmax) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok && tmax >= 0.0f) {
+                    hit = true;
+                    t_hit = (tmin >= 0.0f) ? tmin : tmax;
+                }
+            }
+            if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                std::memcpy(argv[2].as.ptr, &t_hit, sizeof(float));
+            }
+            if (out_res) {
+                out_res->kind = PROSCENIA_VAL_BOOL;
+                out_res->as.b = hit ? 1 : 0;
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+    };
+    struct RandomHelper {
+        static uint32_t& s0() noexcept { static uint32_t v = 0x6D2B79F5u; return v; }
+        static uint32_t& s1() noexcept { static uint32_t v = 0x9E3779B9u; return v; }
+        static uint32_t& s2() noexcept { static uint32_t v = 0x85EBCA6Bu; return v; }
+        static uint32_t& s3() noexcept { static uint32_t v = 0xC2B2AE35u; return v; }
+        static void seed(uint32_t sd) noexcept {
+            s0() = sd ? sd : 0x6D2B79F5u;
+            s1() = s0() * 1812433253u + 1u;
+            s2() = s1() * 1812433253u + 1u;
+            s3() = s2() * 1812433253u + 1u;
+        }
+        static uint32_t next_u32() noexcept {
+            uint32_t t = s0();
+            t ^= t << 11u;
+            t ^= t >> 8u;
+            s0() = s1();
+            s1() = s2();
+            s2() = s3();
+            s3() = (s3() ^ (s3() >> 19u)) ^ t;
+            return s3();
+        }
+        static float next_f01() noexcept {
+            return static_cast<float>(next_u32() & 0x00FFFFFFu) / 16777216.0f;
+        }
+        static proscenia_script_status_t get_state(void*, proscenia_script_host_t*, uint32_t argc,
+                                                   const proscenia_value_t* argv,
+                                                   proscenia_value_t* out_res,
+                                                   proscenia_error_buf_t*) {
+            uint32_t st[4] = {s0(), s1(), s2(), s3()};
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, st, sizeof(st));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC4;
+                std::memcpy(&out_res->as.v4, st, sizeof(st));
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t set_state(void*, proscenia_script_host_t*, uint32_t argc,
+                                                   const proscenia_value_t* argv,
+                                                   proscenia_value_t*, proscenia_error_buf_t*) {
+            if (argc >= 1) {
+                uint32_t st[4]{};
+                if (argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                    std::memcpy(st, argv[0].as.ptr, sizeof(st));
+                } else if (argv[0].kind == PROSCENIA_VAL_VEC4) {
+                    std::memcpy(st, &argv[0].as.v4, sizeof(st));
+                }
+                if (st[0] || st[1] || st[2] || st[3]) {
+                    s0() = st[0];
+                    s1() = st[1];
+                    s2() = st[2];
+                    s3() = st[3];
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t inside_unit_circle(void*, proscenia_script_host_t*,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t*) {
+            const float angle = next_f01() * 6.283185307179586f;
+            const float r = std::sqrt(next_f01());
+            const Vec2 v{r * std::cos(angle), r * std::sin(angle)};
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &v, sizeof(Vec2));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC2;
+                out_res->as.v2 = {v.x, v.y};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static Vec3 sample_on_unit_sphere() noexcept {
+            const float z = next_f01() * 2.0f - 1.0f;
+            const float phi = next_f01() * 6.283185307179586f;
+            const float rxy = std::sqrt(std::max(0.0f, 1.0f - z * z));
+            return Vec3{rxy * std::cos(phi), rxy * std::sin(phi), z};
+        }
+        static proscenia_script_status_t on_unit_sphere(void*, proscenia_script_host_t*,
+                                                        uint32_t argc,
+                                                        const proscenia_value_t* argv,
+                                                        proscenia_value_t* out_res,
+                                                        proscenia_error_buf_t*) {
+            const Vec3 v = sample_on_unit_sphere();
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &v, sizeof(Vec3));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC3;
+                out_res->as.v3 = {v.x, v.y, v.z};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t inside_unit_sphere(void*, proscenia_script_host_t*,
+                                                            uint32_t argc,
+                                                            const proscenia_value_t* argv,
+                                                            proscenia_value_t* out_res,
+                                                            proscenia_error_buf_t*) {
+            const Vec3 dir = sample_on_unit_sphere();
+            const float rad = std::cbrt(next_f01());
+            const Vec3 v{dir.x * rad, dir.y * rad, dir.z * rad};
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &v, sizeof(Vec3));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_VEC3;
+                out_res->as.v3 = {v.x, v.y, v.z};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+        static proscenia_script_status_t rotation(void*, proscenia_script_host_t*, uint32_t argc,
+                                                  const proscenia_value_t* argv,
+                                                  proscenia_value_t* out_res,
+                                                  proscenia_error_buf_t*) {
+            const float u1 = next_f01();
+            const float u2 = next_f01() * 6.283185307179586f;
+            const float u3 = next_f01() * 6.283185307179586f;
+            const float s1 = std::sqrt(std::max(0.0f, 1.0f - u1));
+            const float s2 = std::sqrt(std::max(0.0f, u1));
+            const Quat q{s1 * std::sin(u2), s1 * std::cos(u2), s2 * std::sin(u3),
+                         s2 * std::cos(u3)};
+            if (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR && argv[0].as.ptr) {
+                std::memcpy(argv[0].as.ptr, &q, sizeof(Quat));
+            } else if (out_res) {
+                out_res->kind = PROSCENIA_VAL_QUAT;
+                out_res->as.v4 = {q.x, q.y, q.z, q.w};
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+    };
+    struct InstantiateSingleOps {
+        static NativeAssetObject* extract_native(UnityObjectBridge* self,
+                                                 proscenia_script_host_t* h,
+                                                 const proscenia_value_t& v) noexcept {
+            void* cached = (v.kind == PROSCENIA_VAL_PTR) ? v.as.ptr : nullptr;
+            if (!cached && v.kind == PROSCENIA_VAL_OBJECT &&
+                v.as.obj != PROSCENIA_VM_HANDLE_NULL && h->vtable->get_field_ptr) {
+                (void)h->vtable->get_field_ptr(h, v.as.obj, "m_CachedPtr", &cached);
+            }
+            return cached ? self->find_native_mut(cached) : nullptr;
+        }
+        static Vec3 read_vec3(const proscenia_value_t& v) noexcept {
+            Vec3 out = Vec3::zero();
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&out, v.as.ptr, sizeof(Vec3));
+            } else if (v.kind == PROSCENIA_VAL_VEC3) {
+                out = Vec3{v.as.v3.x, v.as.v3.y, v.as.v3.z};
+            }
+            return out;
+        }
+        static Quat read_quat(const proscenia_value_t& v) noexcept {
+            Quat out = Quat::identity();
+            if (v.kind == PROSCENIA_VAL_PTR && v.as.ptr) {
+                std::memcpy(&out, v.as.ptr, sizeof(Quat));
+            } else if (v.kind == PROSCENIA_VAL_QUAT || v.kind == PROSCENIA_VAL_VEC4) {
+                out = Quat{v.as.v4.x, v.as.v4.y, v.as.v4.z, v.as.v4.w};
+            }
+            return out;
+        }
+        static void apply_world_pose(UnityObjectBridge* self, NativeAssetObject* cloned,
+                                     NativeAssetObject* p_tr, const Vec3& pos,
+                                     const Quat& rot) noexcept {
+            if (!cloned) return;
+            auto* tr = (cloned->class_id == 4 || cloned->class_id == 224) ? cloned
+                                                                          : cloned->transform;
+            if (!tr && cloned->owner_go) tr = cloned->owner_go->transform;
+            if (!tr) return;
+            const Quat target_rot = TransformWorldOps::q_norm(rot);
+            if (tr->class_id == 224) {
+                Vec3 new_local = pos;
+                if (!RectTransformHelper::is_root_screen_canvas(tr) && p_tr &&
+                    p_tr->class_id == 224) {
+                    TransformWorldOps::Mat4 p_l2w{};
+                    Quat p_q = Quat::identity();
+                    TransformWorldOps::compute_matrix(self, p_tr, p_l2w, p_q);
+                    const TransformWorldOps::Mat4 p_w2l = TransformWorldOps::invert_affine(p_l2w);
+                    double lx = 0.0, ly = 0.0, lz = 0.0;
+                    p_w2l.transform_point(pos.x, pos.y, pos.z, lx, ly, lz);
+                    new_local = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                     static_cast<float>(lz)};
+                    tr->local_rotation = TransformWorldOps::q_norm(
+                        TransformWorldOps::q_mul(TransformWorldOps::q_conj(p_q), target_rot));
+                } else {
+                    tr->local_rotation = target_rot;
+                }
+                const Vec2 aref = RectTransformHelper::calc_anchor_ref(self, tr);
+                tr->local_position = new_local;
+                tr->anchored_position.x = new_local.x - aref.x;
+                tr->anchored_position.y = new_local.y - aref.y;
+            } else if (p_tr) {
+                TransformWorldOps::Mat4 p_l2w{};
+                Quat p_q = Quat::identity();
+                TransformWorldOps::compute_matrix(self, p_tr, p_l2w, p_q);
+                const TransformWorldOps::Mat4 p_w2l = TransformWorldOps::invert_affine(p_l2w);
+                double lx = 0.0, ly = 0.0, lz = 0.0;
+                p_w2l.transform_point(pos.x, pos.y, pos.z, lx, ly, lz);
+                tr->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                          static_cast<float>(lz)};
+                tr->local_rotation = TransformWorldOps::q_norm(
+                    TransformWorldOps::q_mul(TransformWorldOps::q_conj(p_q), target_rot));
+            } else {
+                tr->local_position = pos;
+                tr->local_rotation = target_rot;
+            }
+        }
+        static proscenia_script_status_t run(UnityObjectBridge* self, proscenia_script_host_t* h,
+                                             uint32_t argc, const proscenia_value_t* argv,
+                                             bool has_parent,
+                                             proscenia_value_t* out_res) noexcept {
+            const bool return_ptr = (argc >= 1 && argv[0].kind == PROSCENIA_VAL_PTR);
+            if (out_res) {
+                if (return_ptr) {
+                    out_res->kind = PROSCENIA_VAL_PTR;
+                    out_res->as.ptr = nullptr;
+                } else {
+                    out_res->kind = PROSCENIA_VAL_OBJECT;
+                    out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+                }
+            }
+            if (!self || !h || argc < 1) return PROSCENIA_SCRIPT_OK;
+            auto* nat = extract_native(self, h, argv[0]);
+            if (!nat) return PROSCENIA_SCRIPT_OK;
+
+            NativeAssetObject* p_tr = nullptr;
+            if (has_parent && argc >= 2) {
+                if (auto* pn = extract_native(self, h, argv[1])) {
+                    p_tr = (pn->class_id == 4 || pn->class_id == 224) ? pn : pn->transform;
+                }
+            }
+            const uint32_t pos_idx = has_parent ? 2u : 1u;
+            const uint32_t rot_idx = has_parent ? 3u : 2u;
+            const bool has_pos = (pos_idx < argc);
+            const bool has_rot = (rot_idx < argc);
+            const Vec3 pos = has_pos ? read_vec3(argv[pos_idx]) : Vec3::zero();
+            const Quat rot = has_rot ? read_quat(argv[rot_idx]) : Quat::identity();
+
+            if (nat->class_id == 1 || nat->owner_go) {
+                char cbuf[256] = {};
+                proscenia_error_buf_t cerr{cbuf, sizeof(cbuf)};
+                nat = self->clone_hierarchy(h, nat, p_tr, &cerr, false);
+            } else {
+                mark_hierarchy_prefab(nat, false);
+                auto* tr = (nat->class_id == 4 || nat->class_id == 224) ? nat : nat->transform;
+                if (!tr && nat->owner_go) tr = nat->owner_go->transform;
+                if (tr && p_tr && tr != p_tr && !tr->parent) {
+                    tr->parent = p_tr;
+                    p_tr->children.push_back(tr);
+                }
+            }
+            if (nat && (has_pos || has_rot)) {
+                auto* cur_tr = (nat->class_id == 4 || nat->class_id == 224) ? nat : nat->transform;
+                if (!cur_tr && nat->owner_go) cur_tr = nat->owner_go->transform;
+                NativeAssetObject* eff_parent = cur_tr ? cur_tr->parent : p_tr;
+                const Vec3 eff_pos = has_pos ? pos : (cur_tr ? cur_tr->local_position : Vec3::zero());
+                const Quat eff_rot =
+                    has_rot ? rot : (cur_tr ? cur_tr->local_rotation : Quat::identity());
+                apply_world_pose(self, nat, eff_parent, eff_pos, eff_rot);
+            }
+            if (nat) {
+                self->awaken_hierarchy_immediate(h, nat);
+            }
+            if (nat && nat->gc_handle != PROSCENIA_VM_HANDLE_NULL && out_res) {
+                if (return_ptr) {
+                    if (h->vtable->get_gc_handle_intptr) {
+                        void* gc_ptr = nullptr;
+                        if (h->vtable->get_gc_handle_intptr(h, nat->gc_handle, &gc_ptr) ==
+                            PROSCENIA_SCRIPT_OK) {
+                            out_res->as.ptr = gc_ptr;
+                        }
+                    }
+                } else if (h->vtable->resolve_handle) {
+                    proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                    if (h->vtable->resolve_handle(h, nat->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+                        out_res->as.obj = obj;
+                    }
+                }
+            }
+            return PROSCENIA_SCRIPT_OK;
+        }
+    };
+    auto obj_instantiate_single = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                     const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                     proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return InstantiateSingleOps::run(static_cast<UnityObjectBridge*>(ud), h, argc, argv, false,
+                                         out_res);
+    };
+    auto obj_instantiate_single_with_parent =
+        [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+           proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+        return InstantiateSingleOps::run(static_cast<UnityObjectBridge*>(ud), h, argc, argv, true,
+                                         out_res);
+    };
     const struct { const char* sig; proscenia_icall_fn fn; } bindings[] = {
         {"UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject", obj_offset},
         {"UnityEngine.Object::CurrentThreadIsMainThread", obj_main_thread},
@@ -5731,6 +8122,12 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Object::Internal_CloneSingleWithParent", obj_clone_single_parent},
         {"UnityEngine.Object::Internal_CloneSingleWithParent_Injected",
          obj_clone_single_parent_inj},
+        {"UnityEngine.Object::Internal_InstantiateSingle", obj_instantiate_single},
+        {"UnityEngine.Object::Internal_InstantiateSingle_Injected", obj_instantiate_single},
+        {"UnityEngine.Object::Internal_InstantiateSingleWithParent",
+         obj_instantiate_single_with_parent},
+        {"UnityEngine.Object::Internal_InstantiateSingleWithParent_Injected",
+         obj_instantiate_single_with_parent},
         {"UnityEngine.SystemInfo::get_operatingSystemFamily", sysinfo_os_family},
         {"UnityEngine.SystemInfo::GetOperatingSystemFamily", sysinfo_os_family},
         {"UnityEngine.SystemInfo::GetProcessorCount",
@@ -5777,13 +8174,79 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.MonoBehaviour::StopAllCoroutines_Injected", mb_stop_all_coroutines},
         {"UnityEngine.Coroutine::ReleaseCoroutine", tr_noop},
         {"UnityEngine.Coroutine::Internal_ReleaseCoroutine", tr_noop},
-        {"UnityEngine.Object::DontDestroyOnLoad", tr_noop},
+        {"UnityEngine.Object::DontDestroyOnLoad", obj_dont_destroy_on_load},
         {"UnityEngine.Object::DontDestroyOnLoad_Injected", obj_dont_destroy_on_load},
         {"UnityEngine.Object::Internal_InstantiateAsyncWithParams_Injected", obj_instantiate_async},
+        {"UnityEngine.AsyncOperation::get_isDone", async_op_is_done},
         {"UnityEngine.AsyncOperation::get_isDone_Injected", async_op_is_done},
-        {"UnityEngine.AsyncOperation::get_progress_Injected", tr_noop},
+        {"UnityEngine.AsyncOperation::get_progress", async_op_progress},
+        {"UnityEngine.AsyncOperation::get_progress_Injected", async_op_progress},
+        {"UnityEngine.AsyncOperation::get_allowSceneActivation", async_op_get_allow_act},
+        {"UnityEngine.AsyncOperation::get_allowSceneActivation_Injected", async_op_get_allow_act},
+        {"UnityEngine.AsyncOperation::set_allowSceneActivation", async_op_set_allow_act},
+        {"UnityEngine.AsyncOperation::set_allowSceneActivation_Injected", async_op_set_allow_act},
+        {"UnityEngine.AsyncOperation::get_priority", async_op_get_priority},
+        {"UnityEngine.AsyncOperation::get_priority_Injected", async_op_get_priority},
+        {"UnityEngine.AsyncOperation::set_priority", async_op_set_priority},
+        {"UnityEngine.AsyncOperation::set_priority_Injected", async_op_set_priority},
         {"UnityEngine.AsyncOperation::InternalSetManagedObject", async_op_set_managed},
         {"UnityEngine.AsyncOperation::InternalDestroy", async_op_destroy},
+        {"UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsyncNameIndexInternal",
+         sm_load_async},
+        {"UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsyncNameIndexInternal_Injected",
+         sm_load_async},
+        {"UnityEngine.SceneManagement.SceneManager::LoadSceneAsyncNameIndexInternal",
+         sm_load_async},
+        {"UnityEngine.SceneManagement.SceneManager::LoadSceneAsyncNameIndexInternal_Injected",
+         sm_load_async},
+        {"UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal",
+         sm_unload_async},
+        {"UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal_Injected",
+         sm_unload_async},
+        {"UnityEngine.SceneManagement.SceneManagerAPIInternal::GetNumScenesInBuildSettings",
+         sm_get_num_in_build},
+        {"UnityEngine.SceneManagement.SceneManager::get_sceneCount", sm_get_scene_count},
+        {"UnityEngine.SceneManagement.SceneManager::get_sceneCountInBuildSettings",
+         sm_get_num_in_build},
+        {"UnityEngine.SceneManagement.SceneManager::GetActiveScene", sm_get_active},
+        {"UnityEngine.SceneManagement.SceneManager::GetActiveScene_Injected", sm_get_active},
+        {"UnityEngine.SceneManagement.SceneManager::SetActiveScene", sm_set_active},
+        {"UnityEngine.SceneManagement.SceneManager::SetActiveScene_Injected", sm_set_active},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneAt", sm_get_scene_at},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneAt_Injected", sm_get_scene_at},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByName", sm_get_scene_by_name},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByName_Injected",
+         sm_get_scene_by_name},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByPath", sm_get_scene_by_name},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByPath_Injected",
+         sm_get_scene_by_name},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByBuildIndex",
+         sm_get_scene_by_build_idx},
+        {"UnityEngine.SceneManagement.SceneManager::GetSceneByBuildIndex_Injected",
+         sm_get_scene_by_build_idx},
+        {"UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene", sm_move_go_to_scene},
+        {"UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_Injected",
+         sm_move_go_to_scene},
+        {"UnityEngine.SceneManagement.Scene::IsValidInternal", scene_is_valid},
+        {"UnityEngine.SceneManagement.Scene::GetNameInternal", scene_get_name},
+        {"UnityEngine.SceneManagement.Scene::GetNameInternal_Injected", scene_get_name},
+        {"UnityEngine.SceneManagement.Scene::GetPathInternal", scene_get_path},
+        {"UnityEngine.SceneManagement.Scene::GetPathInternal_Injected", scene_get_path},
+        {"UnityEngine.SceneManagement.Scene::GetBuildIndexInternal", scene_get_build_index},
+        {"UnityEngine.SceneManagement.Scene::GetIsLoadedInternal", scene_get_is_loaded},
+        {"UnityEngine.SceneManagement.Scene::GetIsDirtyInternal", rt_false},
+        {"UnityEngine.SceneManagement.Scene::GetRootCountInternal", scene_get_root_count},
+        {"UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal", scene_get_root_gos},
+        {"UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex",
+         su_get_path_by_index},
+        {"UnityEngine.SceneManagement.SceneUtility::GetScenePathByBuildIndex_Injected",
+         su_get_path_by_index},
+        {"UnityEngine.SceneManagement.SceneUtility::GetBuildIndexByScenePath",
+         su_get_index_by_path},
+        {"UnityEngine.SceneManagement.SceneUtility::GetBuildIndexByScenePath_Injected",
+         su_get_index_by_path},
+        {"Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::CreateMarker",
+         profiler_create_marker},
         {"Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::CreateMarker_Injected",
          profiler_create_marker},
         {"Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::BeginSample", tr_noop},
@@ -5835,15 +8298,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"Unity.Collections.LowLevel.Unsafe.UnsafeUtility::MemSet", unsafe_memset},
         {"UnityEngine.GameObject::Internal_CreateGameObject", go_internal_create},
         {"UnityEngine.GameObject::Internal_CreateGameObject_Injected", go_internal_create},
-        {"UnityEngine.GameObject::get_scene_Injected",
-         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
-            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
-             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
-                 const int32_t scene_handle = 1;
-                 std::memcpy(argv[1].as.ptr, &scene_handle, sizeof(scene_handle));
-             }
-             return PROSCENIA_SCRIPT_OK;
-         }},
+        {"UnityEngine.GameObject::get_scene", go_get_scene},
+        {"UnityEngine.GameObject::get_scene_Injected", go_get_scene},
         {"UnityEngine.Application::IsPlaying", rt_true},
         {"UnityEngine.Application::IsPlaying_Injected", rt_true},
         {"UnityEngine.GameObject::Internal_AddComponentWithType", go_add_component},
@@ -5854,6 +8310,240 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.GameObject::SetActive_Injected", go_set_active},
         {"UnityEngine.GameObject::Find", go_find},
         {"UnityEngine.GameObject::Find_Injected", go_find_inj},
+        {"UnityEngine.GameObject::FindGameObjectWithTag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->resolve_handle) return PROSCENIA_SCRIPT_OK;
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             if (q.empty()) return PROSCENIA_SCRIPT_OK;
+             for (const auto& obj : self->objects_) {
+                 if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                     continue;
+                 }
+                 if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                     obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                     proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
+                     if (h->vtable->resolve_handle(h, obj->gc_handle, &go_obj) ==
+                             PROSCENIA_SCRIPT_OK &&
+                         out_res) {
+                         out_res->as.obj = go_obj;
+                         return PROSCENIA_SCRIPT_OK;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.GameObject::FindGameObjectWithTag_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_PTR;
+                 out_res->as.ptr = nullptr;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->get_gc_handle_intptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             if (q.empty()) return PROSCENIA_SCRIPT_OK;
+             for (const auto& obj : self->objects_) {
+                 if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                     continue;
+                 }
+                 if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                     obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                     void* gc_ptr = nullptr;
+                     if (h->vtable->get_gc_handle_intptr(h, obj->gc_handle, &gc_ptr) ==
+                             PROSCENIA_SCRIPT_OK &&
+                         out_res) {
+                         out_res->as.ptr = gc_ptr;
+                         return PROSCENIA_SCRIPT_OK;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.GameObject::FindWithTag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->resolve_handle) return PROSCENIA_SCRIPT_OK;
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             if (q.empty()) return PROSCENIA_SCRIPT_OK;
+             for (const auto& obj : self->objects_) {
+                 if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                     continue;
+                 }
+                 if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                     obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                     proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
+                     if (h->vtable->resolve_handle(h, obj->gc_handle, &go_obj) ==
+                             PROSCENIA_SCRIPT_OK &&
+                         out_res) {
+                         out_res->as.obj = go_obj;
+                         return PROSCENIA_SCRIPT_OK;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.GameObject::FindWithTag_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_PTR;
+                 out_res->as.ptr = nullptr;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->get_gc_handle_intptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             if (q.empty()) return PROSCENIA_SCRIPT_OK;
+             for (const auto& obj : self->objects_) {
+                 if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                     continue;
+                 }
+                 if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                     obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                     void* gc_ptr = nullptr;
+                     if (h->vtable->get_gc_handle_intptr(h, obj->gc_handle, &gc_ptr) ==
+                             PROSCENIA_SCRIPT_OK &&
+                         out_res) {
+                         out_res->as.ptr = gc_ptr;
+                         return PROSCENIA_SCRIPT_OK;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.GameObject::FindGameObjectsWithTag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->resolve_handle ||
+                 !h->vtable->create_object_array) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             std::vector<proscenia_vm_object_t> items;
+             if (!q.empty()) {
+                 for (const auto& obj : self->objects_) {
+                     if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                         continue;
+                     }
+                     if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                         obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                         proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
+                         if (h->vtable->resolve_handle(h, obj->gc_handle, &go_obj) ==
+                                 PROSCENIA_SCRIPT_OK &&
+                             go_obj != PROSCENIA_VM_HANDLE_NULL) {
+                             items.push_back(go_obj);
+                         }
+                     }
+                 }
+             }
+             if (self->cls_game_object_ != PROSCENIA_VM_HANDLE_NULL && out_res) {
+                 proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->create_object_array(h, self->cls_game_object_,
+                                                    items.empty() ? nullptr : items.data(),
+                                                    items.size(), &arr, out_err) ==
+                     PROSCENIA_SCRIPT_OK) {
+                     out_res->as.obj = arr;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.GameObject::FindGameObjectsWithTag_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t* out_err) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->resolve_handle ||
+                 !h->vtable->create_object_array) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             const std::string q = (argv[0].kind == PROSCENIA_VAL_UTF8_VIEW)
+                                       ? std::string(argv[0].as.utf8.data ? argv[0].as.utf8.data
+                                                                          : "",
+                                                     argv[0].as.utf8.length)
+                                       : (argv[0].kind == PROSCENIA_VAL_PTR
+                                              ? uwr_read_span_or_str(argv[0])
+                                              : read_managed_string_utf8(h, argv[0].as.obj, 256u));
+             std::vector<proscenia_vm_object_t> items;
+             if (!q.empty()) {
+                 for (const auto& obj : self->objects_) {
+                     if (!obj || obj->destroyed || obj->is_prefab_template || obj->class_id != 1) {
+                         continue;
+                     }
+                     if (obj->tag_name == q && is_go_hierarchy_active(obj.get()) &&
+                         obj->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                         proscenia_vm_object_t go_obj = PROSCENIA_VM_HANDLE_NULL;
+                         if (h->vtable->resolve_handle(h, obj->gc_handle, &go_obj) ==
+                                 PROSCENIA_SCRIPT_OK &&
+                             go_obj != PROSCENIA_VM_HANDLE_NULL) {
+                             items.push_back(go_obj);
+                         }
+                     }
+                 }
+             }
+             if (self->cls_game_object_ != PROSCENIA_VM_HANDLE_NULL && out_res) {
+                 proscenia_vm_object_t arr = PROSCENIA_VM_HANDLE_NULL;
+                 if (h->vtable->create_object_array(h, self->cls_game_object_,
+                                                    items.empty() ? nullptr : items.data(),
+                                                    items.size(), &arr, out_err) ==
+                     PROSCENIA_SCRIPT_OK) {
+                     out_res->as.obj = arr;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.GameObject::SendMessage", go_send_message},
         {"UnityEngine.GameObject::SendMessage_Injected", go_send_message},
         {"UnityEngine.GameObject::get_activeSelf", go_get_active},
@@ -5872,6 +8562,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.GameObject::CompareTag_Injected", go_compare_tag},
         {"UnityEngine.GameObject::CompareTag_Internal", go_compare_tag},
         {"UnityEngine.GameObject::CompareTag_Internal_Injected", go_compare_tag},
+        {"UnityEngine.Component::set_tag", go_set_tag},
+        {"UnityEngine.Component::set_tag_Injected", go_set_tag},
+        {"UnityEngine.Component::get_tag", go_get_tag_str},
+        {"UnityEngine.Component::get_tag_Injected", go_get_tag},
+        {"UnityEngine.Component::CompareTag", go_compare_tag},
+        {"UnityEngine.Component::CompareTag_Injected", go_compare_tag},
+        {"UnityEngine.Component::CompareTag_Internal", go_compare_tag},
+        {"UnityEngine.Component::CompareTag_Internal_Injected", go_compare_tag},
         {"UnityEngine.Behaviour::set_enabled", beh_set_enabled},
         {"UnityEngine.Behaviour::set_enabled_Injected", beh_set_enabled},
         {"UnityEngine.Behaviour::get_enabled", beh_get_enabled},
@@ -5896,6 +8594,14 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.PlayerPrefs::TrySetFloat_Injected", prefs_set_float},
         {"UnityEngine.PlayerPrefs::GetFloat", prefs_get_float},
         {"UnityEngine.PlayerPrefs::GetFloat_Injected", prefs_get_float},
+        {"UnityEngine.PlayerPrefs::TrySetSetString", prefs_set_string},
+        {"UnityEngine.PlayerPrefs::TrySetSetString_Injected", prefs_set_string},
+        {"UnityEngine.PlayerPrefs::TrySetString", prefs_set_string},
+        {"UnityEngine.PlayerPrefs::TrySetString_Injected", prefs_set_string},
+        {"UnityEngine.PlayerPrefs::GetString", prefs_get_string},
+        {"UnityEngine.PlayerPrefs::GetString_Injected", prefs_get_string},
+        {"UnityEngine.PlayerPrefs::DeleteKey", prefs_delete_key},
+        {"UnityEngine.PlayerPrefs::DeleteKey_Injected", prefs_delete_key},
         {"UnityEngine.PlayerPrefs::DeleteAll", prefs_delete_all},
         {"UnityEngine.PlayerPrefs::Save", tr_noop},
         {"UnityEngine.Profiling.Profiler::get_usedHeapSize", cam_zero_i32},
@@ -5913,6 +8619,903 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Profiling.Profiler::GetAllocatedMemoryForGraphicsDriver", zero_i64},
         {"UnityEngine.Physics2D::GetRayIntersectionAll_Internal", physics2d_empty_hits},
         {"UnityEngine.Physics2D::GetRayIntersectionAll_Internal_Injected", physics2d_empty_hits},
+        {"UnityEngine.ContactFilter2D::CheckConsistency", tr_noop},
+        {"UnityEngine.ContactFilter2D::CheckConsistency_Injected", tr_noop},
+        {"UnityEngine.ContactFilter2D::CreateLegacyFilter", &Physics2DOps::create_legacy_filter},
+        {"UnityEngine.ContactFilter2D::CreateLegacyFilter_Injected",
+         &Physics2DOps::create_legacy_filter},
+        {"UnityEngine.Physics2D::get_queriesHitTriggers", rt_true},
+        {"UnityEngine.Physics2D::set_queriesHitTriggers", tr_noop},
+        {"UnityEngine.Physics2D::get_queriesStartInColliders", rt_true},
+        {"UnityEngine.Physics2D::set_queriesStartInColliders", tr_noop},
+        {"UnityEngine.Physics2D::get_defaultPhysicsScene", &Physics2DOps::get_default_scene},
+        {"UnityEngine.Physics2D::get_defaultPhysicsScene_Injected",
+         &Physics2DOps::get_default_scene},
+        {"UnityEngine.Physics2D::get_gravity", &Physics2DOps::get_gravity},
+        {"UnityEngine.Physics2D::get_gravity_Injected", &Physics2DOps::get_gravity},
+        {"UnityEngine.Physics2D::set_gravity", &Physics2DOps::set_gravity},
+        {"UnityEngine.Physics2D::set_gravity_Injected", &Physics2DOps::set_gravity},
+        {"UnityEngine.Physics2D::GetLayerCollisionMask", &Physics2DOps::get_layer_mask},
+        {"UnityEngine.Physics2D::IgnoreLayerCollision", &Physics2DOps::ignore_layer_collision},
+        {"UnityEngine.Physics2D::GetIgnoreLayerCollision",
+         &Physics2DOps::get_ignore_layer_collision},
+        {"UnityEngine.Physics2D::IgnoreCollision", &Physics2DOps::ignore_collision},
+        {"UnityEngine.Physics2D::get_simulationMode", &Physics2DOps::zero_i32},
+        {"UnityEngine.Physics2D::set_simulationMode", tr_noop},
+        {"UnityEngine.Physics2D::SyncTransforms", tr_noop},
+        {"UnityEngine.Physics2D::OverlapCircleAll_Internal", &Physics2DOps::overlap_circle_all},
+        {"UnityEngine.Physics2D::OverlapCircleAll_Internal_Injected",
+         &Physics2DOps::overlap_circle_all},
+        {"UnityEngine.Physics2D::OverlapBoxAll_Internal", &Physics2DOps::overlap_box_all},
+        {"UnityEngine.Physics2D::OverlapBoxAll_Internal_Injected", &Physics2DOps::overlap_box_all},
+        {"UnityEngine.Physics2D::OverlapPointAll_Internal", &Physics2DOps::overlap_point_all},
+        {"UnityEngine.Physics2D::OverlapPointAll_Internal_Injected",
+         &Physics2DOps::overlap_point_all},
+        {"UnityEngine.Physics2D::OverlapAreaAll_Internal", &Physics2DOps::overlap_area_all},
+        {"UnityEngine.Physics2D::OverlapAreaAll_Internal_Injected",
+         &Physics2DOps::overlap_area_all},
+        {"UnityEngine.Physics2D::RaycastAll_Internal", physics2d_empty_hits},
+        {"UnityEngine.Physics2D::RaycastAll_Internal_Injected", physics2d_empty_hits},
+        {"UnityEngine.PhysicsScene2D::IsValid_Internal", rt_true},
+        {"UnityEngine.PhysicsScene2D::IsValid_Internal_Injected", rt_true},
+        {"UnityEngine.PhysicsScene2D::OverlapCircle_Internal", &Physics2DOps::overlap_circle_one},
+        {"UnityEngine.PhysicsScene2D::OverlapCircle_Internal_Injected",
+         &Physics2DOps::overlap_circle_one},
+        {"UnityEngine.PhysicsScene2D::OverlapCircleArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapCircleArray_Internal_Injected",
+         &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapCircleList_Internal",
+         &Physics2DOps::overlap_circle_list},
+        {"UnityEngine.PhysicsScene2D::OverlapCircleList_Internal_Injected",
+         &Physics2DOps::overlap_circle_list},
+        {"UnityEngine.PhysicsScene2D::OverlapBox_Internal", &Physics2DOps::overlap_box_one},
+        {"UnityEngine.PhysicsScene2D::OverlapBox_Internal_Injected",
+         &Physics2DOps::overlap_box_one},
+        {"UnityEngine.PhysicsScene2D::OverlapBoxArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapBoxArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapBoxList_Internal", &Physics2DOps::overlap_box_list},
+        {"UnityEngine.PhysicsScene2D::OverlapBoxList_Internal_Injected",
+         &Physics2DOps::overlap_box_list},
+        {"UnityEngine.PhysicsScene2D::OverlapPoint_Internal", &Physics2DOps::overlap_point_one},
+        {"UnityEngine.PhysicsScene2D::OverlapPoint_Internal_Injected",
+         &Physics2DOps::overlap_point_one},
+        {"UnityEngine.PhysicsScene2D::OverlapPointArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapPointArray_Internal_Injected",
+         &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapPointList_Internal",
+         &Physics2DOps::overlap_point_list},
+        {"UnityEngine.PhysicsScene2D::OverlapPointList_Internal_Injected",
+         &Physics2DOps::overlap_point_list},
+        {"UnityEngine.PhysicsScene2D::OverlapArea_Internal", &Physics2DOps::overlap_area_one},
+        {"UnityEngine.PhysicsScene2D::OverlapArea_Internal_Injected",
+         &Physics2DOps::overlap_area_one},
+        {"UnityEngine.PhysicsScene2D::OverlapAreaArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapAreaArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapColliderArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapColliderArray_Internal_Injected",
+         &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapColliderList_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::OverlapColliderList_Internal_Injected",
+         &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::Raycast_Internal", &Physics2DOps::raycast_one},
+        {"UnityEngine.PhysicsScene2D::Raycast_Internal_Injected",
+         &Physics2DOps::raycast_one_inj},
+        {"UnityEngine.PhysicsScene2D::RaycastArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::RaycastArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::RaycastList_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::RaycastList_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::CircleCast_Internal", &Physics2DOps::circlecast_one},
+        {"UnityEngine.PhysicsScene2D::CircleCast_Internal_Injected",
+         &Physics2DOps::circlecast_one_inj},
+        {"UnityEngine.PhysicsScene2D::CircleCastArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::CircleCastArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::CircleCastList_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::CircleCastList_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::BoxCast_Internal", &Physics2DOps::boxcast_one},
+        {"UnityEngine.PhysicsScene2D::BoxCast_Internal_Injected",
+         &Physics2DOps::boxcast_one_inj},
+        {"UnityEngine.PhysicsScene2D::BoxCastArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::BoxCastArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::BoxCastList_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::BoxCastList_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::Linecast_Internal", &Physics2DOps::linecast_one},
+        {"UnityEngine.PhysicsScene2D::Linecast_Internal_Injected",
+         &Physics2DOps::linecast_one_inj},
+        {"UnityEngine.PhysicsScene2D::LinecastArray_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::LinecastArray_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::LinecastList_Internal", &Physics2DOps::zero_i32},
+        {"UnityEngine.PhysicsScene2D::LinecastList_Internal_Injected", &Physics2DOps::zero_i32},
+        {"UnityEngine.Rigidbody2D::get_position",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             Vec2 p{0.0f, 0.0f};
+             if (const auto* n =
+                     (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0]))
+                                         : nullptr) {
+                 if (n->owner_go && n->owner_go->transform) {
+                     TransformWorldOps::Mat4 l2w{};
+                     Quat qw = Quat::identity();
+                     TransformWorldOps::compute_matrix(self, n->owner_go->transform, l2w, qw);
+                     p.x = static_cast<float>(l2w.m[12]);
+                     p.y = static_cast<float>(l2w.m[13]);
+                 }
+             }
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &p, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {p.x, p.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_position_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             Vec2 p{0.0f, 0.0f};
+             if (const auto* n =
+                     (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0]))
+                                         : nullptr) {
+                 if (n->owner_go && n->owner_go->transform) {
+                     TransformWorldOps::Mat4 l2w{};
+                     Quat qw = Quat::identity();
+                     TransformWorldOps::compute_matrix(self, n->owner_go->transform, l2w, qw);
+                     p.x = static_cast<float>(l2w.m[12]);
+                     p.y = static_cast<float>(l2w.m[13]);
+                 }
+             }
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &p, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {p.x, p.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_position",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]));
+                     n && n->owner_go && n->owner_go->transform) {
+                     Vec2 p{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         p = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     auto* tr = n->owner_go->transform;
+                     if (tr->parent) {
+                         TransformWorldOps::Mat4 l2w{}, pl2w{};
+                         Quat qw = Quat::identity(), pq = Quat::identity();
+                         TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+                         TransformWorldOps::compute_matrix(self, tr->parent, pl2w, pq);
+                         const TransformWorldOps::Mat4 pw2l = TransformWorldOps::invert_affine(pl2w);
+                         double lx = 0.0, ly = 0.0, lz = 0.0;
+                         pw2l.transform_point(p.x, p.y, l2w.m[14], lx, ly, lz);
+                         tr->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                                   static_cast<float>(lz)};
+                     } else {
+                         tr->local_position.x = p.x;
+                         tr->local_position.y = p.y;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_position_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]));
+                     n && n->owner_go && n->owner_go->transform) {
+                     Vec2 p{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         p = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     auto* tr = n->owner_go->transform;
+                     if (tr->parent) {
+                         TransformWorldOps::Mat4 l2w{}, pl2w{};
+                         Quat qw = Quat::identity(), pq = Quat::identity();
+                         TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+                         TransformWorldOps::compute_matrix(self, tr->parent, pl2w, pq);
+                         const TransformWorldOps::Mat4 pw2l = TransformWorldOps::invert_affine(pl2w);
+                         double lx = 0.0, ly = 0.0, lz = 0.0;
+                         pw2l.transform_point(p.x, p.y, l2w.m[14], lx, ly, lz);
+                         tr->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                                   static_cast<float>(lz)};
+                     } else {
+                         tr->local_position.x = p.x;
+                         tr->local_position.y = p.y;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::MovePosition",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]));
+                     n && n->owner_go && n->owner_go->transform) {
+                     Vec2 p{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         p = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     auto* tr = n->owner_go->transform;
+                     if (tr->parent) {
+                         TransformWorldOps::Mat4 l2w{}, pl2w{};
+                         Quat qw = Quat::identity(), pq = Quat::identity();
+                         TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+                         TransformWorldOps::compute_matrix(self, tr->parent, pl2w, pq);
+                         const TransformWorldOps::Mat4 pw2l = TransformWorldOps::invert_affine(pl2w);
+                         double lx = 0.0, ly = 0.0, lz = 0.0;
+                         pw2l.transform_point(p.x, p.y, l2w.m[14], lx, ly, lz);
+                         tr->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                                   static_cast<float>(lz)};
+                     } else {
+                         tr->local_position.x = p.x;
+                         tr->local_position.y = p.y;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::MovePosition_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]));
+                     n && n->owner_go && n->owner_go->transform) {
+                     Vec2 p{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&p, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         p = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     auto* tr = n->owner_go->transform;
+                     if (tr->parent) {
+                         TransformWorldOps::Mat4 l2w{}, pl2w{};
+                         Quat qw = Quat::identity(), pq = Quat::identity();
+                         TransformWorldOps::compute_matrix(self, tr, l2w, qw);
+                         TransformWorldOps::compute_matrix(self, tr->parent, pl2w, pq);
+                         const TransformWorldOps::Mat4 pw2l = TransformWorldOps::invert_affine(pl2w);
+                         double lx = 0.0, ly = 0.0, lz = 0.0;
+                         pw2l.transform_point(p.x, p.y, l2w.m[14], lx, ly, lz);
+                         tr->local_position = Vec3{static_cast<float>(lx), static_cast<float>(ly),
+                                                   static_cast<float>(lz)};
+                     } else {
+                         tr->local_position.x = p.x;
+                         tr->local_position.y = p.y;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_velocity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec2 v = n ? n->rb2d_velocity : Vec2{0.0f, 0.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {v.x, v.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_velocity_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec2 v = n ? n->rb2d_velocity : Vec2{0.0f, 0.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {v.x, v.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_velocity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&n->rb2d_velocity, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         n->rb2d_velocity = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_velocity_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&n->rb2d_velocity, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         n->rb2d_velocity = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::AddForce",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     Vec2 f{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&f, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         f = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     const float inv_m = (n->rb2d_mass > 1e-4f) ? (1.0f / n->rb2d_mass) : 1.0f;
+                     const int32_t mode = (argc >= 3) ? argv[2].as.i32 : 0; // 0=Force, 1=Impulse
+                     const float dt_scale = (mode == 1) ? 1.0f : (1.0f / 50.0f);
+                     n->rb2d_velocity.x += f.x * inv_m * dt_scale;
+                     n->rb2d_velocity.y += f.y * inv_m * dt_scale;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::AddForce_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     Vec2 f{0.0f, 0.0f};
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&f, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         f = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                     const float inv_m = (n->rb2d_mass > 1e-4f) ? (1.0f / n->rb2d_mass) : 1.0f;
+                     const int32_t mode = (argc >= 3) ? argv[2].as.i32 : 0;
+                     const float dt_scale = (mode == 1) ? 1.0f : (1.0f / 50.0f);
+                     n->rb2d_velocity.x += f.x * inv_m * dt_scale;
+                     n->rb2d_velocity.y += f.y * inv_m * dt_scale;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_gravityScale",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->rb2d_gravity_scale : 1.0f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_gravityScale",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_gravity_scale = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_bodyType",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = n ? n->rb2d_body_type : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_bodyType",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_body_type = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_mass",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->rb2d_mass : 1.0f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_mass",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_mass = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_drag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->rb2d_drag : 0.0f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_drag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_drag = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_angularDrag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->rb2d_angular_drag : 0.05f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_angularDrag",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_angular_drag = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_angularVelocity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->rb2d_angular_velocity : 0.0f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_angularVelocity",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_angular_velocity = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_simulated",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (n && !n->rb2d_simulated) ? 0 : 1;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_simulated",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_simulated = (argv[1].kind == PROSCENIA_VAL_BOOL)
+                                             ? (argv[1].as.b != 0)
+                                             : (argv[1].as.i32 != 0);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_constraints",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = n ? n->rb2d_constraints : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_constraints",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_constraints = argv[1].as.i32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_freezeRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (n && (n->rb2d_constraints & 4)) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_freezeRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].as.b != 0) n->rb2d_constraints |= 4;
+                     else n->rb2d_constraints &= ~4;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::get_isKinematic",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (n && n->rb2d_body_type == 1) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::set_isKinematic",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->rb2d_body_type = (argv[1].as.b != 0) ? 1 : 0;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Rigidbody2D::Sleep", tr_noop},
+        {"UnityEngine.Rigidbody2D::WakeUp", tr_noop},
+        {"UnityEngine.Rigidbody2D::IsSleeping", rt_false},
+        {"UnityEngine.Rigidbody2D::IsAwake", rt_true},
+        {"UnityEngine.Bounds::Contains", &BoundsOps::contains},
+        {"UnityEngine.Bounds::Contains_Injected", &BoundsOps::contains},
+        {"UnityEngine.Bounds::SqrDistance", &BoundsOps::sqr_distance},
+        {"UnityEngine.Bounds::SqrDistance_Injected", &BoundsOps::sqr_distance},
+        {"UnityEngine.Bounds::ClosestPoint", &BoundsOps::closest_point},
+        {"UnityEngine.Bounds::ClosestPoint_Injected", &BoundsOps::closest_point},
+        {"UnityEngine.Bounds::IntersectRayAABB", &BoundsOps::intersect_ray_aabb},
+        {"UnityEngine.Bounds::IntersectRayAABB_Injected", &BoundsOps::intersect_ray_aabb},
+        {"UnityEngine.Collider2D::get_bounds",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             BoundsOps::UnityBounds b{};
+             if (const auto* n =
+                     (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0]))
+                                         : nullptr) {
+                 float sx = 1.0f, sy = 1.0f;
+                 if (n->owner_go && n->owner_go->transform) {
+                     TransformWorldOps::Mat4 l2w{};
+                     Quat qw = Quat::identity();
+                     TransformWorldOps::compute_matrix(self, n->owner_go->transform, l2w, qw);
+                     b.center = {static_cast<float>(l2w.m[12] + n->col2d_offset.x * l2w.m[0] +
+                                                    n->col2d_offset.y * l2w.m[4]),
+                                 static_cast<float>(l2w.m[13] + n->col2d_offset.x * l2w.m[1] +
+                                                    n->col2d_offset.y * l2w.m[5]),
+                                 static_cast<float>(l2w.m[14])};
+                     sx = static_cast<float>(
+                         std::sqrt(l2w.m[0] * l2w.m[0] + l2w.m[1] * l2w.m[1] + l2w.m[2] * l2w.m[2]));
+                     sy = static_cast<float>(
+                         std::sqrt(l2w.m[4] * l2w.m[4] + l2w.m[5] * l2w.m[5] + l2w.m[6] * l2w.m[6]));
+                 } else {
+                     b.center = {n->col2d_offset.x, n->col2d_offset.y, 0.0f};
+                 }
+                 if (n->class_id == 58) { // CircleCollider2D
+                     b.extents = {n->col2d_radius * std::fabs(sx),
+                                  n->col2d_radius * std::fabs(sy), 0.5f};
+                 } else {
+                     b.extents = {n->col2d_size.x * 0.5f * std::fabs(sx),
+                                  n->col2d_size.y * 0.5f * std::fabs(sy), 0.5f};
+                 }
+             }
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &b, sizeof(b));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BYTES;
+                 out_res->as.bytes.size = static_cast<uint32_t>(sizeof(b));
+                 std::memcpy(out_res->as.bytes.data, &b, sizeof(b));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_bounds_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             BoundsOps::UnityBounds b{};
+             if (const auto* n =
+                     (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0]))
+                                         : nullptr) {
+                 float sx = 1.0f, sy = 1.0f;
+                 if (n->owner_go && n->owner_go->transform) {
+                     TransformWorldOps::Mat4 l2w{};
+                     Quat qw = Quat::identity();
+                     TransformWorldOps::compute_matrix(self, n->owner_go->transform, l2w, qw);
+                     b.center = {static_cast<float>(l2w.m[12] + n->col2d_offset.x * l2w.m[0] +
+                                                    n->col2d_offset.y * l2w.m[4]),
+                                 static_cast<float>(l2w.m[13] + n->col2d_offset.x * l2w.m[1] +
+                                                    n->col2d_offset.y * l2w.m[5]),
+                                 static_cast<float>(l2w.m[14])};
+                     sx = static_cast<float>(
+                         std::sqrt(l2w.m[0] * l2w.m[0] + l2w.m[1] * l2w.m[1] + l2w.m[2] * l2w.m[2]));
+                     sy = static_cast<float>(
+                         std::sqrt(l2w.m[4] * l2w.m[4] + l2w.m[5] * l2w.m[5] + l2w.m[6] * l2w.m[6]));
+                 } else {
+                     b.center = {n->col2d_offset.x, n->col2d_offset.y, 0.0f};
+                 }
+                 if (n->class_id == 58) {
+                     b.extents = {n->col2d_radius * std::fabs(sx),
+                                  n->col2d_radius * std::fabs(sy), 0.5f};
+                 } else {
+                     b.extents = {n->col2d_size.x * 0.5f * std::fabs(sx),
+                                  n->col2d_size.y * 0.5f * std::fabs(sy), 0.5f};
+                 }
+             }
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &b, sizeof(b));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BYTES;
+                 out_res->as.bytes.size = static_cast<uint32_t>(sizeof(b));
+                 std::memcpy(out_res->as.bytes.data, &b, sizeof(b));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_isTrigger",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (n && n->col2d_is_trigger) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::set_isTrigger",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->col2d_is_trigger = (argv[1].as.b != 0);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_usedByEffector",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (n && n->col2d_used_by_effector) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::set_usedByEffector",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->col2d_used_by_effector = (argv[1].as.b != 0);
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_offset",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec2 v = n ? n->col2d_offset : Vec2{0.0f, 0.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {v.x, v.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_offset_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec2 v = n ? n->col2d_offset : Vec2{0.0f, 0.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {v.x, v.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::set_offset",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&n->col2d_offset, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         n->col2d_offset = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::set_offset_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&n->col2d_offset, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         n->col2d_offset = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Collider2D::get_attachedRigidbody",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_OBJECT;
+                 out_res->as.obj = PROSCENIA_VM_HANDLE_NULL;
+             }
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || !h || argc < 1 || !h->vtable->resolve_handle) return PROSCENIA_SCRIPT_OK;
+             if (const auto* n = self->find_native(extract_native_ptr(h, argv[0]));
+                 n && n->owner_go) {
+                 for (const auto* c : n->owner_go->components) {
+                     if (c && c->class_id == 50 && c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                         proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+                         if (h->vtable->resolve_handle(h, c->gc_handle, &obj) ==
+                                 PROSCENIA_SCRIPT_OK &&
+                             out_res) {
+                             out_res->as.obj = obj;
+                         }
+                         break;
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.BoxCollider2D::get_size",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             const Vec2 v = n ? n->col2d_size : Vec2{1.0f, 1.0f};
+             if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &v, sizeof(Vec2));
+             } else if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_VEC2;
+                 out_res->as.v2 = {v.x, v.y};
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.BoxCollider2D::set_size",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                         std::memcpy(&n->col2d_size, argv[1].as.ptr, sizeof(Vec2));
+                     } else if (argv[1].kind == PROSCENIA_VAL_VEC2) {
+                         n->col2d_size = Vec2{argv[1].as.v2.x, argv[1].as.v2.y};
+                     }
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.CircleCollider2D::get_radius",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             const auto* n =
+                 (self && argc >= 1) ? self->find_native(extract_native_ptr(h, argv[0])) : nullptr;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_F32;
+                 out_res->as.f32 = n ? n->col2d_radius : 0.5f;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.CircleCollider2D::set_radius",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (self && argc >= 2) {
+                 if (auto* n = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                     n->col2d_radius = argv[1].as.f32;
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Screen::get_width", screen_w},
         {"UnityEngine.Screen::get_height", screen_h},
         {"UnityEngine.Screen::get_dpi", screen_dpi},
@@ -5945,19 +9548,192 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.GameObject::GetComponentsForListInternal_Injected", comp_get_components_list},
         {"UnityEngine.GameObject::GetComponentsInternal", go_get_components_internal},
         {"UnityEngine.GameObject::GetComponentsInternal_Injected", go_get_components_internal},
+        {"UnityEngine.GameObject::GetComponent", go_get_comp_obj},
         {"UnityEngine.GameObject::GetComponent_Injected", go_get_comp_inj},
+        {"UnityEngine.GameObject::GetComponentByName", comp_get_comp_by_name_obj},
         {"UnityEngine.GameObject::GetComponentByName_Injected", comp_get_comp_by_name_inj},
+        {"UnityEngine.Component::GetComponent", comp_get_comp_by_name_obj},
         {"UnityEngine.Component::GetComponent_Injected", comp_get_comp_by_name_inj},
+        {"UnityEngine.GameObject::TryGetComponentInternal", go_get_comp_obj},
         {"UnityEngine.GameObject::TryGetComponentInternal_Injected", go_get_comp_inj},
+        {"UnityEngine.GameObject::GetComponentInParent", go_get_comp_parent_obj},
         {"UnityEngine.GameObject::GetComponentInParent_Injected", go_get_comp_parent_inj},
+        {"UnityEngine.GameObject::GetComponentInChildren", go_get_comp_child_obj},
         {"UnityEngine.GameObject::GetComponentInChildren_Injected", go_get_comp_child_inj},
+        {"UnityEngine.GameObject::TryGetComponentFastPath", go_get_comp_fast_path},
         {"UnityEngine.GameObject::TryGetComponentFastPath_Injected", go_get_comp_fast_path},
+        {"UnityEngine.Component::TryGetComponentFastPath", go_get_comp_fast_path},
+        {"UnityEngine.Component::TryGetComponentFastPath_Injected", go_get_comp_fast_path},
         {"UnityEngine.GameObject::GetComponentFastPath", go_get_comp_fast_path},
         {"UnityEngine.GameObject::GetComponentFastPath_Injected", go_get_comp_fast_path},
         {"UnityEngine.Component::GetComponentFastPath", go_get_comp_fast_path},
         {"UnityEngine.Component::GetComponentFastPath_Injected", go_get_comp_fast_path},
         {"UnityEngine.Transform::SetParent", tr_set_parent},
         {"UnityEngine.Transform::SetParent_Injected", tr_set_parent},
+        {"UnityEngine.Transform::SetPositionAndRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             if (auto* t = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&t->local_position, argv[1].as.ptr, sizeof(Vec3));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                     t->local_position = {argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+                 }
+                 if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                     std::memcpy(&t->local_rotation, argv[2].as.ptr, sizeof(Quat));
+                 } else if (argv[2].kind == PROSCENIA_VAL_QUAT ||
+                            argv[2].kind == PROSCENIA_VAL_VEC4) {
+                     t->local_rotation = {argv[2].as.v4.x, argv[2].as.v4.y, argv[2].as.v4.z,
+                                          argv[2].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::SetPositionAndRotation_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             if (auto* t = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&t->local_position, argv[1].as.ptr, sizeof(Vec3));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                     t->local_position = {argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+                 }
+                 if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                     std::memcpy(&t->local_rotation, argv[2].as.ptr, sizeof(Quat));
+                 } else if (argv[2].kind == PROSCENIA_VAL_QUAT ||
+                            argv[2].kind == PROSCENIA_VAL_VEC4) {
+                     t->local_rotation = {argv[2].as.v4.x, argv[2].as.v4.y, argv[2].as.v4.z,
+                                          argv[2].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::GetPositionAndRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             Vec3 pos = Vec3::zero();
+             Quat rot = Quat::identity();
+             if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                 TransformWorldOps::Mat4 l2w{};
+                 TransformWorldOps::compute_matrix(self, nat, l2w, rot);
+                 pos = Vec3{static_cast<float>(l2w.m[12]), static_cast<float>(l2w.m[13]),
+                            static_cast<float>(l2w.m[14])};
+             }
+             if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+             }
+             if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, &rot, sizeof(Quat));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::GetPositionAndRotation_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             Vec3 pos = Vec3::zero();
+             Quat rot = Quat::identity();
+             if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                 TransformWorldOps::Mat4 l2w{};
+                 TransformWorldOps::compute_matrix(self, nat, l2w, rot);
+                 pos = Vec3{static_cast<float>(l2w.m[12]), static_cast<float>(l2w.m[13]),
+                            static_cast<float>(l2w.m[14])};
+             }
+             if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+             }
+             if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, &rot, sizeof(Quat));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::GetLocalPositionAndRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             Vec3 pos = Vec3::zero();
+             Quat rot = Quat::identity();
+             if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                 pos = nat->local_position;
+                 rot = nat->local_rotation;
+             }
+             if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+             }
+             if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, &rot, sizeof(Quat));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::GetLocalPositionAndRotation_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             Vec3 pos = Vec3::zero();
+             Quat rot = Quat::identity();
+             if (const auto* nat = self->find_native(extract_native_ptr(h, argv[0]))) {
+                 pos = nat->local_position;
+                 rot = nat->local_rotation;
+             }
+             if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                 std::memcpy(argv[1].as.ptr, &pos, sizeof(Vec3));
+             }
+             if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                 std::memcpy(argv[2].as.ptr, &rot, sizeof(Quat));
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::SetLocalPositionAndRotation",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             if (auto* t = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&t->local_position, argv[1].as.ptr, sizeof(Vec3));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                     t->local_position = {argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+                 }
+                 if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                     std::memcpy(&t->local_rotation, argv[2].as.ptr, sizeof(Quat));
+                 } else if (argv[2].kind == PROSCENIA_VAL_QUAT ||
+                            argv[2].kind == PROSCENIA_VAL_VEC4) {
+                     t->local_rotation = {argv[2].as.v4.x, argv[2].as.v4.y, argv[2].as.v4.z,
+                                          argv[2].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Transform::SetLocalPositionAndRotation_Injected",
+         [](void* ud, proscenia_script_host_t* h, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             auto* self = static_cast<UnityObjectBridge*>(ud);
+             if (!self || argc < 3) return PROSCENIA_SCRIPT_OK;
+             if (auto* t = self->find_native_mut(extract_native_ptr(h, argv[0]))) {
+                 if (argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
+                     std::memcpy(&t->local_position, argv[1].as.ptr, sizeof(Vec3));
+                 } else if (argv[1].kind == PROSCENIA_VAL_VEC3) {
+                     t->local_position = {argv[1].as.v3.x, argv[1].as.v3.y, argv[1].as.v3.z};
+                 }
+                 if (argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+                     std::memcpy(&t->local_rotation, argv[2].as.ptr, sizeof(Quat));
+                 } else if (argv[2].kind == PROSCENIA_VAL_QUAT ||
+                            argv[2].kind == PROSCENIA_VAL_VEC4) {
+                     t->local_rotation = {argv[2].as.v4.x, argv[2].as.v4.y, argv[2].as.v4.z,
+                                          argv[2].as.v4.w};
+                 }
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Transform::get_parent", tr_get_parent_obj},
         {"UnityEngine.Transform::get_parent_Injected", tr_get_parent_inj},
         {"UnityEngine.Transform::GetParent", tr_get_parent_obj},
@@ -6143,6 +9919,59 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
              }
              return PROSCENIA_SCRIPT_OK;
          }},
+        {"UnityEngine.Matrix4x4::Inverse_Injected",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             if (argc < 2 || argv[0].kind != PROSCENIA_VAL_PTR || !argv[0].as.ptr ||
+                 argv[1].kind != PROSCENIA_VAL_PTR || !argv[1].as.ptr) {
+                 return PROSCENIA_SCRIPT_OK;
+             }
+             float m[16]{};
+             std::memcpy(m, argv[0].as.ptr, sizeof(m));
+             double inv[16]{};
+             inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] +
+                      m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+             inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] -
+                      m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+             inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] +
+                      m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+             inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] -
+                       m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+             inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] -
+                      m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+             inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] +
+                      m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+             inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] -
+                      m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+             inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] +
+                       m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+             inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] +
+                      m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+             inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] -
+                      m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+             inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] +
+                       m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+             inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] -
+                       m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+             inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] -
+                      m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+             inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] +
+                      m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+             inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] -
+                       m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+             inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] +
+                       m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+             const double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+             float out[16]{};
+             if (std::fabs(det) > 1e-12) {
+                 const double idet = 1.0 / det;
+                 for (int i = 0; i < 16; ++i) out[i] = static_cast<float>(inv[i] * idet);
+             } else {
+                 out[0] = out[5] = out[10] = out[15] = 1.0f;
+             }
+             std::memcpy(argv[1].as.ptr, out, sizeof(out));
+             return PROSCENIA_SCRIPT_OK;
+         }},
         {"UnityEngine.Cursor::SetCursor", tr_noop},
         {"UnityEngine.Cursor::SetCursor_Injected", tr_noop},
         {"UnityEngine.Cursor::get_lockState", cam_zero_i32},
@@ -6204,38 +10033,8 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
          [](void* ud, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
              auto* self = static_cast<UnityObjectBridge*>(ud);
-             if (self && !self->tag_manager_loaded_) {
-                 self->tag_manager_loaded_ = true;
-                 self->layer_names_utf8_.assign(32u, std::string{});
-                 self->layer_names_utf8_[0] = "Default";
-                 self->layer_names_utf8_[1] = "TransparentFX";
-                 self->layer_names_utf8_[2] = "Ignore Raycast";
-                 self->layer_names_utf8_[4] = "Water";
-                 self->layer_names_utf8_[5] = "UI";
-                 if (self->assets_) {
-                     if (auto ggm = self->assets_->load_file("globalgamemanagers"); ggm && ggm.value()) {
-                         for (const auto& obj : ggm.value()->file.objects) {
-                             if (obj.class_id != 78) continue;
-                             if (auto ref = self->assets_->find_object(*ggm.value(), obj.path_id);
-                                 ref) {
-                                 if (auto tm = decode_tag_manager(
-                                         ref.value().payload,
-                                         ggm.value()->file.header.big_endian);
-                                     tm) {
-                                     for (size_t i = 0; i < tm.value().layers.size() && i < 32u;
-                                          ++i) {
-                                         self->layer_names_utf8_[i] = tm.value().layers[i];
-                                     }
-                                 }
-                             }
-                             break;
-                         }
-                     }
-                 }
-                 self->layer_names_utf16_.resize(self->layer_names_utf8_.size());
-                 for (size_t i = 0; i < self->layer_names_utf8_.size(); ++i) {
-                     self->layer_names_utf16_[i] = utf8_to_utf16_basic(self->layer_names_utf8_[i]);
-                 }
+             if (self) {
+                 self->ensure_tag_manager_loaded();
              }
              if (argc >= 2 && argv[1].kind == PROSCENIA_VAL_PTR && argv[1].as.ptr) {
                  const int32_t layer = (argv[0].kind == PROSCENIA_VAL_I32) ? argv[0].as.i32 : -1;
@@ -6290,8 +10089,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.TextAsset::GetDataSize", text_data_size},
         {"UnityEngine.TextAsset::GetDataSize_Injected", text_data_size},
         {"UnityEngine.Resources::Load", resources_load},
+        {"UnityEngine.Resources::LoadAll", resources_load_all},
         {"UnityEngine.ResourcesAPIInternal::Load", resources_load},
         {"UnityEngine.ResourcesAPIInternal::Load_Injected", resources_load_inj},
+        {"UnityEngine.ResourcesAPIInternal::LoadAll", resources_load_all},
+        {"UnityEngine.ResourcesAPIInternal::LoadAll_Injected", resources_load_all},
         {"UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected",
          resources_load_async_inj},
         {"UnityEngine.ResourcesAPIInternal::FindShaderByName_Injected", resources_find_shader},
@@ -6493,30 +10295,41 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
          so_create_from_type_inj},
         {"UnityEngine.ScriptableObject::CreateScriptableObject", so_attach_native},
         {"UnityEngine.Random::InitState",
-         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*, proscenia_value_t*,
-            proscenia_error_buf_t*) -> proscenia_script_status_t { return PROSCENIA_SCRIPT_OK; }},
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t*, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             const uint32_t seed = (argc >= 1) ? static_cast<uint32_t>(argv[0].as.i32) : 0x6D2B79F5u;
+             RandomHelper::seed(seed);
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Random::get_state", &RandomHelper::get_state},
+        {"UnityEngine.Random::get_state_Injected", &RandomHelper::get_state},
+        {"UnityEngine.Random::set_state", &RandomHelper::set_state},
+        {"UnityEngine.Random::set_state_Injected", &RandomHelper::set_state},
         {"UnityEngine.Random::get_value",
-         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*, proscenia_value_t* out_res,
-            proscenia_error_buf_t*) -> proscenia_script_status_t {
-             static uint32_t state = 0x6D2B79F5u;
-             state ^= state << 13u;
-             state ^= state >> 17u;
-             state ^= state << 5u;
+         [](void*, proscenia_script_host_t*, uint32_t, const proscenia_value_t*,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
              if (out_res) {
                  out_res->kind = PROSCENIA_VAL_F32;
-                 out_res->as.f32 = static_cast<float>(state & 0x00FFFFFFu) / 16777216.0f;
+                 out_res->as.f32 = RandomHelper::next_f01();
              }
              return PROSCENIA_SCRIPT_OK;
          }},
+        {"UnityEngine.Random::get_insideUnitCircle", &RandomHelper::inside_unit_circle},
+        {"UnityEngine.Random::get_insideUnitCircle_Injected", &RandomHelper::inside_unit_circle},
+        {"UnityEngine.Random::get_insideUnitSphere", &RandomHelper::inside_unit_sphere},
+        {"UnityEngine.Random::get_insideUnitSphere_Injected", &RandomHelper::inside_unit_sphere},
+        {"UnityEngine.Random::get_onUnitSphere", &RandomHelper::on_unit_sphere},
+        {"UnityEngine.Random::get_onUnitSphere_Injected", &RandomHelper::on_unit_sphere},
+        {"UnityEngine.Random::get_rotation", &RandomHelper::rotation},
+        {"UnityEngine.Random::get_rotation_Injected", &RandomHelper::rotation},
+        {"UnityEngine.Random::get_rotationUniform", &RandomHelper::rotation},
+        {"UnityEngine.Random::get_rotationUniform_Injected", &RandomHelper::rotation},
         {"UnityEngine.Random::Range",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
-             static uint32_t state = 0x9E3779B9u;
-             state ^= state << 13u;
-             state ^= state >> 17u;
-             state ^= state << 5u;
              if (!out_res || argc < 2) return PROSCENIA_SCRIPT_OK;
-             const float t = static_cast<float>(state & 0x00FFFFFFu) / 16777216.0f;
+             const uint32_t r = RandomHelper::next_u32();
+             const float t = static_cast<float>(r & 0x00FFFFFFu) / 16777216.0f;
              if (argv[0].kind == PROSCENIA_VAL_F32 || argv[1].kind == PROSCENIA_VAL_F32) {
                  const float lo = (argv[0].kind == PROSCENIA_VAL_F32)
                                       ? argv[0].as.f32
@@ -6530,24 +10343,53 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
                  const int32_t lo = argv[0].as.i32;
                  const int32_t hi = argv[1].as.i32;
                  out_res->kind = PROSCENIA_VAL_I32;
-                 out_res->as.i32 = (hi > lo) ? (lo + static_cast<int32_t>(state % static_cast<uint32_t>(hi - lo))) : lo;
+                 out_res->as.i32 = (hi > lo) ? (lo + static_cast<int32_t>(r % static_cast<uint32_t>(hi - lo))) : lo;
              }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Random::RandomRangeInt",
          [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
             proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
-             static uint32_t state = 0x85EBCA6Bu;
-             state ^= state << 13u;
-             state ^= state >> 17u;
-             state ^= state << 5u;
              if (!out_res || argc < 2) return PROSCENIA_SCRIPT_OK;
+             const uint32_t r = RandomHelper::next_u32();
              const int32_t lo = argv[0].as.i32;
              const int32_t hi = argv[1].as.i32;
              out_res->kind = PROSCENIA_VAL_I32;
              out_res->as.i32 =
-                 (hi > lo) ? (lo + static_cast<int32_t>(state % static_cast<uint32_t>(hi - lo)))
+                 (hi > lo) ? (lo + static_cast<int32_t>(r % static_cast<uint32_t>(hi - lo)))
                            : lo;
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Mathf::IsPowerOfTwo",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             const int32_t v = (argc >= 1) ? argv[0].as.i32 : 0;
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_BOOL;
+                 out_res->as.b = (v > 0 && (v & (v - 1)) == 0) ? 1 : 0;
+             }
+             return PROSCENIA_SCRIPT_OK;
+         }},
+        {"UnityEngine.Mathf::ClosestPowerOfTwo",
+         [](void*, proscenia_script_host_t*, uint32_t argc, const proscenia_value_t* argv,
+            proscenia_value_t* out_res, proscenia_error_buf_t*) -> proscenia_script_status_t {
+             int32_t res = 1;
+             if (argc >= 1 && argv[0].as.i32 > 1) {
+                 const uint32_t val = static_cast<uint32_t>(argv[0].as.i32);
+                 uint32_t next = val - 1u;
+                 next |= next >> 1;
+                 next |= next >> 2;
+                 next |= next >> 4;
+                 next |= next >> 8;
+                 next |= next >> 16;
+                 next += 1u;
+                 const uint32_t prev = next >> 1;
+                 res = static_cast<int32_t>((val - prev) <= (next - val) ? prev : next);
+             }
+             if (out_res) {
+                 out_res->kind = PROSCENIA_VAL_I32;
+                 out_res->as.i32 = res;
+             }
              return PROSCENIA_SCRIPT_OK;
          }},
         {"UnityEngine.Mathf::NextPowerOfTwo",
@@ -6576,9 +10418,11 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Display::get_renderingHeight", display_get_h},
         {"UnityEngine.Display::get_systemWidth", display_get_w},
         {"UnityEngine.Display::get_systemHeight", display_get_h},
-        {"UnityEngine.Input::GetAxis", shader_zero_f32},
-        {"UnityEngine.Input::GetAxisRaw", shader_zero_f32},
-        {"UnityEngine.Input::GetButtonDown", rt_false},
+        {"UnityEngine.Input::GetAxis", &LegacyInputOps::get_axis},
+        {"UnityEngine.Input::GetAxisRaw", &LegacyInputOps::get_axis},
+        {"UnityEngine.Input::GetButton", &LegacyInputOps::get_button},
+        {"UnityEngine.Input::GetButtonDown", &LegacyInputOps::get_button_down},
+        {"UnityEngine.Input::GetButtonUp", &LegacyInputOps::get_button_up},
         {"UnityEngine.Input::INTERNAL_get_mouseScrollDelta", legacy_scroll_delta},
         {"UnityEngine.Input::INTERNAL_get_mousePosition", legacy_mouse_pos},
         {"UnityEngine.Input::get_mousePosition_Injected", legacy_mouse_pos},
@@ -6589,6 +10433,9 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Input::GetKeyInt", legacy_key_held},
         {"UnityEngine.Input::GetKeyDownInt", legacy_key_down},
         {"UnityEngine.Input::GetKeyUpInt", legacy_key_up},
+        {"UnityEngine.Input::GetKeyString", &LegacyInputOps::key_str_held},
+        {"UnityEngine.Input::GetKeyDownString", &LegacyInputOps::key_str_down},
+        {"UnityEngine.Input::GetKeyUpString", &LegacyInputOps::key_str_up},
         {"UnityEngine.Input::get_anyKey", legacy_any_key},
         {"UnityEngine.Input::get_anyKeyDown", legacy_any_key_down},
         {"UnityEngine.Input::get_compositionString_Injected", legacy_empty_span},
@@ -6599,16 +10446,21 @@ void UnityObjectBridge::append_icalls_core(IcallBindingList& out) {
         {"UnityEngine.Input::get_touchSupported", legacy_touch_supported},
         {"UnityEngine.Input::get_multiTouchEnabled", app_get_is_editor},
         {"UnityEngine.Input::set_multiTouchEnabled", tr_noop},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButton", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButton_Injected", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonDown", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonDown_Injected", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonUp", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonUp_Injected", app_get_is_editor},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetAxis", input_zero_f32},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetAxis_Injected", input_zero_f32},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw", input_zero_f32},
-        {"UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw_Injected", input_zero_f32},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButton", &LegacyInputOps::get_button},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButton_Injected",
+         &LegacyInputOps::get_button},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonDown",
+         &LegacyInputOps::get_button_down},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonDown_Injected",
+         &LegacyInputOps::get_button_down},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonUp", &LegacyInputOps::get_button_up},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetButtonUp_Injected",
+         &LegacyInputOps::get_button_up},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetAxis", &LegacyInputOps::get_axis},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetAxis_Injected", &LegacyInputOps::get_axis},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw", &LegacyInputOps::get_axis},
+        {"UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw_Injected",
+         &LegacyInputOps::get_axis},
     };
     for (const auto& b : bindings) {
         out.add(b.sig, b.fn);

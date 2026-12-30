@@ -134,6 +134,8 @@ add_library(proscenia_engine STATIC
     src/engine/bridge/bridge_icalls_ui.cpp
     src/engine/bridge/bridge_icalls_media.cpp
     src/engine/bridge/bridge_icalls_assets.cpp
+    src/engine/bridge/bridge_icalls_2d_core.cpp
+    src/engine/bridge/bridge_icalls_2d_vfx.cpp
     src/engine/player_loop.cpp
     src/engine/runtime.cpp
 )

@@ -181,7 +181,8 @@ int main(int argc, char** argv) {
                      "[--wire-dll-dir=<dir>] "
                      "[--wire-map=<pinvoke_key>:<dll>:<export>:<sig>] "
                      "[--click-norm=FRAME:NX,NY] [--hold-norm=FRAME:HOLD_FRAMES:NX,NY] "
-                     "[--drag-norm=FRAME:HOLD_FRAMES:NX1,NY1:NX2,NY2] [--dump-frame=N:<path.png>] "
+                     "[--drag-norm=FRAME:HOLD_FRAMES:NX1,NY1:NX2,NY2] "
+                     "[--hold-key=FRAME:HOLD_FRAMES:KEY] [--dump-frame=N:<path.png>] "
                      "[--perf-phases] [--ignore-quit]\n");
         return 2;
     }
@@ -230,6 +231,7 @@ int main(int argc, char** argv) {
     std::vector<std::tuple<int, float, float>> auto_moves;
     std::vector<std::tuple<int, float, float>> auto_taps;
     std::vector<std::tuple<int, int, float, float, float, float>> auto_holds;
+    std::vector<std::tuple<int, int, int>> auto_key_holds;
     std::vector<std::pair<int, std::string>> dump_frames;
 
     for (int i = first_opt_idx; i < argc; ++i) {
@@ -301,6 +303,21 @@ int main(int argc, char** argv) {
             if (std::sscanf(s.c_str(), "%d:%d:%f,%f:%f,%f", &hf, &hold_len, &nx1, &ny1, &nx2,
                             &ny2) == 6) {
                 auto_holds.emplace_back(hf, std::max(1, hold_len), nx1, ny1, nx2, ny2);
+            }
+        } else if (arg.starts_with("--hold-key=")) {
+            const std::string s = parse_str_flag(arg, "--hold-key=");
+            int hf = 0, hold_len = 1;
+            char kbuf[32] = {};
+            if (std::sscanf(s.c_str(), "%d:%d:%31s", &hf, &hold_len, kbuf) == 3) {
+                int kc = 0;
+                if (kbuf[0] != '\0' && kbuf[1] == '\0') {
+                    kc = static_cast<int>(std::tolower(static_cast<unsigned char>(kbuf[0])));
+                } else {
+                    kc = std::atoi(kbuf);
+                }
+                if (kc > 0) {
+                    auto_key_holds.emplace_back(hf, hf + std::max(1, hold_len), kc);
+                }
             }
         } else if (arg.starts_with("--min-loading-ms=")) {
             min_loading_ms = parse_int_flag(arg, "--min-loading-ms=", 600);
@@ -1799,6 +1816,17 @@ int main(int argc, char** argv) {
                 auto_release_frame = frame_idx + hold_len;
                 auto_release_x = cx2;
                 auto_release_y = cy2;
+            }
+        }
+        if (!auto_key_holds.empty() && !splash_active) {
+            for (const auto& [kf_down, kf_up, kc] : auto_key_holds) {
+                if (frame_idx == kf_down) {
+                    obj_bridge.set_key(kc, true);
+                    std::printf("[INPUT] auto KeyDown frame=%d keycode=%d\n", frame_idx, kc);
+                } else if (frame_idx == kf_up) {
+                    obj_bridge.set_key(kc, false);
+                    std::printf("[INPUT] auto KeyUp frame=%d keycode=%d\n", frame_idx, kc);
+                }
             }
         }
         if (check_app_quit()) break;

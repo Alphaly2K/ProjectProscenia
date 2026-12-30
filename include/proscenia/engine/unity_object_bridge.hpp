@@ -68,6 +68,7 @@ struct NativeAssetObject {
     int32_t cam_type = 1; // UnityEngine.CameraType: 1=Game, 2=SceneView, 4=Preview, 8=VR, 16=Reflection
     bool cam_ortho = false;
     Rect cam_rect{0.0f, 0.0f, 1.0f, 1.0f};
+    Vec2 cam_lens_shift{0.0f, 0.0f};
     Color cam_bg_color{0.192f, 0.302f, 0.475f, 0.0f};
     NativeAssetObject* cam_target_texture = nullptr;
     float audio_length = 0.0f;
@@ -267,7 +268,28 @@ struct NativeAssetObject {
 
     // Generic MonoBehaviour lifecycle tracking (prefab templates never run Awake/Start/Update).
     int32_t execution_order = 0;
+    // Lightweight 2D physics state (class_id 50/58/60/61/66/68/70).
+    Vec2 rb2d_velocity{0.0f, 0.0f};
+    float rb2d_angular_velocity = 0.0f;
+    float rb2d_gravity_scale = 1.0f;
+    float rb2d_drag = 0.0f;
+    float rb2d_angular_drag = 0.05f;
+    float rb2d_mass = 1.0f;
+    int32_t rb2d_body_type = 0; // 0=Dynamic, 1=Kinematic, 2=Static
+    int32_t rb2d_constraints = 0;
+    bool rb2d_simulated = true;
+    bool col2d_is_trigger = false;
+    bool col2d_used_by_effector = false;
+    Vec2 col2d_offset{0.0f, 0.0f};
+    Vec2 col2d_size{1.0f, 1.0f};
+    float col2d_radius = 0.5f;
     bool is_prefab_template = false;
+    bool dont_destroy_on_load = false;
+    int32_t scene_handle = 0; // 0 = asset/unassigned, >0 = loaded scene handle, -1 = DDOL
+    bool async_op_done = true;
+    float async_op_progress = 1.0f;
+    bool async_op_allow_activation = true;
+    int32_t async_op_priority = 0;
     bool awake_called = false;
     bool on_enable_called = false;
     bool start_called = false;
@@ -599,6 +621,8 @@ private:
     static void append_icalls_ui(IcallBindingList& out);
     static void append_icalls_media(IcallBindingList& out);
     static void append_icalls_assets(IcallBindingList& out);
+    static void append_icalls_2d_core(IcallBindingList& out);
+    static void append_icalls_2d_vfx(IcallBindingList& out);
 
     NativeAssetObject* attach_native(proscenia_script_host_t* host, proscenia_vm_object_t vm_obj,
                                      int32_t class_id, std::string name);
@@ -617,7 +641,7 @@ private:
                                         nullptr);
     NativeAssetObject* clone_hierarchy(proscenia_script_host_t* host, NativeAssetObject* src,
                                        NativeAssetObject* new_parent_tr,
-                                       proscenia_error_buf_t* out_err);
+                                       proscenia_error_buf_t* out_err, bool awaken = true);
     proscenia_vm_object_t load_asset_bundle_from_file(proscenia_script_host_t* host,
                                                       const std::string& raw_path,
                                                       proscenia_error_buf_t* out_err);
@@ -721,6 +745,7 @@ private:
         bool legacy = false;
         bool looping = false;
         uint32_t streamed_curve_count = 0;
+        uint32_t streamed_discrete_count = 0;
         int32_t dense_frame_count = 0;
         uint32_t dense_curve_count = 0;
         float dense_sample_rate = 30.0f;
@@ -729,7 +754,29 @@ private:
         std::vector<float> const_curves;
         std::vector<StreamedFrame> streamed_frames;
         std::vector<GenericBinding> bindings;
+        std::vector<NativeAssetObject*> pptr_curve_mapping;
         std::vector<NativeAnimEvent> events;
+    };
+    struct NativeAnimCondition {
+        uint32_t mode = 0;
+        uint32_t event_id = 0;
+        float threshold = 0.0f;
+    };
+    struct NativeAnimTransition {
+        uint32_t dst_state = 0;
+        float duration = 0.0f;
+        float offset = 0.0f;
+        float exit_time = 0.0f;
+        bool has_exit_time = false;
+        bool can_transition_to_self = true;
+        std::vector<NativeAnimCondition> conditions;
+    };
+    struct NativeAnimParamDef {
+        uint32_t id = 0;
+        uint32_t type = 0;
+        float def_float = 0.0f;
+        int32_t def_int = 0;
+        bool def_bool = false;
     };
     struct NativeAnimState {
         int32_t layer_index = 0;
@@ -738,11 +785,14 @@ private:
         float speed = 1.0f;
         int32_t clip_index = -1;
         bool loop = false;
+        std::vector<NativeAnimTransition> transitions;
     };
     struct NativeAnimControllerData {
         std::vector<NativeAssetObject*> clips;
         std::vector<NativeAssetObject*> behaviours;
         std::vector<NativeAnimState> states;
+        std::vector<std::vector<NativeAnimTransition>> any_transitions_by_layer;
+        std::vector<NativeAnimParamDef> params;
         std::vector<int32_t> default_state_by_layer;
         std::vector<float> layer_default_weights;
         int32_t default_state_index = 0;
@@ -761,6 +811,7 @@ private:
         std::unordered_map<uint32_t, float> param_floats;
         std::unordered_map<uint32_t, int32_t> param_ints;
         std::unordered_map<uint32_t, bool> param_bools;
+        std::unordered_set<uint32_t> param_triggers;
         std::unordered_map<uint32_t, NativeAssetObject*> path_go_cache;
     };
     struct CachedAnimField {
@@ -906,10 +957,24 @@ private:
     bool is_timeline_track_muted(proscenia_script_host_t* host, const NativeAssetObject* track_nat,
                                  const NativeTimelineTrack& tr) const noexcept;
     void step_animators(proscenia_script_host_t* host, float dt);
+    void step_physics_2d(proscenia_script_host_t* host, float fixed_dt);
+    void load_physics2d_settings();
     void step_playable_directors(proscenia_script_host_t* host, float dt);
     void invoke_player_loop_callbacks(proscenia_script_host_t* host);
     void invoke_canvas_will_render(proscenia_script_host_t* host);
     const NativeAssetObject* find_by_instance_id(int32_t instance_id) const noexcept;
+    std::array<uint32_t, 32> physics2d_layer_matrix_{
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu,
+    };
+    bool physics2d_settings_loaded_ = false;
+    std::unordered_set<uint64_t> ignored_collider_pairs_2d_;
+    std::unordered_set<uint64_t> active_triggers_2d_;
+    std::unordered_set<uint64_t> active_collisions_2d_;
     std::unordered_map<const NativeAssetObject*, NativePropBlock> renderer_mpbs_;
     std::unordered_map<std::string, int32_t> shader_prop_ids_;
     std::vector<std::string> shader_prop_names_;
@@ -948,6 +1013,44 @@ private:
         proscenia_vm_gc_handle_t op_gc_handle = PROSCENIA_VM_HANDLE_NULL;
     };
     std::vector<PendingAsyncOp> pending_async_ops_;
+    struct LoadedSceneEntry {
+        int32_t handle = 0;
+        int32_t build_index = -1;
+        std::string name;
+        std::string path;
+        std::string file_name;
+        std::u16string name_utf16;
+        std::u16string path_utf16;
+        bool is_loaded = false;
+    };
+    struct PendingSceneLoad {
+        int32_t target_build_index = -1;
+        std::string target_scene_name;
+        std::string target_scene_path;
+        std::string target_file_name;
+        int32_t load_mode = 0; // 0=Single, 1=Additive
+        bool must_complete_next_frame = false;
+        NativeAssetObject* op_native = nullptr;
+        proscenia_vm_gc_handle_t op_gc_handle = PROSCENIA_VM_HANDLE_NULL;
+    };
+    std::vector<LoadedSceneEntry> loaded_scenes_;
+    std::vector<PendingSceneLoad> pending_scene_loads_;
+    int32_t next_scene_handle_ = 1;
+    int32_t active_scene_handle_ = 0;
+    int32_t current_materializing_scene_handle_ = 0;
+    std::u16string last_scene_query_utf16_;
+    bool resolve_build_scene(std::string_view scene_name, int32_t build_index,
+                             int32_t& out_index, std::string& out_name, std::string& out_path,
+                             std::string& out_file) const;
+    void mark_dont_destroy_on_load(NativeAssetObject* nat);
+    void execute_scene_load(proscenia_script_host_t* host, PendingSceneLoad& req);
+    void unload_scene_by_handle(proscenia_script_host_t* host, int32_t handle);
+    void invoke_scene_manager_callbacks(proscenia_script_host_t* host, int32_t loaded_handle,
+                                        int32_t load_mode, int32_t prev_active_handle,
+                                        int32_t new_active_handle);
+    void invoke_scene_unloaded_callback(proscenia_script_host_t* host, int32_t unloaded_handle);
+    [[nodiscard]] const LoadedSceneEntry* find_loaded_scene(int32_t handle) const noexcept;
+    [[nodiscard]] static std::string scene_stem_from_path(std::string_view path);
     enum class VideoEventKind : uint8_t { PrepareCompleted, Started, LoopPointReached };
     struct PendingVideoEvent {
         NativeAssetObject* native = nullptr;
@@ -1101,8 +1204,11 @@ private:
     std::unordered_map<const NativeAssetObject*, std::vector<proscenia_vm_gc_handle_t>>
         ab_request_assets_;
     bool tag_manager_loaded_ = false;
+    std::vector<std::string> tag_names_;
     std::vector<std::string> layer_names_utf8_;
     std::vector<std::u16string> layer_names_utf16_;
+    void ensure_tag_manager_loaded();
+    [[nodiscard]] std::string resolve_tag_name(uint16_t tag_id);
     std::u16string last_json_utf16_;
     std::vector<uint8_t> last_encoded_png_;
     std::unordered_set<NativeAssetObject*> rect_dim_notify_active_;

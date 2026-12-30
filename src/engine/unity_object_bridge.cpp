@@ -315,12 +315,14 @@ Result<void> UnityObjectBridge::register_icalls(proscenia_script_host_t* host,
 
 
     IcallBindingList bindings;
-    bindings.entries.reserve(1500);
+    bindings.entries.reserve(2200);
     append_icalls_core(bindings);
     append_icalls_graphics(bindings);
     append_icalls_ui(bindings);
     append_icalls_media(bindings);
     append_icalls_assets(bindings);
+    append_icalls_2d_core(bindings);
+    append_icalls_2d_vfx(bindings);
     for (const auto& b : bindings.entries) {
         if (host->vtable->register_icall(host, b.sig, b.fn, this) != PROSCENIA_SCRIPT_OK) {
             return Result<void>::fail(ErrorCode::ScriptError,

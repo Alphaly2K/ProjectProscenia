@@ -1174,6 +1174,53 @@ void register_asset_tests() {
             PROSCENIA_EXPECT(tm18.value().stream_data.path == "sharedassets0.assets.resS");
         }
 
+        // Texture2D: Unity 2022.3 packs m_DownscaleFallback (1B) + m_IsAlphaChannelOptional (1B)
+        // before a single align(4), followed by m_MipsStripped (i32), m_IsPreProcessed (1B) +
+        // m_IgnoreMipmapLimit (1B) + align(4), m_MipmapLimitGroupName, and m_PlatformBlob.
+        auto v2022 = proscenia::UnityVersion::parse("2022.3.62f3c1");
+        PROSCENIA_EXPECT(v2022.has_value());
+        std::vector<uint8_t> tex22;
+        push_aligned_str(tex22, "Menu_Background");
+        push_i32_le(tex22, 4);         // m_ForcedFallbackFormat
+        push_u8(tex22, 0u);            // m_DownscaleFallback
+        push_u8(tex22, 1u);            // m_IsAlphaChannelOptional (same 4B slot!)
+        push_zeros(tex22, 2u);         // align 4
+        push_i32_le(tex22, 1920);      // m_Width
+        push_i32_le(tex22, 1080);      // m_Height
+        push_u32_le(tex22, 1036800u);  // m_CompleteImageSize
+        push_i32_le(tex22, 0);         // m_MipsStripped
+        push_i32_le(tex22, 10);        // DXT1
+        push_i32_le(tex22, 1);         // mipCount
+        push_u8(tex22, 0u);            // m_IsReadable
+        push_u8(tex22, 0u);            // m_IsPreProcessed
+        push_u8(tex22, 0u);            // m_IgnoreMipmapLimit
+        push_u8(tex22, 0u);            // align 4
+        push_aligned_str(tex22, "");   // m_MipmapLimitGroupName
+        push_u8(tex22, 0u);            // m_StreamingMipmaps
+        push_zeros(tex22, 3u);         // pad
+        push_i32_le(tex22, 0);         // m_StreamingMipmapsPriority
+        push_i32_le(tex22, 1);         // m_ImageCount
+        push_i32_le(tex22, 2);         // m_TextureDimension
+        push_zeros(tex22, 24u);        // GLTextureSettings
+        push_i32_le(tex22, 6);         // m_LightmapFormat
+        push_i32_le(tex22, 1);         // m_ColorSpace
+        push_u32_le(tex22, 0u);        // m_PlatformBlob len
+        push_u32_le(tex22, 0u);        // inline image data len
+        push_u64_le(tex22, 398224u);   // StreamingInfo.offset (u64)
+        push_u32_le(tex22, 1036800u);  // StreamingInfo.size
+        push_aligned_str(tex22, "sharedassets0.assets.resS");
+        auto tm22 = proscenia::decode_texture2d_meta(tex22, v2022.value(), false);
+        PROSCENIA_EXPECT(tm22.has_value());
+        if (tm22) {
+            PROSCENIA_EXPECT(tm22.value().name == "Menu_Background");
+            PROSCENIA_EXPECT(tm22.value().width == 1920 && tm22.value().height == 1080);
+            PROSCENIA_EXPECT(tm22.value().texture_format == 10);
+            PROSCENIA_EXPECT(!tm22.value().is_readable);
+            PROSCENIA_EXPECT(tm22.value().stream_data.offset == 398224u);
+            PROSCENIA_EXPECT(tm22.value().stream_data.size == 1036800u);
+            PROSCENIA_EXPECT(tm22.value().stream_data.path == "sharedassets0.assets.resS");
+        }
+
         // SpriteRenderer: 2018.2 has 6 u8 flags + align(4) + u32 m_RenderingLayerMask.
         std::vector<uint8_t> sr18;
         push_i32_le(sr18, 0);
@@ -2131,5 +2178,21 @@ void register_asset_tests() {
         PROSCENIA_EXPECT(!wrong_fmt && !bad_called);
 
         std::filesystem::remove_all(tmp_dir, ec);
+    });
+
+    proscenia::test::register_test("assets.decode_build_settings", [] {
+        std::vector<uint8_t> buf;
+        push_u32_le(buf, 3u);
+        push_aligned_str(buf, "Assets/Scenes/Main_Menu.unity");
+        push_aligned_str(buf, "Assets/Scenes/NodeMap.unity");
+        push_aligned_str(buf, "Assets/Scenes/Loading.unity");
+        auto bs = proscenia::decode_build_settings(buf, false);
+        PROSCENIA_EXPECT(bs.has_value());
+        if (bs) {
+            PROSCENIA_EXPECT(bs.value().scenes.size() == 3u);
+            PROSCENIA_EXPECT(bs.value().scenes[0] == "Assets/Scenes/Main_Menu.unity");
+            PROSCENIA_EXPECT(bs.value().scenes[1] == "Assets/Scenes/NodeMap.unity");
+            PROSCENIA_EXPECT(bs.value().scenes[2] == "Assets/Scenes/Loading.unity");
+        }
     });
 }

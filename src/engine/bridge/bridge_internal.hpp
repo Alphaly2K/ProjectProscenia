@@ -180,6 +180,14 @@ void collect_dirty_rt_draw_batches(
     std::vector<std::pair<const NativeAssetObject*, RtDrawNowBatch>>& out);
 void erase_rt_descriptor(const UnityObjectBridge* bridge, const NativeAssetObject* nat);
 void clear_immediate_gfx_state(const UnityObjectBridge* bridge);
+void clear_2d_core_state(const UnityObjectBridge* bridge);
+void erase_2d_core_object(const UnityObjectBridge* bridge, const NativeAssetObject* nat);
+void set_poly2d_paths(const UnityObjectBridge* bridge, const NativeAssetObject* nat,
+                      std::vector<std::vector<Vec2>> paths);
+const std::vector<std::vector<Vec2>>* get_poly2d_paths(const UnityObjectBridge* bridge,
+                                                       const NativeAssetObject* nat) noexcept;
+void clear_2d_vfx_state(const UnityObjectBridge* bridge);
+void erase_2d_vfx_object(const UnityObjectBridge* bridge, const NativeAssetObject* nat);
 
 // Shared stateless icall callbacks referenced across multiple domains.
 proscenia_script_status_t app_get_is_editor(void*, proscenia_script_host_t*, uint32_t,

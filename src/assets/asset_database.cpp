@@ -394,6 +394,37 @@ std::vector<ResolvedAssetRef> AssetDatabase::load_resources(
     return out;
 }
 
+std::vector<ResolvedAssetRef> AssetDatabase::load_resources_prefix(
+    const std::string& prefix_lower) {
+    std::vector<ResolvedAssetRef> out;
+    if (ggm_key_.empty()) {
+        return out;
+    }
+    auto ggm_it = files_.find(ggm_key_);
+    if (ggm_it == files_.end()) {
+        return out;
+    }
+    std::string prefix = to_lower_ascii(prefix_lower);
+    for (char& ch : prefix) {
+        if (ch == '\\') ch = '/';
+    }
+    while (!prefix.empty() && prefix.back() == '/') {
+        prefix.pop_back();
+    }
+    const std::string prefix_slash = prefix.empty() ? std::string{} : (prefix + "/");
+    for (const auto& [k, pptrs] : resource_map_) {
+        if (!prefix.empty() && k != prefix && !k.starts_with(prefix_slash)) {
+            continue;
+        }
+        for (const auto& pptr : pptrs) {
+            if (auto r = resolve_pptr(*ggm_it->second, pptr); r) {
+                out.push_back(r.value());
+            }
+        }
+    }
+    return out;
+}
+
 Result<std::vector<uint8_t>> AssetDatabase::read_stream_slice(const std::string& stream_path,
                                                               uint64_t offset,
                                                               uint64_t size) const {

@@ -25,6 +25,8 @@ using namespace bridge_detail;
 
 UnityObjectBridge::~UnityObjectBridge() {
     clear_immediate_gfx_state(this);
+    clear_2d_core_state(this);
+    clear_2d_vfx_state(this);
     temp_rt_pool_.clear();
     objects_.clear();
     by_ptr_.clear();
@@ -83,6 +85,11 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
                 host->vtable->release_handle(host, op.op_gc_handle);
             }
         }
+        for (auto& op : pending_scene_loads_) {
+            if (op.op_gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                host->vtable->release_handle(host, op.op_gc_handle);
+            }
+        }
         for (auto& plc : player_loop_callbacks_) {
             if (plc.delegate_gc != PROSCENIA_VM_HANDLE_NULL) {
                 host->vtable->release_handle(host, plc.delegate_gc);
@@ -130,6 +137,8 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
         }
     }
     clear_immediate_gfx_state(this);
+    clear_2d_core_state(this);
+    clear_2d_vfx_state(this);
     temp_rt_pool_.clear();
     pending_destroys_.clear();
     player_loop_callbacks_.clear();
@@ -153,6 +162,21 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     clip_pcm_samples_.clear();
     coroutines_.clear();
     pending_async_ops_.clear();
+    pending_scene_loads_.clear();
+    loaded_scenes_.clear();
+    next_scene_handle_ = 1;
+    active_scene_handle_ = 0;
+    current_materializing_scene_handle_ = 0;
+    std::u16string().swap(last_scene_query_utf16_);
+    tag_manager_loaded_ = false;
+    physics2d_settings_loaded_ = false;
+    physics2d_layer_matrix_.fill(0xFFFFFFFFu);
+    ignored_collider_pairs_2d_.clear();
+    active_triggers_2d_.clear();
+    active_collisions_2d_.clear();
+    tag_names_.clear();
+    layer_names_utf8_.clear();
+    layer_names_utf16_.clear();
     pending_video_events_.clear();
     ab_request_assets_.clear();
     asset_bundle_manifests_.clear();
@@ -182,12 +206,439 @@ void UnityObjectBridge::release_all(proscenia_script_host_t* host) {
     objects_.clear();
 }
 
+void UnityObjectBridge::ensure_tag_manager_loaded() {
+    if (tag_manager_loaded_) return;
+    tag_manager_loaded_ = true;
+    tag_names_.clear();
+    layer_names_utf8_.assign(32u, std::string{});
+    layer_names_utf8_[0] = "Default";
+    layer_names_utf8_[1] = "TransparentFX";
+    layer_names_utf8_[2] = "Ignore Raycast";
+    layer_names_utf8_[4] = "Water";
+    layer_names_utf8_[5] = "UI";
+    if (assets_) {
+        if (auto ggm = assets_->load_file("globalgamemanagers"); ggm && ggm.value()) {
+            for (const auto& obj : ggm.value()->file.objects) {
+                if (obj.class_id != 78) continue;
+                if (auto ref = assets_->find_object(*ggm.value(), obj.path_id); ref) {
+                    if (auto tm = decode_tag_manager(ref.value().payload,
+                                                     ggm.value()->file.header.big_endian);
+                        tm) {
+                        tag_names_ = tm.value().tags;
+                        for (size_t i = 0; i < tm.value().layers.size() && i < 32u; ++i) {
+                            layer_names_utf8_[i] = tm.value().layers[i];
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    layer_names_utf16_.resize(layer_names_utf8_.size());
+    for (size_t i = 0; i < layer_names_utf8_.size(); ++i) {
+        layer_names_utf16_[i] = utf8_to_utf16_basic(layer_names_utf8_[i]);
+    }
+}
+
+std::string UnityObjectBridge::resolve_tag_name(uint16_t tag_id) {
+    switch (tag_id) {
+    case 0: return "Untagged";
+    case 1: return "Respawn";
+    case 2: return "Finish";
+    case 3: return "EditorOnly";
+    case 5: return "MainCamera";
+    case 6: return "Player";
+    case 7: return "GameController";
+    default: break;
+    }
+    if (tag_id >= 20000u) {
+        ensure_tag_manager_loaded();
+        const size_t idx = static_cast<size_t>(tag_id - 20000u);
+        if (idx < tag_names_.size() && !tag_names_[idx].empty()) {
+            return tag_names_[idx];
+        }
+    }
+    return "Untagged";
+}
+
+std::string UnityObjectBridge::scene_stem_from_path(std::string_view path) {
+    std::string norm(path);
+    for (char& ch : norm) {
+        if (ch == '\\') ch = '/';
+    }
+    const size_t slash = norm.rfind('/');
+    std::string base = (slash == std::string::npos) ? norm : norm.substr(slash + 1u);
+    if (base.size() >= 6u) {
+        const std::string tail = to_lower_ascii(base.substr(base.size() - 6u));
+        if (tail == ".unity") {
+            base.resize(base.size() - 6u);
+        }
+    }
+    return base;
+}
+
+const UnityObjectBridge::LoadedSceneEntry* UnityObjectBridge::find_loaded_scene(
+    int32_t handle) const noexcept {
+    if (handle <= 0) return nullptr;
+    for (const auto& entry : loaded_scenes_) {
+        if (entry.handle == handle) return &entry;
+    }
+    return nullptr;
+}
+
+bool UnityObjectBridge::resolve_build_scene(std::string_view scene_name, int32_t build_index,
+                                            int32_t& out_index, std::string& out_name,
+                                            std::string& out_path, std::string& out_file) const {
+    if (!assets_) return false;
+    const auto& scenes = assets_->build_scenes();
+
+    auto normalize_lower = [](std::string_view sv) {
+        std::string s(sv);
+        for (char& ch : s) {
+            if (ch == '\\') ch = '/';
+        }
+        return to_lower_ascii(s);
+    };
+    auto strip_ext = [](std::string s) {
+        if (s.size() >= 6u && s.substr(s.size() - 6u) == ".unity") {
+            s.resize(s.size() - 6u);
+        }
+        return s;
+    };
+    auto fill_from_index = [&](int32_t idx) -> bool {
+        if (idx < 0) return false;
+        const std::string file = "level" + std::to_string(idx);
+        out_index = idx;
+        out_file = file;
+        if (static_cast<size_t>(idx) < scenes.size()) {
+            out_path = scenes[static_cast<size_t>(idx)];
+            out_name = scene_stem_from_path(out_path);
+        } else {
+            out_path = file;
+            out_name = file;
+        }
+        return true;
+    };
+
+    if (!scene_name.empty()) {
+        const std::string query = normalize_lower(scene_name);
+        const std::string query_no_ext = strip_ext(query);
+        for (size_t i = 0; i < scenes.size(); ++i) {
+            const std::string p_norm = normalize_lower(scenes[i]);
+            const std::string p_no_ext = strip_ext(p_norm);
+            std::string p_rel = p_no_ext;
+            if (p_rel.rfind("assets/", 0) == 0) {
+                p_rel = p_rel.substr(7u);
+            }
+            const std::string stem = to_lower_ascii(scene_stem_from_path(scenes[i]));
+            if (query == p_norm || query_no_ext == p_no_ext || query_no_ext == p_rel ||
+                query == stem || query_no_ext == stem) {
+                return fill_from_index(static_cast<int32_t>(i));
+            }
+        }
+        if (query.rfind("level", 0) == 0 && query.size() > 5u) {
+            bool all_digits = true;
+            for (size_t i = 5u; i < query.size(); ++i) {
+                if (query[i] < '0' || query[i] > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                const int32_t parsed = std::atoi(query.c_str() + 5u);
+                if (fill_from_index(parsed)) return true;
+            }
+        }
+        if (build_index >= 0) {
+            return fill_from_index(build_index);
+        }
+        return false;
+    }
+
+    if (build_index >= 0) {
+        if (static_cast<size_t>(build_index) < scenes.size()) {
+            return fill_from_index(build_index);
+        }
+        const std::string file = "level" + std::to_string(build_index);
+        if (auto sf = assets_->load_file(file); sf) {
+            return fill_from_index(build_index);
+        }
+    }
+    return false;
+}
+
+void UnityObjectBridge::mark_dont_destroy_on_load(NativeAssetObject* nat) {
+    if (!nat || nat->destroyed) return;
+    NativeAssetObject* root_go = (nat->class_id == 1) ? nat : nat->owner_go;
+    if (!root_go) {
+        nat->dont_destroy_on_load = true;
+        nat->scene_handle = -1;
+        return;
+    }
+    std::unordered_set<NativeAssetObject*> guard;
+    while (root_go->transform && root_go->transform->parent &&
+           root_go->transform->parent->owner_go && guard.insert(root_go).second) {
+        root_go = root_go->transform->parent->owner_go;
+    }
+    std::unordered_set<NativeAssetObject*> visited;
+    auto mark = [&](auto&& fn, NativeAssetObject* go, int depth) -> void {
+        if (!go || depth > 32 || !visited.insert(go).second) return;
+        go->dont_destroy_on_load = true;
+        go->scene_handle = -1;
+        for (auto* c : go->components) {
+            if (!c) continue;
+            c->dont_destroy_on_load = true;
+            c->scene_handle = -1;
+        }
+        if (go->transform) {
+            for (auto* ch : go->transform->children) {
+                if (ch && ch->owner_go) fn(fn, ch->owner_go, depth + 1);
+            }
+        }
+    };
+    mark(mark, root_go, 0);
+}
+
+void UnityObjectBridge::invoke_scene_manager_callbacks(proscenia_script_host_t* host,
+                                                       int32_t loaded_handle, int32_t load_mode,
+                                                       int32_t prev_active_handle,
+                                                       int32_t new_active_handle) {
+    if (!host || !host->vtable || !host->vtable->find_method || !host->vtable->invoke_method) {
+        return;
+    }
+    const auto cls_sm =
+        resolve_class(host, "UnityEngine.CoreModule", "UnityEngine.SceneManagement",
+                      "SceneManager");
+    if (cls_sm == PROSCENIA_VM_HANDLE_NULL) return;
+
+    char err_buf[512] = {};
+    proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+
+    proscenia_vm_method_t m_loaded = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls_sm, "Internal_SceneLoaded", 2u, &m_loaded) ==
+            PROSCENIA_SCRIPT_OK &&
+        m_loaded != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_value_t args[2]{};
+        args[0].kind = PROSCENIA_VAL_I32;
+        args[0].as.i32 = loaded_handle;
+        args[1].kind = PROSCENIA_VAL_I32;
+        args[1].as.i32 = load_mode;
+        err_buf[0] = '\0';
+        if (host->vtable->invoke_method(host, m_loaded, PROSCENIA_VM_HANDLE_NULL, 2u, args, nullptr,
+                                        &err) != PROSCENIA_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        std::string("SceneManager.Internal_SceneLoaded error: ") + err_buf);
+        }
+    }
+
+    if (prev_active_handle != new_active_handle) {
+        proscenia_vm_method_t m_active = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->find_method(host, cls_sm, "Internal_ActiveSceneChanged", 2u, &m_active) ==
+                PROSCENIA_SCRIPT_OK &&
+            m_active != PROSCENIA_VM_HANDLE_NULL) {
+            proscenia_value_t args[2]{};
+            args[0].kind = PROSCENIA_VAL_I32;
+            args[0].as.i32 = prev_active_handle;
+            args[1].kind = PROSCENIA_VAL_I32;
+            args[1].as.i32 = new_active_handle;
+            err_buf[0] = '\0';
+            if (host->vtable->invoke_method(host, m_active, PROSCENIA_VM_HANDLE_NULL, 2u, args,
+                                            nullptr, &err) != PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Warning,
+                            std::string("SceneManager.Internal_ActiveSceneChanged error: ") +
+                                err_buf);
+            }
+        }
+    }
+}
+
+void UnityObjectBridge::invoke_scene_unloaded_callback(proscenia_script_host_t* host,
+                                                       int32_t unloaded_handle) {
+    if (!host || !host->vtable || !host->vtable->find_method || !host->vtable->invoke_method) {
+        return;
+    }
+    const auto cls_sm =
+        resolve_class(host, "UnityEngine.CoreModule", "UnityEngine.SceneManagement",
+                      "SceneManager");
+    if (cls_sm == PROSCENIA_VM_HANDLE_NULL) return;
+    proscenia_vm_method_t m_unloaded = PROSCENIA_VM_HANDLE_NULL;
+    if (host->vtable->find_method(host, cls_sm, "Internal_SceneUnloaded", 1u, &m_unloaded) ==
+            PROSCENIA_SCRIPT_OK &&
+        m_unloaded != PROSCENIA_VM_HANDLE_NULL) {
+        proscenia_value_t arg{};
+        arg.kind = PROSCENIA_VAL_I32;
+        arg.as.i32 = unloaded_handle;
+        char err_buf[512] = {};
+        proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+        if (host->vtable->invoke_method(host, m_unloaded, PROSCENIA_VM_HANDLE_NULL, 1u, &arg,
+                                        nullptr, &err) != PROSCENIA_SCRIPT_OK) {
+            log_message(LogLevel::Warning,
+                        std::string("SceneManager.Internal_SceneUnloaded error: ") + err_buf);
+        }
+    }
+}
+
+void UnityObjectBridge::unload_scene_by_handle(proscenia_script_host_t* host, int32_t handle) {
+    if (handle <= 0) return;
+    std::vector<NativeAssetObject*> roots;
+    for (auto& obj : objects_) {
+        NativeAssetObject* go = obj.get();
+        if (!go || go->destroyed || go->is_prefab_template || go->class_id != 1) continue;
+        if (go->dont_destroy_on_load || go->scene_handle != handle) continue;
+        if (!go->transform || !go->transform->parent) {
+            roots.push_back(go);
+        }
+    }
+    for (auto* go : roots) {
+        destroy_native_object(host, go);
+    }
+    std::vector<NativeAssetObject*> stragglers;
+    for (auto& obj : objects_) {
+        NativeAssetObject* go = obj.get();
+        if (!go || go->destroyed || go->is_prefab_template || go->class_id != 1) continue;
+        if (go->dont_destroy_on_load || go->scene_handle != handle) continue;
+        stragglers.push_back(go);
+    }
+    for (auto* go : stragglers) {
+        destroy_native_object(host, go);
+    }
+    loaded_scenes_.erase(
+        std::remove_if(loaded_scenes_.begin(), loaded_scenes_.end(),
+                       [handle](const LoadedSceneEntry& e) { return e.handle == handle; }),
+        loaded_scenes_.end());
+    if (active_scene_handle_ == handle) {
+        active_scene_handle_ = loaded_scenes_.empty() ? 0 : loaded_scenes_.front().handle;
+    }
+    invoke_scene_unloaded_callback(host, handle);
+}
+
+void UnityObjectBridge::execute_scene_load(proscenia_script_host_t* host, PendingSceneLoad& req) {
+    const int32_t prev_active_handle = active_scene_handle_;
+    if (req.load_mode == 0) {
+        std::vector<NativeAssetObject*> roots;
+        for (auto& obj : objects_) {
+            NativeAssetObject* go = obj.get();
+            if (!go || go->destroyed || go->is_prefab_template || go->class_id != 1) continue;
+            if (go->dont_destroy_on_load || go->scene_handle == -1) continue;
+            if (!go->transform || !go->transform->parent) {
+                roots.push_back(go);
+            }
+        }
+        for (auto* go : roots) {
+            destroy_native_object(host, go);
+        }
+        std::vector<NativeAssetObject*> stragglers;
+        for (auto& obj : objects_) {
+            NativeAssetObject* go = obj.get();
+            if (!go || go->destroyed || go->is_prefab_template || go->class_id != 1) continue;
+            if (go->dont_destroy_on_load || go->scene_handle == -1 || go->scene_handle <= 0) {
+                continue;
+            }
+            stragglers.push_back(go);
+        }
+        for (auto* go : stragglers) {
+            destroy_native_object(host, go);
+        }
+        loaded_scenes_.clear();
+    }
+
+    LoadedSceneEntry entry{};
+    entry.handle = next_scene_handle_++;
+    entry.build_index = req.target_build_index;
+    entry.name = req.target_scene_name;
+    entry.path = req.target_scene_path;
+    entry.file_name = req.target_file_name;
+    entry.name_utf16 = utf8_to_utf16_basic(entry.name);
+    entry.path_utf16 = utf8_to_utf16_basic(entry.path);
+    entry.is_loaded = true;
+    loaded_scenes_.push_back(std::move(entry));
+    const int32_t loaded_handle = loaded_scenes_.back().handle;
+
+    const int32_t prev_mat_handle = current_materializing_scene_handle_;
+    current_materializing_scene_handle_ = loaded_handle;
+    const size_t gos = materialize_scene(host, req.target_file_name);
+    current_materializing_scene_handle_ = prev_mat_handle;
+
+    if (req.load_mode == 0 || active_scene_handle_ == 0) {
+        active_scene_handle_ = loaded_handle;
+    }
+
+    log_message(LogLevel::Info,
+                "[SCENE] loaded name=" + req.target_scene_name + " file=" + req.target_file_name +
+                    " build_index=" + std::to_string(req.target_build_index) +
+                    " mode=" + std::to_string(req.load_mode) +
+                    " handle=" + std::to_string(loaded_handle) +
+                    " gos=" + std::to_string(gos));
+
+    awaken_instantiated_behaviours(host);
+    invoke_scene_manager_callbacks(host, loaded_handle, req.load_mode, prev_active_handle,
+                                   active_scene_handle_);
+
+    if (req.op_native && !req.op_native->destroyed) {
+        req.op_native->async_op_progress = 1.0f;
+        req.op_native->async_op_done = true;
+    }
+    if (req.op_gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+        const auto cls_op =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "AsyncOperation");
+        proscenia_vm_method_t m_complete = PROSCENIA_VM_HANDLE_NULL;
+        if (cls_op != PROSCENIA_VM_HANDLE_NULL) {
+            (void)host->vtable->find_method(host, cls_op, "InvokeCompletionEvent", 0u, &m_complete);
+        }
+        proscenia_vm_object_t op_obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle &&
+            host->vtable->resolve_handle(host, req.op_gc_handle, &op_obj) == PROSCENIA_SCRIPT_OK &&
+            op_obj != PROSCENIA_VM_HANDLE_NULL && m_complete != PROSCENIA_VM_HANDLE_NULL) {
+            char err_buf[512] = {};
+            proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
+            if (host->vtable->invoke_method(host, m_complete, op_obj, 0u, nullptr, nullptr, &err) !=
+                PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Error,
+                            std::string("SceneLoad AsyncOperation.InvokeCompletionEvent error: ") +
+                                err_buf);
+            }
+        }
+        if (host->vtable->release_handle) {
+            host->vtable->release_handle(host, req.op_gc_handle);
+        }
+        req.op_gc_handle = PROSCENIA_VM_HANDLE_NULL;
+    }
+}
+
 size_t UnityObjectBridge::materialize_scene(proscenia_script_host_t* host,
                                             const std::string& scene_file_name) {
     if (!host || !assets_ || scene_file_name.empty()) return 0u;
     auto sf_r = assets_->load_file(scene_file_name);
     if (!sf_r) return 0u;
     const auto* sf = sf_r.value();
+
+    int32_t target_handle = current_materializing_scene_handle_;
+    bool created_entry = false;
+    if (target_handle <= 0) {
+        int32_t idx = -1;
+        std::string sname = scene_file_name;
+        std::string spath = scene_file_name;
+        std::string sfile = scene_file_name;
+        (void)resolve_build_scene(scene_file_name, -1, idx, sname, spath, sfile);
+        LoadedSceneEntry entry{};
+        entry.handle = next_scene_handle_++;
+        entry.build_index = idx;
+        entry.name = sname;
+        entry.path = spath;
+        entry.file_name = scene_file_name;
+        entry.name_utf16 = utf8_to_utf16_basic(entry.name);
+        entry.path_utf16 = utf8_to_utf16_basic(entry.path);
+        entry.is_loaded = true;
+        loaded_scenes_.push_back(std::move(entry));
+        target_handle = loaded_scenes_.back().handle;
+        if (active_scene_handle_ == 0) {
+            active_scene_handle_ = target_handle;
+        }
+        created_entry = true;
+    }
+    const int32_t prev_mat_handle = current_materializing_scene_handle_;
+    current_materializing_scene_handle_ = target_handle;
+
     size_t count = 0u;
     char err_buf[256] = {};
     proscenia_error_buf_t err{err_buf, sizeof(err_buf)};
@@ -200,6 +651,8 @@ size_t UnityObjectBridge::materialize_scene(proscenia_script_host_t* host,
             ++count;
         }
     }
+    current_materializing_scene_handle_ = prev_mat_handle;
+    (void)created_entry;
     return count;
 }
 
@@ -416,6 +869,32 @@ void UnityObjectBridge::pump_async_operations(proscenia_script_host_t* host) {
         }
         for (const auto& nv : next_vbatch) {
             pending_video_events_.push_back(nv);
+        }
+    }
+    if (!pending_scene_loads_.empty()) {
+        std::vector<PendingSceneLoad> sl_batch;
+        sl_batch.swap(pending_scene_loads_);
+        std::vector<PendingSceneLoad> sl_deferred;
+        for (auto& req : sl_batch) {
+            if (!req.op_native || req.op_native->destroyed) {
+                if (req.op_gc_handle != PROSCENIA_VM_HANDLE_NULL && host->vtable->release_handle) {
+                    host->vtable->release_handle(host, req.op_gc_handle);
+                }
+                req.op_gc_handle = PROSCENIA_VM_HANDLE_NULL;
+                continue;
+            }
+            if (!req.must_complete_next_frame && !req.op_native->async_op_allow_activation) {
+                req.op_native->async_op_progress = 0.9f;
+                req.op_native->async_op_done = false;
+                sl_deferred.push_back(std::move(req));
+                continue;
+            }
+            execute_scene_load(host, req);
+        }
+        if (!sl_deferred.empty()) {
+            pending_scene_loads_.insert(pending_scene_loads_.begin(),
+                                        std::make_move_iterator(sl_deferred.begin()),
+                                        std::make_move_iterator(sl_deferred.end()));
         }
     }
     if (pending_async_ops_.empty()) {
@@ -1463,6 +1942,9 @@ void UnityObjectBridge::tick_coroutines(proscenia_script_host_t* host, float del
             proscenia_value_t rv{};
             const auto st =
                 host->vtable->invoke_method(host, m_next, enum_obj, 0u, nullptr, &rv, &eb);
+            if (i >= coroutines_.size()) {
+                break;
+            }
             if (st != PROSCENIA_SCRIPT_OK) {
                 log_message(LogLevel::Warning,
                             std::string("Coroutine.MoveNext warning: ") + ebuf);
@@ -1615,6 +2097,8 @@ void UnityObjectBridge::destroy_native_object(proscenia_script_host_t* host,
         clip_pcm_samples_.erase(target);
         asset_bundle_manifests_.erase(target);
         erase_rt_descriptor(this, target);
+        erase_2d_core_object(this, target);
+        erase_2d_vfx_object(this, target);
     };
     if (nat->class_id == 1) {
         // Per Unity Object.Destroy / MonoBehaviour lifecycle documentation, OnDisable and
@@ -2178,28 +2662,32 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
         build_anim_path_cache(root_go, path_go_cache);
     }
 
-    auto eval_muscle_clip_curve = [](const NativeAnimClipData& clip, uint32_t curve_idx,
-                                     float t) -> std::optional<float> {
-        if (curve_idx < clip.streamed_curve_count) {
-            bool found = false;
-            float best_val = 0.0f;
-            for (const auto& fr : clip.streamed_frames) {
-                if (fr.time > t + 1e-5f) break;
-                for (const auto& sk : fr.keys) {
-                    if (sk.curve_idx == curve_idx) {
-                        const float dt_k = (fr.time > -1e30f) ? (t - fr.time) : 0.0f;
-                        const float v = ((sk.coeff[0] * dt_k + sk.coeff[1]) * dt_k +
-                                         sk.coeff[2]) *
-                                            dt_k +
-                                        sk.coeff[3];
-                        if (std::isfinite(v)) {
-                            best_val = v;
-                            found = true;
-                        }
+    auto eval_streamed_curve = [](const NativeAnimClipData& clip, uint32_t sc_idx,
+                                  float t) -> std::optional<float> {
+        bool found = false;
+        float best_val = 0.0f;
+        for (const auto& fr : clip.streamed_frames) {
+            if (fr.time > t + 1e-5f) break;
+            for (const auto& sk : fr.keys) {
+                if (sk.curve_idx == sc_idx) {
+                    const float dt_k = (fr.time > -1e30f) ? (t - fr.time) : 0.0f;
+                    const float v =
+                        ((sk.coeff[0] * dt_k + sk.coeff[1]) * dt_k + sk.coeff[2]) * dt_k +
+                        sk.coeff[3];
+                    if (std::isfinite(v)) {
+                        best_val = v;
+                        found = true;
                     }
                 }
             }
-            return found ? std::optional<float>(best_val) : std::nullopt;
+        }
+        return found ? std::optional<float>(best_val) : std::nullopt;
+    };
+
+    auto eval_muscle_clip_curve = [&](const NativeAnimClipData& clip, uint32_t curve_idx,
+                                      float t) -> std::optional<float> {
+        if (curve_idx < clip.streamed_curve_count) {
+            return eval_streamed_curve(clip, curve_idx, t);
         }
         const uint32_t dense_rel = curve_idx - clip.streamed_curve_count;
         if (dense_rel < clip.dense_curve_count && clip.dense_frame_count > 0 &&
@@ -2567,12 +3055,61 @@ void UnityObjectBridge::evaluate_anim_clip_on_hierarchy(
         }
     };
 
-    // Track sequential curve cursor: Unity Transform vector bindings (attrs 1/2/3/4:
-    // position/rotation/scale/euler) occupy 3/4/3/3 consecutive curve indices.
+    // Track sequential curve cursors: continuous float curves occupy
+    // [0, streamed_curve_count + dense + const) and discrete PPtr/int curves occupy
+    // [streamed_curve_count, streamed_curve_count + streamed_discrete_count) inside streamed_frames.
     uint32_t curve_idx = 0u;
+    uint32_t discrete_idx = 0u;
     for (const auto& gb : clip_data.bindings) {
         auto pit = path_go_cache.find(gb.path_hash);
         NativeAssetObject* target_go = (pit != path_go_cache.end()) ? pit->second : nullptr;
+        if (gb.is_pptr != 0) {
+            std::optional<float> val;
+            if (clip_data.streamed_discrete_count > 0u) {
+                val = eval_streamed_curve(
+                    clip_data, clip_data.streamed_curve_count + discrete_idx, sample_t);
+            }
+            if (!val) {
+                val = eval_muscle_clip_curve(clip_data, curve_idx, sample_t);
+            }
+            ++discrete_idx;
+            if (clip_data.streamed_discrete_count == 0u) ++curve_idx;
+            if (val && target_go && !target_go->destroyed &&
+                !clip_data.pptr_curve_mapping.empty()) {
+                size_t pptr_idx = 0u;
+                const float raw_f = val.value();
+                if (raw_f > 0.0f && raw_f < 1e-6f) {
+                    uint32_t bits = 0u;
+                    std::memcpy(&bits, &raw_f, sizeof(bits));
+                    if (bits < clip_data.pptr_curve_mapping.size()) {
+                        pptr_idx = static_cast<size_t>(bits);
+                    }
+                } else {
+                    const long long ri = std::llround(raw_f);
+                    pptr_idx = ri > 0 ? static_cast<size_t>(ri) : 0u;
+                }
+                if (pptr_idx < clip_data.pptr_curve_mapping.size()) {
+                    NativeAssetObject* mapped = clip_data.pptr_curve_mapping[pptr_idx];
+                    if (gb.type_id == 212) { // SpriteRenderer.m_Sprite
+                        for (auto* comp : target_go->components) {
+                            if (!comp || comp->class_id != 212 || comp->destroyed) continue;
+                            comp->sr_sprite = mapped;
+                            break;
+                        }
+                    } else if (gb.type_id == 114) { // UGUI Image.m_Sprite
+                        for (auto* comp : target_go->components) {
+                            if (!comp || comp->class_id != 114 || comp->destroyed ||
+                                !comp->ui_has_graphic) {
+                                continue;
+                            }
+                            comp->ui_sprite = mapped;
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if (gb.type_id == 4 && gb.is_pptr == 0 && gb.attr_hash >= 1u && gb.attr_hash <= 4u) {
             const uint32_t width = (gb.attr_hash == 2u) ? 4u : 3u;
             if (target_go && !target_go->destroyed && target_go->transform) {
@@ -2832,25 +3369,128 @@ void UnityObjectBridge::step_animators(proscenia_script_host_t* host, float dt) 
 
         for (size_t li = 0; li < layer_count; ++li) {
             const float lw = (li == 0u) ? 1.0f : ast.layer_weights[li];
-            const int32_t s_idx = ast.cur_state_by_layer[li];
+            int32_t s_idx = ast.cur_state_by_layer[li];
+            auto load_state_clip = [&](int32_t idx, NativeAnimState& out_st,
+                                       const NativeAnimClipData*& out_clip, float& out_len,
+                                       bool& out_loop) {
+                out_st = NativeAnimState{};
+                out_clip = nullptr;
+                out_len = 1.0f;
+                out_loop = false;
+                if (idx >= 0 && static_cast<size_t>(idx) < ctrl.states.size()) {
+                    out_st = ctrl.states[static_cast<size_t>(idx)];
+                    out_loop = out_st.loop;
+                } else {
+                    out_st.clip_index = 0;
+                }
+                if (out_st.clip_index >= 0 &&
+                    static_cast<size_t>(out_st.clip_index) < ctrl.clips.size()) {
+                    const auto* clip_nat = ctrl.clips[static_cast<size_t>(out_st.clip_index)];
+                    if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
+                        out_clip = &clit->second;
+                        if (out_clip->stop_time > out_clip->start_time) {
+                            out_len = out_clip->stop_time - out_clip->start_time;
+                        }
+                        out_loop = out_loop || out_clip->looping;
+                    }
+                }
+            };
             NativeAnimState cur_st{};
-            if (s_idx >= 0 && static_cast<size_t>(s_idx) < ctrl.states.size()) {
-                cur_st = ctrl.states[static_cast<size_t>(s_idx)];
-            } else {
-                cur_st.clip_index = 0;
-            }
             const NativeAnimClipData* clip_data = nullptr;
             float clip_len = 1.0f;
-            bool looping = cur_st.loop;
-            if (cur_st.clip_index >= 0 &&
-                static_cast<size_t>(cur_st.clip_index) < ctrl.clips.size()) {
-                const auto* clip_nat = ctrl.clips[static_cast<size_t>(cur_st.clip_index)];
-                if (auto clit = anim_clips_.find(clip_nat); clit != anim_clips_.end()) {
-                    clip_data = &clit->second;
-                    if (clip_data->stop_time > clip_data->start_time) {
-                        clip_len = clip_data->stop_time - clip_data->start_time;
+            bool looping = false;
+            load_state_clip(s_idx, cur_st, clip_data, clip_len, looping);
+
+            // Evaluate Mecanim parameter & exit-time transitions before sampling.
+            auto eval_cond = [&](const NativeAnimCondition& c) -> bool {
+                switch (c.mode) {
+                case 1u: { // If (bool true or trigger set)
+                    if (ast.param_triggers.count(c.event_id) > 0u) return true;
+                    auto it = ast.param_bools.find(c.event_id);
+                    return it != ast.param_bools.end() && it->second;
+                }
+                case 2u: { // IfNot (bool false)
+                    auto it = ast.param_bools.find(c.event_id);
+                    return it == ast.param_bools.end() || !it->second;
+                }
+                case 3u: { // Greater
+                    if (auto it = ast.param_floats.find(c.event_id);
+                        it != ast.param_floats.end()) {
+                        return it->second > c.threshold;
                     }
-                    looping = looping || clip_data->looping;
+                    if (auto it = ast.param_ints.find(c.event_id); it != ast.param_ints.end()) {
+                        return static_cast<float>(it->second) > c.threshold;
+                    }
+                    return 0.0f > c.threshold;
+                }
+                case 4u: { // Less
+                    if (auto it = ast.param_floats.find(c.event_id);
+                        it != ast.param_floats.end()) {
+                        return it->second < c.threshold;
+                    }
+                    if (auto it = ast.param_ints.find(c.event_id); it != ast.param_ints.end()) {
+                        return static_cast<float>(it->second) < c.threshold;
+                    }
+                    return 0.0f < c.threshold;
+                }
+                case 6u: { // Equals
+                    auto it = ast.param_ints.find(c.event_id);
+                    const int32_t iv = it != ast.param_ints.end() ? it->second : 0;
+                    return iv == static_cast<int32_t>(std::llround(c.threshold));
+                }
+                case 7u: { // NotEqual
+                    auto it = ast.param_ints.find(c.event_id);
+                    const int32_t iv = it != ast.param_ints.end() ? it->second : 0;
+                    return iv != static_cast<int32_t>(std::llround(c.threshold));
+                }
+                default:
+                    return false;
+                }
+            };
+            auto all_conds_pass = [&](const NativeAnimTransition& tr) -> bool {
+                for (const auto& c : tr.conditions) {
+                    if (!eval_cond(c)) return false;
+                }
+                return true;
+            };
+            const float cur_norm_time =
+                clip_len > 1e-5f ? (ast.state_time_by_layer[li] / clip_len) : 0.0f;
+            const NativeAnimTransition* fired_tr = nullptr;
+            if (li < ctrl.any_transitions_by_layer.size()) {
+                for (const auto& tr : ctrl.any_transitions_by_layer[li]) {
+                    if (tr.conditions.empty()) continue;
+                    if (tr.dst_state >= ctrl.states.size()) continue;
+                    if (!tr.can_transition_to_self &&
+                        static_cast<int32_t>(tr.dst_state) == s_idx) {
+                        continue;
+                    }
+                    if (all_conds_pass(tr)) {
+                        fired_tr = &tr;
+                        break;
+                    }
+                }
+            }
+            if (!fired_tr) {
+                for (const auto& tr : cur_st.transitions) {
+                    if (tr.dst_state >= ctrl.states.size()) continue;
+                    if (!tr.has_exit_time && tr.conditions.empty()) continue;
+                    if (tr.has_exit_time && cur_norm_time < tr.exit_time) continue;
+                    if (all_conds_pass(tr)) {
+                        fired_tr = &tr;
+                        break;
+                    }
+                }
+            }
+            if (fired_tr) {
+                for (const auto& c : fired_tr->conditions) {
+                    ast.param_triggers.erase(c.event_id);
+                }
+                s_idx = static_cast<int32_t>(fired_tr->dst_state);
+                ast.cur_state_by_layer[li] = s_idx;
+                load_state_clip(s_idx, cur_st, clip_data, clip_len, looping);
+                ast.state_time_by_layer[li] = std::max(0.0f, fired_tr->offset * clip_len);
+                if (li == 0u) {
+                    ast.initialized_smbs = false;
                 }
             }
 
@@ -2953,6 +3593,656 @@ void UnityObjectBridge::invoke_player_loop_callbacks(proscenia_script_host_t* ho
     }
 }
 
+void UnityObjectBridge::load_physics2d_settings() {
+    if (physics2d_settings_loaded_) return;
+    physics2d_settings_loaded_ = true;
+    physics2d_layer_matrix_.fill(0xFFFFFFFFu);
+    if (!assets_) return;
+    auto ggm = assets_->load_file("globalgamemanagers");
+    if (!ggm || !ggm.value()) return;
+    for (const auto& obj : ggm.value()->file.objects) {
+        if (obj.class_id != 19) continue; // Physics2DSettings
+        auto ref = assets_->find_object(*ggm.value(), obj.path_id);
+        if (!ref || ref.value().payload.size() < 132u) break;
+        const auto pl = ref.value().payload;
+        const ByteOrder bo =
+            ggm.value()->file.header.big_endian ? ByteOrder::Big : ByteOrder::Little;
+        const size_t base = pl.size() - 132u;
+        BinaryReader r(pl.subspan(base, 132u), bo);
+        auto cnt = r.read_u32();
+        if (!cnt || cnt.value() != 32u) break;
+        std::array<uint32_t, 32> mat{};
+        bool ok = true;
+        for (size_t i = 0; i < 32u; ++i) {
+            auto mv = r.read_u32();
+            if (!mv) {
+                ok = false;
+                break;
+            }
+            mat[i] = mv.value();
+        }
+        if (ok) physics2d_layer_matrix_ = mat;
+        break;
+    }
+}
+
+void UnityObjectBridge::step_physics_2d(proscenia_script_host_t* host, float /*fixed_dt*/) {
+    load_physics2d_settings();
+    if (objects_.empty()) return;
+
+    struct World2D {
+        Vec2 pos{0.0f, 0.0f};
+        // 2x2 linear transform columns (c0 = right*sx, c1 = up*sy)
+        Vec2 c0{1.0f, 0.0f};
+        Vec2 c1{0.0f, 1.0f};
+        Vec2 scale{1.0f, 1.0f};
+    };
+    auto compute_world2d = [](const NativeAssetObject* tr) -> World2D {
+        World2D out{};
+        if (!tr) return out;
+        const NativeAssetObject* chain[64]{};
+        int n = 0;
+        for (const auto* cur = tr; cur && n < 64; cur = cur->parent) {
+            chain[n++] = cur;
+        }
+        double px = 0.0, py = 0.0;
+        double m00 = 1.0, m01 = 0.0, m10 = 0.0, m11 = 1.0;
+        for (int i = n - 1; i >= 0; --i) {
+            const auto* cur = chain[i];
+            const auto& q = cur->local_rotation;
+            const double qlen = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            const double qx = qlen > 1e-6 ? q.x / qlen : 0.0;
+            const double qy = qlen > 1e-6 ? q.y / qlen : 0.0;
+            const double qz = qlen > 1e-6 ? q.z / qlen : 0.0;
+            const double qw = qlen > 1e-6 ? q.w / qlen : 1.0;
+            const double r00 = 1.0 - 2.0 * (qy * qy + qz * qz);
+            const double r10 = 2.0 * (qx * qy + qz * qw);
+            const double r01 = 2.0 * (qx * qy - qz * qw);
+            const double r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+            const double sx = cur->local_scale.x;
+            const double sy = cur->local_scale.y;
+            const double l00 = r00 * sx, l10 = r10 * sx;
+            const double l01 = r01 * sy, l11 = r11 * sy;
+            const double tx = cur->local_position.x;
+            const double ty = cur->local_position.y;
+            const double npx = px + m00 * tx + m01 * ty;
+            const double npy = py + m10 * tx + m11 * ty;
+            const double nm00 = m00 * l00 + m01 * l10;
+            const double nm10 = m10 * l00 + m11 * l10;
+            const double nm01 = m00 * l01 + m01 * l11;
+            const double nm11 = m10 * l01 + m11 * l11;
+            px = npx;
+            py = npy;
+            m00 = nm00;
+            m10 = nm10;
+            m01 = nm01;
+            m11 = nm11;
+        }
+        out.pos = Vec2{static_cast<float>(px), static_cast<float>(py)};
+        out.c0 = Vec2{static_cast<float>(m00), static_cast<float>(m10)};
+        out.c1 = Vec2{static_cast<float>(m01), static_cast<float>(m11)};
+        out.scale = Vec2{static_cast<float>(std::sqrt(m00 * m00 + m10 * m10)),
+                         static_cast<float>(std::sqrt(m01 * m01 + m11 * m11))};
+        return out;
+    };
+    auto shift_world2d = [&](NativeAssetObject* go, Vec2 delta) {
+        if (!go || !go->transform || (delta.x == 0.0f && delta.y == 0.0f)) return;
+        auto* tr = go->transform;
+        if (!tr->parent) {
+            tr->local_position.x += delta.x;
+            tr->local_position.y += delta.y;
+            return;
+        }
+        const World2D pw = compute_world2d(tr->parent);
+        const double det = static_cast<double>(pw.c0.x) * pw.c1.y -
+                           static_cast<double>(pw.c1.x) * pw.c0.y;
+        if (std::fabs(det) > 1e-8) {
+            const double inv_det = 1.0 / det;
+            const double lx = (pw.c1.y * delta.x - pw.c0.y * delta.y) * inv_det;
+            const double ly = (-pw.c1.x * delta.x + pw.c0.x * delta.y) * inv_det;
+            tr->local_position.x += static_cast<float>(lx);
+            tr->local_position.y += static_cast<float>(ly);
+        } else {
+            tr->local_position.x += delta.x;
+            tr->local_position.y += delta.y;
+        }
+    };
+    auto find_attached_rb2d = [](NativeAssetObject* go) -> NativeAssetObject* {
+        int guard = 0;
+        for (NativeAssetObject* cur = go; cur && guard++ < 32;) {
+            for (auto* c : cur->components) {
+                if (c && !c->destroyed && c->class_id == 50) return c;
+            }
+            cur = (cur->transform && cur->transform->parent) ? cur->transform->parent->owner_go
+                                                             : nullptr;
+        }
+        return nullptr;
+    };
+    auto make_pair_key = [](int32_t a, int32_t b) -> uint64_t {
+        const uint32_t ua = static_cast<uint32_t>(a);
+        const uint32_t ub = static_cast<uint32_t>(b);
+        return (ua < ub) ? ((static_cast<uint64_t>(ua) << 32u) | ub)
+                         : ((static_cast<uint64_t>(ub) << 32u) | ua);
+    };
+
+    struct ColEntry {
+        NativeAssetObject* col = nullptr;
+        NativeAssetObject* go = nullptr;
+        NativeAssetObject* rb = nullptr;
+        Vec2 world_origin{0.0f, 0.0f};
+        Vec2 center{0.0f, 0.0f};
+        Vec2 half{0.5f, 0.5f};
+        Vec2 scale{1.0f, 1.0f};
+        float radius = 0.5f;
+        uint32_t layer = 0u;
+        int32_t id = 0;
+        bool is_circle = false;
+        bool is_poly = false;
+        bool is_trigger = false;
+        bool has_active_rb = false;
+        bool is_dynamic = false;
+    };
+    std::vector<ColEntry> cols;
+    cols.reserve(64u);
+    for (const auto& up : objects_) {
+        NativeAssetObject* c = up.get();
+        if (!c || c->destroyed || c->is_prefab_template || !c->enabled) continue;
+        const int32_t cid = c->class_id;
+        if (cid != 58 && cid != 60 && cid != 61 && cid != 66 && cid != 70) continue;
+        if (!c->owner_go || c->owner_go->destroyed || !is_go_hierarchy_active(c->owner_go)) continue;
+        ColEntry e{};
+        e.col = c;
+        e.go = c->owner_go;
+        e.rb = find_attached_rb2d(e.go);
+        if (e.rb && !e.rb->rb2d_simulated) continue;
+        e.layer = e.go->layer;
+        e.id = c->instance_id;
+        e.is_circle = (cid == 58);
+        e.is_poly = (cid == 60 || cid == 66);
+        e.is_trigger = c->col2d_is_trigger;
+        if (e.rb && e.rb->rb2d_simulated && e.rb->rb2d_body_type != 2) {
+            e.has_active_rb = true;
+            e.is_dynamic = (e.rb->rb2d_body_type == 0);
+        }
+        const World2D w = compute_world2d(e.go->transform);
+        e.world_origin = w.pos;
+        e.scale = w.scale;
+        e.center = Vec2{w.pos.x + c->col2d_offset.x * w.c0.x + c->col2d_offset.y * w.c1.x,
+                        w.pos.y + c->col2d_offset.x * w.c0.y + c->col2d_offset.y * w.c1.y};
+        if (e.is_circle) {
+            e.radius = c->col2d_radius * std::max(w.scale.x, w.scale.y);
+            e.half = Vec2{e.radius, e.radius};
+        } else {
+            e.half = Vec2{c->col2d_size.x * 0.5f * w.scale.x, c->col2d_size.y * 0.5f * w.scale.y};
+            e.radius = std::max(e.half.x, e.half.y);
+        }
+        cols.push_back(e);
+    }
+
+    auto point_in_poly_paths = [](const std::vector<std::vector<Vec2>>& paths, Vec2 lp) -> bool {
+        for (const auto& path : paths) {
+            const size_t n = path.size();
+            if (n < 3u) continue;
+            bool inside = false;
+            for (size_t i = 0u, j = n - 1u; i < n; j = i++) {
+                const Vec2 a = path[j];
+                const Vec2 b = path[i];
+                const bool crosses = ((a.y > lp.y) != (b.y > lp.y));
+                if (crosses) {
+                    const float x_int = (b.x - a.x) * (lp.y - a.y) / (b.y - a.y) + a.x;
+                    if (lp.x < x_int) inside = !inside;
+                }
+            }
+            if (inside) return true;
+        }
+        return false;
+    };
+
+    auto test_overlap = [&](const ColEntry& a, const ColEntry& b, Vec2& out_normal,
+                            float& out_depth, Vec2& out_pt) -> bool {
+        // out_normal points from B toward A.
+        if (a.is_poly || b.is_poly) {
+            if (!a.is_trigger && !b.is_trigger) return false;
+            const ColEntry& poly = a.is_poly ? a : b;
+            const ColEntry& other = a.is_poly ? b : a;
+            if (other.is_poly) return false;
+            const auto* paths = bridge_detail::get_poly2d_paths(this, poly.col);
+            if (!paths || paths->empty() || poly.scale.x <= 1e-6f || poly.scale.y <= 1e-6f) {
+                return false;
+            }
+            const Vec2 lp{(other.center.x - poly.world_origin.x) / poly.scale.x -
+                              poly.col->col2d_offset.x,
+                          (other.center.y - poly.world_origin.y) / poly.scale.y -
+                              poly.col->col2d_offset.y};
+            if (!point_in_poly_paths(*paths, lp)) return false;
+            out_normal = Vec2{0.0f, 1.0f};
+            out_depth = 0.0f;
+            out_pt = other.center;
+            return true;
+        }
+        if (a.is_circle && b.is_circle) {
+            const float dx = a.center.x - b.center.x;
+            const float dy = a.center.y - b.center.y;
+            const float rsum = a.radius + b.radius;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 >= rsum * rsum) return false;
+            const float d = std::sqrt(d2);
+            if (d > 1e-5f) {
+                out_normal = Vec2{dx / d, dy / d};
+            } else {
+                out_normal = Vec2{1.0f, 0.0f};
+            }
+            out_depth = rsum - d;
+            out_pt = Vec2{b.center.x + out_normal.x * b.radius,
+                          b.center.y + out_normal.y * b.radius};
+            return true;
+        }
+        if (a.is_circle != b.is_circle) {
+            const bool a_is_c = a.is_circle;
+            const ColEntry& circ = a_is_c ? a : b;
+            const ColEntry& box = a_is_c ? b : a;
+            const float cx = std::clamp(circ.center.x, box.center.x - box.half.x,
+                                        box.center.x + box.half.x);
+            const float cy = std::clamp(circ.center.y, box.center.y - box.half.y,
+                                        box.center.y + box.half.y);
+            const float dx = circ.center.x - cx;
+            const float dy = circ.center.y - cy;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 >= circ.radius * circ.radius) return false;
+            Vec2 n_b_to_c{0.0f, 0.0f};
+            if (d2 > 1e-8f) {
+                const float d = std::sqrt(d2);
+                n_b_to_c = Vec2{dx / d, dy / d};
+                out_depth = circ.radius - d;
+                out_pt = Vec2{cx, cy};
+            } else {
+                const float px = box.half.x - std::fabs(circ.center.x - box.center.x);
+                const float py = box.half.y - std::fabs(circ.center.y - box.center.y);
+                if (px < py) {
+                    n_b_to_c = Vec2{(circ.center.x >= box.center.x) ? 1.0f : -1.0f, 0.0f};
+                    out_depth = px + circ.radius;
+                } else {
+                    n_b_to_c = Vec2{0.0f, (circ.center.y >= box.center.y) ? 1.0f : -1.0f};
+                    out_depth = py + circ.radius;
+                }
+                out_pt = circ.center;
+            }
+            out_normal = a_is_c ? n_b_to_c : Vec2{-n_b_to_c.x, -n_b_to_c.y};
+            return true;
+        }
+        const float dx = a.center.x - b.center.x;
+        const float dy = a.center.y - b.center.y;
+        const float ox = (a.half.x + b.half.x) - std::fabs(dx);
+        const float oy = (a.half.y + b.half.y) - std::fabs(dy);
+        if (ox <= 0.0f || oy <= 0.0f) return false;
+        if (ox < oy) {
+            out_normal = Vec2{dx >= 0.0f ? 1.0f : -1.0f, 0.0f};
+            out_depth = ox;
+            out_pt = Vec2{(a.center.x + b.center.x) * 0.5f,
+                          (a.center.y + b.center.y) * 0.5f};
+        } else {
+            out_normal = Vec2{0.0f, dy >= 0.0f ? 1.0f : -1.0f};
+            out_depth = oy;
+            out_pt = Vec2{(a.center.x + b.center.x) * 0.5f,
+                          (a.center.y + b.center.y) * 0.5f};
+        }
+        return true;
+    };
+
+    struct ContactRecord {
+        int32_t id_a = 0;
+        int32_t id_b = 0;
+        Vec2 point{0.0f, 0.0f};
+        Vec2 normal{0.0f, 1.0f}; // B -> A
+        Vec2 rel_vel{0.0f, 0.0f};
+    };
+    std::unordered_map<uint64_t, ContactRecord> new_triggers;
+    std::unordered_map<uint64_t, ContactRecord> new_collisions;
+
+    for (size_t i = 0; i < cols.size(); ++i) {
+        for (size_t j = i + 1u; j < cols.size(); ++j) {
+            auto& a = cols[i];
+            auto& b = cols[j];
+            if (a.go == b.go) continue;
+            if (!a.has_active_rb && !b.has_active_rb) continue;
+            if (a.layer < 32u && b.layer < 32u &&
+                ((physics2d_layer_matrix_[a.layer] & (1u << b.layer)) == 0u)) {
+                continue;
+            }
+            const uint64_t key = make_pair_key(a.id, b.id);
+            if (ignored_collider_pairs_2d_.count(key) > 0u) continue;
+            // Broadphase AABB reject (skip for polygon containment tests).
+            if (!a.is_poly && !b.is_poly) {
+                if (std::fabs(a.center.x - b.center.x) > (a.half.x + b.half.x) ||
+                    std::fabs(a.center.y - b.center.y) > (a.half.y + b.half.y)) {
+                    continue;
+                }
+            }
+            Vec2 normal{0.0f, 1.0f};
+            float depth = 0.0f;
+            Vec2 pt{0.0f, 0.0f};
+            if (!test_overlap(a, b, normal, depth, pt)) continue;
+
+            const Vec2 va = a.rb ? a.rb->rb2d_velocity : Vec2{0.0f, 0.0f};
+            const Vec2 vb = b.rb ? b.rb->rb2d_velocity : Vec2{0.0f, 0.0f};
+            ContactRecord rec{};
+            rec.id_a = a.id;
+            rec.id_b = b.id;
+            rec.point = pt;
+            rec.normal = normal;
+            rec.rel_vel = Vec2{vb.x - va.x, vb.y - va.y};
+
+            if (a.is_trigger || b.is_trigger) {
+                new_triggers.emplace(key, rec);
+            } else {
+                new_collisions.emplace(key, rec);
+                if (depth > 0.0f) {
+                    if (a.is_dynamic && !b.is_dynamic) {
+                        const Vec2 d{normal.x * depth, normal.y * depth};
+                        shift_world2d(a.go, d);
+                        a.center.x += d.x;
+                        a.center.y += d.y;
+                    } else if (b.is_dynamic && !a.is_dynamic) {
+                        const Vec2 d{-normal.x * depth, -normal.y * depth};
+                        shift_world2d(b.go, d);
+                        b.center.x += d.x;
+                        b.center.y += d.y;
+                    } else if (a.is_dynamic && b.is_dynamic) {
+                        const Vec2 da{normal.x * depth * 0.5f, normal.y * depth * 0.5f};
+                        shift_world2d(a.go, da);
+                        shift_world2d(b.go, Vec2{-da.x, -da.y});
+                        a.center.x += da.x;
+                        a.center.y += da.y;
+                        b.center.x -= da.x;
+                        b.center.y -= da.y;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool can_dispatch =
+        host && host->vtable && host->vtable->resolve_handle && host->vtable->get_object_class &&
+        host->vtable->find_method && host->vtable->invoke_method;
+    if (!can_dispatch) {
+        active_triggers_2d_.clear();
+        for (const auto& [k, _] : new_triggers) active_triggers_2d_.insert(k);
+        active_collisions_2d_.clear();
+        for (const auto& [k, _] : new_collisions) active_collisions_2d_.insert(k);
+        return;
+    }
+
+    auto dispatch_msg = [&](NativeAssetObject* go, const char* method_name,
+                            proscenia_vm_object_t arg_obj) {
+        if (!go || go->destroyed || !is_go_hierarchy_active(go)) return;
+        std::vector<NativeAssetObject*> comps;
+        comps.reserve(go->components.size());
+        for (auto* c : go->components) {
+            if (c && !c->destroyed && c->class_id == 114 && c->enabled &&
+                c->gc_handle != PROSCENIA_VM_HANDLE_NULL) {
+                comps.push_back(c);
+            }
+        }
+        for (auto* c : comps) {
+            if (c->destroyed || !c->enabled || c->gc_handle == PROSCENIA_VM_HANDLE_NULL) continue;
+            if (go->destroyed) break;
+            proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_class_t cls = PROSCENIA_VM_HANDLE_NULL;
+            proscenia_vm_method_t m = PROSCENIA_VM_HANDLE_NULL;
+            if (host->vtable->resolve_handle(host, c->gc_handle, &obj) != PROSCENIA_SCRIPT_OK ||
+                !obj ||
+                host->vtable->get_object_class(host, obj, &cls) != PROSCENIA_SCRIPT_OK || !cls ||
+                host->vtable->find_method(host, cls, method_name, 1u, &m) != PROSCENIA_SCRIPT_OK ||
+                !m) {
+                continue;
+            }
+            proscenia_value_t av{};
+            av.kind = PROSCENIA_VAL_OBJECT;
+            av.as.obj = arg_obj;
+            char ebuf[512] = {};
+            proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+            if (host->vtable->invoke_method(host, m, obj, 1u, &av, nullptr, &eb) !=
+                PROSCENIA_SCRIPT_OK) {
+                log_message(LogLevel::Error,
+                            std::string("Physics2D.") + method_name + " error (" +
+                                c->script_full_name + "): " + ebuf);
+            }
+        }
+    };
+
+    auto resolve_col_vm = [&](const NativeAssetObject* col) -> proscenia_vm_object_t {
+        if (!col || col->destroyed || col->gc_handle == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_VM_HANDLE_NULL;
+        }
+        proscenia_vm_object_t obj = PROSCENIA_VM_HANDLE_NULL;
+        if (host->vtable->resolve_handle(host, col->gc_handle, &obj) == PROSCENIA_SCRIPT_OK) {
+            return obj;
+        }
+        return PROSCENIA_VM_HANDLE_NULL;
+    };
+
+    const proscenia_vm_class_t cls_collision2d =
+        resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "Collision2D");
+    const proscenia_vm_class_t cls_contact2d =
+        resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "ContactPoint2D");
+    std::vector<proscenia_field_desc_t> col2d_fields;
+    if (cls_collision2d != PROSCENIA_VM_HANDLE_NULL && host->vtable->get_serializable_fields) {
+        size_t need = 0;
+        if (host->vtable->get_serializable_fields(host, cls_collision2d, nullptr, 0, &need) ==
+                PROSCENIA_SCRIPT_OK &&
+            need > 0) {
+            col2d_fields.resize(need);
+            if (host->vtable->get_serializable_fields(host, cls_collision2d, col2d_fields.data(),
+                                                      need, &need) != PROSCENIA_SCRIPT_OK) {
+                col2d_fields.clear();
+            }
+        }
+    }
+    auto make_collision2d_obj = [&](const NativeAssetObject* other_col,
+                                    const NativeAssetObject* self_col,
+                                    const NativeAssetObject* other_rb,
+                                    const NativeAssetObject* self_rb, Vec2 pt, Vec2 normal,
+                                    Vec2 rel_vel) -> proscenia_vm_object_t {
+        if (cls_collision2d == PROSCENIA_VM_HANDLE_NULL || !host->vtable->create_object ||
+            !host->vtable->set_field_data) {
+            return PROSCENIA_VM_HANDLE_NULL;
+        }
+        proscenia_vm_object_t cobj = PROSCENIA_VM_HANDLE_NULL;
+        char ebuf[128] = {};
+        proscenia_error_buf_t eb{ebuf, sizeof(ebuf)};
+        if (host->vtable->create_object(host, cls_collision2d, &cobj, &eb) != PROSCENIA_SCRIPT_OK ||
+            cobj == PROSCENIA_VM_HANDLE_NULL) {
+            return PROSCENIA_VM_HANDLE_NULL;
+        }
+        const int32_t oid = other_col ? other_col->instance_id : 0;
+        const int32_t sid = self_col ? self_col->instance_id : 0;
+        const int32_t orbid = other_rb ? other_rb->instance_id : 0;
+        const int32_t srbid = self_rb ? self_rb->instance_id : 0;
+        const int32_t enabled_i32 = 1;
+        const int32_t contact_count = 1;
+
+        proscenia_vm_object_t contacts_arr = PROSCENIA_VM_HANDLE_NULL;
+        if (cls_contact2d != PROSCENIA_VM_HANDLE_NULL && host->vtable->create_object_array &&
+            host->vtable->get_array_data && host->vtable->write_array_data) {
+            if (host->vtable->create_object_array(host, cls_contact2d, nullptr, 1u, &contacts_arr,
+                                                  &eb) == PROSCENIA_SCRIPT_OK &&
+                contacts_arr != PROSCENIA_VM_HANDLE_NULL) {
+                const void* raw = nullptr;
+                size_t len = 0u, esz = 0u;
+                struct ContactPoint2DLayout {
+                    Vec2 point;
+                    Vec2 normal;
+                    Vec2 rel_vel;
+                    float separation;
+                    float normal_impulse;
+                    float tangent_impulse;
+                    int32_t collider;
+                    int32_t other_collider;
+                    int32_t rigidbody;
+                    int32_t other_rigidbody;
+                    int32_t enabled;
+                };
+                if (host->vtable->get_array_data(host, contacts_arr, &raw, &len, &esz) ==
+                        PROSCENIA_SCRIPT_OK &&
+                    len >= 1u && esz >= sizeof(ContactPoint2DLayout)) {
+                    std::vector<uint8_t> elem(esz, 0u);
+                    ContactPoint2DLayout cp{};
+                    cp.point = pt;
+                    cp.normal = normal;
+                    cp.rel_vel = rel_vel;
+                    cp.collider = oid;
+                    cp.other_collider = sid;
+                    cp.rigidbody = orbid;
+                    cp.other_rigidbody = srbid;
+                    cp.enabled = 1;
+                    std::memcpy(elem.data(), &cp, sizeof(cp));
+                    (void)host->vtable->write_array_data(host, contacts_arr, 0u, elem.data(), esz);
+                }
+            }
+        }
+
+        for (const auto& f : col2d_fields) {
+            if (!f.name) continue;
+            if (std::strcmp(f.name, "m_Collider") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &oid, 4);
+            } else if (std::strcmp(f.name, "m_OtherCollider") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &sid, 4);
+            } else if (std::strcmp(f.name, "m_Rigidbody") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &orbid, 4);
+            } else if (std::strcmp(f.name, "m_OtherRigidbody") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &srbid, 4);
+            } else if (std::strcmp(f.name, "m_Enabled") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &enabled_i32, 4);
+            } else if (std::strcmp(f.name, "m_ContactCount") == 0) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &contact_count,
+                                                   4);
+            } else if (std::strcmp(f.name, "m_RelativeVelocity") == 0 &&
+                       f.kind == PROSCENIA_FIELD_SERIALIZABLE_VALUE &&
+                       f.value_class != PROSCENIA_VM_HANDLE_NULL && host->vtable->box_value_bytes) {
+                proscenia_vm_object_t bv = PROSCENIA_VM_HANDLE_NULL;
+                if (host->vtable->box_value_bytes(host, f.value_class, &rel_vel, sizeof(Vec2),
+                                                  &bv) == PROSCENIA_SCRIPT_OK &&
+                    bv != PROSCENIA_VM_HANDLE_NULL) {
+                    (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &bv,
+                                                       sizeof(bv));
+                }
+            } else if (contacts_arr != PROSCENIA_VM_HANDLE_NULL &&
+                       (std::strcmp(f.name, "m_ReusedContacts") == 0 ||
+                        std::strcmp(f.name, "m_LegacyContacts") == 0)) {
+                (void)host->vtable->set_field_data(host, cobj, f.field_id, f.kind, &contacts_arr,
+                                                   sizeof(contacts_arr));
+            }
+        }
+        return cobj;
+    };
+
+    // Snapshot previous sets so we can swap active sets before invoking re-entrant callbacks.
+    const std::unordered_set<uint64_t> prev_triggers = std::move(active_triggers_2d_);
+    const std::unordered_set<uint64_t> prev_collisions = std::move(active_collisions_2d_);
+    active_triggers_2d_.clear();
+    for (const auto& [k, _] : new_triggers) active_triggers_2d_.insert(k);
+    active_collisions_2d_.clear();
+    for (const auto& [k, _] : new_collisions) active_collisions_2d_.insert(k);
+
+    auto find_rb_for = [](const NativeAssetObject* col) -> const NativeAssetObject* {
+        if (!col || !col->owner_go) return nullptr;
+        for (const auto* c : col->owner_go->components) {
+            if (c && !c->destroyed && c->class_id == 50) return c;
+        }
+        return nullptr;
+    };
+
+    for (const auto& [k, rec] : new_triggers) {
+        const auto* a_col = find_by_instance_id(rec.id_a);
+        const auto* b_col = find_by_instance_id(rec.id_b);
+        if (!a_col || !b_col || a_col->destroyed || b_col->destroyed) continue;
+        const char* fn = (prev_triggers.count(k) == 0u) ? "OnTriggerEnter2D" : "OnTriggerStay2D";
+        if (auto bo = resolve_col_vm(b_col); bo != PROSCENIA_VM_HANDLE_NULL && a_col->owner_go) {
+            dispatch_msg(a_col->owner_go, fn, bo);
+        }
+        a_col = find_by_instance_id(rec.id_a);
+        b_col = find_by_instance_id(rec.id_b);
+        if (a_col && b_col && !a_col->destroyed && !b_col->destroyed && b_col->owner_go) {
+            if (auto ao = resolve_col_vm(a_col); ao != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(b_col->owner_go, fn, ao);
+            }
+        }
+    }
+    for (uint64_t k : prev_triggers) {
+        if (new_triggers.count(k) > 0u) continue;
+        const int32_t ida = static_cast<int32_t>(k >> 32u);
+        const int32_t idb = static_cast<int32_t>(k & 0xFFFFFFFFu);
+        const auto* a_col = find_by_instance_id(ida);
+        const auto* b_col = find_by_instance_id(idb);
+        if (!a_col || !b_col || a_col->destroyed || b_col->destroyed) continue;
+        if (auto bo = resolve_col_vm(b_col); bo != PROSCENIA_VM_HANDLE_NULL && a_col->owner_go) {
+            dispatch_msg(a_col->owner_go, "OnTriggerExit2D", bo);
+        }
+        a_col = find_by_instance_id(ida);
+        b_col = find_by_instance_id(idb);
+        if (a_col && b_col && !a_col->destroyed && !b_col->destroyed && b_col->owner_go) {
+            if (auto ao = resolve_col_vm(a_col); ao != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(b_col->owner_go, "OnTriggerExit2D", ao);
+            }
+        }
+    }
+
+    for (const auto& [k, rec] : new_collisions) {
+        const auto* a_col = find_by_instance_id(rec.id_a);
+        const auto* b_col = find_by_instance_id(rec.id_b);
+        if (!a_col || !b_col || a_col->destroyed || b_col->destroyed) continue;
+        const char* fn =
+            (prev_collisions.count(k) == 0u) ? "OnCollisionEnter2D" : "OnCollisionStay2D";
+        const auto* a_rb = find_rb_for(a_col);
+        const auto* b_rb = find_rb_for(b_col);
+        if (a_col->owner_go) {
+            auto cobj = make_collision2d_obj(b_col, a_col, b_rb, a_rb, rec.point, rec.normal,
+                                             rec.rel_vel);
+            if (cobj != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(a_col->owner_go, fn, cobj);
+            }
+        }
+        a_col = find_by_instance_id(rec.id_a);
+        b_col = find_by_instance_id(rec.id_b);
+        if (a_col && b_col && !a_col->destroyed && !b_col->destroyed && b_col->owner_go) {
+            a_rb = find_rb_for(a_col);
+            b_rb = find_rb_for(b_col);
+            auto cobj = make_collision2d_obj(a_col, b_col, a_rb, b_rb, rec.point,
+                                             Vec2{-rec.normal.x, -rec.normal.y},
+                                             Vec2{-rec.rel_vel.x, -rec.rel_vel.y});
+            if (cobj != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(b_col->owner_go, fn, cobj);
+            }
+        }
+    }
+    for (uint64_t k : prev_collisions) {
+        if (new_collisions.count(k) > 0u) continue;
+        const int32_t ida = static_cast<int32_t>(k >> 32u);
+        const int32_t idb = static_cast<int32_t>(k & 0xFFFFFFFFu);
+        const auto* a_col = find_by_instance_id(ida);
+        const auto* b_col = find_by_instance_id(idb);
+        if (!a_col || !b_col || a_col->destroyed || b_col->destroyed) continue;
+        if (a_col->owner_go) {
+            auto cobj = make_collision2d_obj(b_col, a_col, find_rb_for(b_col), find_rb_for(a_col),
+                                             Vec2{0.0f, 0.0f}, Vec2{0.0f, 0.0f},
+                                             Vec2{0.0f, 0.0f});
+            if (cobj != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(a_col->owner_go, "OnCollisionExit2D", cobj);
+            }
+        }
+        a_col = find_by_instance_id(ida);
+        b_col = find_by_instance_id(idb);
+        if (a_col && b_col && !a_col->destroyed && !b_col->destroyed && b_col->owner_go) {
+            auto cobj = make_collision2d_obj(a_col, b_col, find_rb_for(a_col), find_rb_for(b_col),
+                                             Vec2{0.0f, 0.0f}, Vec2{0.0f, 0.0f},
+                                             Vec2{0.0f, 0.0f});
+            if (cobj != PROSCENIA_VM_HANDLE_NULL) {
+                dispatch_msg(b_col->owner_go, "OnCollisionExit2D", cobj);
+            }
+        }
+    }
+}
+
 void UnityObjectBridge::invoke_canvas_will_render(proscenia_script_host_t* host) {
     if (in_canvas_will_render_ || !host || !host->vtable || !host->vtable->find_method ||
         !host->vtable->invoke_method) {
@@ -3035,6 +4325,22 @@ void UnityObjectBridge::tick_behaviour_update(proscenia_script_host_t* host,
         }
     };
     invoke_named("FixedUpdate");
+    // Lightweight 2D kinematic integration for active non-static Rigidbody2D components.
+    const float fixed_dt = (last_delta_time_ > 0.0f && last_delta_time_ < 0.1f)
+                               ? last_delta_time_
+                               : (1.0f / 50.0f);
+    for (auto& up : objects_) {
+        NativeAssetObject* rb = up.get();
+        if (!rb || rb->destroyed || rb->is_prefab_template || rb->class_id != 50) continue;
+        if (!rb->rb2d_simulated || rb->rb2d_body_type == 2) continue;
+        if (rb->rb2d_velocity.x == 0.0f && rb->rb2d_velocity.y == 0.0f) continue;
+        if (!rb->owner_go || !rb->owner_go->transform || !is_go_hierarchy_active(rb->owner_go)) {
+            continue;
+        }
+        rb->owner_go->transform->local_position.x += rb->rb2d_velocity.x * fixed_dt;
+        rb->owner_go->transform->local_position.y += rb->rb2d_velocity.y * fixed_dt;
+    }
+    step_physics_2d(host, fixed_dt);
     invoke_named("Update");
     step_animators(host, last_delta_time_);
     step_playable_directors(host, last_delta_time_);

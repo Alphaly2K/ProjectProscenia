@@ -87,6 +87,8 @@ public:
     [[nodiscard]] Result<ResolvedAssetRef> load_resource(const std::string& resource_path_lower);
     [[nodiscard]] std::vector<ResolvedAssetRef> load_resources(
         const std::string& resource_path_lower);
+    [[nodiscard]] std::vector<ResolvedAssetRef> load_resources_prefix(
+        const std::string& prefix_lower);
     [[nodiscard]] size_t resource_entry_count() const noexcept { return resource_total_entries_; }
 
     // Bounded range read from a sidecar stream file (*.resS / *.resource).

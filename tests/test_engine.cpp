@@ -588,6 +588,10 @@ void register_engine_tests() {
                          !rta_opaque.has_color);
         PROSCENIA_EXPECT(proscenia::normalize_font_key("Noto Sans-JP_Regular SDF") ==
                          "notosansjpregular");
+        PROSCENIA_EXPECT(proscenia::normalize_font_key("\xE7\x8C\xAB\xE5\x95\x83\xE7\xBD\x91\xE9\xA3\x8E\xE9\x9B\x85\xE5\xAE\x8B SDF") ==
+                         "\xE7\x8C\xAB\xE5\x95\x83\xE7\xBD\x91\xE9\xA3\x8E\xE9\x9B\x85\xE5\xAE\x8B");
+        PROSCENIA_EXPECT(proscenia::normalize_font_key("MaoKenWangFengYaSong-Regular") ==
+                         "maokenwangfengyasongregular");
 
         const auto ugui_br = proscenia::map_text_alignment_full(8, false);
         PROSCENIA_EXPECT(ugui_br.horiz == 2 && ugui_br.vert == 2);
@@ -1902,6 +1906,7 @@ void register_engine_tests() {
             proscenia::TextureHandle active_rt = proscenia::kNullTextureHandle;
             proscenia::TextureHandle created_mask_rt = proscenia::kNullTextureHandle;
             std::vector<TriCall> calls;
+            std::vector<proscenia::QuadDrawCmd> quads;
 
             [[nodiscard]] std::string_view name() const noexcept override { return "mask-rec"; }
             [[nodiscard]] proscenia::Result<void> initialize(uint32_t, uint32_t) override {
@@ -1926,7 +1931,7 @@ void register_engine_tests() {
                 return true;
             }
             void end_render_target() override { active_rt = proscenia::kNullTextureHandle; }
-            void draw_quad(const proscenia::QuadDrawCmd&) override {}
+            void draw_quad(const proscenia::QuadDrawCmd& cmd) override { quads.push_back(cmd); }
             void draw_indexed_triangles_ex(proscenia::TextureHandle texture,
                                            std::span<const proscenia::Vertex2D>,
                                            std::span<const uint32_t>,
@@ -2132,6 +2137,61 @@ void register_engine_tests() {
             PROSCENIA_EXPECT(backend.calls[1].target == proscenia::kNullTextureHandle);
             PROSCENIA_EXPECT(backend.calls[1].mask == backend.created_mask_rt);
             PROSCENIA_EXPECT(!backend.calls[1].invert_mask);
+        }
+
+        // 3. Asymmetric-pivot UI RectTransform rotation: pivot=(0, 0.5) rotated +45 deg Z in
+        //    Unity rotates its screen-space center around the left-edge anchor endpoint.
+        {
+            auto* cv_go = alloc_native("PivotCanvas", 1);
+            cv_go->active_self = true;
+            auto* cv_rt = alloc_native("PivotCanvas", 224);
+            cv_rt->owner_go = cv_go;
+            cv_rt->anchor_min = {0.0f, 0.0f};
+            cv_rt->anchor_max = {1.0f, 1.0f};
+            cv_rt->pivot = {0.5f, 0.5f};
+            cv_go->transform = cv_rt;
+            cv_go->components.push_back(cv_rt);
+            auto* cv_comp = alloc_native("PivotCanvas", 223);
+            cv_comp->owner_go = cv_go;
+            cv_comp->enabled = true;
+            cv_comp->canvas_render_mode = 0;
+            cv_go->components.push_back(cv_comp);
+
+            auto* ln_go = alloc_native("PathLineTest", 1);
+            ln_go->active_self = true;
+            auto* ln_rt = alloc_native("PathLineTest", 224);
+            ln_rt->owner_go = ln_go;
+            ln_rt->parent = cv_rt;
+            cv_rt->children.push_back(ln_rt);
+            ln_rt->anchor_min = {0.5f, 0.5f};
+            ln_rt->anchor_max = {0.5f, 0.5f};
+            ln_rt->pivot = {0.0f, 0.5f};
+            ln_rt->anchored_position = {0.0f, 0.0f};
+            ln_rt->size_delta = {200.0f, 10.0f};
+            constexpr float kSinCos45 = 0.70710678f;
+            ln_rt->local_rotation = {0.0f, 0.0f, 0.38268343f, 0.92387953f}; // +45 deg Z
+            ln_go->transform = ln_rt;
+            ln_go->components.push_back(ln_rt);
+            auto* ln_img = alloc_native("PathLineTest", 114);
+            ln_img->owner_go = ln_go;
+            ln_img->enabled = true;
+            ln_img->ui_has_graphic = true;
+            ln_img->ui_color = {1.0f, 1.0f, 1.0f, 1.0f};
+            ln_go->components.push_back(ln_img);
+
+            backend.quads.clear();
+            (void)renderer.render_frame(backend, host, 1280.0f, 720.0f, 1280u, 720u, 2, 16, hits);
+            PROSCENIA_EXPECT(!backend.quads.empty());
+            if (!backend.quads.empty()) {
+                const auto& q = backend.quads.back();
+                const float qcx = q.rect.x + q.rect.width * 0.5f;
+                const float qcy = q.rect.y + q.rect.height * 0.5f;
+                // Left-edge pivot is at screen center (640, 360); half-length = 100 * (720/1080).
+                // +45 deg Z (Y-up) -> (-45 deg Y-down) => (640 + 47.14, 360 - 47.14).
+                constexpr float kUiScale = 720.0f / 1080.0f;
+                PROSCENIA_EXPECT_NEAR(qcx, 640.0f + 100.0f * kUiScale * kSinCos45, 1.0f);
+                PROSCENIA_EXPECT_NEAR(qcy, 360.0f - 100.0f * kUiScale * kSinCos45, 1.0f);
+            }
         }
 
         renderer.destroy_gpu_resources(backend);

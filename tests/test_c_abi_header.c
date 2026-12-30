@@ -15,6 +15,8 @@ int main(void) {
     steam.abi_version = PROSCENIA_STEAMWORKS_PROVIDER_ABI_VERSION;
 
     proscenia_value_t v = {0};
+    v.kind = PROSCENIA_VAL_BYTES;
+    v.as.bytes.size = 4u;
     v.kind = PROSCENIA_VAL_I32;
     v.as.i32 = 42;
 

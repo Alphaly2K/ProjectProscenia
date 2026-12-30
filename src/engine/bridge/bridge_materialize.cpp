@@ -1545,9 +1545,13 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
     const int32_t cid = ref.object->class_id;
     bool use_clone_cache = false;
     if (clone_cache) {
-        if (cid == 1 || cid == 4 || cid == 20 || cid == 23 || cid == 33 || cid == 81 ||
-            cid == 82 || cid == 95 || cid == 108 || cid == 212 || cid == 222 || cid == 223 ||
-            cid == 224 || cid == 225 || cid == 320 || cid == 328 || cid == 331) {
+        if (cid == 1 || cid == 4 || cid == 20 || cid == 23 || cid == 33 || cid == 50 ||
+            cid == 54 || cid == 58 || cid == 60 || cid == 61 || cid == 64 || cid == 65 ||
+            cid == 66 || cid == 68 || cid == 70 || cid == 81 || cid == 82 || cid == 95 ||
+            cid == 96 || cid == 108 || cid == 111 || cid == 120 || cid == 135 || cid == 136 ||
+            cid == 137 || cid == 198 || cid == 199 || cid == 212 || cid == 222 || cid == 223 ||
+            cid == 224 || cid == 225 || cid == 320 || cid == 328 || cid == 331 ||
+            cid == 156049354 || cid == 1839735485 || cid == 483693784) {
             use_clone_cache = true;
         } else if (cid == 114) {
             if (auto mb_hdr = decode_mono_behaviour_header(ref.payload, be);
@@ -1607,7 +1611,12 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
         nat->active_self = go_r.value().is_active;
         nat->layer = go_r.value().layer;
         nat->tag = go_r.value().tag;
+        nat->tag_name = resolve_tag_name(nat->tag);
+        nat->tag_name_utf16 = utf8_to_utf16_basic(nat->tag_name);
         nat->is_prefab_template = !is_scene_file_key(ref.file->key);
+        if (!nat->is_prefab_template && current_materializing_scene_handle_ > 0) {
+            nat->scene_handle = current_materializing_scene_handle_;
+        }
         // Register before recursing into components so back-pointers (Component.gameObject) hit cache.
         (void)register_asset(nat);
 
@@ -1623,7 +1632,12 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
             if (!nat->transform && (comp_nat->class_id == 4 || comp_nat->class_id == 224)) {
                 nat->transform = comp_nat;
             }
-            comp_nat->is_prefab_template = nat->is_prefab_template;
+            if (comp_nat->owner_go == nat) {
+                comp_nat->is_prefab_template = nat->is_prefab_template;
+                if (!nat->is_prefab_template && nat->scene_handle > 0) {
+                    comp_nat->scene_handle = nat->scene_handle;
+                }
+            }
             nat->components.push_back(comp_nat);
         }
         return Result<NativeAssetObject*>::ok(nat);
@@ -1804,6 +1818,50 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
         fallback_cls = cls_runtime_anim_ctrl_;
     } else if (cid == 74 && cls_animation_clip_ != PROSCENIA_VM_HANDLE_NULL) {
         fallback_cls = cls_animation_clip_;
+    } else if (cid == 50) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "Rigidbody2D");
+    } else if (cid == 58) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "CircleCollider2D");
+    } else if (cid == 60) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "PolygonCollider2D");
+    } else if (cid == 61) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "BoxCollider2D");
+    } else if (cid == 66) {
+        fallback_cls = resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine",
+                                     "CompositeCollider2D");
+    } else if (cid == 68) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "EdgeCollider2D");
+    } else if (cid == 70) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine", "CapsuleCollider2D");
+    } else if (cid == 198) {
+        fallback_cls = resolve_class(host, "UnityEngine.ParticleSystemModule", "UnityEngine",
+                                     "ParticleSystem");
+    } else if (cid == 199) {
+        fallback_cls = resolve_class(host, "UnityEngine.ParticleSystemModule", "UnityEngine",
+                                     "ParticleSystemRenderer");
+    } else if (cid == 120) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "LineRenderer");
+    } else if (cid == 96) {
+        fallback_cls =
+            resolve_class(host, "UnityEngine.CoreModule", "UnityEngine", "TrailRenderer");
+    } else if (cid == 62) {
+        fallback_cls = resolve_class(host, "UnityEngine.Physics2DModule", "UnityEngine",
+                                     "PhysicsMaterial2D");
+    } else if (cid == 156049354) {
+        fallback_cls = resolve_class(host, "UnityEngine.GridModule", "UnityEngine", "Grid");
+    } else if (cid == 1839735485) {
+        fallback_cls = resolve_class(host, "UnityEngine.TilemapModule", "UnityEngine.Tilemaps",
+                                     "Tilemap");
+    } else if (cid == 483693784) {
+        fallback_cls = resolve_class(host, "UnityEngine.TilemapModule", "UnityEngine.Tilemaps",
+                                     "TilemapRenderer");
     } else fallback_cls = cls_component_;
 
     if (fallback_cls != PROSCENIA_VM_HANDLE_NULL) {
@@ -2298,6 +2356,12 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     nat->audio_resource_source = am.resource_source;
                     nat->audio_resource_offset = am.resource_offset;
                     nat->audio_resource_size = am.resource_size;
+                }
+            } else if (cid == 128) {
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                if (auto nm = r.read_aligned_string(); nm) {
+                    nat->name_utf8 = nm.value();
+                    nat->name_utf16 = utf8_to_utf16_basic(nm.value());
                 }
             } else if (cid == 84) {
                 BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
@@ -2974,6 +3038,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             (void)r.skip(sc_words * 4u);
                             auto sc_cw_r = r.read_u32();
                             clip.streamed_curve_count = sc_cw_r ? (sc_cw_r.value() & 0xFFFFu) : 0u;
+                            clip.streamed_discrete_count =
+                                sc_cw_r ? ((sc_cw_r.value() >> 16u) & 0xFFFFu) : 0u;
                             // Decode StreamedClip frames: [float time, u32 numKeys, (u32 idx, float[4]) * numKeys]
                             size_t wi = 0;
                             while (wi + 2u <= sc_words) {
@@ -3097,6 +3163,33 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                                 gb.is_int = is_int.value();
                                                 clip.bindings.push_back(gb);
                                             }
+                                            if (!clip.bindings.empty()) {
+                                                auto pm_cnt = r.read_u32();
+                                                if (pm_cnt && pm_cnt.value() <= 4096u &&
+                                                    r.remaining() >=
+                                                        static_cast<size_t>(pm_cnt.value()) * 12u) {
+                                                    clip.pptr_curve_mapping.reserve(pm_cnt.value());
+                                                    for (uint32_t pi = 0; pi < pm_cnt.value();
+                                                         ++pi) {
+                                                        PPtr pp{};
+                                                        if (!read_pptr_raw(r, pp)) break;
+                                                        NativeAssetObject* mapped = nullptr;
+                                                        if (pp.path_id != 0) {
+                                                            if (auto pr = assets_->resolve_pptr(
+                                                                    *ref.file, pp);
+                                                                pr) {
+                                                                if (auto pm = materialize_object(
+                                                                        host, pr.value(), out_err,
+                                                                        depth + 1);
+                                                                    pm && pm.value()) {
+                                                                    mapped = pm.value();
+                                                                }
+                                                            }
+                                                        }
+                                                        clip.pptr_curve_mapping.push_back(mapped);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     }
@@ -3219,7 +3312,46 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     auto sm_cnt_r = cok ? r.read_u32()
                                         : Result<uint32_t>::fail(ErrorCode::FormatError, "");
                     cok = cok && sm_cnt_r && sm_cnt_r.value() <= 64u;
+                    auto parse_transition = [&](NativeAnimTransition& out_tr) -> bool {
+                        auto cc = r.read_u32();
+                        if (!cc || cc.value() > 128u) return false;
+                        out_tr.conditions.reserve(cc.value());
+                        for (uint32_t c = 0; c < cc.value(); ++c) {
+                            auto cmode = r.read_u32();
+                            auto eid = r.read_u32();
+                            auto ethresh = r.read_f32();
+                            auto cexit = r.read_f32();
+                            if (!cmode || !eid || !ethresh || !cexit) return false;
+                            out_tr.conditions.push_back(
+                                NativeAnimCondition{cmode.value(), eid.value(), ethresh.value()});
+                        }
+                        auto dst = r.read_u32();
+                        auto fpid = r.read_u32();
+                        auto tid = r.read_u32();
+                        auto uid = r.read_u32();
+                        auto tdur = r.read_f32();
+                        auto toff = r.read_f32();
+                        auto texit = r.read_f32();
+                        if (!dst || !fpid || !tid || !uid || !tdur || !toff || !texit) return false;
+                        auto has_exit = r.read_u8();
+                        auto has_fixed = r.read_u8();
+                        if (!has_exit || !has_fixed) return false;
+                        (void)r.align(4u);
+                        auto int_src = r.read_i32();
+                        auto ord_int = r.read_u8();
+                        auto can_self = r.read_u8();
+                        if (!int_src || !ord_int || !can_self) return false;
+                        (void)r.align(4u);
+                        out_tr.dst_state = dst.value();
+                        out_tr.duration = tdur.value();
+                        out_tr.offset = toff.value();
+                        out_tr.exit_time = texit.value();
+                        out_tr.has_exit_time = (has_exit.value() != 0u);
+                        out_tr.can_transition_to_self = (can_self.value() != 0u);
+                        return true;
+                    };
                     std::vector<std::vector<NativeAnimState>> sm_states;
+                    std::vector<std::vector<NativeAnimTransition>> sm_any_trs;
                     std::vector<int32_t> sm_defaults;
                     for (uint32_t si = 0; si < (cok ? sm_cnt_r.value() : 0u); ++si) {
                         auto st_cnt_r = r.read_u32();
@@ -3229,16 +3361,15 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                         for (uint32_t k = 0; k < st_cnt_r.value() && cok; ++k) {
                             auto tr_cnt = r.read_u32();
                             if (!tr_cnt || tr_cnt.value() > 512u) { cok = false; break; }
+                            std::vector<NativeAnimTransition> st_trs;
+                            st_trs.reserve(tr_cnt.value());
                             for (uint32_t t = 0; t < tr_cnt.value() && cok; ++t) {
-                                auto cc = r.read_u32();
-                                if (!cc || cc.value() > 128u ||
-                                    !r.skip(static_cast<size_t>(cc.value()) * 16u + 28u) ||
-                                    !r.skip(2u)) {
-                                    cok = false; break;
+                                NativeAnimTransition tr{};
+                                if (!parse_transition(tr)) {
+                                    cok = false;
+                                    break;
                                 }
-                                (void)r.align(4u);
-                                if (!r.read_i32() || !r.skip(2u)) { cok = false; break; }
-                                (void)r.align(4u);
+                                st_trs.push_back(std::move(tr));
                             }
                             auto bti_cnt = cok ? r.read_u32()
                                                : Result<uint32_t>::fail(ErrorCode::FormatError, "");
@@ -3327,20 +3458,21 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             st.speed = spd.value();
                             st.clip_index = first_clip;
                             st.loop = (lp.value() != 0);
-                            sts.push_back(st);
+                            st.transitions = std::move(st_trs);
+                            sts.push_back(std::move(st));
                         }
                         auto any_cnt = cok ? r.read_u32()
                                            : Result<uint32_t>::fail(ErrorCode::FormatError, "");
                         if (!any_cnt || any_cnt.value() > 512u) { cok = false; break; }
+                        std::vector<NativeAnimTransition> any_trs;
+                        any_trs.reserve(any_cnt.value());
                         for (uint32_t t = 0; t < any_cnt.value() && cok; ++t) {
-                            auto cc = r.read_u32();
-                            if (!cc || cc.value() > 128u ||
-                                !r.skip(static_cast<size_t>(cc.value()) * 16u + 28u + 2u)) {
-                                cok = false; break;
+                            NativeAnimTransition tr{};
+                            if (!parse_transition(tr)) {
+                                cok = false;
+                                break;
                             }
-                            (void)r.align(4u);
-                            if (!r.read_i32() || !r.skip(2u)) { cok = false; break; }
-                            (void)r.align(4u);
+                            any_trs.push_back(std::move(tr));
                         }
                         auto sel_cnt = cok ? r.read_u32()
                                            : Result<uint32_t>::fail(ErrorCode::FormatError, "");
@@ -3365,11 +3497,13 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                            : Result<uint32_t>::fail(ErrorCode::FormatError, "");
                         if (!def_st || !sync_lc) { cok = false; break; }
                         sm_states.push_back(std::move(sts));
+                        sm_any_trs.push_back(std::move(any_trs));
                         sm_defaults.push_back(static_cast<int32_t>(def_st.value()));
                     }
                     if (cok && !layers.empty()) {
                         ctrl.layer_default_weights.resize(layers.size(), 1.0f);
                         ctrl.default_state_by_layer.resize(layers.size(), 0);
+                        ctrl.any_transitions_by_layer.resize(layers.size());
                         for (size_t li = 0; li < layers.size(); ++li) {
                             // Ensure layer 0 defaults to 1.0 if authored as 0 (Unity base layer semantics).
                             ctrl.layer_default_weights[li] =
@@ -3377,6 +3511,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             const uint32_t smi = layers[li].sm_idx;
                             if (smi < sm_states.size()) {
                                 const int32_t base = static_cast<int32_t>(ctrl.states.size());
+                                const uint32_t sm_st_count =
+                                    static_cast<uint32_t>(sm_states[smi].size());
                                 const int32_t d = sm_defaults[smi];
                                 ctrl.default_state_by_layer[li] =
                                     (d >= 0 && static_cast<size_t>(d) < sm_states[smi].size())
@@ -3385,11 +3521,33 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                 if (li == 0u) ctrl.default_state_index = ctrl.default_state_by_layer[li];
                                 for (auto st : sm_states[smi]) {
                                     st.layer_index = static_cast<int32_t>(li);
-                                    ctrl.states.push_back(st);
+                                    for (auto& tr : st.transitions) {
+                                        if (tr.dst_state < sm_st_count) {
+                                            tr.dst_state += static_cast<uint32_t>(base);
+                                        }
+                                    }
+                                    ctrl.states.push_back(std::move(st));
+                                }
+                                if (smi < sm_any_trs.size()) {
+                                    auto any_copy = sm_any_trs[smi];
+                                    for (auto& tr : any_copy) {
+                                        if (tr.dst_state < sm_st_count) {
+                                            tr.dst_state += static_cast<uint32_t>(base);
+                                        }
+                                    }
+                                    ctrl.any_transitions_by_layer[li] = std::move(any_copy);
                                 }
                             }
                         }
-                        // Skip m_Values + m_DefaultValues and parse m_TOS.
+                        // Parse m_Values + m_DefaultValues (version-aware ValueConstant size:
+                        // 12 bytes on Unity >= 5.5, 16 bytes on older Unity) and m_TOS.
+                        const auto& ver = ref.file->file.unity_version;
+                        const bool value_const_12b =
+                            (ver.major == 0u || ver.major >= 2017u ||
+                             (ver.major == 5u && ver.minor >= 5u));
+                        const bool pos_scale_16b =
+                            (ver.major > 0u &&
+                             (ver.major < 5u || (ver.major == 5u && ver.minor < 4u)));
                         auto skip_vec = [&](size_t elem_sz, bool align_after = false) -> bool {
                             auto c = r.read_u32();
                             if (!c || c.value() > 65536u ||
@@ -3399,14 +3557,96 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                             if (align_after) (void)r.align(4u);
                             return true;
                         };
-                        if (skip_vec(16u) && skip_vec(12u) && skip_vec(16u) && skip_vec(12u) &&
-                            skip_vec(4u) && skip_vec(4u) && skip_vec(1u, true) && skip_vec(4u)) {
-                            if (auto tos_cnt = r.read_u32(); tos_cnt && tos_cnt.value() <= 8192u) {
-                                for (uint32_t ti = 0; ti < tos_cnt.value(); ++ti) {
-                                    auto hk = r.read_u32();
-                                    auto sv = r.read_aligned_string();
-                                    if (!hk || !sv) break;
-                                    ctrl.tos.emplace(hk.value(), std::move(sv.value()));
+                        struct RawParam {
+                            uint32_t id = 0;
+                            uint32_t type = 0;
+                            uint32_t idx = 0;
+                        };
+                        std::vector<RawParam> raw_params;
+                        bool params_ok = true;
+                        if (auto vcnt = r.read_u32(); vcnt && vcnt.value() <= 4096u) {
+                            raw_params.reserve(vcnt.value());
+                            for (uint32_t vi = 0; vi < vcnt.value(); ++vi) {
+                                auto id_r = r.read_u32();
+                                if (!value_const_12b) (void)r.read_u32(); // m_TypeID
+                                auto ty_r = r.read_u32();
+                                auto ix_r = r.read_u32();
+                                if (!id_r || !ty_r || !ix_r) {
+                                    params_ok = false;
+                                    break;
+                                }
+                                raw_params.push_back({id_r.value(), ty_r.value(), ix_r.value()});
+                            }
+                        } else {
+                            params_ok = false;
+                        }
+                        if (params_ok &&
+                            skip_vec(pos_scale_16b ? 16u : 12u) && // m_PositionValues
+                            skip_vec(16u) &&                       // m_QuaternionValues
+                            skip_vec(pos_scale_16b ? 16u : 12u)) { // m_ScaleValues
+                            std::vector<float> def_floats;
+                            std::vector<int32_t> def_ints;
+                            std::vector<uint8_t> def_bools;
+                            bool val_ok = true;
+                            if (auto fc = r.read_u32(); fc && fc.value() <= 65536u) {
+                                def_floats.reserve(fc.value());
+                                for (uint32_t i = 0; i < fc.value(); ++i) {
+                                    auto fv = r.read_f32();
+                                    if (!fv) { val_ok = false; break; }
+                                    def_floats.push_back(fv.value());
+                                }
+                            } else {
+                                val_ok = false;
+                            }
+                            if (val_ok) {
+                                if (auto ic = r.read_u32(); ic && ic.value() <= 65536u) {
+                                    def_ints.reserve(ic.value());
+                                    for (uint32_t i = 0; i < ic.value(); ++i) {
+                                        auto iv = r.read_i32();
+                                        if (!iv) { val_ok = false; break; }
+                                        def_ints.push_back(iv.value());
+                                    }
+                                } else {
+                                    val_ok = false;
+                                }
+                            }
+                            if (val_ok) {
+                                if (auto bc = r.read_u32(); bc && bc.value() <= 65536u) {
+                                    def_bools.reserve(bc.value());
+                                    for (uint32_t i = 0; i < bc.value(); ++i) {
+                                        auto bv = r.read_u8();
+                                        if (!bv) { val_ok = false; break; }
+                                        def_bools.push_back(bv.value());
+                                    }
+                                    (void)r.align(4u);
+                                } else {
+                                    val_ok = false;
+                                }
+                            }
+                            if (val_ok) {
+                                ctrl.params.reserve(raw_params.size());
+                                for (const auto& rp : raw_params) {
+                                    NativeAnimParamDef pd{};
+                                    pd.id = rp.id;
+                                    pd.type = rp.type;
+                                    if (rp.type == 1u && rp.idx < def_floats.size()) {
+                                        pd.def_float = def_floats[rp.idx];
+                                    } else if (rp.type == 3u && rp.idx < def_ints.size()) {
+                                        pd.def_int = def_ints[rp.idx];
+                                    } else if ((rp.type == 4u || rp.type == 9u) &&
+                                               rp.idx < def_bools.size()) {
+                                        pd.def_bool = (def_bools[rp.idx] != 0u);
+                                    }
+                                    ctrl.params.push_back(pd);
+                                }
+                                if (auto tos_cnt = r.read_u32();
+                                    tos_cnt && tos_cnt.value() <= 8192u) {
+                                    for (uint32_t ti = 0; ti < tos_cnt.value(); ++ti) {
+                                        auto hk = r.read_u32();
+                                        auto sv = r.read_aligned_string();
+                                        if (!hk || !sv) break;
+                                        ctrl.tos.emplace(hk.value(), std::move(sv.value()));
+                                    }
                                 }
                             }
                         }
@@ -3601,6 +3841,17 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                                         cit->second.default_state_by_layer.size(), 0.0f);
                                     ast.layer_weights = cit->second.layer_default_weights;
                                 }
+                                for (const auto& pd : cit->second.params) {
+                                    if (pd.type == 1u) {
+                                        ast.param_floats[pd.id] = pd.def_float;
+                                    } else if (pd.type == 3u) {
+                                        ast.param_ints[pd.id] = pd.def_int;
+                                    } else if (pd.type == 4u) {
+                                        ast.param_bools[pd.id] = pd.def_bool;
+                                    } else if (pd.type == 9u && pd.def_bool) {
+                                        ast.param_triggers.insert(pd.id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3611,6 +3862,141 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
                     ast.state_time_by_layer.push_back(0.0f);
                 }
                 animators_[nat] = std::move(ast);
+                return Result<NativeAssetObject*>::ok(nat);
+            } else if (cid == 50) {
+                // Unity Rigidbody2D (class_id 50) binary layout (Unity 2018.x - 6000.x).
+                const auto& ver = ref.file->file.unity_version;
+                const bool has_layer_overrides =
+                    (ver.major > 2022u) || (ver.major == 2022u && ver.minor >= 2u);
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                PPtr go_pp{}, mat_pp{};
+                (void)read_pptr_raw(r, go_pp);
+                if (auto bt = r.read_i32(); bt) nat->rb2d_body_type = bt.value();
+                if (auto sim = r.read_u8(); sim) nat->rb2d_simulated = (sim.value() != 0u);
+                (void)r.read_u8(); // m_UseFullKinematicContacts
+                (void)r.read_u8(); // m_UseAutoMass
+                (void)r.align(4u);
+                if (auto m = r.read_f32(); m && std::isfinite(m.value())) nat->rb2d_mass = m.value();
+                if (auto d = r.read_f32(); d && std::isfinite(d.value())) nat->rb2d_drag = d.value();
+                if (auto ad = r.read_f32(); ad && std::isfinite(ad.value())) {
+                    nat->rb2d_angular_drag = ad.value();
+                }
+                if (auto gs = r.read_f32(); gs && std::isfinite(gs.value())) {
+                    nat->rb2d_gravity_scale = gs.value();
+                }
+                (void)read_pptr_raw(r, mat_pp);
+                if (has_layer_overrides && r.remaining() >= 24u) {
+                    (void)r.skip(8u); // m_IncludeLayers, m_ExcludeLayers
+                }
+                (void)r.read_i32(); // m_Interpolate
+                (void)r.read_i32(); // m_SleepingMode
+                (void)r.read_i32(); // m_CollisionDetection
+                if (auto c = r.read_i32(); c) nat->rb2d_constraints = c.value();
+                if (go_pp.path_id != 0 && !nat->owner_go) {
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pp); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                             depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                            nat->name_utf8 = go_nat.value()->name_utf8;
+                            nat->name_utf16 = go_nat.value()->name_utf16;
+                        }
+                    }
+                }
+                return Result<NativeAssetObject*>::ok(nat);
+            } else if (cid == 58 || cid == 60 || cid == 61 || cid == 66 || cid == 68 || cid == 70) {
+                // Unity Collider2D family (Unity 5.6 - 6000.x; 2022.2+ adds 7 layer masks = 28B).
+                const auto& ver = ref.file->file.unity_version;
+                const bool has_layer_overrides =
+                    (ver.major > 2022u) || (ver.major == 2022u && ver.minor >= 2u);
+                const bool has_used_by_composite =
+                    (ver.major == 0u) || (ver.major > 5u) || (ver.major == 5u && ver.minor >= 6u);
+                BinaryReader r(ref.payload, be ? ByteOrder::Big : ByteOrder::Little);
+                PPtr go_pp{}, mat_pp{};
+                (void)read_pptr_raw(r, go_pp);
+                if (auto en = r.read_u8(); en) nat->enabled = (en.value() != 0u);
+                (void)r.align(4u);
+                (void)r.read_f32(); // m_Density
+                (void)read_pptr_raw(r, mat_pp);
+                if (has_layer_overrides && r.remaining() >= 40u) {
+                    // m_IncludeLayers, m_ExcludeLayers, m_LayerOverridePriority,
+                    // m_ForceSendLayers, m_ForceReceiveLayers, m_ContactCaptureLayers,
+                    // m_CallbackLayers (7 * 4 bytes)
+                    (void)r.skip(28u);
+                }
+                if (auto trig = r.read_u8(); trig) nat->col2d_is_trigger = (trig.value() != 0u);
+                if (auto eff = r.read_u8(); eff) nat->col2d_used_by_effector = (eff.value() != 0u);
+                if (has_used_by_composite) (void)r.read_u8(); // m_UsedByComposite
+                (void)r.align(4u);
+                auto ox = r.read_f32();
+                auto oy = r.read_f32();
+                if (ox && oy && std::isfinite(ox.value()) && std::isfinite(oy.value())) {
+                    nat->col2d_offset = Vec2{ox.value(), oy.value()};
+                }
+                if (cid == 58) { // CircleCollider2D
+                    if (auto rad = r.read_f32(); rad && std::isfinite(rad.value())) {
+                        nat->col2d_radius = std::max(0.0f, rad.value());
+                    }
+                } else if (cid == 61) { // BoxCollider2D
+                    if (r.remaining() >= 68u) {
+                        (void)r.skip(52u); // m_SpriteTilingProperty
+                        (void)r.read_u8(); // m_AutoTiling
+                        (void)r.align(4u);
+                    }
+                    auto sx = r.read_f32();
+                    auto sy = r.read_f32();
+                    if (sx && sy && std::isfinite(sx.value()) && std::isfinite(sy.value())) {
+                        nat->col2d_size = Vec2{std::max(0.0f, sx.value()), std::max(0.0f, sy.value())};
+                    }
+                } else if (cid == 70) { // CapsuleCollider2D
+                    auto sx = r.read_f32();
+                    auto sy = r.read_f32();
+                    if (sx && sy && std::isfinite(sx.value()) && std::isfinite(sy.value())) {
+                        nat->col2d_size = Vec2{std::max(0.0f, sx.value()), std::max(0.0f, sy.value())};
+                    }
+                } else if (cid == 60) { // PolygonCollider2D
+                    if (r.remaining() >= 60u) {
+                        (void)r.skip(52u); // m_SpriteTilingProperty
+                        (void)r.read_u8(); // m_AutoTiling
+                        (void)r.align(4u);
+                    }
+                    if (auto pc = r.read_u32(); pc && pc.value() <= 256u) {
+                        std::vector<std::vector<Vec2>> paths;
+                        paths.reserve(pc.value());
+                        bool ok = true;
+                        for (uint32_t pi = 0; pi < pc.value() && ok; ++pi) {
+                            auto ptc = r.read_u32();
+                            if (!ptc || ptc.value() > 4096u ||
+                                r.remaining() < static_cast<size_t>(ptc.value()) * 8u) {
+                                ok = false;
+                                break;
+                            }
+                            std::vector<Vec2> pts;
+                            pts.reserve(ptc.value());
+                            for (uint32_t k = 0; k < ptc.value(); ++k) {
+                                auto px = r.read_f32();
+                                auto py = r.read_f32();
+                                if (!px || !py) { ok = false; break; }
+                                pts.push_back(Vec2{px.value(), py.value()});
+                            }
+                            if (ok) paths.push_back(std::move(pts));
+                        }
+                        if (ok && !paths.empty()) {
+                            bridge_detail::set_poly2d_paths(this, nat, std::move(paths));
+                        }
+                    }
+                }
+                if (go_pp.path_id != 0 && !nat->owner_go) {
+                    if (auto go_ref = assets_->resolve_pptr(*ref.file, go_pp); go_ref) {
+                        if (auto go_nat = materialize_object(host, go_ref.value(), out_err,
+                                                             depth + 1, clone_cache);
+                            go_nat && go_nat.value()) {
+                            nat->owner_go = go_nat.value();
+                            nat->name_utf8 = go_nat.value()->name_utf8;
+                            nat->name_utf16 = go_nat.value()->name_utf16;
+                        }
+                    }
+                }
                 return Result<NativeAssetObject*>::ok(nat);
             }
             return register_asset(nat);
@@ -3624,7 +4010,8 @@ Result<NativeAssetObject*> UnityObjectBridge::materialize_object(
 NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* host,
                                                       NativeAssetObject* src,
                                                       NativeAssetObject* new_parent_tr,
-                                                      proscenia_error_buf_t* out_err) {
+                                                      proscenia_error_buf_t* out_err,
+                                                      bool awaken) {
     if (!host || !host->vtable || !assets_ || !src) return src;
     const bool want_transform = (src->class_id == 4 || src->class_id == 224);
     NativeAssetObject* src_go = (src->class_id == 1) ? src : src->owner_go;
@@ -3694,6 +4081,14 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                                     dc->canvas_alpha = sc->canvas_alpha;
                                     dc->canvas_interactable = sc->canvas_interactable;
                                     dc->canvas_blocks_raycasts = sc->canvas_blocks_raycasts;
+                                } else if (sc->class_id == 50 && dc->class_id == 50) {
+                                    dc->rb2d_simulated = sc->rb2d_simulated;
+                                    dc->rb2d_body_type = sc->rb2d_body_type;
+                                } else if ((sc->class_id == 58 || sc->class_id == 60 ||
+                                            sc->class_id == 61 || sc->class_id == 66 ||
+                                            sc->class_id == 68 || sc->class_id == 70) &&
+                                           dc->class_id == sc->class_id) {
+                                    dc->col2d_is_trigger = sc->col2d_is_trigger;
                                 }
                                 orig_to_clone.emplace(sc, dc);
                                 break;
@@ -3746,6 +4141,8 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                         cc->ui_is_raw_image = sc->ui_is_raw_image;
                         cc->ui_has_text = sc->ui_has_text;
                         cc->ui_is_tmp = sc->ui_is_tmp;
+                        cc->ui_font_asset = sc->ui_font_asset;
+                        cc->ui_font_name = sc->ui_font_name;
                         cc->ui_has_mask = sc->ui_has_mask;
                         cc->ui_has_rect_mask_2d = sc->ui_has_rect_mask_2d;
                         cc->canvas_sorting_order = sc->canvas_sorting_order;
@@ -3771,6 +4168,19 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
                         cc->sm_alpha_cutoff = sc->sm_alpha_cutoff;
                         cc->sm_custom_range = sc->sm_custom_range;
                         cc->sm_front_sorting_layer_id = sc->sm_front_sorting_layer_id;
+                        cc->rb2d_velocity = sc->rb2d_velocity;
+                        cc->rb2d_body_type = sc->rb2d_body_type;
+                        cc->rb2d_simulated = sc->rb2d_simulated;
+                        cc->rb2d_mass = sc->rb2d_mass;
+                        cc->rb2d_drag = sc->rb2d_drag;
+                        cc->rb2d_angular_drag = sc->rb2d_angular_drag;
+                        cc->rb2d_gravity_scale = sc->rb2d_gravity_scale;
+                        cc->rb2d_constraints = sc->rb2d_constraints;
+                        cc->col2d_is_trigger = sc->col2d_is_trigger;
+                        cc->col2d_used_by_effector = sc->col2d_used_by_effector;
+                        cc->col2d_offset = sc->col2d_offset;
+                        cc->col2d_size = sc->col2d_size;
+                        cc->col2d_radius = sc->col2d_radius;
                         cc->sm_back_sorting_layer_id = sc->sm_back_sorting_layer_id;
                         cc->sm_front_sorting_order = sc->sm_front_sorting_order;
                         cc->sm_back_sorting_order = sc->sm_back_sorting_order;
@@ -3845,7 +4255,9 @@ NativeAssetObject* UnityObjectBridge::clone_hierarchy(proscenia_script_host_t* h
         cloned_go->transform->parent = new_parent_tr;
         new_parent_tr->children.push_back(cloned_go->transform);
     }
-    awaken_hierarchy_immediate(host, cloned_go);
+    if (awaken) {
+        awaken_hierarchy_immediate(host, cloned_go);
+    }
     if (src->class_id != 1) {
         if (auto mit = orig_to_clone.find(src); mit != orig_to_clone.end() && mit->second) {
             return mit->second;

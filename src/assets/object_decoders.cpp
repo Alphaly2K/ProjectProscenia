@@ -1245,16 +1245,15 @@ Result<Texture2DMeta> decode_texture2d_meta(std::span<const uint8_t> payload,
 
     auto name_r = r.read_aligned_string();
     // Unity 6000.x removed m_ForcedFallbackFormat/m_DownscaleFallback (leaving only the aligned
-    // m_IsAlphaChannelOptional flag before m_Width). Verified black-box on 6000.3.11f1 fixtures.
+    // m_IsAlphaChannelOptional flag before m_Width). In 2020.2..2022.3, m_DownscaleFallback (1B)
+    // and m_IsAlphaChannelOptional (1B) are packed consecutively BEFORE a single 4-byte align.
+    // Verified black-box on 2022.3.62f3c1 (Dot Tile sharedassets0.assets#4/#7) and 6000.3.11f1.
     if (!version_at_least(version, 6000, 0)) {
         auto forced_fb_r = r.read_i32();
         auto downscale_fb_r = read_bool(r);
         if (!forced_fb_r || !downscale_fb_r) {
             return Result<Texture2DMeta>::fail(ErrorCode::FormatError,
                                                "Truncated Texture2D fallback fields");
-        }
-        if (auto a = r.align(4); !a) {
-            return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
         }
     }
     if (version_at_least(version, 2020, 2)) {
@@ -1263,9 +1262,9 @@ Result<Texture2DMeta> decode_texture2d_meta(std::span<const uint8_t> payload,
             return Result<Texture2DMeta>::fail(alpha_trans_r.error().code,
                                                alpha_trans_r.error().message);
         }
-        if (auto a = r.align(4); !a) {
-            return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
-        }
+    }
+    if (auto a = r.align(4); !a) {
+        return Result<Texture2DMeta>::fail(a.error().code, a.error().message);
     }
     auto width_r = r.read_i32();
     auto height_r = r.read_i32();

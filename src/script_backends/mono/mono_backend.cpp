@@ -789,6 +789,7 @@ ffi_type* mono_kind_to_ffi_type(int32_t kind, bool byref, uint32_t val_sz) {
     case PROSCENIA_MONO_TYPE_R8:
         return &ffi_type_double;
     case PROSCENIA_MONO_TYPE_VALUETYPE:
+        if (val_sz == 4) return &ffi_type_sint32;
         if (val_sz == 8) return get_vec2_ffi_type();
         if (val_sz == 12) return get_vec3_ffi_type();
         if (val_sz == 16) return get_vec4_ffi_type();
@@ -884,7 +885,10 @@ void mono_icall_ffi_trampoline(ffi_cif*, void* ret, void** args, void* user_data
             break;
         case PROSCENIA_MONO_TYPE_VALUETYPE: {
             const uint32_t sz = cl.param_val_size[p];
-            if (sz == 8) {
+            if (sz == 4) {
+                argv[ai].kind = PROSCENIA_VAL_I32;
+                std::memcpy(&argv[ai].as.i32, args[ai], 4);
+            } else if (sz == 8) {
                 argv[ai].kind = PROSCENIA_VAL_VEC2;
                 std::memcpy(&argv[ai].as.v2, args[ai], 8);
             } else if (sz == 12) {
@@ -1004,12 +1008,23 @@ void mono_icall_ffi_trampoline(ffi_cif*, void* ret, void** args, void* user_data
         *static_cast<double*>(ret) = result.as.f64;
         break;
     case PROSCENIA_MONO_TYPE_VALUETYPE:
-        if (cl.ret_val_size == 8) {
+        if (result.kind == PROSCENIA_VAL_BYTES && result.as.bytes.size > 0u &&
+            result.as.bytes.size <= sizeof(result.as.bytes.data)) {
+            const size_t ncpy = std::min<size_t>(cl.ret_val_size, result.as.bytes.size);
+            if (ncpy > 0u) std::memcpy(ret, result.as.bytes.data, ncpy);
+            if (cl.ret_val_size > ncpy) {
+                std::memset(static_cast<uint8_t*>(ret) + ncpy, 0, cl.ret_val_size - ncpy);
+            }
+        } else if (cl.ret_val_size == 4) {
+            *static_cast<ffi_sarg*>(ret) = static_cast<ffi_sarg>(result.as.i32);
+        } else if (cl.ret_val_size == 8) {
             std::memcpy(ret, &result.as.v2, 8);
         } else if (cl.ret_val_size == 12) {
             std::memcpy(ret, &result.as.v3, 12);
         } else if (cl.ret_val_size == 16) {
             std::memcpy(ret, &result.as.v4, 16);
+        } else if (cl.ret_val_size > 0) {
+            std::memset(ret, 0, cl.ret_val_size);
         }
         break;
     case PROSCENIA_MONO_TYPE_PTR:
@@ -2426,10 +2441,13 @@ proscenia_script_status_t mono_create_object_array(proscenia_script_host_t* host
         set_err(out_err, "mono_array_new(object) failed");
         return PROSCENIA_SCRIPT_ERR_OUT_OF_MEMORY;
     }
-    for (size_t i = 0; i < count; ++i) {
-        MonoObject* item = (items && items[i]) ? impl->objects.get(items[i]) : nullptr;
-        char* slot = impl->api.array_addr_with_size(arr, static_cast<int32_t>(sizeof(void*)), i);
-        if (slot) std::memcpy(slot, &item, sizeof(item));
+    if (items) {
+        for (size_t i = 0; i < count; ++i) {
+            MonoObject* item = items[i] ? impl->objects.get(items[i]) : nullptr;
+            char* slot =
+                impl->api.array_addr_with_size(arr, static_cast<int32_t>(sizeof(void*)), i);
+            if (slot) std::memcpy(slot, &item, sizeof(item));
+        }
     }
     *out_array = impl->objects.intern(reinterpret_cast<MonoObject*>(arr));
     return PROSCENIA_SCRIPT_OK;
