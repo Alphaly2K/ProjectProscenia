@@ -2694,52 +2694,98 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         return PROSCENIA_SCRIPT_OK;
     };
     auto mat_get_offset = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
-                             const proscenia_value_t* argv, proscenia_value_t*,
+                             const proscenia_value_t* argv, proscenia_value_t* out_res,
                              proscenia_error_buf_t*) -> proscenia_script_status_t {
+        Vec2 out{0.0f, 0.0f};
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
-            Vec2 out{0.0f, 0.0f};
-            if (self) {
-                if (const NativeAssetObject* mat =
-                        self->find_native(extract_native_ptr(h, argv[0]))) {
-                    const int32_t name_id = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
-                    if (auto it = self->material_tex_offsets_.find(mat);
-                        it != self->material_tex_offsets_.end()) {
-                        for (const auto& kv : it->second) {
-                            if (kv.first == name_id) {
-                                out = kv.second;
-                                break;
-                            }
+        if (self && argc >= 2) {
+            if (const NativeAssetObject* mat =
+                    self->find_native(extract_native_ptr(h, argv[0]))) {
+                const int32_t name_id = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+                if (auto it = self->material_tex_offsets_.find(mat);
+                    it != self->material_tex_offsets_.end()) {
+                    for (const auto& kv : it->second) {
+                        if (kv.first == name_id) {
+                            out = kv.second;
+                            break;
                         }
                     }
                 }
             }
+        }
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
             std::memcpy(argv[2].as.ptr, &out, sizeof(Vec2));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC2;
+            out_res->as.v2 = {out.x, out.y};
         }
         return PROSCENIA_SCRIPT_OK;
     };
     auto mat_get_scale = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
-                            const proscenia_value_t* argv, proscenia_value_t*,
+                            const proscenia_value_t* argv, proscenia_value_t* out_res,
                             proscenia_error_buf_t*) -> proscenia_script_status_t {
+        Vec2 out{1.0f, 1.0f};
         auto* self = static_cast<UnityObjectBridge*>(ud);
-        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
-            Vec2 out{1.0f, 1.0f};
-            if (self) {
-                if (const NativeAssetObject* mat =
-                        self->find_native(extract_native_ptr(h, argv[0]))) {
-                    const int32_t name_id = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
-                    if (auto it = self->material_tex_scales_.find(mat);
-                        it != self->material_tex_scales_.end()) {
-                        for (const auto& kv : it->second) {
-                            if (kv.first == name_id) {
-                                out = kv.second;
-                                break;
-                            }
+        if (self && argc >= 2) {
+            if (const NativeAssetObject* mat =
+                    self->find_native(extract_native_ptr(h, argv[0]))) {
+                const int32_t name_id = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+                if (auto it = self->material_tex_scales_.find(mat);
+                    it != self->material_tex_scales_.end()) {
+                    for (const auto& kv : it->second) {
+                        if (kv.first == name_id) {
+                            out = kv.second;
+                            break;
                         }
                     }
                 }
             }
+        }
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
             std::memcpy(argv[2].as.ptr, &out, sizeof(Vec2));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC2;
+            out_res->as.v2 = {out.x, out.y};
+        }
+        return PROSCENIA_SCRIPT_OK;
+    };
+    // Returns Unity public _ST layout: Vector4(scale.x, scale.y, offset.x, offset.y).
+    auto mat_get_scale_and_offset = [](void* ud, proscenia_script_host_t* h, uint32_t argc,
+                                       const proscenia_value_t* argv, proscenia_value_t* out_res,
+                                       proscenia_error_buf_t*) -> proscenia_script_status_t {
+        Vec2 scale{1.0f, 1.0f};
+        Vec2 offset{0.0f, 0.0f};
+        auto* self = static_cast<UnityObjectBridge*>(ud);
+        if (self && argc >= 2) {
+            if (const NativeAssetObject* mat =
+                    self->find_native(extract_native_ptr(h, argv[0]))) {
+                const int32_t name_id = (argv[1].kind == PROSCENIA_VAL_I32) ? argv[1].as.i32 : 0;
+                if (auto it = self->material_tex_scales_.find(mat);
+                    it != self->material_tex_scales_.end()) {
+                    for (const auto& kv : it->second) {
+                        if (kv.first == name_id) {
+                            scale = kv.second;
+                            break;
+                        }
+                    }
+                }
+                if (auto it = self->material_tex_offsets_.find(mat);
+                    it != self->material_tex_offsets_.end()) {
+                    for (const auto& kv : it->second) {
+                        if (kv.first == name_id) {
+                            offset = kv.second;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        const Vec4 st{scale.x, scale.y, offset.x, offset.y};
+        if (argc >= 3 && argv[2].kind == PROSCENIA_VAL_PTR && argv[2].as.ptr) {
+            std::memcpy(argv[2].as.ptr, &st, sizeof(st));
+        } else if (out_res) {
+            out_res->kind = PROSCENIA_VAL_VEC4;
+            out_res->as.v4 = {st.x, st.y, st.z, st.w};
         }
         return PROSCENIA_SCRIPT_OK;
     };
@@ -7081,6 +7127,8 @@ void UnityObjectBridge::append_icalls_graphics(IcallBindingList& out) {
         {"UnityEngine.Material::GetTextureOffsetImpl_Injected", mat_get_offset},
         {"UnityEngine.Material::GetTextureScaleImpl", mat_get_scale},
         {"UnityEngine.Material::GetTextureScaleImpl_Injected", mat_get_scale},
+        {"UnityEngine.Material::GetTextureScaleAndOffsetImpl", mat_get_scale_and_offset},
+        {"UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected", mat_get_scale_and_offset},
         {"UnityEngine.Material::GetColorImpl", mat_get_color},
         {"UnityEngine.Material::GetColorImpl_Injected", mat_get_color},
         {"UnityEngine.Material::GetVectorImpl", mat_get_color},

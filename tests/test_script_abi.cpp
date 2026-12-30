@@ -3879,6 +3879,68 @@ void register_script_abi_tests() {
         PROSCENIA_EXPECT(gc_res.kind == PROSCENIA_VAL_VEC4);
         PROSCENIA_EXPECT_NEAR(gc_res.as.v4.y, 0.2f, 1e-5f);
 
+        // 5b. Material::GetTextureScaleAndOffsetImpl[_Injected] default (1,1,0,0) and after set.
+        proscenia_value_t st_def{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Material::GetTextureScaleAndOffsetImpl", 2,
+                             hp_args, &st_def, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(st_def.kind == PROSCENIA_VAL_VEC4);
+        PROSCENIA_EXPECT_NEAR(st_def.as.v4.x, 1.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_def.as.v4.y, 1.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_def.as.v4.z, 0.0f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_def.as.v4.w, 0.0f, 1e-5f);
+
+        proscenia_value_t set_sc_args[3]{sf_args[0], prop_id, {}};
+        set_sc_args[2].kind = PROSCENIA_VAL_VEC2;
+        set_sc_args[2].as.v2 = {0.25f, 0.5f};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::SetTextureScaleImpl",
+                                                    3, set_sc_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        proscenia_value_t set_of_args[3]{sf_args[0], prop_id, {}};
+        set_of_args[2].kind = PROSCENIA_VAL_VEC2;
+        set_of_args[2].as.v2 = {0.75f, 0.125f};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::SetTextureOffsetImpl",
+                                                    3, set_of_args, nullptr, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+
+        proscenia_value_t st_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Material::GetTextureScaleAndOffsetImpl", 2,
+                             hp_args, &st_res, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(st_res.kind == PROSCENIA_VAL_VEC4);
+        PROSCENIA_EXPECT_NEAR(st_res.as.v4.x, 0.25f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_res.as.v4.y, 0.5f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_res.as.v4.z, 0.75f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_res.as.v4.w, 0.125f, 1e-5f);
+
+        float st_out[4]{};
+        proscenia_value_t st_inj_args[3]{sf_args[0], prop_id, {}};
+        st_inj_args[2].kind = PROSCENIA_VAL_PTR;
+        st_inj_args[2].as.ptr = st_out;
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(
+                             host, "UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected", 3,
+                             st_inj_args, nullptr, nullptr) == PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT_NEAR(st_out[0], 0.25f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_out[1], 0.5f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_out[2], 0.75f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(st_out[3], 0.125f, 1e-5f);
+
+        proscenia_value_t off_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::GetTextureOffsetImpl",
+                                                    2, hp_args, &off_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(off_res.kind == PROSCENIA_VAL_VEC2);
+        PROSCENIA_EXPECT_NEAR(off_res.as.v2.x, 0.75f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(off_res.as.v2.y, 0.125f, 1e-5f);
+
+        proscenia_value_t scl_res{};
+        PROSCENIA_EXPECT(host->vtable->invoke_icall(host, "UnityEngine.Material::GetTextureScaleImpl",
+                                                    2, hp_args, &scl_res, nullptr) ==
+                         PROSCENIA_SCRIPT_OK);
+        PROSCENIA_EXPECT(scl_res.kind == PROSCENIA_VAL_VEC2);
+        PROSCENIA_EXPECT_NEAR(scl_res.as.v2.x, 0.25f, 1e-5f);
+        PROSCENIA_EXPECT_NEAR(scl_res.as.v2.y, 0.5f, 1e-5f);
+
         // 6. Camera::set_backgroundColor / get_backgroundColor with PROSCENIA_VAL_VEC4 & out_res.
         auto [cam_go_obj, cam_go] = make_go("MainCamera");
         PROSCENIA_EXPECT(cam_go != nullptr);
